@@ -6,17 +6,30 @@
     color-scheme: dark;
   }
 
+  html,
   body {
     margin: 0;
     padding: 0;
+    width: 100%;
+    height: 100%;
     overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: none;
     background-color: #070b14;
     color: #f8fafc;
     user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
   }
 
   .font-mono-tabular {
     font-family: 'JetBrains Mono', monospace;
     font-variant-numeric: tabular-nums;
+  }
+
+  .touch-scroll-y {
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
   }
 }

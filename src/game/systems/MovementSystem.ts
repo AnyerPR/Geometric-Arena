@@ -95,21 +95,23 @@ export class MovementSystem {
     body.setMaxVelocity(effectiveMaxSpeed, effectiveMaxSpeed);
     body.setDrag(drag, drag);
 
-    // Normalizar vector de entrada para evitar mayor velocidad en diagonal
+    // Normalizar dirección y respetar magnitud analógica (0..1) para joysticks de móvil y mando
     const length = Math.hypot(input.moveX, input.moveY);
-    if (length > 0) {
+    if (length > 0.01) {
+      const clampedMagnitude = Math.min(1, length);
       const normX = input.moveX / length;
       const normY = input.moveY / length;
+      const targetMaxSpeed = effectiveMaxSpeed * clampedMagnitude;
 
       body.setAcceleration(
-        normX * effectiveAcceleration,
-        normY * effectiveAcceleration
+        normX * effectiveAcceleration * clampedMagnitude,
+        normY * effectiveAcceleration * clampedMagnitude
       );
 
       // Limitar la magnitud de la velocidad máxima circularmente
       const currentSpeed = Math.hypot(body.velocity.x, body.velocity.y);
-      if (currentSpeed > effectiveMaxSpeed) {
-        const scale = effectiveMaxSpeed / currentSpeed;
+      if (currentSpeed > targetMaxSpeed && currentSpeed > 0) {
+        const scale = targetMaxSpeed / currentSpeed;
         body.setVelocity(body.velocity.x * scale, body.velocity.y * scale);
       }
 

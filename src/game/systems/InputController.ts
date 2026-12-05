@@ -1,5 +1,10 @@
 import Phaser from 'phaser';
-import { PlayerInputSnapshot } from '../types/GameTypes';
+import {
+  ActiveInputMode,
+  GamepadTelemetryState,
+  PlayerInputSnapshot,
+  Vector2D,
+} from '../types/GameTypes';
 
 interface WASDKeyMap {
   W: Phaser.Input.Keyboard.Key;
@@ -20,19 +25,117 @@ interface WASDKeyMap {
   M: Phaser.Input.Keyboard.Key;
 }
 
+export type TouchOneShotAction =
+  | 'PARRY'
+  | 'ABILITY'
+  | 'SLOT_1'
+  | 'SLOT_2'
+  | 'INTERACT';
+
+interface TouchControlRuntimeState {
+  moveX: number;
+  moveY: number;
+  aimX: number;
+  aimY: number;
+  isFiring: boolean;
+  isTouchActive: boolean;
+}
+
+interface GamepadPreviousButtonsState {
+  ability: boolean;
+  parry: boolean;
+  slot1: boolean;
+  slot2: boolean;
+  interact: boolean;
+  minimap: boolean;
+  hud: boolean;
+}
+
+const STICK_MOVE_DEADZONE = 0.18;
+const STICK_AIM_DEADZONE = 0.2;
+const TRIGGER_PRESS_THRESHOLD = 0.28;
+const VIRTUAL_AIM_PROJECTION_DIST_PX = 280;
+
 /**
- * Captura las entradas de teclado (WASD / Flechas / ESPACIO / E / F / 1 / 2 / M) y ratón,
- * transformándolas en un PlayerInputSnapshot desacoplado y serializable
- * para predicción local o envío a un servidor autoritativo.
+ * Captura de forma unificada las entradas de:
+ * - Teclado + Ratón (WASD / Flechas / ESPACIO / E / F / 1 / 2 / M)
+ * - Controles Táctiles (Joysticks gemelos + botones ergonómicos en móvil/tablet)
+ * - Mandos / Gamepads HTML5 (PC y Móvil: Xbox, PlayStation, Switch, Bluetooth/USB-C)
  */
 export class InputController {
   private readonly scene: Phaser.Scene;
   private keys: WASDKeyMap | null = null;
   private sequenceCounter: number = 0;
 
+  private activeInputMode: ActiveInputMode = 'KEYBOARD_MOUSE';
+  private virtualAimAngleRad: number = 0;
+  private lastMouseScreenX: number = -1;
+  private lastMouseScreenY: number = -1;
+  private gamepadConnected: boolean = false;
+  private gamepadId: string | null = null;
+
+  private readonly touchState: TouchControlRuntimeState = {
+    moveX: 0,
+    moveY: 0,
+    aimX: 0,
+    aimY: 0,
+    isFiring: false,
+    isTouchActive: false,
+  };
+
+  private readonly queuedTouchActions: Set<TouchOneShotAction> = new Set();
+
+  private prevGamepadButtons: GamepadPreviousButtonsState = {
+    ability: false,
+    parry: false,
+    slot1: false,
+    slot2: false,
+    interact: false,
+    minimap: false,
+    hud: false,
+  };
+
+  private readonly handleWindowPointerMove: (event: PointerEvent) => void;
+  private readonly handleGamepadConnected: (event: GamepadEvent) => void;
+  private readonly handleGamepadDisconnected: () => void;
+
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
     this.initializeKeyboard();
+
+    this.handleWindowPointerMove = (event: PointerEvent) => {
+      if (event.pointerType === 'mouse') {
+        const dx = Math.abs(event.clientX - this.lastMouseScreenX);
+        const dy = Math.abs(event.clientY - this.lastMouseScreenY);
+        if (dx > 2 || dy > 2) {
+          this.lastMouseScreenX = event.clientX;
+          this.lastMouseScreenY = event.clientY;
+          this.activeInputMode = 'KEYBOARD_MOUSE';
+        }
+      }
+    };
+
+    this.handleGamepadConnected = (event: GamepadEvent) => {
+      this.gamepadConnected = true;
+      this.gamepadId = event.gamepad?.id ?? 'Mando conectado';
+      this.activeInputMode = 'GAMEPAD';
+    };
+
+    this.handleGamepadDisconnected = () => {
+      this.refreshConnectedGamepadMetadata();
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointermove', this.handleWindowPointerMove, {
+        passive: true,
+      });
+      window.addEventListener('gamepadconnected', this.handleGamepadConnected);
+      window.addEventListener(
+        'gamepaddisconnected',
+        this.handleGamepadDisconnected
+      );
+      this.refreshConnectedGamepadMetadata();
+    }
   }
 
   private initializeKeyboard(): void {
@@ -68,10 +171,126 @@ export class InputController {
     ]);
   }
 
-  public sampleInputSnapshot(currentTimeMs: number): PlayerInputSnapshot {
+  public setTouchMoveVector(x: number, y: number): void {
+    const clampedX = Phaser.Math.Clamp(x, -1, 1);
+    const clampedY = Phaser.Math.Clamp(y, -1, 1);
+    this.touchState.moveX = clampedX;
+    this.touchState.moveY = clampedY;
+    if (Math.hypot(clampedX, clampedY) > 0.08) {
+      this.touchState.isTouchActive = true;
+      this.activeInputMode = 'TOUCH';
+    }
+  }
+
+  public setTouchAimVector(x: number, y: number, isFiring: boolean): void {
+    const clampedX = Phaser.Math.Clamp(x, -1, 1);
+    const clampedY = Phaser.Math.Clamp(y, -1, 1);
+    this.touchState.aimX = clampedX;
+    this.touchState.aimY = clampedY;
+    this.touchState.isFiring = isFiring;
+    const mag = Math.hypot(clampedX, clampedY);
+    if (mag > 0.12 || isFiring) {
+      this.touchState.isTouchActive = true;
+      this.activeInputMode = 'TOUCH';
+      if (mag > 0.12) {
+        this.virtualAimAngleRad = Math.atan2(clampedY, clampedX);
+      }
+    }
+  }
+
+  public queueTouchAction(action: TouchOneShotAction): void {
+    this.touchState.isTouchActive = true;
+    this.activeInputMode = 'TOUCH';
+    this.queuedTouchActions.add(action);
+  }
+
+  public resetTouchControls(): void {
+    this.touchState.moveX = 0;
+    this.touchState.moveY = 0;
+    this.touchState.aimX = 0;
+    this.touchState.aimY = 0;
+    this.touchState.isFiring = false;
+    this.queuedTouchActions.clear();
+  }
+
+  public getInputDeviceTelemetry(): GamepadTelemetryState {
+    return {
+      connected: this.gamepadConnected,
+      id: this.gamepadId,
+      activeInputMode: this.activeInputMode,
+    };
+  }
+
+  private getActiveGamepad(): Gamepad | null {
+    if (
+      typeof navigator === 'undefined' ||
+      typeof navigator.getGamepads !== 'function'
+    ) {
+      return null;
+    }
+    const pads = navigator.getGamepads();
+    if (!pads) return null;
+    for (let i = 0; i < pads.length; i++) {
+      const pad = pads[i];
+      if (pad && pad.connected) {
+        return pad;
+      }
+    }
+    return null;
+  }
+
+  private refreshConnectedGamepadMetadata(): void {
+    const pad = this.getActiveGamepad();
+    if (pad) {
+      this.gamepadConnected = true;
+      this.gamepadId = pad.id || 'Mando estándar';
+    } else {
+      this.gamepadConnected = false;
+      this.gamepadId = null;
+      if (this.activeInputMode === 'GAMEPAD') {
+        this.activeInputMode = this.touchState.isTouchActive
+          ? 'TOUCH'
+          : 'KEYBOARD_MOUSE';
+      }
+    }
+  }
+
+  private isGamepadButtonPressed(
+    pad: Gamepad,
+    index: number,
+    threshold: number = 0.5
+  ): boolean {
+    const btn = pad.buttons[index];
+    if (!btn) return false;
+    return btn.pressed || btn.value >= threshold;
+  }
+
+  private applyDeadzone(
+    x: number,
+    y: number,
+    deadzone: number
+  ): { x: number; y: number; magnitude: number } {
+    const mag = Math.hypot(x, y);
+    if (mag < deadzone) {
+      return { x: 0, y: 0, magnitude: 0 };
+    }
+    const normalizedMag = Math.min(1, (mag - deadzone) / (1 - deadzone));
+    return {
+      x: (x / mag) * normalizedMag,
+      y: (y / mag) * normalizedMag,
+      magnitude: normalizedMag,
+    };
+  }
+
+  public sampleInputSnapshot(
+    currentTimeMs: number,
+    playerWorldPos?: Vector2D
+  ): PlayerInputSnapshot {
     let moveX = 0;
     let moveY = 0;
 
+    // 1. Entrada de teclado (WASD / Flechas)
+    let keyboardMovementActive = false;
     if (this.keys) {
       const leftPressed = this.keys.A.isDown || this.keys.LEFT.isDown;
       const rightPressed = this.keys.D.isDown || this.keys.RIGHT.isDown;
@@ -82,38 +301,253 @@ export class InputController {
       if (rightPressed) moveX += 1;
       if (upPressed) moveY -= 1;
       if (downPressed) moveY += 1;
+      keyboardMovementActive = moveX !== 0 || moveY !== 0;
+      if (keyboardMovementActive) {
+        this.activeInputMode = 'KEYBOARD_MOUSE';
+      }
     }
 
-    const pointer = this.scene.input.activePointer;
-    // Convertir las coordenadas de pantalla del puntero a coordenadas del mundo según la cámara principal
-    const worldPoint = this.scene.cameras.main.getWorldPoint(
-      pointer.x,
-      pointer.y
+    // 2. Entrada de controles táctiles (joystick izquierdo)
+    const touchMoveMag = Math.hypot(
+      this.touchState.moveX,
+      this.touchState.moveY
     );
+    if (touchMoveMag > 0.08) {
+      moveX = this.touchState.moveX;
+      moveY = this.touchState.moveY;
+    }
 
-    const isPrimaryFirePressed = pointer.leftButtonDown();
-    const isSecondaryFirePressed = pointer.rightButtonDown();
-    const isSpecialAbilityPressed = this.keys ? this.keys.SPACE.isDown : false;
-    const isSpecialAbilityJustPressed = this.keys
-      ? Phaser.Input.Keyboard.JustDown(this.keys.SPACE)
-      : false;
-    const isParryJustPressed = this.keys
-      ? Phaser.Input.Keyboard.JustDown(this.keys.E)
-      : false;
-    const isStationInteractJustPressed = this.keys
-      ? Phaser.Input.Keyboard.JustDown(this.keys.F)
-      : false;
-    const isAuxSlot1JustPressed = this.keys
-      ? Phaser.Input.Keyboard.JustDown(this.keys.ONE) ||
-        Phaser.Input.Keyboard.JustDown(this.keys.NUMPAD_ONE)
-      : false;
-    const isAuxSlot2JustPressed = this.keys
-      ? Phaser.Input.Keyboard.JustDown(this.keys.TWO) ||
-        Phaser.Input.Keyboard.JustDown(this.keys.NUMPAD_TWO)
-      : false;
-    const isMinimapToggleJustPressed = this.keys
-      ? Phaser.Input.Keyboard.JustDown(this.keys.M)
-      : false;
+    // 3. Entrada de Mando / Gamepad (PC y Móvil: Bluetooth o USB)
+    const pad = this.getActiveGamepad();
+    let gamepadPrimaryFire = false;
+    let gamepadAbilityPressed = false;
+    let gamepadAbilityJustPressed = false;
+    let gamepadParryJustPressed = false;
+    let gamepadSlot1JustPressed = false;
+    let gamepadSlot2JustPressed = false;
+    let gamepadInteractJustPressed = false;
+    let gamepadMinimapJustPressed = false;
+    let gamepadHudJustPressed = false;
+
+    if (pad) {
+      this.gamepadConnected = true;
+      this.gamepadId = pad.id || 'Mando estándar';
+
+      // Stick izquierdo (axes 0, 1) + Cruceta D-Pad (buttons 12..15)
+      const leftStick = this.applyDeadzone(
+        pad.axes[0] ?? 0,
+        pad.axes[1] ?? 0,
+        STICK_MOVE_DEADZONE
+      );
+      let dpadX = 0;
+      let dpadY = 0;
+      if (this.isGamepadButtonPressed(pad, 14)) dpadX -= 1; // Left
+      if (this.isGamepadButtonPressed(pad, 15)) dpadX += 1; // Right
+      if (this.isGamepadButtonPressed(pad, 12)) dpadY -= 1; // Up
+      if (this.isGamepadButtonPressed(pad, 13)) dpadY += 1; // Down
+
+      const padMoveX = dpadX !== 0 ? dpadX : leftStick.x;
+      const padMoveY = dpadY !== 0 ? dpadY : leftStick.y;
+      const padMoveMag = Math.hypot(padMoveX, padMoveY);
+
+      if (padMoveMag > 0.05) {
+        moveX = padMoveX;
+        moveY = padMoveY;
+        this.activeInputMode = 'GAMEPAD';
+      }
+
+      // Stick derecho (axes 2, 3) para apuntado 360°
+      const rightStick = this.applyDeadzone(
+        pad.axes[2] ?? 0,
+        pad.axes[3] ?? 0,
+        STICK_AIM_DEADZONE
+      );
+      if (rightStick.magnitude > 0.05) {
+        this.virtualAimAngleRad = Math.atan2(rightStick.y, rightStick.x);
+        this.activeInputMode = 'GAMEPAD';
+      } else if (
+        this.activeInputMode === 'GAMEPAD' &&
+        padMoveMag > 0.35 &&
+        !this.isGamepadButtonPressed(pad, 7, TRIGGER_PRESS_THRESHOLD)
+      ) {
+        // Si el jugador solo mueve el stick izquierdo sin usar el derecho, alinea suavemente el apuntado
+        this.virtualAimAngleRad = Math.atan2(padMoveY, padMoveX);
+      }
+
+      // Mapeo estándar de botones (Xbox / PlayStation / Switch / Mandos móviles):
+      // RT (7) o RB (5): Disparo principal
+      // LT (6) o B/Círculo (1): Parry [E]
+      // A/Cruz (0): Habilidad de Evolución [ESPACIO]
+      // X/Cuadrado (2): Habilidad Auxiliar Ranura [1]
+      // Y/Triángulo (3): Habilidad Auxiliar Ranura [2]
+      // LB (4) o R3 (11): Interactuar con Estación [F]
+      // Select/Back (8): Minimapa [M]
+      // Start/Options (9): Mostrar/Ocultar HUD [V]
+      const rtPressed = this.isGamepadButtonPressed(
+        pad,
+        7,
+        TRIGGER_PRESS_THRESHOLD
+      );
+      const rbPressed = this.isGamepadButtonPressed(pad, 5);
+      const ltPressed = this.isGamepadButtonPressed(
+        pad,
+        6,
+        TRIGGER_PRESS_THRESHOLD
+      );
+      const aPressed = this.isGamepadButtonPressed(pad, 0);
+      const bPressed = this.isGamepadButtonPressed(pad, 1);
+      const xPressed = this.isGamepadButtonPressed(pad, 2);
+      const yPressed = this.isGamepadButtonPressed(pad, 3);
+      const lbPressed =
+        this.isGamepadButtonPressed(pad, 4) ||
+        this.isGamepadButtonPressed(pad, 11);
+      const selectPressed = this.isGamepadButtonPressed(pad, 8);
+      const startPressed = this.isGamepadButtonPressed(pad, 9);
+
+      gamepadPrimaryFire = rtPressed || rbPressed;
+      gamepadAbilityPressed = aPressed;
+      const parryDown = ltPressed || bPressed;
+
+      if (
+        gamepadPrimaryFire ||
+        gamepadAbilityPressed ||
+        parryDown ||
+        xPressed ||
+        yPressed ||
+        lbPressed ||
+        selectPressed ||
+        startPressed
+      ) {
+        this.activeInputMode = 'GAMEPAD';
+      }
+
+      gamepadAbilityJustPressed =
+        gamepadAbilityPressed && !this.prevGamepadButtons.ability;
+      gamepadParryJustPressed = parryDown && !this.prevGamepadButtons.parry;
+      gamepadSlot1JustPressed = xPressed && !this.prevGamepadButtons.slot1;
+      gamepadSlot2JustPressed = yPressed && !this.prevGamepadButtons.slot2;
+      gamepadInteractJustPressed =
+        lbPressed && !this.prevGamepadButtons.interact;
+      gamepadMinimapJustPressed =
+        selectPressed && !this.prevGamepadButtons.minimap;
+      gamepadHudJustPressed = startPressed && !this.prevGamepadButtons.hud;
+
+      this.prevGamepadButtons = {
+        ability: gamepadAbilityPressed,
+        parry: parryDown,
+        slot1: xPressed,
+        slot2: yPressed,
+        interact: lbPressed,
+        minimap: selectPressed,
+        hud: startPressed,
+      };
+    } else if (this.gamepadConnected) {
+      this.refreshConnectedGamepadMetadata();
+      this.prevGamepadButtons = {
+        ability: false,
+        parry: false,
+        slot1: false,
+        slot2: false,
+        interact: false,
+        minimap: false,
+        hud: false,
+      };
+    }
+
+    // Si en modo táctil solo se mueve el joystick izquierdo (sin tocar el derecho), orientar hacia el movimiento
+    if (
+      this.activeInputMode === 'TOUCH' &&
+      touchMoveMag > 0.25 &&
+      Math.hypot(this.touchState.aimX, this.touchState.aimY) <= 0.12 &&
+      !this.touchState.isFiring
+    ) {
+      this.virtualAimAngleRad = Math.atan2(
+        this.touchState.moveY,
+        this.touchState.moveX
+      );
+    }
+
+    // 4. Coordenadas de apuntado en el mundo (Ratón vs Mando / Táctil)
+    const pointer = this.scene.input.activePointer;
+    let aimWorldX: number;
+    let aimWorldY: number;
+
+    if (this.activeInputMode === 'KEYBOARD_MOUSE' || !playerWorldPos) {
+      const worldPoint = this.scene.cameras.main.getWorldPoint(
+        pointer.x,
+        pointer.y
+      );
+      aimWorldX = worldPoint.x;
+      aimWorldY = worldPoint.y;
+      if (playerWorldPos) {
+        this.virtualAimAngleRad = Phaser.Math.Angle.Between(
+          playerWorldPos.x,
+          playerWorldPos.y,
+          aimWorldX,
+          aimWorldY
+        );
+      }
+    } else {
+      aimWorldX =
+        playerWorldPos.x +
+        Math.cos(this.virtualAimAngleRad) * VIRTUAL_AIM_PROJECTION_DIST_PX;
+      aimWorldY =
+        playerWorldPos.y +
+        Math.sin(this.virtualAimAngleRad) * VIRTUAL_AIM_PROJECTION_DIST_PX;
+    }
+
+    // 5. Combinar acciones de teclado/ratón + táctil + mando
+    // En modo táctil evitamos que el toque en pantalla dispare por el activePointer de Phaser
+    const isMouseFirePressed =
+      this.activeInputMode === 'KEYBOARD_MOUSE' &&
+      pointer.leftButtonDown() &&
+      !pointer.wasTouch;
+    const isSecondaryFirePressed =
+      this.activeInputMode === 'KEYBOARD_MOUSE' && pointer.rightButtonDown();
+
+    const isPrimaryFirePressed =
+      isMouseFirePressed || this.touchState.isFiring || gamepadPrimaryFire;
+
+    const touchAbilityTriggered = this.queuedTouchActions.delete('ABILITY');
+    const touchParryTriggered = this.queuedTouchActions.delete('PARRY');
+    const touchSlot1Triggered = this.queuedTouchActions.delete('SLOT_1');
+    const touchSlot2Triggered = this.queuedTouchActions.delete('SLOT_2');
+    const touchInteractTriggered = this.queuedTouchActions.delete('INTERACT');
+
+    const isSpecialAbilityPressed =
+      (this.keys ? this.keys.SPACE.isDown : false) ||
+      gamepadAbilityPressed ||
+      touchAbilityTriggered;
+    const isSpecialAbilityJustPressed =
+      (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.SPACE) : false) ||
+      gamepadAbilityJustPressed ||
+      touchAbilityTriggered;
+    const isParryJustPressed =
+      (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.E) : false) ||
+      gamepadParryJustPressed ||
+      touchParryTriggered;
+    const isStationInteractJustPressed =
+      (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.F) : false) ||
+      gamepadInteractJustPressed ||
+      touchInteractTriggered;
+    const isAuxSlot1JustPressed =
+      (this.keys
+        ? Phaser.Input.Keyboard.JustDown(this.keys.ONE) ||
+          Phaser.Input.Keyboard.JustDown(this.keys.NUMPAD_ONE)
+        : false) ||
+      gamepadSlot1JustPressed ||
+      touchSlot1Triggered;
+    const isAuxSlot2JustPressed =
+      (this.keys
+        ? Phaser.Input.Keyboard.JustDown(this.keys.TWO) ||
+          Phaser.Input.Keyboard.JustDown(this.keys.NUMPAD_TWO)
+        : false) ||
+      gamepadSlot2JustPressed ||
+      touchSlot2Triggered;
+    const isMinimapToggleJustPressed =
+      (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.M) : false) ||
+      gamepadMinimapJustPressed;
+    const isHudToggleJustPressed = gamepadHudJustPressed;
 
     this.sequenceCounter += 1;
 
@@ -121,8 +555,8 @@ export class InputController {
       sequenceNumber: this.sequenceCounter,
       moveX,
       moveY,
-      aimWorldX: worldPoint.x,
-      aimWorldY: worldPoint.y,
+      aimWorldX,
+      aimWorldY,
       isPrimaryFirePressed,
       isSecondaryFirePressed,
       isSpecialAbilityPressed,
@@ -132,14 +566,27 @@ export class InputController {
       isAuxSlot1JustPressed,
       isAuxSlot2JustPressed,
       isMinimapToggleJustPressed,
+      isHudToggleJustPressed,
       timestamp: currentTimeMs,
     };
   }
 
   public destroy(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointermove', this.handleWindowPointerMove);
+      window.removeEventListener(
+        'gamepadconnected',
+        this.handleGamepadConnected
+      );
+      window.removeEventListener(
+        'gamepaddisconnected',
+        this.handleGamepadDisconnected
+      );
+    }
     if (this.scene.input.keyboard && this.keys) {
       this.scene.input.keyboard.removeAllKeys(true);
     }
     this.keys = null;
+    this.queuedTouchActions.clear();
   }
 }

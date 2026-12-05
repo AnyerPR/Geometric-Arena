@@ -12,10 +12,18 @@ export interface Vector2D {
  * Snapshot de entrada del jugador en un tick determinado.
  * En el futuro, este paquete se enviará al servidor autoritativo en cada tick.
  */
+export type ActiveInputMode = 'KEYBOARD_MOUSE' | 'TOUCH' | 'GAMEPAD';
+
+export interface GamepadTelemetryState {
+  readonly connected: boolean;
+  readonly id: string | null;
+  readonly activeInputMode: ActiveInputMode;
+}
+
 export interface PlayerInputSnapshot {
   sequenceNumber: number;
-  moveX: number; // -1, 0, 1
-  moveY: number; // -1, 0, 1
+  moveX: number; // -1..1 (digital o analógico)
+  moveY: number; // -1..1 (digital o analógico)
   aimWorldX: number;
   aimWorldY: number;
   isPrimaryFirePressed: boolean;
@@ -27,6 +35,7 @@ export interface PlayerInputSnapshot {
   isAuxSlot1JustPressed: boolean;
   isAuxSlot2JustPressed: boolean;
   isMinimapToggleJustPressed: boolean;
+  isHudToggleJustPressed: boolean;
   timestamp: number;
 }
 
@@ -1003,4 +1012,5 @@ export interface ArenaTelemetryState {
   cameraZoom: number;
   cameraDefaultZoom: number;
   cameraWithinArenaBounds: boolean;
+  inputDevice: GamepadTelemetryState;
 }

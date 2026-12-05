@@ -130,14 +130,25 @@ export class CameraSystem {
   private applyResponsiveZoom(targetZoom: number): void {
     const viewportW = Math.max(1, this.camera.width);
     const viewportH = Math.max(1, this.camera.height);
+    const minDim = Math.min(viewportW, viewportH);
+
+    // En teléfonos (pantalla estrecha o baja en horizontal) alejamos ligeramente la cámara
+    // para conservar un campo de visión táctico cómodo sin que los enemigos aparezcan encima.
+    const mobileScale =
+      minDim < 460 ? 0.76 : minDim < 680 ? 0.86 : 1;
+    const adjustedTarget = targetZoom * mobileScale;
+
     // Garantizar que el área visible nunca exceda el tamaño del mundo en resoluciones muy grandes
     const viewportSafeMinZoom = Math.max(
       viewportW / this.config.worldWidth,
       viewportH / this.config.worldHeight
     );
-    const effectiveMin = Math.max(this.config.cameraMinZoom, viewportSafeMinZoom);
+    const effectiveMin = Math.max(
+      this.config.cameraMinZoom * mobileScale,
+      viewportSafeMinZoom
+    );
     const clampedZoom = Phaser.Math.Clamp(
-      targetZoom,
+      adjustedTarget,
       effectiveMin,
       this.config.cameraMaxZoom
     );

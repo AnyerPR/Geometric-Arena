@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Phaser from 'phaser';
 import {
   Crosshair,
@@ -29,7 +29,14 @@ import {
   X,
   CheckCircle2,
   Archive,
+  Gamepad2,
+  Menu,
+  Eye,
+  EyeOff,
+  Smartphone,
 } from 'lucide-react';
+import { MobileTouchControls } from './components/MobileTouchControls';
+import { TouchOneShotAction } from './game/systems/InputController';
 import { ARENA_CONFIG } from './game/config/ArenaConfig';
 import {
   ALL_BOSS_ARCHETYPE_IDS,
@@ -374,7 +381,27 @@ const INITIAL_TELEMETRY: ArenaTelemetryState = {
   cameraZoom: ARENA_CONFIG.cameraDefaultZoom,
   cameraDefaultZoom: ARENA_CONFIG.cameraDefaultZoom,
   cameraWithinArenaBounds: true,
+  inputDevice: {
+    connected: false,
+    id: null,
+    activeInputMode: 'KEYBOARD_MOUSE',
+  },
 };
+
+function detectCompactViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth < 768 || window.innerHeight < 520;
+}
+
+function detectTouchDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    'ontouchstart' in window ||
+    navigator.maxTouchPoints > 0 ||
+    (typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches)
+  );
+}
 
 function getBranchAccentTextClass(branch: EvolutionBranch): string {
   switch (branch) {
@@ -625,8 +652,21 @@ export default function App() {
   const sceneRef = useRef<ArenaScene | null>(null);
   const [telemetry, setTelemetry] =
     useState<ArenaTelemetryState>(INITIAL_TELEMETRY);
-  const [showMinimap, setShowMinimap] = useState<boolean>(true);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    detectCompactViewport()
+  );
+  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(() =>
+    detectTouchDevice()
+  );
+  const [touchControlsMode, setTouchControlsMode] = useState<
+    'AUTO' | 'ON' | 'OFF'
+  >('AUTO');
+  const [showMinimap, setShowMinimap] = useState<boolean>(
+    () => !detectCompactViewport()
+  );
   const [showCombatHud, setShowCombatHud] = useState<boolean>(true);
+  const [showMobileMenu, setShowMobileMenu] = useState<boolean>(false);
+  const [showControlsGuide, setShowControlsGuide] = useState<boolean>(false);
   const [showTacticalDetails, setShowTacticalDetails] =
     useState<boolean>(false);
   const [showArchitecturePanel, setShowArchitecturePanel] =
@@ -655,11 +695,28 @@ export default function App() {
     useState<Phase2AuxiliaryVerificationSuiteResult | null>(null);
 
   useEffect(() => {
+    const updateViewport = () => {
+      setIsCompactViewport(detectCompactViewport());
+      setIsTouchDevice(detectTouchDevice());
+    };
+    window.addEventListener('resize', updateViewport);
+    window.addEventListener('orientationchange', updateViewport);
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('orientationchange', updateViewport);
+    };
+  }, []);
+
+  useEffect(() => {
     const container = gameContainerRef.current;
     if (!container) return;
 
     const arenaScene = new ArenaScene((nextTelemetry) => {
       setTelemetry(nextTelemetry);
+    });
+    arenaScene.setUiToggleCallbacks({
+      onToggleMinimap: () => setShowMinimap((prev) => !prev),
+      onToggleHud: () => setShowCombatHud((prev) => !prev),
     });
     sceneRef.current = arenaScene;
 
@@ -699,6 +756,21 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
+  }, []);
+
+  const handleTouchMove = useCallback((x: number, y: number) => {
+    sceneRef.current?.setTouchMoveInput(x, y);
+  }, []);
+
+  const handleTouchAim = useCallback(
+    (x: number, y: number, isFiring: boolean) => {
+      sceneRef.current?.setTouchAimInput(x, y, isFiring);
+    },
+    []
+  );
+
+  const handleTouchAction = useCallback((action: TouchOneShotAction) => {
+    sceneRef.current?.triggerTouchAction(action);
   }, []);
 
   const handleRecenter = () => {
@@ -994,9 +1066,38 @@ export default function App() {
       : parry.cooldownProgressPercent;
 
   const heatUi = getHeatUi(weaponHeat.status);
+  const { inputDevice } = telemetry;
+
+  const isAnyOverlayModalOpen =
+    telemetry.isDefeated ||
+    isEvolutionModalVisible ||
+    economy.activeStationModal !== null ||
+    showArchitecturePanel ||
+    showMobileMenu ||
+    showControlsGuide;
+
+  const isTouchControlsWanted =
+    touchControlsMode === 'ON'
+      ? true
+      : touchControlsMode === 'OFF'
+        ? false
+        : (isTouchDevice || isCompactViewport) &&
+          !(
+            inputDevice.connected &&
+            inputDevice.activeInputMode === 'GAMEPAD'
+          );
+
+  const isTouchControlsVisible =
+    isTouchControlsWanted && !isAnyOverlayModalOpen;
+
+  const cycleTouchControlsMode = () => {
+    setTouchControlsMode((prev) =>
+      prev === 'AUTO' ? 'ON' : prev === 'ON' ? 'OFF' : 'AUTO'
+    );
+  };
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#070b14] text-slate-100 select-none">
+    <div className="relative w-screen h-dvh overflow-hidden bg-[#070b14] text-slate-100 select-none">
       {/* Contenedor del motor Phaser 3 */}
       <div
         ref={gameContainerRef}
@@ -1004,11 +1105,12 @@ export default function App() {
         aria-label="Lienzo interactivo de Geometric Arena"
       />
 
-      {/* Barra Superior discreta en el borde superior */}
-      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-4 px-4 py-2 bg-slate-950/85 backdrop-blur-md border-b border-slate-800/80">
-        <div className="flex items-center gap-3 shrink-0">
-          <span className="text-sm sm:text-base font-bold tracking-tight text-slate-100 whitespace-nowrap">
-            Geometric Arena
+      {/* Barra Superior discreta en el borde superior (ultra-compacta en móviles) */}
+      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-slate-950/85 backdrop-blur-md border-b border-slate-800/80">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="text-xs sm:text-base font-bold tracking-tight text-slate-100 whitespace-nowrap">
+            <span className="sm:hidden">G. Arena</span>
+            <span className="hidden sm:inline">Geometric Arena</span>
           </span>
           {telemetry.safeZone.playerInside && (
             <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/40 text-[10px] font-mono-tabular text-cyan-300">
@@ -1016,9 +1118,20 @@ export default function App() {
               <span>Zona Segura</span>
             </span>
           )}
+          {inputDevice.connected && (
+            <button
+              type="button"
+              onClick={() => setShowControlsGuide((prev) => !prev)}
+              className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded bg-emerald-950/85 border border-emerald-500/50 text-[10px] font-mono-tabular text-emerald-300 hover:bg-emerald-900/70 transition-colors cursor-pointer shrink-0"
+              title={`Mando conectado: ${inputDevice.id ?? 'Gamepad'} · Ver controles`}
+            >
+              <Gamepad2 className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span className="hidden sm:inline">Mando</span>
+            </button>
+          )}
         </div>
 
-        <nav className="hidden md:flex items-center gap-4 text-xs font-medium text-slate-300">
+        <nav className="hidden md:flex items-center gap-3.5 text-xs font-medium text-slate-300">
           <button
             type="button"
             onClick={handleRecenter}
@@ -1032,14 +1145,14 @@ export default function App() {
             onClick={handleZoomOut}
             className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Alejar Cámara
+            Alejar
           </button>
           <button
             type="button"
             onClick={handleZoomIn}
             className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Acercar Cámara
+            Acercar
           </button>
           <button
             type="button"
@@ -1059,23 +1172,34 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setShowControlsGuide((prev) => !prev)}
+            className={`inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              inputDevice.connected
+                ? 'text-emerald-300 hover:text-emerald-200'
+                : 'hover:text-sky-400'
+            }`}
+            title="Ver controles de teclado, táctiles y mando"
+          >
+            <Gamepad2 className="w-3.5 h-3.5" />
+            <span>Mando</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowArchitecturePanel((prev) => !prev)}
             className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {showArchitecturePanel
-              ? 'Ocultar Arquitectura'
-              : 'Arquitectura y Pruebas'}
+            {showArchitecturePanel ? 'Ocultar Pruebas' : 'Pruebas'}
           </button>
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Contadores visibles y discretos de Recursos (Módulos y Piezas) */}
-          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-xs font-mono-tabular">
+          <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] sm:text-xs font-mono-tabular">
             <span
               className="inline-flex items-center gap-1 text-cyan-300 font-semibold"
               title="Módulos obtenidos de Enemigos y Jefes"
             >
-              <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <Cpu className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-cyan-400 shrink-0" />
               <span>{economy.modules}</span>
               <span className="hidden sm:inline text-[10px] text-slate-400 font-sans">
                 Mód.
@@ -1088,7 +1212,7 @@ export default function App() {
               className="inline-flex items-center gap-1 text-amber-300 font-semibold"
               title="Piezas obtenidas de Polígonos y Jefes"
             >
-              <Wrench className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <Wrench className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0" />
               <span>{economy.parts}</span>
               <span className="hidden sm:inline text-[10px] text-slate-400 font-sans">
                 Pzs.
@@ -1096,11 +1220,60 @@ export default function App() {
             </span>
           </div>
 
+          {/* Botones rápidos en móviles: HUD, Mapa y Menú plegable (no invaden la pantalla) */}
+          <div className="flex md:hidden items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setShowCombatHud((prev) => !prev)}
+              aria-label="Mostrar u ocultar HUD"
+              className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                showCombatHud
+                  ? 'bg-slate-900 border-sky-500/45 text-sky-300'
+                  : 'bg-slate-900/80 border-slate-800 text-slate-400'
+              }`}
+            >
+              {showCombatHud ? (
+                <Eye className="w-3.5 h-3.5" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowMinimap((prev) => !prev)}
+              aria-label="Mostrar u ocultar Minimapa"
+              className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                showMinimap
+                  ? 'bg-slate-900 border-sky-500/45 text-sky-300'
+                  : 'bg-slate-900/80 border-slate-800 text-slate-400'
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowMobileMenu((prev) => !prev)}
+              aria-label="Abrir menú rápido"
+              className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                showMobileMenu
+                  ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                  : 'bg-slate-900 border-slate-700 text-slate-200'
+              }`}
+            >
+              {showMobileMenu ? (
+                <X className="w-4 h-4" />
+              ) : (
+                <Menu className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+
+          {/* Botones directos en escritorio */}
           <button
             type="button"
             onClick={handleRecenter}
             disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-950 bg-sky-400 rounded-lg hover:bg-sky-300 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-950 bg-sky-400 rounded-lg hover:bg-sky-300 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Zona Segura</span>
@@ -1109,7 +1282,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleRestartMatch}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-200 bg-slate-900 border border-slate-700 rounded-lg hover:border-sky-400 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-200 bg-slate-900 border border-slate-700 rounded-lg hover:border-sky-400 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
           >
             <span>Nueva Partida</span>
@@ -1117,13 +1290,129 @@ export default function App() {
         </div>
       </header>
 
+      {/* Menú desplegable compacto para móviles (no tapa la pantalla durante el combate) */}
+      {showMobileMenu && (
+        <div className="pointer-events-auto fixed top-11 right-2 z-30 w-64 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y p-3 rounded-xl bg-slate-950/96 backdrop-blur-md border border-slate-700/90 shadow-2xl space-y-2 text-xs">
+          <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
+            <span className="font-semibold text-slate-100">Menú Rápido</span>
+            <button
+              type="button"
+              onClick={() => setShowMobileMenu(false)}
+              className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                handleRecenter();
+                setShowMobileMenu(false);
+              }}
+              disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
+              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-sky-400 text-slate-950 font-semibold disabled:opacity-40 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Zona Segura</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleRestartMatch();
+                setShowMobileMenu(false);
+              }}
+              className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-semibold cursor-pointer"
+            >
+              Nueva Partida
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5 text-sky-400" />
+              <span>Alejar</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5 text-sky-400" />
+              <span>Acercar</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={cycleTouchControlsMode}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Smartphone className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Controles Táctiles</span>
+            </span>
+            <span className="font-mono-tabular font-bold text-cyan-300">
+              {touchControlsMode === 'AUTO'
+                ? 'Auto'
+                : touchControlsMode === 'ON'
+                  ? 'Activos'
+                  : 'Ocultos'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowControlsGuide(true);
+              setShowMobileMenu(false);
+            }}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Gamepad2
+                className={`w-3.5 h-3.5 ${
+                  inputDevice.connected ? 'text-emerald-400' : 'text-slate-400'
+                }`}
+              />
+              <span>Controles y Mando</span>
+            </span>
+            <span
+              className={`font-mono-tabular text-[10px] ${
+                inputDevice.connected ? 'text-emerald-300' : 'text-slate-400'
+              }`}
+            >
+              {inputDevice.connected ? 'Conectado' : 'Guía'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowArchitecturePanel((prev) => !prev);
+              setShowMobileMenu(false);
+            }}
+            className="w-full text-left px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800 text-slate-400 cursor-pointer"
+          >
+            {showArchitecturePanel
+              ? 'Ocultar Arquitectura y Pruebas'
+              : 'Arquitectura y Pruebas'}
+          </button>
+        </div>
+      )}
+
       {/* HUD Superior Central: Solo barra del Jefe cuando hay combate de jefe y avisos transitorios (sin ventanas permanentes) */}
       {!telemetry.isDefeated && !isEvolutionModalVisible && (
-        <div className="pointer-events-none fixed top-12 left-1/2 -translate-x-1/2 z-20 w-full max-w-xl px-4 flex flex-col items-center gap-1.5">
+        <div className="pointer-events-none fixed top-11 sm:top-12 left-1/2 -translate-x-1/2 z-20 w-full max-w-[calc(100vw-1rem)] sm:max-w-xl px-1 sm:px-4 flex flex-col items-center gap-1 sm:gap-1.5">
           {/* Barra de Vida Dedicada del Jefe Activo */}
           {activeBoss && (
             <div
-              className={`w-full px-4 py-2.5 rounded-xl bg-slate-950/92 backdrop-blur-md border shadow-2xl transition-colors ${
+              className={`w-full px-2.5 py-1.5 sm:px-4 sm:py-2.5 rounded-xl bg-slate-950/92 backdrop-blur-md border shadow-2xl transition-colors ${
                 activeBoss.isEnraged
                   ? 'border-rose-500/95 ring-1 ring-amber-400/50'
                   : 'border-rose-500/55'
@@ -1246,31 +1535,35 @@ export default function App() {
           )}
 
           {/* Indicación discreta de proximidad cuando el jugador se acerca a una Estación en la Zona Segura */}
-          {economy.nearbyStation && !economy.activeStationModal && (
-            <button
-              type="button"
-              onClick={handleOpenNearbyStation}
-              className={`pointer-events-auto px-3.5 py-1.5 rounded-lg bg-slate-950/95 border shadow-xl flex items-center gap-2 transition-colors cursor-pointer ${
-                economy.nearbyStation === 'REPAIR_STATION'
-                  ? 'border-emerald-400/90 hover:bg-emerald-950/60 text-emerald-200'
-                  : economy.nearbyStation === 'INVENTORY_STATION'
-                    ? 'border-amber-400/90 hover:bg-amber-950/60 text-amber-200'
-                    : 'border-violet-400/90 hover:bg-violet-950/60 text-violet-200'
-              }`}
-            >
-              {economy.nearbyStation === 'REPAIR_STATION' ? (
-                <Wrench className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-              ) : economy.nearbyStation === 'INVENTORY_STATION' ? (
-                <Archive className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              ) : (
-                <Cpu className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-              )}
-              <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
-                {economy.nearbyStationName} cercana · Pulsa [F] o Haz Clic para
-                Interactuar
-              </span>
-            </button>
-          )}
+          {economy.nearbyStation &&
+            !economy.activeStationModal &&
+            !isTouchControlsVisible && (
+              <button
+                type="button"
+                onClick={handleOpenNearbyStation}
+                className={`pointer-events-auto px-3.5 py-1.5 rounded-lg bg-slate-950/95 border shadow-xl flex items-center gap-2 transition-colors cursor-pointer ${
+                  economy.nearbyStation === 'REPAIR_STATION'
+                    ? 'border-emerald-400/90 hover:bg-emerald-950/60 text-emerald-200'
+                    : economy.nearbyStation === 'INVENTORY_STATION'
+                      ? 'border-amber-400/90 hover:bg-amber-950/60 text-amber-200'
+                      : 'border-violet-400/90 hover:bg-violet-950/60 text-violet-200'
+                }`}
+              >
+                {economy.nearbyStation === 'REPAIR_STATION' ? (
+                  <Wrench className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                ) : economy.nearbyStation === 'INVENTORY_STATION' ? (
+                  <Archive className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                ) : (
+                  <Cpu className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                )}
+                <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
+                  {economy.nearbyStationName} cercana ·{' '}
+                  {inputDevice.activeInputMode === 'GAMEPAD'
+                    ? 'Pulsa [LB] para abrir'
+                    : 'Pulsa [F] o Haz Clic'}
+                </span>
+              </button>
+            )}
 
           {/* Banner dorado cuando un Jefe suelta una de sus 2 Habilidades Únicas */}
           {economy.lastBossSkillDropNotification && (
@@ -1372,9 +1665,9 @@ export default function App() {
           aria-modal="true"
           role="dialog"
           aria-label="Selección de Evolución del Tanque"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-6"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-3 sm:p-6"
         >
-          <div className="w-full max-w-4xl p-6 rounded-2xl bg-slate-950/95 border border-slate-800 shadow-2xl">
+          <div className="w-full max-w-4xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto touch-scroll-y p-4 sm:p-6 rounded-2xl bg-slate-950/95 border border-slate-800 shadow-2xl">
             <div className="flex flex-wrap items-start justify-between gap-4 pb-4 mb-5 border-b border-slate-800">
               <div>
                 <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
@@ -1540,9 +1833,9 @@ export default function App() {
       {telemetry.isDefeated && (
         <section
           aria-live="assertive"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm px-4"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm px-3 sm:px-4"
         >
-          <div className="w-full max-w-md p-6 rounded-2xl bg-slate-950/95 border border-rose-500/50 shadow-2xl">
+          <div className="w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-5 sm:p-6 rounded-2xl bg-slate-950/95 border border-rose-500/50 shadow-2xl">
             <div className="flex items-center gap-3 pb-4 mb-4 border-b border-slate-800">
               <ShieldAlert className="w-7 h-7 text-rose-400 shrink-0" />
               <div>
@@ -1613,9 +1906,9 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Estación de Reparación de la Zona Segura"
-            className="pointer-events-auto fixed top-24 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-4"
+            className="pointer-events-auto fixed top-12 sm:top-24 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-2.5 sm:px-4"
           >
-            <div className="p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-emerald-500/60 shadow-2xl">
+            <div className="p-4 sm:p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-emerald-500/60 shadow-2xl max-h-[calc(100dvh-4rem)] overflow-y-auto touch-scroll-y">
               <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
@@ -1831,9 +2124,9 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Máquina de Habilidades de la Zona Segura"
-            className="pointer-events-auto fixed top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-4"
+            className="pointer-events-auto fixed top-12 sm:top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-2.5 sm:px-4"
           >
-            <div className="p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-violet-500/60 shadow-2xl max-h-[calc(100vh-7rem)] overflow-y-auto">
+            <div className="p-4 sm:p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-violet-500/60 shadow-2xl max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-6.5rem)] overflow-y-auto touch-scroll-y">
               <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2 rounded-xl bg-violet-500/15 border border-violet-500/40 text-violet-300">
@@ -2122,9 +2415,9 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Inventario de Habilidades Únicas de Jefes"
-            className="pointer-events-auto fixed top-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-4"
+            className="pointer-events-auto fixed top-12 sm:top-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-2.5 sm:px-4"
           >
-            <div className="p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-amber-500/60 shadow-2xl max-h-[calc(100vh-5.5rem)] overflow-y-auto">
+            <div className="p-4 sm:p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-amber-500/60 shadow-2xl max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-5.5rem)] overflow-y-auto touch-scroll-y">
               <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300">
@@ -2410,8 +2703,80 @@ export default function App() {
           </section>
         )}
 
-      {/* HUD de Combate en el borde inferior izquierdo: Visible por defecto y ocultable con la tecla V */}
-      {showCombatHud && (
+      {/* Micro-HUD ultra-discreto para móviles (esquina superior izquierda: nunca tapa los joysticks ni el combate) */}
+      {showCombatHud && isCompactViewport && !isAnyOverlayModalOpen && (
+        <aside
+          aria-label="Indicadores compactos de Vida y Nivel"
+          className="pointer-events-none fixed top-11 left-2 z-10 w-36 sm:w-44 p-1.5 rounded-lg bg-slate-950/70 backdrop-blur-sm border border-slate-800/70 shadow-md space-y-1"
+        >
+          <div className="flex items-center justify-between gap-1 text-[9px] font-mono-tabular">
+            <span className={`font-bold ${healthTextColorClass}`}>
+              HP {telemetry.currentHp}/{telemetry.maxHp}
+            </span>
+            <span className="text-sky-300 font-bold">
+              Nv.{telemetry.level}
+            </span>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+            <div
+              className={`h-full transition-all duration-150 ${healthBarColorClass}`}
+              style={{
+                width: `${Math.min(100, Math.max(0, telemetry.healthPercent))}%`,
+              }}
+            />
+          </div>
+          <div className="w-full h-1 rounded-full bg-slate-900 overflow-hidden">
+            <div
+              className="h-full bg-sky-400 transition-all duration-150"
+              style={{
+                width: `${Math.min(100, Math.max(0, telemetry.levelProgressPercent))}%`,
+              }}
+            />
+          </div>
+          {economy.activeTemporalDamageReductionPercent > 0 && (
+            <div className="text-[8px] font-mono-tabular text-cyan-300">
+              ⬡ Blindaje -{economy.activeTemporalDamageReductionPercent}%
+            </div>
+          )}
+        </aside>
+      )}
+
+      {/* Tira inferior ultra-compacta de habilidades cuando se juega en móvil con Mando físico */}
+      {showCombatHud &&
+        isCompactViewport &&
+        !isTouchControlsVisible &&
+        !isAnyOverlayModalOpen && (
+          <div className="pointer-events-none fixed bottom-2 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-950/78 backdrop-blur-sm border border-slate-800/80 text-[9px] font-mono-tabular">
+            <span className={parryUi.textClass}>
+              LT/B: {parryUi.label}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span
+              className={
+                ability.status === 'READY' || ability.status === 'ACTIVE'
+                  ? abilityTheme.text
+                  : 'text-slate-400'
+              }
+            >
+              A: {abilityStatusText}
+            </span>
+            <span className="text-slate-700">|</span>
+            <span className={slot1Ui.textClass}>
+              X:{slot1State.iconSymbol || '1'} {slot1Ui.statusLabel}
+            </span>
+            {economy.isSlot2Unlocked && (
+              <>
+                <span className="text-slate-700">|</span>
+                <span className={slot2Ui.textClass}>
+                  Y:{slot2State.iconSymbol || '2'} {slot2Ui.statusLabel}
+                </span>
+              </>
+            )}
+          </div>
+        )}
+
+      {/* HUD de Combate en el borde inferior izquierdo (Escritorio): Visible por defecto y ocultable con la tecla V */}
+      {showCombatHud && !isCompactViewport && (
         <aside
           aria-label="Panel de combate: Vida, Nivel, Parry y Habilidades (Tecla V para mostrar u ocultar)"
           className="pointer-events-none fixed bottom-3 left-3 z-10 w-64 sm:w-72 flex flex-col gap-1.5"
@@ -2748,17 +3113,21 @@ export default function App() {
         </aside>
       )}
 
-      {/* Minimapa pequeño en la esquina inferior derecha (visible por defecto, se oculta por completo al pulsar M) */}
-      {showMinimap && (
+      {/* Minimapa táctico: abajo-derecha en escritorio, arriba-derecha compacto en móviles para no tapar el joystick */}
+      {showMinimap && !isAnyOverlayModalOpen && (
         <aside
           aria-label="Minimapa táctico en esquina (Tecla M para mostrar u ocultar)"
-          className="pointer-events-none fixed bottom-3 right-3 z-10 flex flex-col items-end"
+          className={`pointer-events-none fixed z-10 flex flex-col items-end ${
+            isCompactViewport
+              ? 'top-11 right-2'
+              : 'bottom-3 right-3'
+          }`}
         >
-          <div className="p-2 rounded-xl bg-slate-950/88 backdrop-blur-md border border-slate-800/80 shadow-lg">
-            <div className="flex items-center justify-between gap-2 mb-1 text-[10px] text-slate-400">
+          <div className="p-1.5 sm:p-2 rounded-xl bg-slate-950/82 backdrop-blur-md border border-slate-800/80 shadow-lg">
+            <div className="flex items-center justify-between gap-2 mb-1 text-[9px] sm:text-[10px] text-slate-400">
               <span className="inline-flex items-center gap-1 font-medium text-slate-200">
                 <Compass className="w-3 h-3 text-sky-400" />
-                <span>Mapa [M]</span>
+                <span>{isCompactViewport ? 'Mapa' : 'Mapa [M]'}</span>
               </span>
               <span className="font-mono-tabular text-[9px]">
                 IA: {telemetry.activeEnemies}
@@ -2766,7 +3135,13 @@ export default function App() {
             </div>
 
             {/* Mini-mapa geométrico pequeño en esquina con Zona Segura circular, jugador, enemigos IA y Jefe Activo */}
-            <div className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-lg bg-slate-900/90 border border-sky-500/40 overflow-hidden">
+            <div
+              className={`relative rounded-lg bg-slate-900/90 border border-sky-500/40 overflow-hidden ${
+                isCompactViewport
+                  ? 'w-20 h-20'
+                  : 'w-28 h-28 sm:w-32 sm:h-32'
+              }`}
+            >
               {/* Líneas de cuadrícula del radar */}
               <div className="absolute inset-0 grid grid-cols-4 grid-rows-4 pointer-events-none">
                 {Array.from({ length: 16 }).map((_, idx) => (
@@ -2870,9 +3245,128 @@ export default function App() {
         </aside>
       )}
 
+      {/* Controles Táctiles Twin-Stick para Teléfonos y Tablets (se ocultan al usar mando físico o abrir menús) */}
+      <MobileTouchControls
+        visible={isTouchControlsVisible}
+        parry={parry}
+        ability={ability}
+        slot1State={slot1State}
+        slot2State={slot2State}
+        isSlot2Unlocked={economy.isSlot2Unlocked}
+        nearbyStation={economy.nearbyStation}
+        nearbyStationName={economy.nearbyStationName}
+        onMoveChange={handleTouchMove}
+        onAimChange={handleTouchAim}
+        onTriggerAction={handleTouchAction}
+        onOpenNearbyStation={handleOpenNearbyStation}
+      />
+
+      {/* Modal de Guía de Controles (Mando PC/Móvil, Táctil y Teclado) */}
+      {showControlsGuide && (
+        <section
+          aria-modal="true"
+          role="dialog"
+          aria-label="Controles de Mando, Móvil y Teclado"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-4"
+        >
+          <div className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-4 sm:p-5 rounded-2xl bg-slate-950/96 border border-slate-700/90 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
+                  <Gamepad2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-sm sm:text-base font-bold text-slate-100">
+                    Controles · Mando, Móvil y PC
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    Compatible con mandos Xbox, PlayStation, Switch y Bluetooth/USB en PC y móvil
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowControlsGuide(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div
+              className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                inputDevice.connected
+                  ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200'
+                  : 'bg-slate-900/90 border-slate-800 text-slate-300'
+              }`}
+            >
+              <span className="truncate">
+                {inputDevice.connected
+                  ? `Mando detectado: ${inputDevice.id ?? 'Controlador estándar'}`
+                  : 'Ningún mando activo: conéctalo por Bluetooth/USB y pulsa cualquier botón.'}
+              </span>
+              <span className="font-mono-tabular text-[10px] shrink-0 px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-700">
+                {inputDevice.activeInputMode === 'GAMEPAD'
+                  ? 'MANDO'
+                  : inputDevice.activeInputMode === 'TOUCH'
+                    ? 'TÁCTIL'
+                    : 'PC'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+              {[
+                ['Mover tanque', 'Stick Izq. / Cruceta · WASD'],
+                ['Apuntar torreta', 'Stick Der. · Ratón'],
+                ['Disparar', 'RT / R2 / RB · Clic Izq.'],
+                ['Parry', 'LT / L2 / B (○) · [E]'],
+                ['Habilidad Evolución', 'A (✕) · [ESPACIO]'],
+                ['Ranura Auxiliar 1', 'X (□) · [1]'],
+                ['Ranura Auxiliar 2', 'Y (△) · [2]'],
+                ['Abrir Estación', 'LB / L1 / R3 · [F]'],
+                ['Mostrar/Ocultar Mapa', 'Select / Back · [M]'],
+                ['Mostrar/Ocultar HUD', 'Start / Options · [V]'],
+              ].map(([action, binding]) => (
+                <div
+                  key={action}
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800/80"
+                >
+                  <span className="text-slate-300">{action}</span>
+                  <span className="font-mono-tabular text-[10px] font-semibold text-sky-300 text-right">
+                    {binding}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800 text-[11px] text-slate-400">
+              <button
+                type="button"
+                onClick={cycleTouchControlsMode}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 hover:border-cyan-400 cursor-pointer"
+              >
+                Táctil:{' '}
+                {touchControlsMode === 'AUTO'
+                  ? 'Auto'
+                  : touchControlsMode === 'ON'
+                    ? 'Siempre activo'
+                    : 'Oculto'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowControlsGuide(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-sky-400 text-slate-950 font-semibold hover:bg-sky-300 cursor-pointer"
+              >
+                Entendido
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Panel Desplegable de Inspección de Arquitectura Modular y Pruebas (oculto por defecto) */}
       {showArchitecturePanel && (
-        <section className="pointer-events-auto fixed top-12 right-4 z-20 w-[28rem] max-h-[calc(100vh-3.75rem)] overflow-y-auto p-4 rounded-xl bg-slate-950/95 backdrop-blur-md border border-slate-800 text-xs text-slate-300 shadow-2xl space-y-3.5">
+        <section className="pointer-events-auto fixed top-12 right-2 sm:right-4 z-20 w-[calc(100vw-1rem)] sm:w-[28rem] max-h-[calc(100dvh-3.75rem)] overflow-y-auto touch-scroll-y p-4 rounded-xl bg-slate-950/95 backdrop-blur-md border border-slate-800 text-xs text-slate-300 shadow-2xl space-y-3.5">
           <div className="flex items-center justify-between pb-2.5 border-b border-slate-800">
             <h3 className="text-sm font-semibold text-slate-100">
               Arquitectura Modular y Pruebas

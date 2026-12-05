@@ -42,7 +42,10 @@ import {
 } from '../systems/EvolutionSystem';
 import { ExperienceSystem } from '../systems/ExperienceSystem';
 import { HealthSystem } from '../systems/HealthSystem';
-import { InputController } from '../systems/InputController';
+import {
+  InputController,
+  TouchOneShotAction,
+} from '../systems/InputController';
 import { MovementSystem } from '../systems/MovementSystem';
 import { ParryActivationResult, ParrySystem } from '../systems/ParrySystem';
 import { PolygonSystem } from '../systems/PolygonSystem';
@@ -181,6 +184,8 @@ export class ArenaScene extends Phaser.Scene {
 
   private unsubscribeLevelUp?: () => void;
   private telemetryListener?: TelemetryListener;
+  private onToggleMinimapFromGamepad?: () => void;
+  private onToggleHudFromGamepad?: () => void;
   private lastTelemetryEmitTime: number = 0;
   private currentFrameTimeMs: number = 0;
   private lastPlayerShotSoundAtMs: number = -Infinity;
@@ -200,6 +205,30 @@ export class ArenaScene extends Phaser.Scene {
 
   public setTelemetryListener(listener: TelemetryListener): void {
     this.telemetryListener = listener;
+  }
+
+  public setUiToggleCallbacks(callbacks: {
+    onToggleMinimap?: () => void;
+    onToggleHud?: () => void;
+  }): void {
+    this.onToggleMinimapFromGamepad = callbacks.onToggleMinimap;
+    this.onToggleHudFromGamepad = callbacks.onToggleHud;
+  }
+
+  public setTouchMoveInput(x: number, y: number): void {
+    this.inputController?.setTouchMoveVector(x, y);
+  }
+
+  public setTouchAimInput(x: number, y: number, isFiring: boolean): void {
+    this.inputController?.setTouchAimVector(x, y, isFiring);
+  }
+
+  public triggerTouchAction(action: TouchOneShotAction): void {
+    this.inputController?.queueTouchAction(action);
+  }
+
+  public resetTouchInputs(): void {
+    this.inputController?.resetTouchControls();
   }
 
   public preload(): void {
@@ -682,8 +711,21 @@ export class ArenaScene extends Phaser.Scene {
 
     this.currentFrameTimeMs = time;
 
-    // 1. Muestrear snapshot de entrada del tick actual
-    const inputSnapshot = this.inputController.sampleInputSnapshot(time);
+    // 1. Muestrear snapshot de entrada del tick actual (Teclado/Ratón + Táctil + Mando)
+    const inputSnapshot = this.inputController.sampleInputSnapshot(
+      time,
+      this.player.getPosition()
+    );
+    if (
+      inputSnapshot.isMinimapToggleJustPressed &&
+      this.inputController.getInputDeviceTelemetry().activeInputMode ===
+        'GAMEPAD'
+    ) {
+      this.onToggleMinimapFromGamepad?.();
+    }
+    if (inputSnapshot.isHudToggleJustPressed) {
+      this.onToggleHudFromGamepad?.();
+    }
     const isPlayerDefeated = this.healthSystem.isDefeated();
     const isPausedForEvolution =
       this.evolutionSystem.isPausedForEvolution() && !isPlayerDefeated;
@@ -2766,6 +2808,7 @@ export class ArenaScene extends Phaser.Scene {
       cameraZoom: Number(this.cameraSystem.getZoom().toFixed(2)),
       cameraDefaultZoom: this.cameraSystem.getDefaultZoom(),
       cameraWithinArenaBounds: this.cameraSystem.isWithinArenaBounds(),
+      inputDevice: this.inputController.getInputDeviceTelemetry(),
     });
   }
 
