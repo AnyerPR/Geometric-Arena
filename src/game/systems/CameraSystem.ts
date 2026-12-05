@@ -1,0 +1,152 @@
+import Phaser from 'phaser';
+import { ArenaConfigSpec } from '../config/ArenaConfig';
+import { PlayerEntity } from '../entities/PlayerEntity';
+import { PlayerInputSnapshot } from '../types/GameTypes';
+
+/**
+ * Sistema modular de cámara superior.
+ * Sigue al jugador con interpolación suave, respeta los límites extendidos de la arena
+ * y añade un desplazamiento táctico (look-ahead) hacia el cursor del ratón.
+ */
+export class CameraSystem {
+  private readonly scene: Phaser.Scene;
+  private readonly camera: Phaser.Cameras.Scene2D.Camera;
+  private readonly config: ArenaConfigSpec;
+  private readonly cameraFocusTarget: Phaser.GameObjects.Zone;
+  private desiredZoom: number;
+  private readonly handleScaleResize: () => void;
+
+  constructor(
+    scene: Phaser.Scene,
+    config: ArenaConfigSpec,
+    initialX: number,
+    initialY: number
+  ) {
+    this.scene = scene;
+    this.camera = scene.cameras.main;
+    this.config = config;
+    this.desiredZoom = this.config.cameraDefaultZoom;
+
+    // Zona invisible de enfoque que combina la posición del jugador + look-ahead del ratón
+    this.cameraFocusTarget = scene.add.zone(initialX, initialY, 2, 2);
+
+    // Mantener límites estrictos dentro de la arena para no mostrar zonas fuera del mapa
+    this.camera.setBounds(
+      0,
+      0,
+      this.config.worldWidth,
+      this.config.worldHeight
+    );
+
+    this.applyResponsiveZoom(this.desiredZoom);
+
+    this.camera.startFollow(
+      this.cameraFocusTarget,
+      false,
+      this.config.cameraLerp,
+      this.config.cameraLerp
+    );
+
+    this.handleScaleResize = () => {
+      this.camera.setBounds(
+        0,
+        0,
+        this.config.worldWidth,
+        this.config.worldHeight
+      );
+      this.applyResponsiveZoom(this.desiredZoom);
+    };
+
+    this.scene.scale.on(Phaser.Scale.Events.RESIZE, this.handleScaleResize);
+  }
+
+  public update(player: PlayerEntity, input: PlayerInputSnapshot): void {
+    const playerPos = player.getPosition();
+
+    const offsetX =
+      (input.aimWorldX - playerPos.x) * this.config.cameraLookAheadFactor;
+    const offsetY =
+      (input.aimWorldY - playerPos.y) * this.config.cameraLookAheadFactor;
+
+    const distance = Math.hypot(offsetX, offsetY);
+    const maxOffset = this.config.cameraMaxLookAheadPx;
+
+    let clampedOffsetX = offsetX;
+    let clampedOffsetY = offsetY;
+
+    if (distance > maxOffset && distance > 0) {
+      const ratio = maxOffset / distance;
+      clampedOffsetX *= ratio;
+      clampedOffsetY *= ratio;
+    }
+
+    this.cameraFocusTarget.setPosition(
+      playerPos.x + clampedOffsetX,
+      playerPos.y + clampedOffsetY
+    );
+  }
+
+  public setZoom(zoom: number): void {
+    this.desiredZoom = Phaser.Math.Clamp(
+      zoom,
+      this.config.cameraMinZoom,
+      this.config.cameraMaxZoom
+    );
+    this.applyResponsiveZoom(this.desiredZoom);
+  }
+
+  public resetZoomToDefault(): void {
+    this.setZoom(this.config.cameraDefaultZoom);
+  }
+
+  public getZoom(): number {
+    return this.camera.zoom;
+  }
+
+  public getDefaultZoom(): number {
+    return this.config.cameraDefaultZoom;
+  }
+
+  /**
+   * Comprueba que la vista visible actual de la cámara permanece dentro de los límites de la arena.
+   */
+  public isWithinArenaBounds(): boolean {
+    const view = this.camera.worldView;
+    const tolerance = 4;
+    return (
+      view.left >= -tolerance &&
+      view.top >= -tolerance &&
+      view.right <= this.config.worldWidth + tolerance &&
+      view.bottom <= this.config.worldHeight + tolerance
+    );
+  }
+
+  public centerOnPlayerImmediately(player: PlayerEntity): void {
+    const pos = player.getPosition();
+    this.cameraFocusTarget.setPosition(pos.x, pos.y);
+    this.camera.centerOn(pos.x, pos.y);
+  }
+
+  private applyResponsiveZoom(targetZoom: number): void {
+    const viewportW = Math.max(1, this.camera.width);
+    const viewportH = Math.max(1, this.camera.height);
+    // Garantizar que el área visible nunca exceda el tamaño del mundo en resoluciones muy grandes
+    const viewportSafeMinZoom = Math.max(
+      viewportW / this.config.worldWidth,
+      viewportH / this.config.worldHeight
+    );
+    const effectiveMin = Math.max(this.config.cameraMinZoom, viewportSafeMinZoom);
+    const clampedZoom = Phaser.Math.Clamp(
+      targetZoom,
+      effectiveMin,
+      this.config.cameraMaxZoom
+    );
+    this.camera.setZoom(clampedZoom);
+  }
+
+  public destroy(): void {
+    this.scene.scale.off(Phaser.Scale.Events.RESIZE, this.handleScaleResize);
+    this.camera.stopFollow();
+    this.cameraFocusTarget.destroy();
+  }
+}

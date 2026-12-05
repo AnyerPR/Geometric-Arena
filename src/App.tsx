@@ -1,0 +1,3803 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import Phaser from 'phaser';
+import {
+  Crosshair,
+  Compass,
+  RotateCcw,
+  ZoomIn,
+  ZoomOut,
+  Award,
+  Heart,
+  ShieldAlert,
+  ShieldCheck,
+  GitBranch,
+  Lock,
+  Zap,
+  Flame,
+  Shield,
+  Sparkles,
+  Thermometer,
+  Swords,
+  Skull,
+  Cpu,
+  Wrench,
+  X,
+  CheckCircle2,
+  Archive,
+} from 'lucide-react';
+import { ARENA_CONFIG } from './game/config/ArenaConfig';
+import {
+  ALL_BOSS_ARCHETYPE_IDS,
+  BOSS_ARCHETYPES,
+  KILLS_PER_FAMILY_FOR_BOSS,
+} from './game/config/BossConfig';
+import {
+  AUXILIARY_SKILL_CATALOG,
+  BOSS_UNIQUE_SKILL_CATALOG,
+  REPAIR_STATION_OPTIONS_CONFIG,
+  SAFE_ZONE_STATIONS_CONFIG,
+  findAuxiliarySkillById,
+  getBossUniqueSkillsByBossId,
+} from './game/config/EconomyConfig';
+import {
+  ACTIVE_ENEMY_ARCHETYPE_IDS,
+  ENEMY_ARCHETYPES,
+} from './game/config/EnemyConfig';
+import {
+  EVOLUTION_BRANCH_LABELS,
+  EVOLUTION_MILESTONE_LEVELS,
+  INITIAL_EVOLUTION_ID,
+} from './game/config/EvolutionConfig';
+import { calculateRequiredXpForLevel } from './game/config/ExperienceConfig';
+import { PARRY_DEFAULT_CONFIG } from './game/config/ParryConfig';
+import { PLAYER_BASE_CONFIG } from './game/config/PlayerConfig';
+import { KINETIC_PULSE_PROJECTILE_CONFIG } from './game/config/ProjectileConfig';
+import { SAFE_ZONE_CONFIG } from './game/config/SafeZoneConfig';
+import { BASE_WEAPON_HEAT_CONFIG } from './game/config/WeaponHeatConfig';
+import { createPhaserGameConfig } from './game/config/PhaserConfig';
+import {
+  ArenaScene,
+  BranchLockTestResult,
+  EconomyVerificationSuiteResult,
+  EnemyDefeatXpTestResult,
+  EnemyParryProjectileTestResult,
+  ParryContactTestResult,
+  Phase2AuxiliaryVerificationSuiteResult,
+  SafeZoneBlockTestResult,
+  ThermalOverheatTestResult,
+} from './game/scenes/ArenaScene';
+import {
+  AbilityActivationResult,
+  AbilityCleanupVerification,
+} from './game/systems/AbilitySystem';
+import { ParryActivationResult } from './game/systems/ParrySystem';
+import {
+  ArenaTelemetryState,
+  AuxiliarySkillSlotKey,
+  AuxiliarySlotTelemetryState,
+  BossArchetypeId,
+  BossSystemTelemetryState,
+  EnemyArchetypeId,
+  EvolutionAbilitySpec,
+  EvolutionBranch,
+  ParryRejectionReason,
+  ParryStatus,
+  PlayerAbilityState,
+  PlayerEconomyTelemetryState,
+  PlayerEvolutionState,
+  PlayerParryState,
+  PlayerWeaponHeatState,
+  SafeZoneStationKind,
+  SpecialAbilityKind,
+  SpecialAbilityRejectionReason,
+  WeaponHeatStatus,
+} from './game/types/GameTypes';
+
+const INITIAL_REQUIRED_XP = calculateRequiredXpForLevel(1);
+
+const INITIAL_EVOLUTION_STATE: PlayerEvolutionState = {
+  selectedBranch: null,
+  currentEvolutionId: INITIAL_EVOLUTION_ID,
+  currentEvolutionName: PLAYER_BASE_CONFIG.archetypeName,
+  unlockedEvolutionIds: [INITIAL_EVOLUTION_ID],
+  history: [
+    {
+      evolutionId: INITIAL_EVOLUTION_ID,
+      evolutionName: PLAYER_BASE_CONFIG.archetypeName,
+      branch: 'BASE',
+      requiredLevel: 1,
+      unlockedAtLevel: 1,
+      selectedAtTimestampMs: 0,
+    },
+  ],
+  pendingChoice: null,
+  isPausedForEvolution: false,
+  nextEvolutionLevel: EVOLUTION_MILESTONE_LEVELS[0],
+};
+
+const INITIAL_ABILITY_STATE: PlayerAbilityState = {
+  equipped: false,
+  id: null,
+  kind: null,
+  name: 'Sin habilidad activa (Nivel 5)',
+  description:
+    'Alcanza el Nivel 5 y elige una rama para desbloquear su habilidad activa.',
+  tier: 0,
+  status: 'LOCKED',
+  durationMs: 0,
+  activeRemainingMs: 0,
+  cooldownMs: 0,
+  cooldownRemainingMs: 0,
+  activeProgressPercent: 0,
+  cooldownProgressPercent: 0,
+  activationsCount: 0,
+  devastatorShotsFired: 0,
+  shieldCurrent: 0,
+  shieldMax: 0,
+  totalDamageBlockedByShield: 0,
+  effectiveSpeedMultiplier: 1,
+  effectiveFireRateMultiplier: 1,
+  lastRejectionReason: null,
+};
+
+const INITIAL_PARRY_STATE: PlayerParryState = {
+  status: 'READY',
+  perfectWindowMs: PARRY_DEFAULT_CONFIG.perfectWindowMs,
+  windowRemainingMs: 0,
+  cooldownMs: PARRY_DEFAULT_CONFIG.cooldownMs,
+  cooldownRemainingMs: 0,
+  perfectBannerRemainingMs: 0,
+  cooldownProgressPercent: 100,
+  perfectParryCount: 0,
+  failedAttemptsCount: 0,
+  reflectedProjectilesCount: 0,
+  lastShockwavePushedCount: 0,
+  shockwaveRadiusPx: PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+  shockwavePushForce: PARRY_DEFAULT_CONFIG.shockwavePushForce,
+  lastRejectionReason: null,
+};
+
+const INITIAL_WEAPON_HEAT_STATE: PlayerWeaponHeatState = {
+  temperature: 0,
+  maxTemperature: BASE_WEAPON_HEAT_CONFIG.maxTemperature,
+  temperaturePercent: 0,
+  status: 'COLD',
+  isOverheated: false,
+  canFirePrimary: true,
+  profileLabel: BASE_WEAPON_HEAT_CONFIG.profileLabel,
+  heatPerShotAction: BASE_WEAPON_HEAT_CONFIG.heatPerShotAction,
+  coolingRatePerSecond: BASE_WEAPON_HEAT_CONFIG.coolingRatePerSecond,
+  overheatSelfDamage: BASE_WEAPON_HEAT_CONFIG.overheatSelfDamage,
+  criticalThreshold: BASE_WEAPON_HEAT_CONFIG.criticalThreshold,
+  overheatCount: 0,
+  thermalActionsRecorded: 0,
+  lastThermalActionBarrelCount: 0,
+  devastatorThermalActions: 0,
+};
+
+const INITIAL_BOSS_STATE: BossSystemTelemetryState = {
+  familyKillCounts: {
+    SENTINEL_SCOUT: 0,
+    VANGUARD_STRIKER: 0,
+    INTERCEPTOR_VELOZ: 0,
+    COLOSO_BLINDADO: 0,
+    FRANCOTIRADOR: 0,
+    APEX_BOSS: 0,
+  },
+  familyKillsTowardsNextBoss: {
+    SENTINEL_SCOUT: 0,
+    VANGUARD_STRIKER: 0,
+    INTERCEPTOR_VELOZ: 0,
+    COLOSO_BLINDADO: 0,
+    FRANCOTIRADOR: 0,
+    APEX_BOSS: 0,
+  },
+  killsRequiredPerBoss: KILLS_PER_FAMILY_FOR_BOSS,
+  activeBoss: null,
+  spawnWarning: null,
+  queuedBossIds: [],
+  queuedBossNames: [],
+  bossesDefeatedTotal: 0,
+  defeatedBossCountsByArchetype: {
+    MOTHERSHIP_CRIMSON: 0,
+    DESTROYER_SOLAR: 0,
+    PREDATOR_VORTEX: 0,
+    TITAN_SIEGE: 0,
+    EYE_VOID: 0,
+  },
+  unlockedRewards: [],
+  bannerNotification: null,
+};
+
+const INITIAL_ECONOMY_STATE: PlayerEconomyTelemetryState = {
+  modules: 0,
+  parts: 0,
+  totalModulesEarned: 0,
+  totalPartsEarned: 0,
+  totalModulesSpent: 0,
+  totalPartsSpent: 0,
+  recentNotifications: [],
+  nearbyStation: null,
+  nearbyStationName: null,
+  activeStationModal: null,
+  repairStationPosition: {
+    x: SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.x,
+    y: SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.y,
+  },
+  skillMachinePosition: {
+    x: SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.x,
+    y: SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.y,
+  },
+  inventoryStationPosition: {
+    x: SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION.x,
+    y: SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION.y,
+  },
+  stationInteractionRadiusPx:
+    SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.interactionRadiusPx,
+  partialRepairHealAmount: 0,
+  partialRepairCost: REPAIR_STATION_OPTIONS_CONFIG.partialRepairCost,
+  fullRepairHealAmount: 0,
+  fullRepairCost: REPAIR_STATION_OPTIONS_CONFIG.fullRepairCost,
+  canAffordPartialRepair: false,
+  canAffordFullRepair: false,
+  repairsPerformedCount: 0,
+  totalHpRepaired: 0,
+  purchasedSkillIds: [],
+  collectedBossSkillIds: [],
+  equippedSlots: {
+    SLOT_1: null,
+    SLOT_2: null,
+  },
+  isSlot2Unlocked: false,
+  slotStates: {
+    SLOT_1: {
+      slotKey: 'SLOT_1',
+      keyLabel: '1',
+      isUnlocked: true,
+      skillId: null,
+      skillKind: null,
+      skillName: 'Ranura 1 vacía',
+      iconSymbol: '—',
+      accentColorHex: '#64748b',
+      status: 'EMPTY',
+      durationMs: 0,
+      activeRemainingMs: 0,
+      activeProgressPercent: 0,
+      cooldownMs: 0,
+      cooldownRemainingMs: 0,
+      cooldownProgressPercent: 0,
+      activationsCount: 0,
+    },
+    SLOT_2: {
+      slotKey: 'SLOT_2',
+      keyLabel: '2',
+      isUnlocked: false,
+      skillId: null,
+      skillKind: null,
+      skillName: 'Ranura 2 bloqueada (Evo. Nv.5)',
+      iconSymbol: '🔒',
+      accentColorHex: '#475569',
+      status: 'LOCKED',
+      durationMs: 0,
+      activeRemainingMs: 0,
+      activeProgressPercent: 0,
+      cooldownMs: 0,
+      cooldownRemainingMs: 0,
+      cooldownProgressPercent: 0,
+      activationsCount: 0,
+    },
+  },
+  activeAuxiliarySpeedMultiplier: 1,
+  activeTemporalDamageReductionPercent: 0,
+  lastAuxiliaryActivationFeedback: null,
+  lastStationFeedback: null,
+  lastBossSkillDropNotification: null,
+};
+
+const INITIAL_TELEMETRY: ArenaTelemetryState = {
+  positionX: ARENA_CONFIG.worldWidth / 2,
+  positionY: ARENA_CONFIG.worldHeight / 2,
+  velocityX: 0,
+  velocityY: 0,
+  speed: 0,
+  aimAngleDeg: 0,
+  worldWidth: ARENA_CONFIG.worldWidth,
+  worldHeight: ARENA_CONFIG.worldHeight,
+  activeWeaponName: 'Cañón Cinético Mk.I',
+  weaponReady: true,
+  shotsTriggered: 0,
+  activeProjectiles: 0,
+  enemyProjectilesActive: 0,
+  activePolygons: 0,
+  outerRegionPolygons: 0,
+  polygonsDestroyed: 0,
+  activeEnemies: 0,
+  enemiesDefeated: 0,
+  enemiesAlerted: 0,
+  enemyCountsByArchetype: {
+    SENTINEL_SCOUT: 0,
+    VANGUARD_STRIKER: 0,
+    INTERCEPTOR_VELOZ: 0,
+    COLOSO_BLINDADO: 0,
+    FRANCOTIRADOR: 0,
+    APEX_BOSS: 0,
+  },
+  enemyRadarPoints: [],
+  safeZone: {
+    centerX: SAFE_ZONE_CONFIG.centerX,
+    centerY: SAFE_ZONE_CONFIG.centerY,
+    radiusPx: SAFE_ZONE_CONFIG.radiusPx,
+    playerInside: true,
+    lastTransition: null,
+    transitionBannerRemainingMs: 0,
+    enemyProjectilesIntercepted: 0,
+    playerOutboundProjectilesBlocked: 0,
+    enemyEntriesBlocked: 0,
+  },
+  boss: INITIAL_BOSS_STATE,
+  economy: INITIAL_ECONOMY_STATE,
+  currentHp: PLAYER_BASE_CONFIG.maxHealth,
+  maxHp: PLAYER_BASE_CONFIG.maxHealth,
+  healthPercent: 100,
+  isDefeated: false,
+  lastDamageTaken: 0,
+  lastDamageSourceName: null,
+  level: 1,
+  currentLevelXp: 0,
+  xpRequiredForNextLevel: INITIAL_REQUIRED_XP,
+  xpRemainingForNextLevel: INITIAL_REQUIRED_XP,
+  totalXpAccumulated: 0,
+  levelProgressPercent: 0,
+  evolution: INITIAL_EVOLUTION_STATE,
+  ability: INITIAL_ABILITY_STATE,
+  parry: INITIAL_PARRY_STATE,
+  weaponHeat: INITIAL_WEAPON_HEAT_STATE,
+  runtimeSpecs: {
+    hullShape: PLAYER_BASE_CONFIG.hull.shape,
+    hullRadius: PLAYER_BASE_CONFIG.hull.radius,
+    armorLayers: 0,
+    baseMaxSpeed: PLAYER_BASE_CONFIG.movement.maxSpeed,
+    maxSpeed: PLAYER_BASE_CONFIG.movement.maxSpeed,
+    acceleration: PLAYER_BASE_CONFIG.movement.acceleration,
+    mountCount: PLAYER_BASE_CONFIG.defaultMounts.length,
+    projectileDamage: KINETIC_PULSE_PROJECTILE_CONFIG.damage,
+    projectileSpeed: KINETIC_PULSE_PROJECTILE_CONFIG.speed,
+    baseWeaponCooldownMs: PLAYER_BASE_CONFIG.defaultMounts[0].cooldownMs,
+    weaponCooldownMs: PLAYER_BASE_CONFIG.defaultMounts[0].cooldownMs,
+    specialAbilities: [],
+  },
+  cameraZoom: ARENA_CONFIG.cameraDefaultZoom,
+  cameraDefaultZoom: ARENA_CONFIG.cameraDefaultZoom,
+  cameraWithinArenaBounds: true,
+};
+
+function getBranchAccentTextClass(branch: EvolutionBranch): string {
+  switch (branch) {
+    case 'ASSAULT':
+      return 'text-cyan-400';
+    case 'ARTILLERY':
+      return 'text-violet-400';
+    case 'DEFENSE':
+      return 'text-emerald-400';
+    default:
+      return 'text-sky-400';
+  }
+}
+
+function getAbilityTheme(kind: SpecialAbilityKind | null): {
+  text: string;
+  barActive: string;
+  barReady: string;
+  borderReady: string;
+} {
+  switch (kind) {
+    case 'KINETIC_OVERDRIVE':
+      return {
+        text: 'text-cyan-400',
+        barActive: 'bg-cyan-400',
+        barReady: 'bg-cyan-500',
+        borderReady: 'border-cyan-500/60',
+      };
+    case 'DEVASTATOR_CANNON':
+      return {
+        text: 'text-violet-400',
+        barActive: 'bg-fuchsia-400',
+        barReady: 'bg-violet-500',
+        borderReady: 'border-violet-500/60',
+      };
+    case 'ENERGY_SHIELD':
+      return {
+        text: 'text-emerald-400',
+        barActive: 'bg-emerald-400',
+        barReady: 'bg-emerald-500',
+        borderReady: 'border-emerald-500/60',
+      };
+    default:
+      return {
+        text: 'text-slate-400',
+        barActive: 'bg-sky-400',
+        barReady: 'bg-slate-600',
+        borderReady: 'border-slate-800/80',
+      };
+  }
+}
+
+function formatSeconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatAbilitySummary(spec: EvolutionAbilitySpec): string {
+  if (spec.kind === 'KINETIC_OVERDRIVE') {
+    const spd = Math.round(((spec.speedMultiplier ?? 1) - 1) * 100);
+    const fire = Math.round(((spec.fireRateMultiplier ?? 1) - 1) * 100);
+    return `+${spd}% vel · +${fire}% cadencia · ${formatSeconds(spec.durationMs)} · CD ${formatSeconds(spec.cooldownMs)}`;
+  }
+  if (spec.kind === 'DEVASTATOR_CANNON') {
+    const dmg = spec.projectileSpec?.damage ?? 0;
+    const rad = spec.projectileSpec?.explosionRadius ?? 0;
+    return `${dmg} DMG · radio ${rad}px · carga ${formatSeconds(spec.durationMs)} · CD ${formatSeconds(spec.cooldownMs)}`;
+  }
+  return `Escudo ${spec.shieldCapacity ?? 0} HP · ${formatSeconds(spec.durationMs)} · CD ${formatSeconds(spec.cooldownMs)}`;
+}
+
+function formatRejectionLabel(reason: SpecialAbilityRejectionReason): string {
+  switch (reason) {
+    case 'NO_ABILITY':
+      return 'Sin habilidad desbloqueada (requiere Nivel 5)';
+    case 'ALREADY_ACTIVE':
+      return 'Rechazado: habilidad ya en ejecución (evita duplicados)';
+    case 'ON_COOLDOWN':
+      return 'Rechazado: habilidad en enfriamiento';
+    case 'PAUSED':
+      return 'Rechazado: partida en pausa por evolución';
+    case 'DEFEATED':
+      return 'Rechazado: jugador derrotado';
+  }
+}
+
+function formatParryRejectionLabel(reason: ParryRejectionReason): string {
+  switch (reason) {
+    case 'ALREADY_ACTIVE':
+      return 'Rechazado: ventana de parry ya activa';
+    case 'ON_COOLDOWN':
+      return 'Rechazado: parry en enfriamiento';
+    case 'PAUSED':
+      return 'Rechazado: partida en pausa por evolución';
+    case 'DEFEATED':
+      return 'Rechazado: jugador derrotado';
+  }
+}
+
+function getParryUi(
+  status: ParryStatus,
+  cooldownRemainingMs: number,
+  windowRemainingMs: number
+): {
+  label: string;
+  textClass: string;
+  barClass: string;
+  borderClass: string;
+} {
+  switch (status) {
+    case 'WINDOW_ACTIVE':
+      return {
+        label: `ACTIVO · ${windowRemainingMs}ms`,
+        textClass: 'text-yellow-300',
+        barClass: 'bg-yellow-300',
+        borderClass: 'border-yellow-300/80',
+      };
+    case 'PERFECT_TRIGGERED':
+      return {
+        label: `PERFECTO · ${formatSeconds(cooldownRemainingMs)}`,
+        textClass: 'text-amber-300',
+        barClass: 'bg-amber-400',
+        borderClass: 'border-amber-400/85',
+      };
+    case 'COOLDOWN':
+      return {
+        label: `${formatSeconds(cooldownRemainingMs)}`,
+        textClass: 'text-slate-400',
+        barClass: 'bg-slate-500',
+        borderClass: 'border-slate-800/80',
+      };
+    default:
+      return {
+        label: 'LISTO',
+        textClass: 'text-amber-300',
+        barClass: 'bg-amber-400',
+        borderClass: 'border-amber-500/45',
+      };
+  }
+}
+
+function getHeatUi(status: WeaponHeatStatus): {
+  label: string;
+  textClass: string;
+  barClass: string;
+  borderClass: string;
+} {
+  switch (status) {
+    case 'OVERHEATED':
+      return {
+        label: 'SOBRECARGADO',
+        textClass: 'text-rose-400',
+        barClass: 'bg-rose-500',
+        borderClass: 'border-rose-500/85',
+      };
+    case 'CRITICAL':
+      return {
+        label: 'CRÍTICO',
+        textClass: 'text-orange-400',
+        barClass: 'bg-orange-500',
+        borderClass: 'border-orange-500/70',
+      };
+    case 'WARM':
+      return {
+        label: 'CALIENTE',
+        textClass: 'text-amber-300',
+        barClass: 'bg-amber-400',
+        borderClass: 'border-amber-500/45',
+      };
+    default:
+      return {
+        label: 'FRÍO',
+        textClass: 'text-sky-400',
+        barClass: 'bg-sky-400',
+        borderClass: 'border-slate-800/80',
+      };
+  }
+}
+
+function getAuxiliarySlotUi(slot: AuxiliarySlotTelemetryState): {
+  statusLabel: string;
+  textClass: string;
+  barClass: string;
+  borderClass: string;
+  barPercent: number;
+} {
+  switch (slot.status) {
+    case 'LOCKED':
+      return {
+        statusLabel: 'BLOQUEADA (Nv.5)',
+        textClass: 'text-slate-500',
+        barClass: 'bg-slate-700',
+        borderClass: 'border-slate-800/80',
+        barPercent: 0,
+      };
+    case 'EMPTY':
+      return {
+        statusLabel: 'VACÍA',
+        textClass: 'text-slate-400',
+        barClass: 'bg-slate-700',
+        borderClass: 'border-slate-800/80',
+        barPercent: 0,
+      };
+    case 'ACTIVE':
+      return {
+        statusLabel: `ACTIVA ${formatSeconds(slot.activeRemainingMs)}`,
+        textClass: 'text-cyan-300',
+        barClass: 'bg-cyan-400',
+        borderClass: 'border-cyan-400/85',
+        barPercent: slot.activeProgressPercent,
+      };
+    case 'COOLDOWN':
+      return {
+        statusLabel: `${formatSeconds(slot.cooldownRemainingMs)}`,
+        textClass: 'text-amber-300',
+        barClass: 'bg-amber-400',
+        borderClass: 'border-amber-500/45',
+        barPercent: slot.cooldownProgressPercent,
+      };
+    default:
+      return {
+        statusLabel: 'LISTA',
+        textClass: 'text-emerald-300',
+        barClass: 'bg-emerald-400',
+        borderClass: 'border-emerald-500/55',
+        barPercent: 100,
+      };
+  }
+}
+
+function renderAbilityIcon(
+  kind: SpecialAbilityKind | null,
+  className: string
+) {
+  switch (kind) {
+    case 'KINETIC_OVERDRIVE':
+      return <Zap className={className} />;
+    case 'DEVASTATOR_CANNON':
+      return <Flame className={className} />;
+    case 'ENERGY_SHIELD':
+      return <Shield className={className} />;
+    default:
+      return <Lock className={className} />;
+  }
+}
+
+export default function App() {
+  const gameContainerRef = useRef<HTMLDivElement | null>(null);
+  const sceneRef = useRef<ArenaScene | null>(null);
+  const [telemetry, setTelemetry] =
+    useState<ArenaTelemetryState>(INITIAL_TELEMETRY);
+  const [showMinimap, setShowMinimap] = useState<boolean>(true);
+  const [showCombatHud, setShowCombatHud] = useState<boolean>(true);
+  const [showTacticalDetails, setShowTacticalDetails] =
+    useState<boolean>(false);
+  const [showArchitecturePanel, setShowArchitecturePanel] =
+    useState<boolean>(false);
+  const [branchLockTestResult, setBranchLockTestResult] =
+    useState<BranchLockTestResult | null>(null);
+  const [abilityTestResult, setAbilityTestResult] =
+    useState<AbilityActivationResult | null>(null);
+  const [cleanupTestResult, setCleanupTestResult] =
+    useState<AbilityCleanupVerification | null>(null);
+  const [parryActivationTestResult, setParryActivationTestResult] =
+    useState<ParryActivationResult | null>(null);
+  const [parryContactTestResult, setParryContactTestResult] =
+    useState<ParryContactTestResult | null>(null);
+  const [overheatTestResult, setOverheatTestResult] =
+    useState<ThermalOverheatTestResult | null>(null);
+  const [enemyParryTestResult, setEnemyParryTestResult] =
+    useState<EnemyParryProjectileTestResult | null>(null);
+  const [enemyDefeatTestResult, setEnemyDefeatTestResult] =
+    useState<EnemyDefeatXpTestResult | null>(null);
+  const [safeZoneBlockTestResult, setSafeZoneBlockTestResult] =
+    useState<SafeZoneBlockTestResult | null>(null);
+  const [economySuiteResult, setEconomySuiteResult] =
+    useState<EconomyVerificationSuiteResult | null>(null);
+  const [phase2SuiteResult, setPhase2SuiteResult] =
+    useState<Phase2AuxiliaryVerificationSuiteResult | null>(null);
+
+  useEffect(() => {
+    const container = gameContainerRef.current;
+    if (!container) return;
+
+    const arenaScene = new ArenaScene((nextTelemetry) => {
+      setTelemetry(nextTelemetry);
+    });
+    sceneRef.current = arenaScene;
+
+    const config = createPhaserGameConfig(container, [arenaScene]);
+    const game = new Phaser.Game(config);
+
+    return () => {
+      sceneRef.current = null;
+      game.destroy(true);
+    };
+  }, []);
+
+  // Conmutadores rápidos: Tecla M (Minimapa) y Tecla V (HUD de Vida, Parry y Habilidades)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.code === 'KeyM' || event.key === 'm' || event.key === 'M') {
+        setShowMinimap((prev) => !prev);
+      } else if (
+        event.code === 'KeyV' ||
+        event.key === 'v' ||
+        event.key === 'V'
+      ) {
+        setShowCombatHud((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  const handleRecenter = () => {
+    sceneRef.current?.recenterPlayerInArena();
+  };
+
+  const handleRestartMatch = () => {
+    setEconomySuiteResult(null);
+    setPhase2SuiteResult(null);
+    setBranchLockTestResult(null);
+    setAbilityTestResult(null);
+    setCleanupTestResult(null);
+    setParryActivationTestResult(null);
+    setParryContactTestResult(null);
+    setOverheatTestResult(null);
+    setEnemyParryTestResult(null);
+    setEnemyDefeatTestResult(null);
+    setSafeZoneBlockTestResult(null);
+    sceneRef.current?.restartMatch();
+  };
+
+  const handleOpenNearbyStation = () => {
+    sceneRef.current?.openNearbyStationModal();
+  };
+
+  const handleCloseStationModal = () => {
+    sceneRef.current?.closeStationModal();
+  };
+
+  const handleRepairAtStation = (mode: 'PARTIAL' | 'FULL') => {
+    sceneRef.current?.tryRepairAtStation(mode);
+  };
+
+  const handlePurchaseAuxiliarySkill = (skillId: string) => {
+    sceneRef.current?.tryPurchaseAuxiliarySkillAtStation(skillId);
+  };
+
+  const handleEquipAuxiliarySkill = (
+    slotKey: AuxiliarySkillSlotKey,
+    skillId: string | null
+  ) => {
+    sceneRef.current?.equipAuxiliarySkillToSlot(slotKey, skillId);
+  };
+
+  const handleActivateAuxiliarySlot = (slotKey: AuxiliarySkillSlotKey) => {
+    sceneRef.current?.tryActivateAuxiliarySkillSlot(slotKey);
+  };
+
+  const handleTeleportToStation = (kind: SafeZoneStationKind) => {
+    sceneRef.current?.teleportToStationInSafeZone(kind, true);
+  };
+
+  const handleGrantTestResources = (modules: number, parts: number) => {
+    sceneRef.current?.grantResourcesForTesting(modules, parts);
+  };
+
+  const handleApplyTestDamageForRepair = () => {
+    sceneRef.current?.applyTestDamageForRepairStation(45);
+  };
+
+  const handleRunEconomyVerificationSuite = () => {
+    const res =
+      sceneRef.current?.runEconomyAndStationsVerificationSuiteForTesting() ??
+      null;
+    setEconomySuiteResult(res);
+  };
+
+  const handleRunPhase2VerificationSuite = () => {
+    const res =
+      sceneRef.current?.runPhase2AuxiliarySkillsVerificationSuiteForTesting() ??
+      null;
+    setPhase2SuiteResult(res);
+  };
+
+  const handleTeleportOuterRegion = () => {
+    sceneRef.current?.teleportToOuterRegionForTesting();
+  };
+
+  const handleZoomIn = () => {
+    sceneRef.current?.adjustCameraZoom(0.1);
+  };
+
+  const handleZoomOut = () => {
+    sceneRef.current?.adjustCameraZoom(-0.1);
+  };
+
+  const handleResetZoom = () => {
+    sceneRef.current?.resetCameraZoom();
+  };
+
+  const handleSelectEvolution = (evolutionId: string) => {
+    setBranchLockTestResult(null);
+    setAbilityTestResult(null);
+    setCleanupTestResult(null);
+    sceneRef.current?.selectEvolution(evolutionId);
+  };
+
+  const handleSimulateLevel = (targetLevel: number) => {
+    sceneRef.current?.simulateLevelForTesting(targetLevel);
+  };
+
+  const handleTestBranchLock = () => {
+    const result = sceneRef.current?.testCrossBranchLockForTesting() ?? null;
+    setBranchLockTestResult(result);
+  };
+
+  const handleTestAbilityActivate = () => {
+    const result = sceneRef.current?.tryActivateSpecialAbility() ?? null;
+    setAbilityTestResult(result);
+  };
+
+  const handleTestAbilityCleanup = () => {
+    const result = sceneRef.current?.testAbilityCleanupForTesting() ?? null;
+    setCleanupTestResult(result);
+  };
+
+  const handleTestParryActivate = () => {
+    const result = sceneRef.current?.tryActivateParry() ?? null;
+    setParryActivationTestResult(result);
+  };
+
+  const handleTestParryPerfectContact = () => {
+    const result = sceneRef.current?.testPerfectParryContactForTesting() ?? null;
+    setParryContactTestResult(result);
+  };
+
+  const handleTestConsecutiveThermalShots = () => {
+    sceneRef.current?.testConsecutiveThermalShotsForTesting(4);
+  };
+
+  const handleTestForceOverheat = () => {
+    const result = sceneRef.current?.testForceOverheatForTesting() ?? null;
+    setOverheatTestResult(result);
+  };
+
+  const handleSpawnEnemyNearPlayer = (archetypeId: EnemyArchetypeId) => {
+    sceneRef.current?.spawnEnemyNearPlayerForTesting(archetypeId);
+  };
+
+  const handleTestParryEnemyProjectile = () => {
+    const result = sceneRef.current?.testParryEnemyProjectileForTesting() ?? null;
+    setEnemyParryTestResult(result);
+  };
+
+  const handleTestEnemyDefeatXp = () => {
+    const result = sceneRef.current?.testEnemyDefeatAndSingleXpForTesting() ?? null;
+    setEnemyDefeatTestResult(result);
+  };
+
+  const handleTeleportOutsideSafeZone = () => {
+    sceneRef.current?.teleportJustOutsideSafeZoneForTesting();
+  };
+
+  const handleTestSafeZoneBlock = () => {
+    const result =
+      sceneRef.current?.testSafeZoneEnemyProjectileBlockForTesting() ?? null;
+    setSafeZoneBlockTestResult(result);
+  };
+
+  const handleForceSpawnBoss = (bossArchetypeId: BossArchetypeId) => {
+    sceneRef.current?.forceSpawnBossForTesting(bossArchetypeId);
+  };
+
+  const handleForceBossAttack = (attackIndex: 0 | 1 | 2) => {
+    sceneRef.current?.forceBossAttackForTesting(attackIndex);
+  };
+
+  const handleForceBossFury = () => {
+    sceneRef.current?.forceBossFuryForTesting();
+  };
+
+  const handleForceBossDash = () => {
+    sceneRef.current?.forceBossDashForTesting();
+  };
+
+  const handleAddFamilyKills = (archetypeId: EnemyArchetypeId, count: number) => {
+    sceneRef.current?.addFamilyKillsForTesting(archetypeId, count);
+  };
+
+  const handleSimulateBossSkillDrop = (bossArchetypeId: BossArchetypeId) => {
+    const cfg = BOSS_ARCHETYPES[bossArchetypeId];
+    sceneRef.current?.simulateBossSkillDropForTesting(
+      bossArchetypeId,
+      cfg.displayName
+    );
+  };
+
+  // Posición normalizada para el radar espacial (0% a 100%)
+  const radarPercentX = Math.min(
+    100,
+    Math.max(0, (telemetry.positionX / telemetry.worldWidth) * 100)
+  );
+  const radarPercentY = Math.min(
+    100,
+    Math.max(0, (telemetry.positionY / telemetry.worldHeight) * 100)
+  );
+  const safeZoneRadarLeftPercent =
+    (telemetry.safeZone.centerX / telemetry.worldWidth) * 100;
+  const safeZoneRadarTopPercent =
+    (telemetry.safeZone.centerY / telemetry.worldHeight) * 100;
+  const safeZoneRadarWidthPercent =
+    ((telemetry.safeZone.radiusPx * 2) / telemetry.worldWidth) * 100;
+  const safeZoneRadarHeightPercent =
+    ((telemetry.safeZone.radiusPx * 2) / telemetry.worldHeight) * 100;
+
+  const healthBarColorClass = telemetry.isDefeated
+    ? 'bg-rose-600'
+    : telemetry.healthPercent <= 25
+      ? 'bg-rose-500'
+      : telemetry.healthPercent <= 60
+        ? 'bg-amber-400'
+        : 'bg-emerald-400';
+
+  const healthTextColorClass = telemetry.isDefeated
+    ? 'text-rose-400'
+    : telemetry.healthPercent <= 25
+      ? 'text-rose-400'
+      : telemetry.healthPercent <= 60
+        ? 'text-amber-300'
+        : 'text-emerald-400';
+
+  const { evolution, ability, parry, weaponHeat, runtimeSpecs, boss, economy } =
+    telemetry;
+  const activeBoss = boss.activeBoss;
+  const activeBossConfig = activeBoss
+    ? BOSS_ARCHETYPES[activeBoss.archetypeId]
+    : null;
+  const slot1Skill = economy.equippedSlots.SLOT_1
+    ? findAuxiliarySkillById(economy.equippedSlots.SLOT_1) ?? null
+    : null;
+  const slot2Skill = economy.equippedSlots.SLOT_2
+    ? findAuxiliarySkillById(economy.equippedSlots.SLOT_2) ?? null
+    : null;
+  const slot1State = economy.slotStates.SLOT_1;
+  const slot2State = economy.slotStates.SLOT_2;
+  const slot1Ui = getAuxiliarySlotUi(slot1State);
+  const slot2Ui = getAuxiliarySlotUi(slot2State);
+
+  const isEvolutionModalVisible =
+    evolution.isPausedForEvolution &&
+    evolution.pendingChoice !== null &&
+    !telemetry.isDefeated;
+  const activeBranchLabel = evolution.selectedBranch
+    ? EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]
+    : 'Base';
+
+  const abilityTheme = getAbilityTheme(ability.kind);
+
+  const abilityStatusText =
+    ability.status === 'LOCKED'
+      ? 'Nv.5'
+      : ability.status === 'READY'
+        ? 'LISTA'
+        : ability.status === 'ACTIVE'
+          ? ability.kind === 'DEVASTATOR_CANNON'
+            ? `CARGA ${formatSeconds(ability.activeRemainingMs)}`
+            : `ACTIVA ${formatSeconds(ability.activeRemainingMs)}`
+          : `${formatSeconds(ability.cooldownRemainingMs)}`;
+
+  const abilityBarPercent =
+    ability.status === 'LOCKED'
+      ? 0
+      : ability.status === 'READY'
+        ? 100
+        : ability.status === 'ACTIVE'
+          ? ability.kind === 'DEVASTATOR_CANNON'
+            ? 100 - ability.activeProgressPercent
+            : ability.activeProgressPercent
+          : ability.cooldownProgressPercent;
+
+  const abilityBarColor =
+    ability.status === 'ACTIVE'
+      ? abilityTheme.barActive
+      : ability.status === 'READY'
+        ? abilityTheme.barReady
+        : 'bg-slate-500';
+
+  const abilityCardBorder =
+    ability.status === 'ACTIVE' || ability.status === 'READY'
+      ? abilityTheme.borderReady
+      : 'border-slate-800/80';
+
+  const parryUi = getParryUi(
+    parry.status,
+    parry.cooldownRemainingMs,
+    parry.windowRemainingMs
+  );
+  const parryBarPercent =
+    parry.status === 'WINDOW_ACTIVE'
+      ? Math.round(
+          (parry.windowRemainingMs / Math.max(1, parry.perfectWindowMs)) * 100
+        )
+      : parry.cooldownProgressPercent;
+
+  const heatUi = getHeatUi(weaponHeat.status);
+
+  return (
+    <div className="relative w-screen h-screen overflow-hidden bg-[#070b14] text-slate-100 select-none">
+      {/* Contenedor del motor Phaser 3 */}
+      <div
+        ref={gameContainerRef}
+        className="w-full h-full"
+        aria-label="Lienzo interactivo de Geometric Arena"
+      />
+
+      {/* Barra Superior discreta en el borde superior */}
+      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-4 px-4 py-2 bg-slate-950/85 backdrop-blur-md border-b border-slate-800/80">
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="text-sm sm:text-base font-bold tracking-tight text-slate-100 whitespace-nowrap">
+            Geometric Arena
+          </span>
+          {telemetry.safeZone.playerInside && (
+            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/40 text-[10px] font-mono-tabular text-cyan-300">
+              <ShieldCheck className="w-3 h-3 text-cyan-400 shrink-0" />
+              <span>Zona Segura</span>
+            </span>
+          )}
+        </div>
+
+        <nav className="hidden md:flex items-center gap-4 text-xs font-medium text-slate-300">
+          <button
+            type="button"
+            onClick={handleRecenter}
+            disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
+            className="hover:text-sky-400 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Centrar Tanque
+          </button>
+          <button
+            type="button"
+            onClick={handleZoomOut}
+            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Alejar Cámara
+          </button>
+          <button
+            type="button"
+            onClick={handleZoomIn}
+            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Acercar Cámara
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowMinimap((prev) => !prev)}
+            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Mostrar u ocultar el minimapa (Tecla M)"
+          >
+            {showMinimap ? 'Ocultar Mapa [M]' : 'Mostrar Mapa [M]'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCombatHud((prev) => !prev)}
+            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Mostrar u ocultar estadísticas de Vida, Parry y Habilidades (Tecla V)"
+          >
+            {showCombatHud ? 'Ocultar HUD [V]' : 'Mostrar HUD [V]'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowArchitecturePanel((prev) => !prev)}
+            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {showArchitecturePanel
+              ? 'Ocultar Arquitectura'
+              : 'Arquitectura y Pruebas'}
+          </button>
+        </nav>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Contadores visibles y discretos de Recursos (Módulos y Piezas) */}
+          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-xs font-mono-tabular">
+            <span
+              className="inline-flex items-center gap-1 text-cyan-300 font-semibold"
+              title="Módulos obtenidos de Enemigos y Jefes"
+            >
+              <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span>{economy.modules}</span>
+              <span className="hidden sm:inline text-[10px] text-slate-400 font-sans">
+                Mód.
+              </span>
+            </span>
+            <span className="text-slate-700" aria-hidden="true">
+              |
+            </span>
+            <span
+              className="inline-flex items-center gap-1 text-amber-300 font-semibold"
+              title="Piezas obtenidas de Polígonos y Jefes"
+            >
+              <Wrench className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>{economy.parts}</span>
+              <span className="hidden sm:inline text-[10px] text-slate-400 font-sans">
+                Pzs.
+              </span>
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRecenter}
+            disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-950 bg-sky-400 rounded-lg hover:bg-sky-300 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Zona Segura</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleRestartMatch}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-200 bg-slate-900 border border-slate-700 rounded-lg hover:border-sky-400 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
+          >
+            <span>Nueva Partida</span>
+          </button>
+        </div>
+      </header>
+
+      {/* HUD Superior Central: Solo barra del Jefe cuando hay combate de jefe y avisos transitorios (sin ventanas permanentes) */}
+      {!telemetry.isDefeated && !isEvolutionModalVisible && (
+        <div className="pointer-events-none fixed top-12 left-1/2 -translate-x-1/2 z-20 w-full max-w-xl px-4 flex flex-col items-center gap-1.5">
+          {/* Barra de Vida Dedicada del Jefe Activo */}
+          {activeBoss && (
+            <div
+              className={`w-full px-4 py-2.5 rounded-xl bg-slate-950/92 backdrop-blur-md border shadow-2xl transition-colors ${
+                activeBoss.isEnraged
+                  ? 'border-rose-500/95 ring-1 ring-amber-400/50'
+                  : 'border-rose-500/55'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3 mb-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Skull
+                    className={`w-4 h-4 shrink-0 ${
+                      activeBoss.isEnraged
+                        ? 'text-yellow-300 animate-pulse'
+                        : 'text-rose-400'
+                    }`}
+                  />
+                  <span className="text-xs font-bold text-slate-100 truncate">
+                    {activeBoss.displayName}
+                  </span>
+                  <span className="hidden sm:inline text-[11px] text-slate-400 truncate">
+                    · {activeBoss.titleLabel}
+                  </span>
+                  {activeBoss.isEnraged && (
+                    <span className="px-1.5 py-0.5 rounded bg-rose-600/90 border border-yellow-300/80 text-[10px] font-mono-tabular font-bold text-yellow-200 animate-pulse shrink-0">
+                      ¡FURIA &lt;30%!
+                    </span>
+                  )}
+                  {activeBoss.isDashing && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/90 text-[10px] font-mono-tabular font-bold text-slate-950 shrink-0">
+                      DASH
+                    </span>
+                  )}
+                </div>
+
+                <span className="text-xs font-mono-tabular font-bold text-rose-300 shrink-0">
+                  {activeBoss.currentHp} / {activeBoss.maxHp} HP (
+                  {activeBoss.healthPercent}%)
+                </span>
+              </div>
+
+              {/* Barra de salud del jefe con marca de umbral de Furia al 30% */}
+              <div className="relative w-full h-2.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-100 ${
+                    activeBoss.isEnraged
+                      ? 'bg-gradient-to-r from-rose-600 via-orange-500 to-yellow-400'
+                      : 'bg-gradient-to-r from-rose-600 to-amber-500'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, Math.max(0, activeBoss.healthPercent))}%`,
+                  }}
+                />
+                {/* Línea divisoria del 30% (Umbral de Fase de Furia) */}
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-yellow-300/80"
+                  style={{ left: '30%' }}
+                  title="Umbral de Fase de Furia (30% HP)"
+                />
+              </div>
+
+              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono-tabular text-slate-300">
+                <span className="truncate">
+                  Familia:{' '}
+                  <strong className="text-slate-100">
+                    {ENEMY_ARCHETYPES[activeBoss.familyArchetypeId]?.displayName ??
+                      activeBoss.familyArchetypeId}
+                  </strong>
+                  {activeBoss.isTelegraphing && activeBoss.activeAttackName && (
+                    <span className="ml-2 text-amber-300 font-semibold">
+                      · ⚠ Preparando: {activeBoss.activeAttackName}
+                    </span>
+                  )}
+                  {!activeBoss.isTelegraphing &&
+                    activeBoss.activeAttackName && (
+                      <span className="ml-2 text-rose-300">
+                        · {activeBoss.activeAttackName}
+                      </span>
+                    )}
+                </span>
+
+                {boss.queuedBossNames.length > 0 && (
+                  <span className="text-amber-300 shrink-0">
+                    En cola ({boss.queuedBossNames.length}):{' '}
+                    {boss.queuedBossNames[0]}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Banner de Presentación / Advertencia / Furia / Victoria de Jefe */}
+          {boss.bannerNotification && (
+            <div
+              className={`px-4 py-1.5 rounded-lg bg-slate-950/92 border shadow-xl flex flex-col items-center text-center ${
+                boss.bannerNotification.kind === 'BOSS_DEFEATED'
+                  ? 'border-emerald-400/90'
+                  : boss.bannerNotification.kind === 'FURY_TRIGGERED'
+                    ? 'border-yellow-300/90'
+                    : 'border-rose-500/90'
+              }`}
+            >
+              <span
+                className={`text-xs font-mono-tabular font-bold tracking-wide ${
+                  boss.bannerNotification.kind === 'BOSS_DEFEATED'
+                    ? 'text-emerald-300'
+                    : boss.bannerNotification.kind === 'FURY_TRIGGERED'
+                      ? 'text-yellow-200'
+                      : 'text-rose-200'
+                }`}
+              >
+                {boss.bannerNotification.bossName}
+              </span>
+              <span className="text-[11px] text-slate-300">
+                {boss.bannerNotification.subtitle}
+              </span>
+              {boss.bannerNotification.rewardText && (
+                <span className="text-[10px] font-mono-tabular text-emerald-300 mt-0.5">
+                  {boss.bannerNotification.rewardText}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Indicación discreta de proximidad cuando el jugador se acerca a una Estación en la Zona Segura */}
+          {economy.nearbyStation && !economy.activeStationModal && (
+            <button
+              type="button"
+              onClick={handleOpenNearbyStation}
+              className={`pointer-events-auto px-3.5 py-1.5 rounded-lg bg-slate-950/95 border shadow-xl flex items-center gap-2 transition-colors cursor-pointer ${
+                economy.nearbyStation === 'REPAIR_STATION'
+                  ? 'border-emerald-400/90 hover:bg-emerald-950/60 text-emerald-200'
+                  : economy.nearbyStation === 'INVENTORY_STATION'
+                    ? 'border-amber-400/90 hover:bg-amber-950/60 text-amber-200'
+                    : 'border-violet-400/90 hover:bg-violet-950/60 text-violet-200'
+              }`}
+            >
+              {economy.nearbyStation === 'REPAIR_STATION' ? (
+                <Wrench className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              ) : economy.nearbyStation === 'INVENTORY_STATION' ? (
+                <Archive className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              ) : (
+                <Cpu className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+              )}
+              <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
+                {economy.nearbyStationName} cercana · Pulsa [F] o Haz Clic para
+                Interactuar
+              </span>
+            </button>
+          )}
+
+          {/* Banner dorado cuando un Jefe suelta una de sus 2 Habilidades Únicas */}
+          {economy.lastBossSkillDropNotification && (
+            <div className="px-4 py-2 rounded-xl bg-amber-950/95 border border-amber-400/90 shadow-2xl flex flex-col items-center text-center gap-0.5">
+              <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-amber-200">
+                ★ ¡HABILIDAD ÚNICA DE JEFE OBTENIDA!
+              </span>
+              <span className="text-xs font-bold text-white">
+                {economy.lastBossSkillDropNotification.iconSymbol}{' '}
+                {economy.lastBossSkillDropNotification.skillName}
+              </span>
+              <span className="text-[10px] text-amber-300">
+                Botín de {economy.lastBossSkillDropNotification.bossName} ·
+                Guardada en el Inventario de la Zona Segura
+              </span>
+            </div>
+          )}
+
+          {/* Pequeñas notificaciones discretas al recoger Módulos o Piezas */}
+          {economy.recentNotifications.length > 0 && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {economy.recentNotifications.slice(0, 2).map((notif) => (
+                <div
+                  key={notif.id}
+                  className="px-2.5 py-0.5 rounded-md bg-slate-950/90 border border-slate-700/90 text-[10px] font-mono-tabular text-slate-200 shadow flex items-center gap-1.5"
+                >
+                  <span className="text-slate-400">{notif.sourceLabel}:</span>
+                  {notif.modulesAdded > 0 && (
+                    <span className="text-cyan-300 font-bold">
+                      +{notif.modulesAdded} Mód.
+                    </span>
+                  )}
+                  {notif.partsAdded > 0 && (
+                    <span className="text-amber-300 font-bold">
+                      +{notif.partsAdded} Pzs.
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Notificación discreta transitoria de activación de Habilidad Auxiliar [1] o [2] */}
+          {economy.lastAuxiliaryActivationFeedback && (
+            <div
+              className={`px-3 py-1 rounded-lg bg-slate-950/92 border shadow-lg text-[11px] font-mono-tabular font-semibold ${
+                economy.lastAuxiliaryActivationFeedback.accepted
+                  ? 'border-cyan-400/80 text-cyan-200'
+                  : 'border-amber-400/80 text-amber-200'
+              }`}
+            >
+              {economy.lastAuxiliaryActivationFeedback.message}
+            </div>
+          )}
+
+          {/* Avisos tácticos exclusivamente transitorios (Transición Zona Segura / Parry Perfecto / Cañón Sobrecargado) */}
+          {telemetry.safeZone.transitionBannerRemainingMs > 0 && (
+            <div
+              className={`px-3 py-1 rounded-lg bg-slate-950/90 border shadow-lg flex items-center gap-1.5 ${
+                telemetry.safeZone.lastTransition === 'ENTERED'
+                  ? 'border-cyan-400/80 text-cyan-200'
+                  : 'border-amber-400/80 text-amber-200'
+              }`}
+            >
+              {telemetry.safeZone.lastTransition === 'ENTERED' ? (
+                <ShieldCheck className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+              ) : (
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              )}
+              <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
+                {telemetry.safeZone.lastTransition === 'ENTERED'
+                  ? 'ENTRANDO EN ZONA SEGURA · INMUNIDAD ACTIVA'
+                  : 'SALIENDO DE ZONA SEGURA · COMBATE ACTIVO'}
+              </span>
+            </div>
+          )}
+          {parry.status === 'PERFECT_TRIGGERED' && (
+            <div className="px-3 py-1 rounded-lg bg-slate-950/92 border border-amber-400/90 shadow-lg flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-yellow-300 shrink-0" />
+              <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-yellow-200">
+                PARRY PERFECTO · IMPACTO ANULADO
+              </span>
+            </div>
+          )}
+          {weaponHeat.isOverheated && (
+            <div className="px-3 py-1 rounded-lg bg-rose-950/92 border border-rose-500/90 shadow-lg flex items-center gap-1.5 animate-pulse">
+              <Thermometer className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+              <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-rose-100">
+                CAÑÓN SOBRECARGADO ({weaponHeat.temperaturePercent}% → 0%)
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modal de Elección de Evolución (Partida en pausa y controles bloqueados) */}
+      {isEvolutionModalVisible && evolution.pendingChoice && (
+        <section
+          aria-modal="true"
+          role="dialog"
+          aria-label="Selección de Evolución del Tanque"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-6"
+        >
+          <div className="w-full max-w-4xl p-6 rounded-2xl bg-slate-950/95 border border-slate-800 shadow-2xl">
+            <div className="flex flex-wrap items-start justify-between gap-4 pb-4 mb-5 border-b border-slate-800">
+              <div>
+                <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
+                  <GitBranch className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span>Partida en pausa</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular">
+                    Hito Nivel {evolution.pendingChoice.requiredLevel}
+                  </span>
+                </div>
+                <h2 className="text-xl font-bold text-slate-100">
+                  {evolution.pendingChoice.isBranchSelection
+                    ? 'Elige tu Rama de Evolución'
+                    : `Evolución Disponible · Rama ${activeBranchLabel}`}
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  {evolution.pendingChoice.isBranchSelection
+                    ? 'Las tres ramas son excluyentes: desbloquearás al instante su chasis, armamento, perfil térmico y habilidad activa con ESPACIO.'
+                    : 'Confirma la siguiente evolución dentro de tu rama bloqueada para mejorar tu chasis, armas, eficiencia térmica y habilidad activa.'}
+                </p>
+              </div>
+
+              {evolution.selectedBranch && (
+                <div className="flex items-center gap-2 text-xs text-slate-300">
+                  <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>
+                    Rama bloqueada:{' '}
+                    <strong
+                      className={getBranchAccentTextClass(
+                        evolution.selectedBranch
+                      )}
+                    >
+                      {EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]}
+                    </strong>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div
+              className={`grid gap-4 ${
+                evolution.pendingChoice.options.length >= 3
+                  ? 'grid-cols-1 md:grid-cols-3'
+                  : evolution.pendingChoice.options.length === 2
+                    ? 'grid-cols-1 md:grid-cols-2'
+                    : 'grid-cols-1 max-w-lg mx-auto'
+              }`}
+            >
+              {evolution.pendingChoice.options.map((option) => (
+                <article
+                  key={option.id}
+                  className="flex flex-col justify-between p-5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-sky-500/60 transition-colors"
+                >
+                  <div>
+                    <div className="flex items-center gap-2 text-xs text-slate-400 mb-1.5">
+                      <span
+                        className={`font-semibold ${getBranchAccentTextClass(option.branch)}`}
+                      >
+                        {EVOLUTION_BRANCH_LABELS[option.branch]}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">
+                        Nivel {option.requiredLevel}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {option.hull.shape} r{option.hull.radius}
+                      </span>
+                    </div>
+
+                    <h3 className="text-base font-bold text-slate-100 mb-2">
+                      {option.name}
+                    </h3>
+
+                    <p className="text-xs text-slate-300 leading-relaxed mb-4">
+                      {option.description}
+                    </p>
+
+                    <div className="grid grid-cols-2 gap-2.5 pt-3 mb-4 border-t border-slate-800 text-xs">
+                      <div>
+                        <span className="block text-slate-400">
+                          Vida Máxima
+                        </span>
+                        <span className="font-mono-tabular font-semibold text-slate-100">
+                          {option.maxHealth} HP
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-400">
+                          Velocidad Máx.
+                        </span>
+                        <span className="font-mono-tabular font-semibold text-slate-100">
+                          {option.movement.maxSpeed} px/s
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-400">
+                          Daño / Cadencia
+                        </span>
+                        <span className="font-mono-tabular font-semibold text-slate-100">
+                          {option.weaponLoadout.projectileSpec.damage} DMG ·{' '}
+                          {option.weaponLoadout.mounts[0]?.cooldownMs ?? 0}ms
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-slate-400">
+                          Blindaje Visual
+                        </span>
+                        <span className="font-mono-tabular font-semibold text-slate-100">
+                          {option.hull.armorLayers ?? 0}{' '}
+                          {(option.hull.armorLayers ?? 0) === 1
+                            ? 'capa'
+                            : 'capas'}
+                        </span>
+                      </div>
+                      <div className="col-span-2">
+                        <span className="block text-slate-400">
+                          Armamento Activo
+                        </span>
+                        <span className="font-medium text-slate-200">
+                          {option.weaponLoadout.weaponName} (
+                          {option.weaponLoadout.mounts.length}{' '}
+                          {option.weaponLoadout.mounts.length === 1
+                            ? 'cañón'
+                            : 'cañones'}
+                          )
+                        </span>
+                      </div>
+                      {option.specialAbilities.length > 0 && (
+                        <div className="col-span-2 pt-2 border-t border-slate-800/80">
+                          <span className="block text-slate-400">
+                            Habilidad Activa [ESPACIO] · Grado{' '}
+                            {option.specialAbilities[0].tier}
+                          </span>
+                          <span
+                            className={`block font-semibold ${getBranchAccentTextClass(option.branch)}`}
+                          >
+                            {option.specialAbilities[0].name}
+                          </span>
+                          <span className="block text-[11px] font-mono-tabular text-slate-300 mt-0.5">
+                            {formatAbilitySummary(option.specialAbilities[0])}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectEvolution(option.id)}
+                    className="w-full px-4 py-2.5 text-xs font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Seleccionar Evolución
+                  </button>
+                </article>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Estado de Derrota cuando la vida llega a 0 (sin reinicio automático) */}
+      {telemetry.isDefeated && (
+        <section
+          aria-live="assertive"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm px-4"
+        >
+          <div className="w-full max-w-md p-6 rounded-2xl bg-slate-950/95 border border-rose-500/50 shadow-2xl">
+            <div className="flex items-center gap-3 pb-4 mb-4 border-b border-slate-800">
+              <ShieldAlert className="w-7 h-7 text-rose-400 shrink-0" />
+              <div>
+                <h2 className="text-xl font-bold text-slate-100">
+                  Chasis Destruido · Derrota
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Sistemas de propulsión, armamento, parry y habilidad
+                  desactivados (0 / {telemetry.maxHp} HP)
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs mb-4">
+              <div>
+                <span className="block text-slate-400">Nivel</span>
+                <span className="font-mono-tabular text-sm font-bold text-sky-400">
+                  Nv. {telemetry.level}
+                </span>
+              </div>
+              <div>
+                <span className="block text-slate-400">XP Total</span>
+                <span className="font-mono-tabular text-sm font-bold text-slate-100">
+                  {telemetry.totalXpAccumulated}
+                </span>
+              </div>
+              <div>
+                <span className="block text-slate-400">Jefes</span>
+                <span className="font-mono-tabular text-sm font-bold text-amber-300">
+                  {boss.bossesDefeatedTotal}
+                </span>
+              </div>
+              <div>
+                <span className="block text-slate-400">Enemigos</span>
+                <span className="font-mono-tabular text-sm font-bold text-rose-400">
+                  {telemetry.enemiesDefeated}
+                </span>
+              </div>
+            </div>
+
+            {telemetry.lastDamageSourceName && (
+              <p className="text-xs text-slate-300 leading-relaxed mb-4">
+                Impacto crítico final recibido por{' '}
+                <strong className="text-rose-400">
+                  {telemetry.lastDamageSourceName} (-{telemetry.lastDamageTaken}{' '}
+                  HP)
+                </strong>
+                .
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={handleRestartMatch}
+              className="w-full px-4 py-2.5 text-xs font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 rounded-lg transition-colors cursor-pointer"
+            >
+              Comenzar Nueva Partida (Reiniciar Recursos y Progreso)
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Modal Limpio de Interacción con Estación de Reparación (se cierra al cancelar o alejarse) */}
+      {!telemetry.isDefeated &&
+        !isEvolutionModalVisible &&
+        economy.activeStationModal === 'REPAIR_STATION' && (
+          <section
+            aria-modal="true"
+            role="dialog"
+            aria-label="Estación de Reparación de la Zona Segura"
+            className="pointer-events-auto fixed top-24 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-4"
+          >
+            <div className="p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-emerald-500/60 shadow-2xl">
+              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
+                    <Wrench className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-slate-100">
+                      Estación de Reparación · Zona Segura
+                    </h2>
+                    <p className="text-[11px] text-slate-400">
+                      Bahía Octogonal de Mantenimiento · Se cierra al cancelar o
+                      alejarte
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseStationModal}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                  title="Cerrar Estación [F]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Estado actual de Salud y Recursos disponibles */}
+              <div className="grid grid-cols-3 gap-2.5 p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs mb-4">
+                <div>
+                  <span className="block text-slate-400 text-[10px]">
+                    Integridad Actual
+                  </span>
+                  <span
+                    className={`font-mono-tabular font-bold ${healthTextColorClass}`}
+                  >
+                    {telemetry.currentHp} / {telemetry.maxHp} HP
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-slate-400 text-[10px]">
+                    Módulos Disp.
+                  </span>
+                  <span className="font-mono-tabular font-bold text-cyan-300">
+                    {economy.modules} Mód.
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-slate-400 text-[10px]">
+                    Piezas Disp.
+                  </span>
+                  <span className="font-mono-tabular font-bold text-amber-300">
+                    {economy.parts} Pzs.
+                  </span>
+                </div>
+              </div>
+
+              {telemetry.currentHp >= telemetry.maxHp && (
+                <div className="mb-4 px-3 py-2 rounded-lg bg-emerald-950/50 border border-emerald-500/40 text-xs text-emerald-200 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Tu tanque ya tiene la vida completa (100% HP). No requiere
+                    reparaciones.
+                  </span>
+                </div>
+              )}
+
+              {/* Dos opciones de reparación: Parcial y Completa */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+                {/* Opción 1: Reparación Parcial */}
+                <div className="p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-xs font-bold text-slate-100">
+                        Reparación Parcial
+                      </span>
+                      <span className="text-xs font-mono-tabular font-bold text-emerald-300">
+                        +{economy.partialRepairHealAmount} HP
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mb-2.5">
+                      Restaura hasta un 35% de la capacidad estructural del
+                      chasis.
+                    </p>
+                    <div className="flex items-center gap-3 text-[11px] font-mono-tabular pt-2 border-t border-slate-800/80">
+                      <span
+                        className={
+                          economy.modules >= economy.partialRepairCost.modules
+                            ? 'text-cyan-300'
+                            : 'text-rose-400 font-semibold'
+                        }
+                      >
+                        {economy.partialRepairCost.modules} Módulos
+                      </span>
+                      <span className="text-slate-600">·</span>
+                      <span
+                        className={
+                          economy.parts >= economy.partialRepairCost.parts
+                            ? 'text-amber-300'
+                            : 'text-rose-400 font-semibold'
+                        }
+                      >
+                        {economy.partialRepairCost.parts} Piezas
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRepairAtStation('PARTIAL')}
+                    disabled={
+                      telemetry.currentHp >= telemetry.maxHp ||
+                      !economy.canAffordPartialRepair
+                    }
+                    className="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-400 text-slate-950 hover:bg-emerald-300 disabled:bg-slate-800 disabled:text-slate-500 disabled:pointer-events-none transition-colors cursor-pointer"
+                  >
+                    {telemetry.currentHp >= telemetry.maxHp
+                      ? 'Vida Completa'
+                      : !economy.canAffordPartialRepair
+                        ? 'Recursos Insuficientes'
+                        : 'Aplicar Reparación Parcial'}
+                  </button>
+                </div>
+
+                {/* Opción 2: Reparación Completa */}
+                <div className="p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-xs font-bold text-slate-100">
+                        Reparación Completa
+                      </span>
+                      <span className="text-xs font-mono-tabular font-bold text-emerald-300">
+                        +{economy.fullRepairHealAmount} HP (100%)
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mb-2.5">
+                      Restaura toda la vida disponible del tanque hasta el
+                      máximo.
+                    </p>
+                    <div className="flex items-center gap-3 text-[11px] font-mono-tabular pt-2 border-t border-slate-800/80">
+                      <span
+                        className={
+                          economy.modules >= economy.fullRepairCost.modules
+                            ? 'text-cyan-300'
+                            : 'text-rose-400 font-semibold'
+                        }
+                      >
+                        {economy.fullRepairCost.modules} Módulos
+                      </span>
+                      <span className="text-slate-600">·</span>
+                      <span
+                        className={
+                          economy.parts >= economy.fullRepairCost.parts
+                            ? 'text-amber-300'
+                            : 'text-rose-400 font-semibold'
+                        }
+                      >
+                        {economy.fullRepairCost.parts} Piezas
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRepairAtStation('FULL')}
+                    disabled={
+                      telemetry.currentHp >= telemetry.maxHp ||
+                      !economy.canAffordFullRepair
+                    }
+                    className="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-400 text-slate-950 hover:bg-emerald-300 disabled:bg-slate-800 disabled:text-slate-500 disabled:pointer-events-none transition-colors cursor-pointer"
+                  >
+                    {telemetry.currentHp >= telemetry.maxHp
+                      ? 'Vida Completa'
+                      : !economy.canAffordFullRepair
+                        ? 'Recursos Insuficientes'
+                        : 'Reparar Todo el Chasis'}
+                  </button>
+                </div>
+              </div>
+
+              {economy.lastStationFeedback && (
+                <div
+                  className={`mb-3 px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
+                    economy.lastStationFeedback.kind === 'SUCCESS'
+                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
+                      : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                  }`}
+                >
+                  {economy.lastStationFeedback.message}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+                <span>
+                  Reparaciones en partida: {economy.repairsPerformedCount} (+
+                  {economy.totalHpRepaired} HP)
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCloseStationModal}
+                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                >
+                  Cancelar / Cerrar
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+      {/* Modal Limpio de Interacción con Máquina de Habilidades (Catálogo + Ranuras Tecla 1 y Tecla 2) */}
+      {!telemetry.isDefeated &&
+        !isEvolutionModalVisible &&
+        economy.activeStationModal === 'SKILL_MACHINE' && (
+          <section
+            aria-modal="true"
+            role="dialog"
+            aria-label="Máquina de Habilidades de la Zona Segura"
+            className="pointer-events-auto fixed top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-4"
+          >
+            <div className="p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-violet-500/60 shadow-2xl max-h-[calc(100vh-7rem)] overflow-y-auto">
+              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-violet-500/15 border border-violet-500/40 text-violet-300">
+                    <Cpu className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-slate-100">
+                      Máquina de Habilidades · Zona Segura
+                    </h2>
+                    <p className="text-[11px] text-slate-400">
+                      Adquiere módulos tácticos y asígnalos a Tecla [1] y Tecla
+                      [2] · Conserva [ESPACIO] y Parry [E]
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseStationModal}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                  title="Cerrar Máquina de Habilidades [F]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Resumen de Recursos y Ranuras Equipadas Tecla 1 y Tecla 2 */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-4">
+                <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs flex flex-col justify-between">
+                  <span className="text-[10px] text-slate-400">
+                    Recursos y Nivel Actual
+                  </span>
+                  <div className="flex items-center justify-between font-mono-tabular mt-1">
+                    <span className="text-sky-400 font-bold">
+                      Nv. {telemetry.level}
+                    </span>
+                    <span className="text-cyan-300 font-bold">
+                      {economy.modules} Mód.
+                    </span>
+                    <span className="text-amber-300 font-bold">
+                      {economy.parts} Pzs.
+                    </span>
+                  </div>
+                </div>
+
+                {/* Ranura Tecla 1 */}
+                <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/40 text-xs flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="block text-[10px] font-mono-tabular font-bold text-amber-300">
+                      RANURA 1 · TECLA [1]
+                    </span>
+                    <span className="block font-semibold text-slate-100 truncate">
+                      {slot1Skill
+                        ? `${slot1Skill.iconSymbol} ${slot1Skill.name}`
+                        : 'Vacía (Sin asignar)'}
+                    </span>
+                  </div>
+                  {slot1Skill && (
+                    <button
+                      type="button"
+                      onClick={() => handleEquipAuxiliarySkill('SLOT_1', null)}
+                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+
+                {/* Ranura Tecla 2 (bloqueada en tanque base, desbloqueada al evolucionar) */}
+                <div
+                  className={`p-3 rounded-xl bg-slate-900/90 border text-xs flex items-center justify-between gap-2 ${
+                    economy.isSlot2Unlocked
+                      ? 'border-violet-500/40'
+                      : 'border-slate-800 opacity-75'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <span
+                      className={`block text-[10px] font-mono-tabular font-bold ${
+                        economy.isSlot2Unlocked
+                          ? 'text-violet-300'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      RANURA 2 · TECLA [2]
+                    </span>
+                    <span className="block font-semibold text-slate-100 truncate">
+                      {!economy.isSlot2Unlocked
+                        ? '🔒 Bloqueada (Evoluciona Nv.5)'
+                        : slot2Skill
+                          ? `${slot2Skill.iconSymbol} ${slot2Skill.name}`
+                          : 'Vacía (Sin asignar)'}
+                    </span>
+                  </div>
+                  {economy.isSlot2Unlocked && slot2Skill && (
+                    <button
+                      type="button"
+                      onClick={() => handleEquipAuxiliarySkill('SLOT_2', null)}
+                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Catálogo de Habilidades Adicionales Funcionales */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+                {AUXILIARY_SKILL_CATALOG.map((skill) => {
+                  const isPurchased = economy.purchasedSkillIds.includes(
+                    skill.id
+                  );
+                  const meetsLevel = telemetry.level >= skill.requiredLevel;
+                  const canAfford =
+                    economy.modules >= skill.cost.modules &&
+                    economy.parts >= skill.cost.parts;
+                  const equippedInSlot1 =
+                    economy.equippedSlots.SLOT_1 === skill.id;
+                  const equippedInSlot2 =
+                    economy.equippedSlots.SLOT_2 === skill.id;
+
+                  return (
+                    <article
+                      key={skill.id}
+                      className={`p-3.5 rounded-xl bg-slate-900/90 border flex flex-col justify-between gap-3 ${
+                        isPurchased
+                          ? 'border-violet-500/60'
+                          : 'border-slate-800'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-300">
+                            {skill.iconSymbol} {skill.categoryLabel}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono-tabular px-1.5 py-0.5 rounded ${
+                              isPurchased
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold'
+                                : meetsLevel
+                                  ? 'bg-slate-950 text-slate-300 border border-slate-800'
+                                  : 'bg-rose-950/70 text-rose-300 border border-rose-500/40'
+                            }`}
+                          >
+                            {isPurchased
+                              ? 'ADQUIRIDA'
+                              : `Req. Nv.${skill.requiredLevel}`}
+                          </span>
+                        </div>
+
+                        <h3 className="text-sm font-bold text-slate-100 mb-1">
+                          {skill.iconSymbol} {skill.name}
+                        </h3>
+                        <p className="text-[11px] text-slate-300 leading-relaxed mb-2.5">
+                          {skill.description}
+                        </p>
+
+                        <div className="flex items-center justify-between text-[11px] font-mono-tabular pt-2 border-t border-slate-800/80">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={
+                                isPurchased ||
+                                economy.modules >= skill.cost.modules
+                                  ? 'text-cyan-300'
+                                  : 'text-rose-400 font-semibold'
+                              }
+                            >
+                              {skill.cost.modules} Mód.
+                            </span>
+                            <span className="text-slate-600">·</span>
+                            <span
+                              className={
+                                isPurchased || economy.parts >= skill.cost.parts
+                                  ? 'text-amber-300'
+                                  : 'text-rose-400 font-semibold'
+                              }
+                            >
+                              {skill.cost.parts} Pzs.
+                            </span>
+                          </div>
+                          <span className="text-slate-400">
+                            {skill.durationMs > 0
+                              ? `Dur. ${formatSeconds(skill.durationMs)} · `
+                              : ''}
+                            CD {formatSeconds(skill.cooldownMs)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {!isPurchased ? (
+                        <button
+                          type="button"
+                          onClick={() => handlePurchaseAuxiliarySkill(skill.id)}
+                          disabled={!meetsLevel || !canAfford}
+                          className="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:bg-slate-800 disabled:text-slate-500 disabled:pointer-events-none transition-colors cursor-pointer"
+                        >
+                          {!meetsLevel
+                            ? `Requiere Nivel ${skill.requiredLevel}`
+                            : !canAfford
+                              ? 'Recursos Insuficientes'
+                              : 'Comprar Habilidad'}
+                        </button>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleEquipAuxiliarySkill('SLOT_1', skill.id)
+                            }
+                            className={`px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer ${
+                              equippedInSlot1
+                                ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                : 'bg-slate-950 text-amber-300 border-amber-500/40 hover:border-amber-300'
+                            }`}
+                          >
+                            {equippedInSlot1
+                              ? '✓ En Tecla [1]'
+                              : 'Equipar [1]'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!economy.isSlot2Unlocked}
+                            onClick={() =>
+                              handleEquipAuxiliarySkill('SLOT_2', skill.id)
+                            }
+                            className={`px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer disabled:bg-slate-950 disabled:text-slate-600 disabled:border-slate-800 disabled:pointer-events-none ${
+                              equippedInSlot2
+                                ? 'bg-violet-400 text-slate-950 border-violet-300'
+                                : 'bg-slate-950 text-violet-300 border-violet-500/40 hover:border-violet-300'
+                            }`}
+                            title={
+                              !economy.isSlot2Unlocked
+                                ? 'La Ranura 2 se desbloquea al evolucionar tu tanque (Nivel 5)'
+                                : 'Asignar habilidad a la Tecla [2]'
+                            }
+                          >
+                            {!economy.isSlot2Unlocked
+                              ? '🔒 Ranura 2 (Nv.5)'
+                              : equippedInSlot2
+                                ? '✓ En Tecla [2]'
+                                : 'Equipar [2]'}
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+
+              {economy.lastStationFeedback && (
+                <div
+                  className={`mb-3 px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
+                    economy.lastStationFeedback.kind === 'SUCCESS'
+                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
+                      : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                  }`}
+                >
+                  {economy.lastStationFeedback.message}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+                <span>
+                  Habilidades adquiridas: {economy.purchasedSkillIds.length} /{' '}
+                  {AUXILIARY_SKILL_CATALOG.length} ·{' '}
+                  {economy.isSlot2Unlocked
+                    ? '2 ranuras activas ([1] y [2])'
+                    : 'Tanque base: 1 ranura activa ([1])'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCloseStationModal}
+                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                >
+                  Cancelar / Cerrar
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+      {/* Modal de Estación INVENTARIO (Habilidades Únicas de los 5 Jefes) */}
+      {!telemetry.isDefeated &&
+        !isEvolutionModalVisible &&
+        economy.activeStationModal === 'INVENTORY_STATION' && (
+          <section
+            aria-modal="true"
+            role="dialog"
+            aria-label="Inventario de Habilidades Únicas de Jefes"
+            className="pointer-events-auto fixed top-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-4"
+          >
+            <div className="p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-amber-500/60 shadow-2xl max-h-[calc(100vh-5.5rem)] overflow-y-auto">
+              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300">
+                    <Archive className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-slate-100">
+                      Inventario · Habilidades Únicas de Jefes
+                    </h2>
+                    <p className="text-[11px] text-slate-400">
+                      Cada jefe puede soltar con probabilidad baja una de sus 2
+                      habilidades características (nunca juntas). Equípalas en
+                      Tecla [1] o Tecla [2].
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseStationModal}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                  title="Cerrar Inventario [F]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Resumen de Colección y Ranuras Equipadas [1] y [2] */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-4">
+                <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/35 text-xs flex flex-col justify-between">
+                  <span className="text-[10px] text-slate-400">
+                    Reliquias de Jefes
+                  </span>
+                  <div className="flex items-center justify-between font-mono-tabular mt-1">
+                    <span className="text-amber-300 font-bold text-sm">
+                      {economy.collectedBossSkillIds.length} /{' '}
+                      {BOSS_UNIQUE_SKILL_CATALOG.length}
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Desbloqueadas
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/40 text-xs flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="block text-[10px] font-mono-tabular font-bold text-amber-300">
+                      RANURA 1 · TECLA [1]
+                    </span>
+                    <span className="block font-semibold text-slate-100 truncate">
+                      {slot1Skill
+                        ? `${slot1Skill.iconSymbol} ${slot1Skill.name}`
+                        : 'Vacía (Sin asignar)'}
+                    </span>
+                  </div>
+                  {slot1Skill && (
+                    <button
+                      type="button"
+                      onClick={() => handleEquipAuxiliarySkill('SLOT_1', null)}
+                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  className={`p-3 rounded-xl bg-slate-900/90 border text-xs flex items-center justify-between gap-2 ${
+                    economy.isSlot2Unlocked
+                      ? 'border-violet-500/40'
+                      : 'border-slate-800 opacity-75'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <span
+                      className={`block text-[10px] font-mono-tabular font-bold ${
+                        economy.isSlot2Unlocked
+                          ? 'text-violet-300'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      RANURA 2 · TECLA [2]
+                    </span>
+                    <span className="block font-semibold text-slate-100 truncate">
+                      {!economy.isSlot2Unlocked
+                        ? '🔒 Bloqueada (Evoluciona Nv.5)'
+                        : slot2Skill
+                          ? `${slot2Skill.iconSymbol} ${slot2Skill.name}`
+                          : 'Vacía (Sin asignar)'}
+                    </span>
+                  </div>
+                  {economy.isSlot2Unlocked && slot2Skill && (
+                    <button
+                      type="button"
+                      onClick={() => handleEquipAuxiliarySkill('SLOT_2', null)}
+                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                    >
+                      Quitar
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Catálogo agrupado por cada uno de los 5 Jefes (2 habilidades únicas cada uno) */}
+              <div className="space-y-3 mb-4">
+                {ALL_BOSS_ARCHETYPE_IDS.map((bossId) => {
+                  const bossCfg = BOSS_ARCHETYPES[bossId];
+                  const bossSkills = getBossUniqueSkillsByBossId(bossId);
+                  const ownedFromBoss = bossSkills.filter((s) =>
+                    economy.collectedBossSkillIds.includes(s.id)
+                  ).length;
+
+                  return (
+                    <div
+                      key={bossId}
+                      className="p-3 rounded-xl bg-slate-900/75 border border-slate-800/90 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: bossCfg.radarColorHex }}
+                          />
+                          <span className="text-xs font-bold text-slate-100 truncate">
+                            {bossCfg.displayName}
+                          </span>
+                          <span className="hidden sm:inline text-[10px] text-slate-400 truncate">
+                            · {bossCfg.titleLabel}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono-tabular font-semibold text-amber-300 shrink-0">
+                          {ownedFromBoss} / 2 obtenidas
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {bossSkills.map((skill) => {
+                          const isCollected =
+                            economy.collectedBossSkillIds.includes(skill.id);
+                          const equippedInSlot1 =
+                            economy.equippedSlots.SLOT_1 === skill.id;
+                          const equippedInSlot2 =
+                            economy.equippedSlots.SLOT_2 === skill.id;
+
+                          return (
+                            <article
+                              key={skill.id}
+                              className={`p-3 rounded-xl border flex flex-col justify-between gap-2.5 ${
+                                isCollected
+                                  ? 'bg-slate-950/90 border-amber-500/60'
+                                  : 'bg-slate-950/55 border-slate-800/80 opacity-75'
+                              }`}
+                            >
+                              <div>
+                                <div className="flex items-center justify-between gap-2 mb-1">
+                                  <span
+                                    className="text-[10px] font-semibold uppercase tracking-wider truncate"
+                                    style={{
+                                      color: isCollected
+                                        ? skill.accentColorHex
+                                        : '#94a3b8',
+                                    }}
+                                  >
+                                    {skill.iconSymbol} {skill.categoryLabel}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-mono-tabular px-1.5 py-0.5 rounded shrink-0 ${
+                                      isCollected
+                                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
+                                        : 'bg-slate-900 text-slate-400 border border-slate-800'
+                                    }`}
+                                  >
+                                    {isCollected ? 'OBTENIDA' : 'BLOQUEADA'}
+                                  </span>
+                                </div>
+
+                                <h3 className="text-xs font-bold text-slate-100 mb-1">
+                                  {isCollected
+                                    ? `${skill.iconSymbol} ${skill.name}`
+                                    : `🔒 ${skill.name}`}
+                                </h3>
+                                <p className="text-[11px] text-slate-300 leading-relaxed mb-2">
+                                  {isCollected
+                                    ? skill.description
+                                    : `Botín raro al derrotar a ${bossCfg.displayName}. Nunca caen las 2 habilidades juntas.`}
+                                </p>
+                                <div className="text-[10px] font-mono-tabular text-slate-400">
+                                  {skill.durationMs > 0
+                                    ? `Dur. ${formatSeconds(skill.durationMs)} · `
+                                    : ''}
+                                  CD {formatSeconds(skill.cooldownMs)}
+                                </div>
+                              </div>
+
+                              {isCollected ? (
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleEquipAuxiliarySkill(
+                                        'SLOT_1',
+                                        skill.id
+                                      )
+                                    }
+                                    className={`px-2 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                      equippedInSlot1
+                                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                        : 'bg-slate-900 text-amber-300 border-amber-500/40 hover:border-amber-300'
+                                    }`}
+                                  >
+                                    {equippedInSlot1
+                                      ? '✓ En Tecla [1]'
+                                      : 'Equipar [1]'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!economy.isSlot2Unlocked}
+                                    onClick={() =>
+                                      handleEquipAuxiliarySkill(
+                                        'SLOT_2',
+                                        skill.id
+                                      )
+                                    }
+                                    className={`px-2 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer disabled:bg-slate-950 disabled:text-slate-600 disabled:border-slate-800 disabled:pointer-events-none ${
+                                      equippedInSlot2
+                                        ? 'bg-violet-400 text-slate-950 border-violet-300'
+                                        : 'bg-slate-900 text-violet-300 border-violet-500/40 hover:border-violet-300'
+                                    }`}
+                                    title={
+                                      !economy.isSlot2Unlocked
+                                        ? 'La Ranura 2 se desbloquea al evolucionar tu tanque (Nivel 5)'
+                                        : 'Asignar habilidad única a la Tecla [2]'
+                                    }
+                                  >
+                                    {!economy.isSlot2Unlocked
+                                      ? '🔒 Ranura 2'
+                                      : equippedInSlot2
+                                        ? '✓ En Tecla [2]'
+                                        : 'Equipar [2]'}
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-[10px] font-mono-tabular text-slate-500 text-center">
+                                  Derrota a {bossCfg.displayName} para intentar
+                                  desbloquearla
+                                </div>
+                              )}
+                            </article>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {economy.lastStationFeedback && (
+                <div
+                  className={`mb-3 px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
+                    economy.lastStationFeedback.kind === 'SUCCESS'
+                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
+                      : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                  }`}
+                >
+                  {economy.lastStationFeedback.message}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+                <span>
+                  Habilidades únicas en Inventario:{' '}
+                  {economy.collectedBossSkillIds.length} /{' '}
+                  {BOSS_UNIQUE_SKILL_CATALOG.length} · Pulsa [F] para cerrar
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCloseStationModal}
+                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                >
+                  Cerrar Inventario
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+      {/* HUD de Combate en el borde inferior izquierdo: Visible por defecto y ocultable con la tecla V */}
+      {showCombatHud && (
+        <aside
+          aria-label="Panel de combate: Vida, Nivel, Parry y Habilidades (Tecla V para mostrar u ocultar)"
+          className="pointer-events-none fixed bottom-3 left-3 z-10 w-64 sm:w-72 flex flex-col gap-1.5"
+        >
+          {/* Panel opcional de estadísticas avanzadas del tanque y familias IA */}
+          {showTacticalDetails && (
+            <div className="pointer-events-auto p-2.5 rounded-xl bg-slate-950/92 backdrop-blur-md border border-slate-800 shadow-xl text-[10px] space-y-2">
+              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
+                <div className="min-w-0">
+                  <span className="block text-[11px] font-semibold text-slate-100 truncate">
+                    {evolution.currentEvolutionName} ({activeBranchLabel})
+                  </span>
+                  <span className="block text-slate-400 truncate">
+                    {runtimeSpecs.mountCount}{' '}
+                    {runtimeSpecs.mountCount === 1 ? 'cañón' : 'cañones'} · Vel.
+                    Aux: x{economy.activeAuxiliarySpeedMultiplier}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowTacticalDetails(false)}
+                  className="p-1 text-slate-400 hover:text-slate-100 rounded hover:bg-slate-800 cursor-pointer"
+                  title="Ocultar detalles avanzados"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 font-mono-tabular">
+                <div>
+                  <span className="block text-slate-400">Vel.</span>
+                  <span className="font-semibold text-sky-400">
+                    {telemetry.speed}/{runtimeSpecs.maxSpeed}
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-slate-400">DMG/CD</span>
+                  <span className="font-semibold text-slate-100">
+                    {runtimeSpecs.projectileDamage}/
+                    {runtimeSpecs.weaponCooldownMs}ms
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-slate-400">Proyectiles</span>
+                  <span className="font-semibold text-slate-200 truncate block">
+                    <Crosshair className="inline w-2.5 h-2.5 text-sky-400 mr-0.5" />
+                    {telemetry.activeProjectiles}
+                  </span>
+                </div>
+              </div>
+
+              {/* Contadores de Familias IA (10 → Jefe) */}
+              <div className="pt-1.5 border-t border-slate-800/80">
+                <div className="flex items-center justify-between text-[10px] font-semibold mb-1">
+                  <span className="inline-flex items-center gap-1 text-rose-300">
+                    <Swords className="w-3 h-3 text-rose-400 shrink-0" />
+                    <span>Familias IA (10 → Jefe)</span>
+                  </span>
+                  <span className="font-mono-tabular text-amber-300">
+                    Jefes: {boss.bossesDefeatedTotal}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1 text-[10px] font-mono-tabular text-slate-300">
+                  {ACTIVE_ENEMY_ARCHETYPE_IDS.map((archetypeId) => {
+                    const spec = ENEMY_ARCHETYPES[archetypeId];
+                    const kills = boss.familyKillCounts[archetypeId] ?? 0;
+                    const progressInCycle =
+                      boss.familyKillsTowardsNextBoss[archetypeId] ?? 0;
+                    const shortTag =
+                      archetypeId === 'SENTINEL_SCOUT'
+                        ? 'CEN'
+                        : archetypeId === 'VANGUARD_STRIKER'
+                          ? 'ASA'
+                          : archetypeId === 'INTERCEPTOR_VELOZ'
+                            ? 'INT'
+                            : archetypeId === 'COLOSO_BLINDADO'
+                              ? 'COL'
+                              : 'FRA';
+                    return (
+                      <div
+                        key={archetypeId}
+                        title={`${spec.displayName}: ${kills} bajas (${progressInCycle}/${KILLS_PER_FAMILY_FOR_BOSS} para Jefe)`}
+                        className="flex flex-col items-center gap-0.5"
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ backgroundColor: spec.radarColorHex }}
+                        />
+                        <span className="text-[9px] text-slate-400">
+                          {shortTag}
+                        </span>
+                        <span className="font-bold text-slate-100">
+                          {progressInCycle}/{KILLS_PER_FAMILY_FOR_BOSS}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Bloque principal de combate: Vida, Nivel/XP, Parry [E], Habilidad [ESPACIO] y Ranuras [1] y [2] */}
+          <div className="p-2.5 rounded-xl bg-slate-950/88 backdrop-blur-md border border-slate-800/80 shadow-lg space-y-2">
+            {/* Encabezado compacto con atajo [V] y botón de detalles */}
+            <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-800/70">
+              <span className="text-[10px] font-semibold text-slate-300 truncate">
+                {evolution.currentEvolutionName}
+              </span>
+              <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowTacticalDetails((prev) => !prev)}
+                  className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 transition-colors cursor-pointer"
+                  title="Mostrar u ocultar estadísticas detalladas y contadores de jefes"
+                >
+                  {showTacticalDetails ? '- Stats' : '+ Stats'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCombatHud(false)}
+                  className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-sky-300 border border-slate-700/80 transition-colors cursor-pointer"
+                  title="Ocultar HUD de combate (Tecla V)"
+                >
+                  [V]
+                </button>
+              </div>
+            </div>
+
+            {/* Vida del Jugador */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Heart
+                    className={`w-3.5 h-3.5 shrink-0 ${healthTextColorClass}`}
+                  />
+                  <span className="text-[10px] font-bold text-slate-100 truncate">
+                    VIDA
+                  </span>
+                  {economy.activeTemporalDamageReductionPercent > 0 && (
+                    <span className="px-1 py-0.2 rounded bg-cyan-950/90 border border-cyan-400/60 text-[9px] font-mono-tabular text-cyan-300 shrink-0">
+                      ⬡ -{economy.activeTemporalDamageReductionPercent}%
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${healthTextColorClass}`}
+                >
+                  {telemetry.currentHp}/{telemetry.maxHp} HP (
+                  {telemetry.healthPercent}%)
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-150 ${healthBarColorClass}`}
+                  style={{
+                    width: `${Math.min(100, Math.max(0, telemetry.healthPercent))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Nivel y Experiencia */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Award className="w-3 h-3 text-sky-400 shrink-0" />
+                  <span className="text-[10px] font-bold text-slate-100">
+                    Nv. {telemetry.level}
+                  </span>
+                </div>
+                <span className="text-[10px] font-mono-tabular text-sky-400 shrink-0">
+                  {telemetry.currentLevelXp}/{telemetry.xpRequiredForNextLevel}{' '}
+                  XP
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 transition-all duration-150"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, telemetry.levelProgressPercent))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Parry [E] */}
+            <div className="pt-1.5 border-t border-slate-800/80">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Sparkles
+                    className={`w-3 h-3 shrink-0 ${parryUi.textClass}`}
+                  />
+                  <span className="text-[10px] font-bold text-slate-100 truncate">
+                    PARRY [E]
+                  </span>
+                </div>
+                <span
+                  className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${parryUi.textClass}`}
+                >
+                  {parryUi.label}
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-75 ${parryUi.barClass}`}
+                  style={{
+                    width: `${Math.min(100, Math.max(0, parryBarPercent))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Habilidad Original de Evolución [ESPACIO] */}
+            <div className={`pt-1.5 border-t ${abilityCardBorder}`}>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {renderAbilityIcon(
+                    ability.kind,
+                    `w-3 h-3 shrink-0 ${abilityTheme.text}`
+                  )}
+                  <span className="text-[10px] font-bold text-slate-100 truncate">
+                    {ability.equipped ? ability.name : 'HABILIDAD [ESPACIO]'}
+                  </span>
+                </div>
+                <span
+                  className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${
+                    ability.status === 'ACTIVE' || ability.status === 'READY'
+                      ? abilityTheme.text
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {abilityStatusText}
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-100 ${abilityBarColor}`}
+                  style={{
+                    width: `${Math.min(100, Math.max(0, abilityBarPercent))}%`,
+                  }}
+                />
+              </div>
+              {ability.status === 'ACTIVE' &&
+                ability.kind === 'ENERGY_SHIELD' && (
+                  <div className="mt-1 text-[10px] font-mono-tabular text-emerald-300">
+                    Escudo: {ability.shieldCurrent}/{ability.shieldMax} HP
+                  </div>
+                )}
+            </div>
+
+            {/* Indicadores de Habilidades Auxiliares / Únicas de Jefes: Ranura 1 (Tecla [1]) y Ranura 2 (Tecla [2]) */}
+            <div className="pt-1.5 border-t border-slate-800/80 grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleActivateAuxiliarySlot('SLOT_1')}
+                className={`pointer-events-auto text-left p-2 rounded-lg bg-slate-900/95 border transition-colors cursor-pointer ${slot1Ui.borderClass}`}
+                title={
+                  slot1Skill
+                    ? `Tecla [1]: ${slot1Skill.name} (${slot1Ui.statusLabel})`
+                    : 'Ranura 1 vacía · Equipa una habilidad en la Máquina o el Inventario'
+                }
+              >
+                <div className="flex items-center justify-between gap-1 mb-0.5 font-mono-tabular text-[10px]">
+                  <span className="font-bold text-amber-300">
+                    [1] {slot1State.iconSymbol}
+                  </span>
+                  <span
+                    className={`font-semibold truncate ${slot1Ui.textClass}`}
+                  >
+                    {slot1Ui.statusLabel}
+                  </span>
+                </div>
+                <div className="text-[10px] font-semibold text-slate-100 truncate mb-1">
+                  {slot1Skill ? slot1Skill.name : 'Vacía'}
+                </div>
+                <div className="w-full h-1 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-75 ${slot1Ui.barClass}`}
+                    style={{
+                      width: `${Math.min(100, Math.max(0, slot1Ui.barPercent))}%`,
+                    }}
+                  />
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleActivateAuxiliarySlot('SLOT_2')}
+                className={`pointer-events-auto text-left p-2 rounded-lg bg-slate-900/95 border transition-colors cursor-pointer ${slot2Ui.borderClass}`}
+                title={
+                  !economy.isSlot2Unlocked
+                    ? 'Tecla [2] bloqueada en el tanque inicial (evoluciona en Nivel 5 para desbloquear)'
+                    : slot2Skill
+                      ? `Tecla [2]: ${slot2Skill.name} (${slot2Ui.statusLabel})`
+                      : 'Ranura 2 vacía · Equipa una habilidad en la Máquina o el Inventario'
+                }
+              >
+                <div className="flex items-center justify-between gap-1 mb-0.5 font-mono-tabular text-[10px]">
+                  <span
+                    className={`font-bold ${
+                      economy.isSlot2Unlocked
+                        ? 'text-violet-300'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    [2] {slot2State.iconSymbol}
+                  </span>
+                  <span
+                    className={`font-semibold truncate ${slot2Ui.textClass}`}
+                  >
+                    {slot2Ui.statusLabel}
+                  </span>
+                </div>
+                <div className="text-[10px] font-semibold text-slate-100 truncate mb-1">
+                  {!economy.isSlot2Unlocked
+                    ? 'Bloqueada'
+                    : slot2Skill
+                      ? slot2Skill.name
+                      : 'Vacía'}
+                </div>
+                <div className="w-full h-1 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-75 ${slot2Ui.barClass}`}
+                    style={{
+                      width: `${Math.min(100, Math.max(0, slot2Ui.barPercent))}%`,
+                    }}
+                  />
+                </div>
+              </button>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Minimapa pequeño en la esquina inferior derecha (visible por defecto, se oculta por completo al pulsar M) */}
+      {showMinimap && (
+        <aside
+          aria-label="Minimapa táctico en esquina (Tecla M para mostrar u ocultar)"
+          className="pointer-events-none fixed bottom-3 right-3 z-10 flex flex-col items-end"
+        >
+          <div className="p-2 rounded-xl bg-slate-950/88 backdrop-blur-md border border-slate-800/80 shadow-lg">
+            <div className="flex items-center justify-between gap-2 mb-1 text-[10px] text-slate-400">
+              <span className="inline-flex items-center gap-1 font-medium text-slate-200">
+                <Compass className="w-3 h-3 text-sky-400" />
+                <span>Mapa [M]</span>
+              </span>
+              <span className="font-mono-tabular text-[9px]">
+                IA: {telemetry.activeEnemies}
+              </span>
+            </div>
+
+            {/* Mini-mapa geométrico pequeño en esquina con Zona Segura circular, jugador, enemigos IA y Jefe Activo */}
+            <div className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-lg bg-slate-900/90 border border-sky-500/40 overflow-hidden">
+              {/* Líneas de cuadrícula del radar */}
+              <div className="absolute inset-0 grid grid-cols-4 grid-rows-4 pointer-events-none">
+                {Array.from({ length: 16 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="border-[0.5px] border-slate-800/60"
+                  />
+                ))}
+              </div>
+
+              {/* Perímetro circular permanente de la Zona Segura en el radar */}
+              <div
+                className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-cyan-400/80 bg-cyan-400/15"
+                style={{
+                  left: `${safeZoneRadarLeftPercent}%`,
+                  top: `${safeZoneRadarTopPercent}%`,
+                  width: `${safeZoneRadarWidthPercent}%`,
+                  height: `${safeZoneRadarHeightPercent}%`,
+                }}
+              />
+
+              {/* Marcadores diferenciados de las 5 clases de tanques enemigos activos */}
+              {telemetry.enemyRadarPoints.map((enemyPt) => {
+                const ex = Math.min(
+                  100,
+                  Math.max(0, (enemyPt.x / telemetry.worldWidth) * 100)
+                );
+                const ey = Math.min(
+                  100,
+                  Math.max(0, (enemyPt.y / telemetry.worldHeight) * 100)
+                );
+                const spec = ENEMY_ARCHETYPES[enemyPt.archetypeId];
+                const sizeShapeClass =
+                  enemyPt.archetypeId === 'COLOSO_BLINDADO'
+                    ? 'w-2.5 h-2.5 rounded-sm'
+                    : enemyPt.archetypeId === 'INTERCEPTOR_VELOZ'
+                      ? 'w-1.5 h-1.5 rotate-45 rounded-[1px]'
+                      : enemyPt.archetypeId === 'FRANCOTIRADOR'
+                        ? 'w-2 h-2 rotate-45 rounded-[1px]'
+                        : enemyPt.archetypeId === 'VANGUARD_STRIKER'
+                          ? 'w-2 h-2 rounded-full'
+                          : 'w-1.5 h-1.5 rounded-full';
+                return (
+                  <div
+                    key={enemyPt.id}
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 ${sizeShapeClass} ${
+                      enemyPt.aiState !== 'PATROL'
+                        ? 'ring-2 ring-white/50'
+                        : ''
+                    }`}
+                    style={{
+                      left: `${ex}%`,
+                      top: `${ey}%`,
+                      backgroundColor: spec?.radarColorHex ?? '#f43f5e',
+                    }}
+                  />
+                );
+              })}
+
+              {/* Marcador de advertencia previa de aparición de Jefe en el radar */}
+              {boss.spawnWarning && (
+                <div
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-yellow-300 animate-ping"
+                  style={{
+                    left: `${Math.min(100, Math.max(0, (boss.spawnWarning.x / telemetry.worldWidth) * 100))}%`,
+                    top: `${Math.min(100, Math.max(0, (boss.spawnWarning.y / telemetry.worldHeight) * 100))}%`,
+                  }}
+                />
+              )}
+
+              {/* Marcador especial del Jefe Activo en el radar */}
+              {activeBoss && (
+                <div
+                  title={`JEFE: ${activeBoss.displayName}`}
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded-[2px] ring-2 ring-yellow-300 animate-pulse"
+                  style={{
+                    left: `${Math.min(100, Math.max(0, (activeBoss.positionX / telemetry.worldWidth) * 100))}%`,
+                    top: `${Math.min(100, Math.max(0, (activeBoss.positionY / telemetry.worldHeight) * 100))}%`,
+                    backgroundColor: activeBoss.radarColorHex,
+                  }}
+                />
+              )}
+
+              {/* Posición actual del jugador en tiempo real */}
+              <div
+                className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-sky-400 ring-2 ring-sky-300/60"
+                style={{
+                  left: `${radarPercentX}%`,
+                  top: `${radarPercentY}%`,
+                }}
+              />
+            </div>
+
+            <div className="mt-1 flex items-center justify-between text-[9px] font-mono-tabular text-slate-400">
+              <span>
+                {telemetry.positionX}, {telemetry.positionY}
+              </span>
+              <span>{telemetry.cameraZoom.toFixed(2)}x</span>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Panel Desplegable de Inspección de Arquitectura Modular y Pruebas (oculto por defecto) */}
+      {showArchitecturePanel && (
+        <section className="pointer-events-auto fixed top-12 right-4 z-20 w-[28rem] max-h-[calc(100vh-3.75rem)] overflow-y-auto p-4 rounded-xl bg-slate-950/95 backdrop-blur-md border border-slate-800 text-xs text-slate-300 shadow-2xl space-y-3.5">
+          <div className="flex items-center justify-between pb-2.5 border-b border-slate-800">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Arquitectura Modular y Pruebas
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowArchitecturePanel(false)}
+              className="text-slate-400 hover:text-slate-100 transition-colors cursor-pointer"
+            >
+              Cerrar
+            </button>
+          </div>
+
+          {/* FASE 2: HABILIDADES ADICIONALES REALES (TECLAS 1 Y 2), RANURA 2 Y HUD LIMPIO */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-violet-500/50 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Fase 2 · Habilidades Auxiliares [1] y [2]
+              </h4>
+              <span className="text-[11px] font-mono-tabular font-semibold text-violet-300">
+                Ranura 2: {economy.isSlot2Unlocked ? 'ABIERTA' : 'BLOQUEADA'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Tecla [1]:</span>
+              <span className="text-amber-300 truncate">
+                {slot1State.skillName} ({slot1Ui.statusLabel})
+              </span>
+              <span className="text-slate-400">Tecla [2]:</span>
+              <span className="text-violet-300 truncate">
+                {slot2State.skillName} ({slot2Ui.statusLabel})
+              </span>
+              <span className="text-slate-400">Impulso Cinético:</span>
+              <span className="text-cyan-300">
+                x{economy.activeAuxiliarySpeedMultiplier}
+              </span>
+              <span className="text-slate-400">Blindaje Temporal:</span>
+              <span className="text-emerald-300">
+                -{economy.activeTemporalDamageReductionPercent}% DMG
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 pt-1">
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleActivateAuxiliarySlot('SLOT_1')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-amber-500/50 hover:border-amber-300 text-amber-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Activar Ranura [1]
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleActivateAuxiliarySlot('SLOT_2')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-violet-500/50 hover:border-violet-300 text-violet-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Activar Ranura [2]
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleRunPhase2VerificationSuite}
+                className="col-span-2 px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-violet-950/60 border border-violet-500/60 hover:border-violet-300 text-violet-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ejecutar Batería de Verificación Fase 2 (4 Módulos, Ranura 2 y Cooldowns)
+              </button>
+            </div>
+
+            {phase2SuiteResult && (
+              <div
+                className={`p-2.5 rounded-lg bg-slate-950 border text-[11px] font-mono-tabular space-y-1 ${
+                  phase2SuiteResult.allPassed
+                    ? 'border-emerald-500/60 text-emerald-300'
+                    : 'border-rose-500/60 text-rose-300'
+                }`}
+              >
+                <div className="font-bold">
+                  {phase2SuiteResult.allPassed
+                    ? 'VERIFICACIÓN FASE 2 COMPLETADA (100% OK)'
+                    : 'FALLO EN VERIFICACIÓN FASE 2'}
+                </div>
+                {phase2SuiteResult.summaryLines.map(
+                  (line: string, idx: number) => (
+                    <div key={idx} className="text-[10px] text-slate-200">
+                      {line}
+                    </div>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* FASE 1: ECONOMÍA, RECURSOS (MÓDULOS Y PIEZAS) Y ESTACIONES DE ZONA SEGURA */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-emerald-500/45 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Fase 1 · Economía y Estaciones (Zona Segura)
+              </h4>
+              <span className="text-[11px] font-mono-tabular font-semibold text-emerald-300">
+                {economy.modules} Mód. · {economy.parts} Pzs.
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Total ganado:</span>
+              <span className="text-cyan-300">
+                +{economy.totalModulesEarned} Mód. · +{economy.totalPartsEarned}{' '}
+                Pzs.
+              </span>
+              <span className="text-slate-400">Total gastado:</span>
+              <span className="text-amber-300">
+                -{economy.totalModulesSpent} Mód. · -{economy.totalPartsSpent}{' '}
+                Pzs.
+              </span>
+              <span className="text-slate-400">Estación cercana:</span>
+              <span className="text-emerald-300 truncate">
+                {economy.nearbyStationName ?? 'Ninguna'}
+              </span>
+              <span className="text-slate-400">Habilidades / Inventario:</span>
+              <span className="text-violet-300">
+                {economy.purchasedSkillIds.length} compradas ·{' '}
+                {economy.collectedBossSkillIds.length}/
+                {BOSS_UNIQUE_SKILL_CATALOG.length} jefes
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 pt-1">
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleTeleportToStation('REPAIR_STATION')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-emerald-500/50 hover:border-emerald-300 text-emerald-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ir a Estación Reparación
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleTeleportToStation('SKILL_MACHINE')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-violet-500/50 hover:border-violet-300 text-violet-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ir a Máquina Habilidades
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleTeleportToStation('INVENTORY_STATION')}
+                className="col-span-2 px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-amber-500/60 hover:border-amber-300 text-amber-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ir a Inventario (Habilidades Únicas de Jefes)
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleGrantTestResources(15, 40)}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-cyan-400 text-cyan-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                +15 Módulos y +40 Piezas
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleApplyTestDamageForRepair}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-rose-400 text-rose-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Simular -45 HP (Probar Taller)
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleRunEconomyVerificationSuite}
+                className="col-span-2 px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-emerald-950/60 border border-emerald-500/60 hover:border-emerald-300 text-emerald-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ejecutar Batería de Verificación Fase 1 (Anti-Duplicados, Taller y Máquina)
+              </button>
+            </div>
+
+            {economySuiteResult && (
+              <div
+                className={`p-2.5 rounded-lg bg-slate-950 border text-[11px] font-mono-tabular space-y-1 ${
+                  economySuiteResult.allPassed
+                    ? 'border-emerald-500/60 text-emerald-300'
+                    : 'border-rose-500/60 text-rose-300'
+                }`}
+              >
+                <div className="font-bold">
+                  {economySuiteResult.allPassed
+                    ? 'VERIFICACIÓN FASE 1 COMPLETADA (100% OK)'
+                    : 'FALLO EN VERIFICACIÓN'}
+                </div>
+                {economySuiteResult.summaryLines.map((line, idx) => (
+                  <div key={idx} className="text-[10px] text-slate-200">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 0. SISTEMA AVANZADO DE JEFES (5 FAMILIAS · 10 BAJAS · FURIA · DASH) */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-amber-500/45 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Sistema de Jefes (5 Familias · 10 Bajas)
+              </h4>
+              <span className="text-[11px] font-mono-tabular font-semibold text-amber-300">
+                Derrotados: {boss.bossesDefeatedTotal} · Cola:{' '}
+                {boss.queuedBossIds.length}
+              </span>
+            </div>
+
+            {/* Contadores individuales por familia + botón rápido +5 bajas */}
+            <div className="grid grid-cols-5 gap-1.5 text-center font-mono-tabular text-[10px]">
+              {ACTIVE_ENEMY_ARCHETYPE_IDS.map((archetypeId) => {
+                const kills = boss.familyKillCounts[archetypeId] ?? 0;
+                const shortTag =
+                  archetypeId === 'SENTINEL_SCOUT'
+                    ? 'CEN'
+                    : archetypeId === 'VANGUARD_STRIKER'
+                      ? 'ASA'
+                      : archetypeId === 'INTERCEPTOR_VELOZ'
+                        ? 'INT'
+                        : archetypeId === 'COLOSO_BLINDADO'
+                          ? 'COL'
+                          : 'FRA';
+                return (
+                  <div
+                    key={archetypeId}
+                    className="p-1.5 rounded bg-slate-950 border border-slate-800 flex flex-col items-center gap-1"
+                  >
+                    <span className="text-slate-400">{shortTag}</span>
+                    <span className="font-bold text-slate-100">
+                      {kills} ({kills % 10}/10)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={
+                        telemetry.isDefeated || evolution.isPausedForEvolution
+                      }
+                      onClick={() => handleAddFamilyKills(archetypeId, 5)}
+                      className="w-full py-0.5 rounded bg-slate-900 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-400 text-[9px] text-amber-300 transition-colors cursor-pointer"
+                    >
+                      +5 Bajas
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Invocación directa de los 5 Jefes */}
+            <div className="grid grid-cols-1 gap-1.5 pt-1">
+              <span className="text-[10px] font-semibold text-slate-400">
+                Invocar Jefe directamente (o probar sus 3 ataques, Furia y DASH):
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {ALL_BOSS_ARCHETYPE_IDS.map((bossId) => {
+                  const cfg = BOSS_ARCHETYPES[bossId];
+                  return (
+                    <button
+                      key={bossId}
+                      type="button"
+                      disabled={
+                        telemetry.isDefeated || evolution.isPausedForEvolution
+                      }
+                      onClick={() => handleForceSpawnBoss(bossId)}
+                      className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-amber-400 hover:text-amber-200 disabled:opacity-35 disabled:pointer-events-none transition-colors text-left truncate cursor-pointer"
+                    >
+                      {cfg.displayName} ({cfg.maxHealth} HP)
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() =>
+                  handleSimulateBossSkillDrop(
+                    activeBoss?.archetypeId ?? 'MOTHERSHIP_CRIMSON'
+                  )
+                }
+                className="w-full px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-amber-950/50 border border-amber-500/50 hover:border-amber-300 text-amber-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Probar Tirada de Habilidad Única de Jefe
+              </button>
+            </div>
+
+            {/* Controles del Jefe Activo: Ataque 1, Ataque 2, Ataque 3, Fase de Furia y DASH */}
+            {activeBoss && activeBossConfig && (
+              <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+                  <span className="text-rose-300 font-semibold truncate">
+                    Activo: {activeBoss.displayName}
+                  </span>
+                  <span className="text-slate-300">
+                    {activeBoss.currentHp}/{activeBoss.maxHp} HP (
+                    {activeBoss.healthPercent}%)
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {activeBossConfig.attacks.map((atk, idx) => (
+                    <button
+                      key={atk.id}
+                      type="button"
+                      onClick={() =>
+                        handleForceBossAttack(idx as 0 | 1 | 2)
+                      }
+                      className="px-2 py-1.5 text-[10px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-rose-400 hover:text-rose-200 transition-colors truncate cursor-pointer"
+                      title={atk.description}
+                    >
+                      A{idx + 1}: {atk.name}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleForceBossFury}
+                    className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-rose-950/60 border border-rose-500/60 hover:border-yellow-300 text-yellow-200 transition-colors cursor-pointer"
+                  >
+                    Forzar Fase Furia (&lt;30% HP)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleForceBossDash}
+                    className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-amber-950/50 border border-amber-500/60 hover:border-amber-300 text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Forzar DASH de Jefe
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 0a. Pruebas de ZONA SEGURA PERMANENTE */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-cyan-500/40 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Zona Segura Permanente
+              </h4>
+              <span
+                className={`text-[11px] font-mono-tabular font-semibold ${
+                  telemetry.safeZone.playerInside
+                    ? 'text-cyan-300'
+                    : 'text-amber-300'
+                }`}
+              >
+                {telemetry.safeZone.playerInside
+                  ? 'PROTEGIDO (DENTRO)'
+                  : 'EXPUESTO (FUERA)'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Centro / Radio:</span>
+              <span className="text-cyan-200">
+                ({telemetry.safeZone.centerX}, {telemetry.safeZone.centerY}) · r
+                {telemetry.safeZone.radiusPx}px
+              </span>
+              <span className="text-slate-400">Proyectiles IA bloqueados:</span>
+              <span className="text-cyan-300 font-semibold">
+                {telemetry.safeZone.enemyProjectilesIntercepted}
+              </span>
+              <span className="text-slate-400">Disparos salientes bloq.:</span>
+              <span className="text-amber-300 font-semibold">
+                {telemetry.safeZone.playerOutboundProjectilesBlocked}
+              </span>
+              <span className="text-slate-400">Accesos IA repelidos:</span>
+              <span className="text-sky-300">
+                {telemetry.safeZone.enemyEntriesBlocked}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleRecenter}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-cyan-400 hover:text-cyan-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Entrar a Zona Segura
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleTeleportOutsideSafeZone}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-amber-400 hover:text-amber-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Salir de Zona Segura
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleTestSafeZoneBlock}
+                className="col-span-2 px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-cyan-300 hover:text-cyan-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Probar Barrera vs Proyectil Enemigo
+              </button>
+            </div>
+
+            {safeZoneBlockTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular leading-relaxed text-cyan-200">
+                {safeZoneBlockTestResult.detail}
+              </div>
+            )}
+          </div>
+
+          {/* 0b. Pruebas de TANQUES ENEMIGOS IA (5 CLASES) */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-rose-500/35 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Tanques Enemigos IA (5 Clases)
+              </h4>
+              <span className="text-[11px] font-mono-tabular font-semibold text-rose-400">
+                {telemetry.activeEnemies} activos · {telemetry.enemiesAlerted}{' '}
+                en combate
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Derrotados:</span>
+              <span className="text-amber-300 font-semibold">
+                {telemetry.enemiesDefeated}
+              </span>
+              <span className="text-slate-400">Proyectiles enemigos:</span>
+              <span className="text-rose-300">
+                {telemetry.enemyProjectilesActive} activos
+              </span>
+              <span className="text-slate-400">Reflejados (Parry):</span>
+              <span className="text-yellow-300">
+                {parry.reflectedProjectilesCount}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 pt-1">
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleSpawnEnemyNearPlayer('SENTINEL_SCOUT')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-rose-400 hover:text-rose-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Centinela (45 XP) ·{' '}
+                {telemetry.enemyCountsByArchetype.SENTINEL_SCOUT}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleSpawnEnemyNearPlayer('VANGUARD_STRIKER')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-orange-400 hover:text-orange-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Asaltante (95 XP) ·{' '}
+                {telemetry.enemyCountsByArchetype.VANGUARD_STRIKER}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleSpawnEnemyNearPlayer('INTERCEPTOR_VELOZ')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-amber-400 hover:text-amber-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Interceptor (75 XP) ·{' '}
+                {telemetry.enemyCountsByArchetype.INTERCEPTOR_VELOZ}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleSpawnEnemyNearPlayer('COLOSO_BLINDADO')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-red-400 hover:text-red-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Coloso (195 XP) ·{' '}
+                {telemetry.enemyCountsByArchetype.COLOSO_BLINDADO}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleSpawnEnemyNearPlayer('FRANCOTIRADOR')}
+                className="col-span-2 px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-violet-400 hover:text-violet-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Invocar Francotirador (120 XP) ·{' '}
+                {telemetry.enemyCountsByArchetype.FRANCOTIRADOR}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleTestParryEnemyProjectile}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-yellow-300 hover:text-yellow-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Parry vs Proyectil IA
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleTestEnemyDefeatXp}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-emerald-400 hover:text-emerald-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Destruir IA (XP única)
+              </button>
+            </div>
+
+            {enemyParryTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular leading-relaxed text-yellow-200">
+                {enemyParryTestResult.detail}
+              </div>
+            )}
+
+            {enemyDefeatTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular leading-relaxed text-emerald-300">
+                {enemyDefeatTestResult.enemyName} destruido (+
+                {enemyDefeatTestResult.xpAwarded} XP · Nv.
+                {enemyDefeatTestResult.levelBefore}→
+                {enemyDefeatTestResult.levelAfter}) · Duplicado bloqueado:{' '}
+                {enemyDefeatTestResult.duplicateGrantBlocked ? 'SÍ' : 'NO'} ·
+                Total derrotados: {enemyDefeatTestResult.enemiesDefeatedTotal}
+              </div>
+            )}
+          </div>
+
+          {/* 1. Pruebas de PARRY / ESCUDO PERFECTO [E] */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Pruebas de Parry / Escudo Perfecto [E]
+              </h4>
+              <span
+                className={`text-[11px] font-mono-tabular font-semibold ${parryUi.textClass}`}
+              >
+                {parry.status}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Ventana / CD:</span>
+              <span className="text-slate-100">
+                {parry.perfectWindowMs}ms / {parry.cooldownMs}ms
+              </span>
+              <span className="text-slate-400">CD restante:</span>
+              <span className="text-slate-100">
+                {formatSeconds(parry.cooldownRemainingMs)}
+              </span>
+              <span className="text-slate-400">Parries / Fallos:</span>
+              <span className="text-amber-300">
+                {parry.perfectParryCount} exitosos · {parry.failedAttemptsCount}{' '}
+                fallidos
+              </span>
+              <span className="text-slate-400">Onda choque (radio):</span>
+              <span className="text-slate-100">
+                {parry.shockwaveRadiusPx}px · {parry.lastShockwavePushedCount}{' '}
+                empujados
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleTestParryActivate}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+              >
+                Activar Parry [E] / CD
+              </button>
+              <button
+                type="button"
+                onClick={handleTestParryPerfectContact}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-yellow-300 hover:text-yellow-200 transition-colors cursor-pointer"
+              >
+                Simular Contacto Perfecto
+              </button>
+            </div>
+
+            {parryActivationTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular leading-relaxed">
+                {parryActivationTestResult.activated ? (
+                  <span className="text-amber-300">
+                    Ventana perfecta abierta ({parry.perfectWindowMs}ms). Sin
+                    impacto, fallará y pasará a enfriamiento de{' '}
+                    {parry.cooldownMs}ms.
+                  </span>
+                ) : (
+                  <span className="text-slate-300">
+                    {parryActivationTestResult.rejectionReason
+                      ? formatParryRejectionLabel(
+                          parryActivationTestResult.rejectionReason
+                        )
+                      : 'Activación bloqueada'}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {parryContactTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular leading-relaxed text-emerald-300">
+                {parryContactTestResult.detail}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Pruebas de CALENTAMIENTO Y SOBRECARGA TÉRMICA */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Pruebas de Calentamiento y Sobrecarga
+              </h4>
+              <span
+                className={`text-[11px] font-mono-tabular font-semibold ${heatUi.textClass}`}
+              >
+                {weaponHeat.temperaturePercent}% · {heatUi.label}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Perfil térmico:</span>
+              <span className="text-slate-100 truncate">
+                {weaponHeat.profileLabel}
+              </span>
+              <span className="text-slate-400">Calor / Enfriamiento:</span>
+              <span className="text-slate-100">
+                +{weaponHeat.heatPerShotAction}/disp · -
+                {weaponHeat.coolingRatePerSecond}/s
+              </span>
+              <span className="text-slate-400">Disparo principal:</span>
+              <span
+                className={
+                  weaponHeat.canFirePrimary
+                    ? 'text-emerald-400'
+                    : 'text-rose-400 font-semibold'
+                }
+              >
+                {weaponHeat.canFirePrimary
+                  ? 'PERMITIDO'
+                  : 'BLOQUEADO HASTA 0%'}
+              </span>
+              <span className="text-slate-400">Acción multi-cañón:</span>
+              <span className="text-slate-100">
+                {weaponHeat.thermalActionsRecorded} acc. (últ.:{' '}
+                {weaponHeat.lastThermalActionBarrelCount} cañ. = 1 acc.)
+              </span>
+              <span className="text-slate-400">Sobrecargas / Daño:</span>
+              <span className="text-rose-300">
+                {weaponHeat.overheatCount} ({weaponHeat.overheatSelfDamage} HP
+                propio)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={
+                  !weaponHeat.canFirePrimary ||
+                  telemetry.isDefeated ||
+                  evolution.isPausedForEvolution
+                }
+                onClick={handleTestConsecutiveThermalShots}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-orange-400 hover:text-orange-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Simular 4 Disparos
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleTestForceOverheat}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-rose-400 hover:text-rose-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Forzar 100% (Sobrecarga)
+              </button>
+            </div>
+
+            {overheatTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular leading-relaxed text-rose-300">
+                Sobrecarga forzada: HP {overheatTestResult.hpBefore}→
+                {overheatTestResult.hpAfter} (-{overheatTestResult.damageTaken}{' '}
+                HP propio) · Disparo:{' '}
+                {overheatTestResult.canFirePrimary
+                  ? 'Abierto'
+                  : 'Bloqueado hasta 0%'}{' '}
+                · Parry ignoró daño propio:{' '}
+                {overheatTestResult.parryBypassedSelfDamage ? 'SÍ' : 'NO'}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Pruebas de MAPA 4200×4200 Y CÁMARA (Zoom 0.75) */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Mapa Ampliado y Cámara
+              </h4>
+              <span
+                className={`text-[11px] font-mono-tabular font-semibold ${
+                  telemetry.cameraWithinArenaBounds
+                    ? 'text-emerald-400'
+                    : 'text-rose-400'
+                }`}
+              >
+                {telemetry.cameraWithinArenaBounds
+                  ? 'LÍMITES OK'
+                  : 'FUERA DE LÍMITE'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Dimensiones Arena:</span>
+              <span className="text-sky-400">
+                {telemetry.worldWidth} × {telemetry.worldHeight}
+              </span>
+              <span className="text-slate-400">Zoom Actual / Base:</span>
+              <span className="text-slate-100">
+                {telemetry.cameraZoom.toFixed(2)}x /{' '}
+                {telemetry.cameraDefaultZoom.toFixed(2)}x
+              </span>
+              <span className="text-slate-400">Posición Tanque:</span>
+              <span className="text-slate-100">
+                ({telemetry.positionX}, {telemetry.positionY})
+              </span>
+              <span className="text-slate-400">Polígonos (Total / Ext.):</span>
+              <span className="text-emerald-300">
+                {telemetry.activePolygons} ({telemetry.outerRegionPolygons} en
+                zonas nuevas)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={handleTeleportOuterRegion}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-sky-400 hover:text-sky-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ir a Zona Exterior
+              </button>
+              <button
+                type="button"
+                onClick={handleResetZoom}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-sky-400 hover:text-sky-300 transition-colors cursor-pointer"
+              >
+                Zoom Base ({telemetry.cameraDefaultZoom.toFixed(2)}x)
+              </button>
+            </div>
+          </div>
+
+          {/* 4. Diagnóstico y pruebas de Habilidad Especial Activa [ESPACIO] */}
+          <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold text-slate-100">
+                Pruebas de Habilidad Especial [ESPACIO]
+              </h4>
+              <span
+                className={`text-[11px] font-mono-tabular font-semibold ${abilityTheme.text}`}
+              >
+                {ability.status}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono-tabular text-[11px]">
+              <span className="text-slate-400">Habilidad:</span>
+              <span className="text-slate-100 truncate">
+                {ability.name} {ability.tier > 0 ? `(G${ability.tier})` : ''}
+              </span>
+              <span className="text-slate-400">Mult. Vel / Cad:</span>
+              <span className="text-cyan-300">
+                x{ability.effectiveSpeedMultiplier} · x
+                {ability.effectiveFireRateMultiplier}
+              </span>
+              <span className="text-slate-400">Devastadores / Escudo:</span>
+              <span className="text-slate-100">
+                {ability.devastatorShotsFired} disp. ·{' '}
+                {ability.totalDamageBlockedByShield} bloq.
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleTestAbilityActivate}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-sky-400 hover:text-sky-300 transition-colors cursor-pointer"
+              >
+                Activar / Probar CD
+              </button>
+              <button
+                type="button"
+                onClick={handleTestAbilityCleanup}
+                className="px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-950 border border-slate-700 hover:border-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer"
+              >
+                Probar Limpieza Efectos
+              </button>
+            </div>
+
+            {abilityTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] leading-relaxed">
+                {abilityTestResult.activated ? (
+                  <span className="text-emerald-400 font-mono-tabular">
+                    Activada correctamente ({abilityTestResult.state.name}).
+                  </span>
+                ) : (
+                  <span className="text-amber-300 font-mono-tabular">
+                    {abilityTestResult.rejectionReason
+                      ? formatRejectionLabel(abilityTestResult.rejectionReason)
+                      : 'Activación no disponible'}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {cleanupTestResult && (
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono-tabular text-emerald-300 leading-relaxed">
+                Limpieza: Vel. x{cleanupTestResult.speedMultiplierRestored} ·
+                Cad. x{cleanupTestResult.fireRateMultiplierRestored} · Escudo:{' '}
+                {cleanupTestResult.shieldActiveAfterCleanup
+                  ? 'Activo'
+                  : 'Inactivo'}
+              </div>
+            )}
+          </div>
+
+          {/* 5. Simulador de niveles, ramas y bloqueo de rama */}
+          <div className="pt-3 border-t border-slate-800 space-y-2.5">
+            <div>
+              <h4 className="text-xs font-semibold text-slate-200 mb-1">
+                Simulador de Niveles y Ramas
+              </h4>
+              <p className="text-[11px] text-slate-400">
+                Salta a Nv.3, 5, 10, 15 o 20 para probar el equilibrio térmico,
+                cañones múltiples, Parry y habilidades en las tres ramas.
+              </p>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5">
+              {[3, 5, 10, 15, 20].map((lvl) => {
+                const disabled =
+                  telemetry.isDefeated ||
+                  evolution.isPausedForEvolution ||
+                  telemetry.level >= lvl;
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => handleSimulateLevel(lvl)}
+                    className="px-2 py-1.5 text-xs font-mono-tabular font-semibold rounded-lg bg-slate-900 border border-slate-700 hover:border-sky-400 hover:text-sky-300 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Nv.{lvl}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              disabled={
+                !evolution.selectedBranch ||
+                telemetry.isDefeated ||
+                evolution.isPausedForEvolution
+              }
+              onClick={handleTestBranchLock}
+              className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-slate-900 border border-slate-700 hover:border-amber-400 hover:text-amber-300 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              Probar Bloqueo de Rama (Intentar otra rama)
+            </button>
+
+            {branchLockTestResult && (
+              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] leading-relaxed">
+                <span className="font-mono-tabular text-emerald-400 font-semibold">
+                  Rechazado correctamente ({branchLockTestResult.reason}):
+                </span>{' '}
+                Rama{' '}
+                <strong>
+                  {EVOLUTION_BRANCH_LABELS[branchLockTestResult.lockedBranch]}
+                </strong>{' '}
+                bloqueada; se impidió cambiar a{' '}
+                <strong>
+                  {
+                    EVOLUTION_BRANCH_LABELS[
+                      branchLockTestResult.attemptedBranch
+                    ]
+                  }
+                </strong>
+                .
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

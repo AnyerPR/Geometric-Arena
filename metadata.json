@@ -1,0 +1,6 @@
+{
+  "name": "Geometric Arena",
+  "description": "Un videojuego de combate geométrico 2D con cámara superior, construido con Phaser 3 y TypeScript bajo una arquitectura modular preparada para servidor autoritativo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

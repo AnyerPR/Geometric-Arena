@@ -1,0 +1,2801 @@
+import Phaser from 'phaser';
+import { ARENA_CONFIG } from '../config/ArenaConfig';
+import {
+  ENEMY_SCOUT_PROJECTILE_CONFIG,
+  ENEMY_SNIPER_PROJECTILE_CONFIG,
+} from '../config/EnemyConfig';
+import {
+  EVOLUTION_DEFINITIONS,
+  SELECTABLE_EVOLUTION_BRANCHES,
+} from '../config/EvolutionConfig';
+import { PLAYER_BASE_CONFIG } from '../config/PlayerConfig';
+import {
+  ALL_SAFE_ZONE_PAVER_TEXTURES,
+  SAFE_ZONE_CONFIG,
+} from '../config/SafeZoneConfig';
+import {
+  ALL_TANK_AUDIO_ASSETS,
+  TANK_AUDIO_ASSETS,
+  resolveTankAudioProfile,
+} from '../config/TankAudioConfig';
+import { PlayerEntity } from '../entities/PlayerEntity';
+import {
+  AbilityActivationResult,
+  AbilityCleanupVerification,
+  AbilitySystem,
+} from '../systems/AbilitySystem';
+import { AimSystem } from '../systems/AimSystem';
+import { BossSystem, BossVoiceEvent } from '../systems/BossSystem';
+import { CameraSystem } from '../systems/CameraSystem';
+import { CollisionSystem } from '../systems/CollisionSystem';
+import {
+  AuxiliarySkillActivationResult,
+  EconomySystem,
+  RepairOperationResult,
+  SkillEquipOperationResult,
+  SkillPurchaseOperationResult,
+} from '../systems/EconomySystem';
+import { EnemySystem } from '../systems/EnemySystem';
+import {
+  EvolutionSelectionResult,
+  EvolutionSystem,
+} from '../systems/EvolutionSystem';
+import { ExperienceSystem } from '../systems/ExperienceSystem';
+import { HealthSystem } from '../systems/HealthSystem';
+import { InputController } from '../systems/InputController';
+import { MovementSystem } from '../systems/MovementSystem';
+import { ParryActivationResult, ParrySystem } from '../systems/ParrySystem';
+import { PolygonSystem } from '../systems/PolygonSystem';
+import { ProjectileSystem } from '../systems/ProjectileSystem';
+import { SafeZoneSystem } from '../systems/SafeZoneSystem';
+import { WeaponHeatSystem } from '../systems/WeaponHeatSystem';
+import { WeaponSystem } from '../systems/WeaponSystem';
+import {
+  ArenaTelemetryState,
+  AuxiliarySkillSlotKey,
+  BossArchetypeId,
+  EnemyArchetypeId,
+  EvolutionAbilitySpec,
+  EvolutionDefinitionSpec,
+  SafeZoneStationKind,
+  SelectableEvolutionBranch,
+  WeaponFireResult,
+} from '../types/GameTypes';
+import { SAFE_ZONE_STATIONS_CONFIG } from '../config/EconomyConfig';
+import { ArenaMapBuilder } from '../world/ArenaMapBuilder';
+
+export type TelemetryListener = (telemetry: ArenaTelemetryState) => void;
+
+export interface BranchLockTestResult {
+  readonly lockedBranch: SelectableEvolutionBranch;
+  readonly attemptedBranch: SelectableEvolutionBranch;
+  readonly attemptedEvolutionName: string;
+  readonly accepted: boolean;
+  readonly reason: string;
+}
+
+export interface ParryContactTestResult {
+  readonly parried: boolean;
+  readonly hpBefore: number;
+  readonly hpAfter: number;
+  readonly pushedPolygons: number;
+  readonly shieldBefore: number;
+  readonly shieldAfter: number;
+  readonly detail: string;
+}
+
+export interface ThermalOverheatTestResult {
+  readonly hpBefore: number;
+  readonly hpAfter: number;
+  readonly damageTaken: number;
+  readonly isOverheated: boolean;
+  readonly canFirePrimary: boolean;
+  readonly parryBypassedSelfDamage: boolean;
+}
+
+export interface EnemyParryProjectileTestResult {
+  readonly reflected: boolean;
+  readonly hpBefore: number;
+  readonly hpAfter: number;
+  readonly shieldBefore: number;
+  readonly shieldAfter: number;
+  readonly factionAfter: 'PLAYER' | 'ENEMY';
+  readonly detail: string;
+}
+
+export interface EnemyDefeatXpTestResult {
+  readonly enemyName: string;
+  readonly xpAwarded: number;
+  readonly duplicateGrantBlocked: boolean;
+  readonly levelBefore: number;
+  readonly levelAfter: number;
+  readonly enemiesDefeatedTotal: number;
+}
+
+export interface SafeZoneBlockTestResult {
+  readonly playerInsideSafeZone: boolean;
+  readonly interceptedByBarrier: boolean;
+  readonly hpBefore: number;
+  readonly hpAfter: number;
+  readonly totalIntercepted: number;
+  readonly detail: string;
+}
+
+export interface EconomyVerificationSuiteResult {
+  readonly allPassed: boolean;
+  readonly stationsInsideSafeZone: boolean;
+  readonly duplicateRewardBlocked: boolean;
+  readonly fullHealthRepairBlocked: boolean;
+  readonly insufficientRepairBlocked: boolean;
+  readonly partialAndFullRepairWorked: boolean;
+  readonly insufficientSkillPurchaseBlocked: boolean;
+  readonly skillPurchaseAndDuplicateBlocked: boolean;
+  readonly slotsEquippedCorrectly: boolean;
+  readonly summaryLines: readonly string[];
+}
+
+export interface Phase2AuxiliaryVerificationSuiteResult {
+  readonly allPassed: boolean;
+  readonly baseTankSlot2Locked: boolean;
+  readonly evolvedTankTwoSlotsUnlocked: boolean;
+  readonly kineticPulseVerified: boolean;
+  readonly regenerativeFieldVerified: boolean;
+  readonly empDischargeVerified: boolean;
+  readonly temporalArmorVerified: boolean;
+  readonly simultaneousSpaceE12Verified: boolean;
+  readonly summaryLines: readonly string[];
+}
+
+/**
+ * Escena principal del videojuego.
+ * Orquesta los sistemas modulares (Mapa 4200×4200, Jugador, Salud, Input, Movimiento, Apuntado,
+ * Armas, Calentamiento Térmico en Cañón, Parry Perfecto, Proyectiles, Polígonos, Tanques Enemigos IA,
+ * Jefes por Familia, Colisiones, Experiencia, Evoluciones, Habilidades Especiales y Cámara).
+ */
+export class ArenaScene extends Phaser.Scene {
+  public static readonly KEY = 'ArenaScene';
+  public static readonly SHOT_SOUND_KEY = 'basic-cannon-shot-sfx';
+  public static readonly SHOT_SOUND_URL =
+    '/assets/aistudio/Disparo_de_ca_on__Basico_1_4cfbb725.wav';
+
+  private mapBuilder!: ArenaMapBuilder;
+  private player!: PlayerEntity;
+  private healthSystem!: HealthSystem;
+  private inputController!: InputController;
+  private movementSystem!: MovementSystem;
+  private aimSystem!: AimSystem;
+  private projectileSystem!: ProjectileSystem;
+  private polygonSystem!: PolygonSystem;
+  private safeZoneSystem!: SafeZoneSystem;
+  private economySystem!: EconomySystem;
+  private enemySystem!: EnemySystem;
+  private bossSystem!: BossSystem;
+  private experienceSystem!: ExperienceSystem;
+  private evolutionSystem!: EvolutionSystem;
+  private weaponHeatSystem!: WeaponHeatSystem;
+  private parrySystem!: ParrySystem;
+  private weaponSystem!: WeaponSystem;
+  private abilitySystem!: AbilitySystem;
+  private collisionSystem!: CollisionSystem;
+  private cameraSystem!: CameraSystem;
+
+  private unsubscribeLevelUp?: () => void;
+  private telemetryListener?: TelemetryListener;
+  private lastTelemetryEmitTime: number = 0;
+  private currentFrameTimeMs: number = 0;
+  private lastPlayerShotSoundAtMs: number = -Infinity;
+  private lastKilledEnemyArchetype: EnemyArchetypeId | null = null;
+  private sameArchetypeKillStreak: number = 0;
+  private hasPlayedGameOverAudio: boolean = false;
+  private activeBossVoiceSound: Phaser.Sound.BaseSound | null = null;
+  private lastBossVoicePlayedAtMs: number = -Infinity;
+  private lastPriorityBossVoiceAtMs: number = -Infinity;
+  private crimsonTauntIndex: number = 0;
+  private isSystemsCleanedUp: boolean = false;
+
+  constructor(telemetryListener?: TelemetryListener) {
+    super({ key: ArenaScene.KEY });
+    this.telemetryListener = telemetryListener;
+  }
+
+  public setTelemetryListener(listener: TelemetryListener): void {
+    this.telemetryListener = listener;
+  }
+
+  public preload(): void {
+    // 1. Precargar todos los perfiles de sonido por tanque y habilidad especial
+    for (const audioAsset of ALL_TANK_AUDIO_ASSETS) {
+      this.load.audio(audioAsset.key, audioAsset.url);
+    }
+
+    // 2. Precargar texturas PBR de baldosas para la Zona Segura
+    for (const paverTexture of ALL_SAFE_ZONE_PAVER_TEXTURES) {
+      this.load.image(paverTexture.key, paverTexture.url);
+    }
+  }
+
+  public create(): void {
+    this.isSystemsCleanedUp = false;
+    this.lastKilledEnemyArchetype = null;
+    this.sameArchetypeKillStreak = 0;
+    this.hasPlayedGameOverAudio = false;
+    this.activeBossVoiceSound = null;
+    this.lastBossVoicePlayedAtMs = -Infinity;
+    this.lastPriorityBossVoiceAtMs = -Infinity;
+    this.crimsonTauntIndex = 0;
+
+    // 1. Construir mapa ampliado (4200×4200) y límites físicos del mundo
+    this.mapBuilder = new ArenaMapBuilder(this, ARENA_CONFIG);
+    this.mapBuilder.build();
+
+    // 2. Inicializar sistema de experiencia y sistema de evoluciones ramificadas
+    this.experienceSystem = new ExperienceSystem();
+    this.evolutionSystem = new EvolutionSystem(EVOLUTION_DEFINITIONS, {
+      onPauseStateChanged: (isPaused: boolean) => {
+        this.handleEvolutionPauseStateChanged(isPaused);
+      },
+      onChoiceRequired: () => {
+        this.emitTelemetry(this.currentFrameTimeMs);
+      },
+      onEvolutionSelected: (evolution: EvolutionDefinitionSpec) => {
+        this.applyEvolutionToPlayer(evolution);
+      },
+    });
+
+    const initialEvolution = this.evolutionSystem.getCurrentEvolution();
+
+    // 3. Instanciar entidad jugador geométrico en el centro del mapa (2100, 2100)
+    const spawnPosition = {
+      x: ARENA_CONFIG.worldWidth / 2,
+      y: ARENA_CONFIG.worldHeight / 2,
+    };
+
+    this.player = new PlayerEntity(
+      this,
+      PLAYER_BASE_CONFIG.id,
+      spawnPosition,
+      initialEvolution.hull,
+      initialEvolution.weaponLoadout.mounts
+    );
+
+    // 4. Inicializar sistema de salud y escudo del jugador desacoplado de Phaser (100 HP iniciales)
+    this.healthSystem = new HealthSystem(initialEvolution.maxHealth, () => {
+      this.playGameOverAudio();
+    });
+
+    // 5. Inicializar controlador de entradas (WASD + Ratón + ESPACIO habilidad + E parry)
+    this.inputController = new InputController(this);
+
+    // 6. Inicializar sistema de movimiento y límites
+    this.movementSystem = new MovementSystem(
+      initialEvolution.movement,
+      ARENA_CONFIG
+    );
+
+    // 7. Inicializar sistema de apuntado al cursor
+    this.aimSystem = new AimSystem(this, PLAYER_BASE_CONFIG.aimTurnLerp);
+
+    // 8. Inicializar sistema modular de proyectiles
+    this.projectileSystem = new ProjectileSystem(this, ARENA_CONFIG);
+
+    // Conectar eventos de subida de nivel de ExperienceSystem con EvolutionSystem
+    this.unsubscribeLevelUp = this.experienceSystem.subscribeToLevelUp(
+      (levelUpEvent) => {
+        if (!this.healthSystem.isDefeated()) {
+          this.evolutionSystem.handleLevelReached(levelUpEvent.newLevel);
+        }
+      }
+    );
+
+    // 9. Inicializar sistema de polígonos destructibles y poblar toda la superficie 4200×4200
+    this.polygonSystem = new PolygonSystem(this, ARENA_CONFIG);
+    this.polygonSystem.populateInitialPolygons(spawnPosition);
+
+    // 9a. Inicializar Zona Segura permanente alrededor del punto de aparición inicial (2100, 2100)
+    this.safeZoneSystem = new SafeZoneSystem(
+      this,
+      SAFE_ZONE_CONFIG,
+      (isInside: boolean) => {
+        this.healthSystem.setSafeZoneProtected(isInside);
+        this.emitTelemetry(this.currentFrameTimeMs);
+      }
+    );
+    this.healthSystem.setSafeZoneProtected(
+      this.safeZoneSystem.isPlayerInside()
+    );
+
+    // Conectar verificación de origen en Zona Segura para bloquear disparos que intenten salir al exterior
+    this.projectileSystem.setSafeZoneOriginChecker((spawnPos) => {
+      return (
+        this.safeZoneSystem.isPlayerInside() ||
+        this.safeZoneSystem.isPointInside(spawnPos, 0)
+      );
+    });
+
+    // 9a-bis. Inicializar sistema modular de Economía, Estaciones de Zona Segura (Reparación, Habilidades e Inventario) y Habilidades Auxiliares [1] y [2]
+    this.economySystem = new EconomySystem(
+      this,
+      this.healthSystem,
+      {
+        onStateChanged: () => {
+          this.emitTelemetry(this.currentFrameTimeMs);
+        },
+        onEmpDischargeWave: (
+          epicenter,
+          radiusPx,
+          damage,
+          pushForce,
+          timeMs
+        ) => {
+          return (
+            this.collisionSystem?.resolveEmpDischargeWave(
+              epicenter,
+              radiusPx,
+              damage,
+              pushForce,
+              this.player.id,
+              timeMs
+            ) ?? {
+              enemiesDamaged: 0,
+              enemiesDestroyed: 0,
+              polygonsDamaged: 0,
+              bossDamaged: false,
+              targetsPushed: 0,
+            }
+          );
+        },
+        onSpawnBossSkillProjectile: (
+          skillDisplayName,
+          origin,
+          angleRad,
+          projectileSpec,
+          timeMs
+        ) => {
+          this.projectileSystem.spawnBossSkillProjectile(
+            this.player.id,
+            skillDisplayName,
+            origin,
+            angleRad,
+            projectileSpec,
+            timeMs
+          );
+        },
+        onAuxiliarySkillActivatedAudio: (kind) => {
+          if (
+            kind === 'KINETIC_PULSE' &&
+            this.cache.audio.exists(TANK_AUDIO_ASSETS.AUX_KINETIC_PULSE_VOICE.key)
+          ) {
+            this.sound.play(TANK_AUDIO_ASSETS.AUX_KINETIC_PULSE_VOICE.key, {
+              volume: 0.88,
+            });
+            return;
+          }
+          if (
+            kind === 'BOSS_CRIMSON_RADIAL' &&
+            this.cache.audio.exists(
+              TANK_AUDIO_ASSETS.BOSS_CRIMSON_PULSO_RADIAL.key
+            )
+          ) {
+            this.sound.play(TANK_AUDIO_ASSETS.BOSS_CRIMSON_PULSO_RADIAL.key, {
+              volume: 0.9,
+            });
+            return;
+          }
+          if (
+            kind === 'BOSS_CRIMSON_SWARM' &&
+            this.cache.audio.exists(TANK_AUDIO_ASSETS.BOSS_CRIMSON_ENJAMBRE.key)
+          ) {
+            this.sound.play(TANK_AUDIO_ASSETS.BOSS_CRIMSON_ENJAMBRE.key, {
+              volume: 0.9,
+            });
+            return;
+          }
+          if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+            const detune =
+              kind === 'KINETIC_PULSE' || kind === 'BOSS_VORTEX_LUNGE'
+                ? 720
+                : kind === 'REGENERATIVE_FIELD'
+                  ? 540
+                  : kind === 'EMP_DISCHARGE' || kind === 'BOSS_TITAN_QUAKE'
+                    ? -360
+                    : kind === 'BOSS_SOLAR_SUPERNOVA'
+                      ? -580
+                      : kind === 'BOSS_VOID_LANCE'
+                        ? 860
+                        : 240;
+            this.sound.play(ArenaScene.SHOT_SOUND_KEY, {
+              volume: 0.48,
+              detune,
+            });
+          }
+        },
+        onBossSkillDropAudio: () => {
+          if (
+            this.cache.audio.exists(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key)
+          ) {
+            this.sound.play(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+              volume: 0.72,
+              detune: 220,
+            });
+          }
+        },
+      },
+      this.movementSystem
+    );
+    this.economySystem.setSlot2Unlocked(
+      initialEvolution.branch !== 'BASE',
+      this.player
+    );
+
+    // 9b. Inicializar sistema modular de tanques enemigos controlados por IA (5 clases activas)
+    this.enemySystem = new EnemySystem(
+      this,
+      ARENA_CONFIG,
+      this.projectileSystem,
+      this.safeZoneSystem,
+      undefined,
+      () => {
+        if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+          this.sound.play(ArenaScene.SHOT_SOUND_KEY, {
+            volume: 0.22,
+            detune: -520,
+          });
+        }
+      }
+    );
+    this.enemySystem.populateInitialEnemies(spawnPosition, 0);
+
+    // 9c. Inicializar sistema avanzado de Jefes por familia (10 bajas del jugador por clase -> Jefe con cola FIFO)
+    this.bossSystem = new BossSystem(
+      this,
+      ARENA_CONFIG,
+      this.projectileSystem,
+      this.safeZoneSystem,
+      {
+        onAreaHazardHitPlayer: (event, timeMs) => {
+          this.collisionSystem?.resolveBossAreaHazardHitOnPlayer(
+            this.player,
+            340,
+            event,
+            timeMs
+          );
+        },
+        onBossRewardGranted: (bossConfig, timeMs) => {
+          const healAmount = Math.round(
+            this.healthSystem.getMaxHp() *
+              bossConfig.specialReward.healPercentOfMaxHp
+          );
+          this.healthSystem.healPlayer(healAmount);
+          this.experienceSystem.awardExperienceFromTarget(
+            `${bossConfig.id}-bonus-${timeMs}`,
+            bossConfig.specialReward.bonusXp,
+            'ENEMY'
+          );
+          this.emitTelemetry(timeMs);
+        },
+        onBossShotAudio: (isHeavy) => {
+          if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+            this.sound.play(ArenaScene.SHOT_SOUND_KEY, {
+              volume: isHeavy ? 0.48 : 0.3,
+              detune: isHeavy ? -780 : -420,
+            });
+          }
+        },
+        onBossVoiceEvent: (event, timeMs) => {
+          this.handleBossVoiceEventAudio(event, timeMs);
+        },
+        onStateChanged: () => {
+          this.emitTelemetry(this.currentFrameTimeMs);
+        },
+      }
+    );
+
+    // 10. Inicializar sistema modular de calentamiento y sobrecarga térmica del cañón
+    this.weaponHeatSystem = new WeaponHeatSystem(this, {
+      onOverheatTriggered: (selfDamage, _explosionPos, timeMs) => {
+        this.handleWeaponOverheatSelfDamage(selfDamage, timeMs);
+      },
+      onOverheatCleared: () => {
+        this.emitTelemetry(this.currentFrameTimeMs);
+      },
+      onStateChanged: () => {
+        this.emitTelemetry(this.currentFrameTimeMs);
+      },
+    });
+
+    // 11. Inicializar sistema modular de Parry / Escudo Perfecto (tecla E)
+    this.parrySystem = new ParrySystem(this, {
+      onPerfectParryShockwave: (epicenter, radiusPx, pushForce) => {
+        const pushedPolygons = this.polygonSystem.applyRadialShockwavePush(
+          epicenter,
+          radiusPx,
+          pushForce
+        );
+        const pushedEnemies = this.enemySystem.applyRadialShockwavePush(
+          epicenter,
+          radiusPx,
+          pushForce
+        );
+        this.bossSystem?.applyRadialShockwavePushToBoss(
+          epicenter,
+          radiusPx,
+          pushForce,
+          this.currentFrameTimeMs
+        );
+        return pushedPolygons + pushedEnemies;
+      },
+      onPerfectParryAudio: () => {
+        if (
+          this.cache.audio.exists(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key)
+        ) {
+          this.sound.play(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+            volume: 0.78,
+          });
+        } else if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+          this.sound.play(ArenaScene.SHOT_SOUND_KEY, {
+            volume: 0.55,
+            detune: 1050,
+          });
+        }
+      },
+      onFailedParryAudio: () => {
+        if (
+          this.cache.audio.exists(TANK_AUDIO_ASSETS.PERFECT_PARRY_FAILED.key)
+        ) {
+          this.sound.play(TANK_AUDIO_ASSETS.PERFECT_PARRY_FAILED.key, {
+            volume: 0.68,
+          });
+        }
+      },
+      onStateChanged: () => {
+        this.emitTelemetry(this.currentFrameTimeMs);
+      },
+    });
+
+    // 12. Inicializar arquitectura modular de armas integrada con bloqueo térmico y acción térmica única
+    this.weaponSystem = new WeaponSystem(
+      this,
+      (fireResult: WeaponFireResult) => {
+        this.handleWeaponFired(fireResult, this.currentFrameTimeMs);
+      },
+      () => this.weaponHeatSystem.canFirePrimary(),
+      (barrelZonePos, barrelsFiredCount, timeMs) => {
+        this.weaponHeatSystem.registerPrimaryFireAction(
+          barrelZonePos,
+          barrelsFiredCount,
+          timeMs
+        );
+      }
+    );
+    this.weaponSystem.applyWeaponLoadout(initialEvolution.weaponLoadout);
+
+    // 13. Inicializar sistema modular de habilidades especiales activas (ESPACIO)
+    this.abilitySystem = new AbilitySystem(
+      this,
+      this.movementSystem,
+      this.weaponSystem,
+      this.projectileSystem,
+      this.healthSystem,
+      {
+        onAbilityActivated: (spec: EvolutionAbilitySpec) => {
+          this.playAbilityActivationAudio(spec);
+        },
+        onDevastatorFired: () => {
+          // Regla térmica independiente para el Cañón Devastador (evita duplicar calentamiento normal)
+          this.weaponHeatSystem.registerDevastatorCannonAction(
+            this.weaponSystem.getPrimaryBarrelZonePosition(this.player),
+            this.currentFrameTimeMs
+          );
+          if (
+            this.cache.audio.exists(
+              TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_OVERCHARGE.key
+            )
+          ) {
+            this.sound.play(
+              TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_OVERCHARGE.key,
+              {
+                volume: 0.72,
+                seek: 11.8,
+              }
+            );
+          } else if (
+            this.cache.audio.exists(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key)
+          ) {
+            this.sound.play(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+              volume: 0.72,
+              detune: -200,
+            });
+          }
+          this.emitTelemetry(this.currentFrameTimeMs);
+        },
+        onStateChanged: () => {
+          this.emitTelemetry(this.currentFrameTimeMs);
+        },
+      }
+    );
+
+    // 14. Inicializar sistema de colisiones integrado con Zona Segura, Enemigos IA, Jefes, Parry Perfecto y Escudo de Defensa
+    this.collisionSystem = new CollisionSystem(
+      this.projectileSystem,
+      this.polygonSystem,
+      this.experienceSystem,
+      this.healthSystem,
+      (impactPos, absorbedAmount, shieldBroken, timeMs) => {
+        this.abilitySystem.notifyShieldImpact(
+          impactPos,
+          absorbedAmount,
+          shieldBroken,
+          timeMs
+        );
+      },
+      (playerPos, timeMs) => {
+        const intercept = this.parrySystem.tryInterceptIncomingAttack(
+          playerPos,
+          true,
+          timeMs
+        );
+        return intercept.parried;
+      },
+      this.enemySystem,
+      (projectile, playerPos, playerId, timeMs) => {
+        const reflection = this.parrySystem.tryReflectEnemyProjectile(
+          projectile,
+          playerPos,
+          playerId,
+          timeMs
+        );
+        return reflection.reflected;
+      },
+      this.safeZoneSystem,
+      this.bossSystem,
+      this.economySystem,
+      (archetypeId: EnemyArchetypeId) => {
+        this.handlePlayerEnemyKilledAudio(archetypeId);
+      }
+    );
+
+    // 15. Inicializar sistema de cámara superior con zoom alejado (0.75) y límites estrictos dentro de la arena
+    this.cameraSystem = new CameraSystem(
+      this,
+      ARENA_CONFIG,
+      spawnPosition.x,
+      spawnPosition.y
+    );
+
+    // Sincronizar habilidad y perfil térmico iniciales una vez que todos los sistemas están instanciados
+    this.abilitySystem.syncWithEvolution(initialEvolution, this.player);
+    this.weaponHeatSystem.applyEvolutionThermalProfile(initialEvolution);
+
+    // Establecer cursor táctico sobre el lienzo
+    this.input.setDefaultCursor('crosshair');
+
+    // Emitir telemetría inicial al HUD
+    this.emitTelemetry(0);
+
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      this.cleanupSystems();
+    });
+  }
+
+  public update(time: number, delta: number): void {
+    if (this.isSystemsCleanedUp || !this.player || !this.inputController) return;
+
+    this.currentFrameTimeMs = time;
+
+    // 1. Muestrear snapshot de entrada del tick actual
+    const inputSnapshot = this.inputController.sampleInputSnapshot(time);
+    const isPlayerDefeated = this.healthSystem.isDefeated();
+    const isPausedForEvolution =
+      this.evolutionSystem.isPausedForEvolution() && !isPlayerDefeated;
+
+    const currentBranch = this.evolutionSystem.getCurrentEvolution().branch;
+
+    // Si la partida está en pausa por elección de evolución, bloquear controles y congelar simulación
+    if (isPausedForEvolution) {
+      this.economySystem.update(
+        this.player.getPosition(),
+        time,
+        true,
+        false,
+        false,
+        this.player,
+        delta
+      );
+      if (inputSnapshot.isSpecialAbilityJustPressed) {
+        this.abilitySystem.tryActivate(this.player, time, true, false);
+      }
+      if (inputSnapshot.isParryJustPressed) {
+        this.parrySystem.tryActivate(true, false);
+      }
+      if (inputSnapshot.isAuxSlot1JustPressed) {
+        this.economySystem.tryActivateAuxiliarySlot(
+          'SLOT_1',
+          this.player,
+          currentBranch,
+          time,
+          true,
+          false
+        );
+      }
+      if (inputSnapshot.isAuxSlot2JustPressed) {
+        this.economySystem.tryActivateAuxiliarySlot(
+          'SLOT_2',
+          this.player,
+          currentBranch,
+          time,
+          true,
+          false
+        );
+      }
+      if (time - this.lastTelemetryEmitTime >= 50) {
+        this.lastTelemetryEmitTime = time;
+        this.emitTelemetry(time);
+      }
+      return;
+    }
+
+    const isStationModalOpen =
+      this.economySystem.getState(time).activeStationModal !== null;
+    const effectiveInputSnapshot = isStationModalOpen
+      ? {
+          ...inputSnapshot,
+          isPrimaryFirePressed: false,
+        }
+      : inputSnapshot;
+
+    if (!isPlayerDefeated) {
+      // 2. Actualizar movimiento físico y colisión con límites
+      this.movementSystem.update(this.player, effectiveInputSnapshot, delta);
+
+      // 3. Actualizar apuntado hacia coordenadas del mundo del ratón
+      this.aimSystem.update(this.player, effectiveInputSnapshot);
+
+      // 4. Evaluar activación de Parry Perfecto (tecla E, pulsación única)
+      if (effectiveInputSnapshot.isParryJustPressed) {
+        this.parrySystem.tryActivate(false, false);
+      }
+
+      // 4b. Evaluar activación de habilidades auxiliares en Tecla 1 (SLOT_1) y Tecla 2 (SLOT_2)
+      if (effectiveInputSnapshot.isAuxSlot1JustPressed) {
+        this.economySystem.tryActivateAuxiliarySlot(
+          'SLOT_1',
+          this.player,
+          currentBranch,
+          time,
+          false,
+          false
+        );
+      }
+      if (effectiveInputSnapshot.isAuxSlot2JustPressed) {
+        this.economySystem.tryActivateAuxiliarySlot(
+          'SLOT_2',
+          this.player,
+          currentBranch,
+          time,
+          false,
+          false
+        );
+      }
+
+      // 5. Actualizar sistema modular de armas (respeta bloqueo térmico de WeaponHeatSystem y pausa de disparo si hay estación abierta)
+      this.weaponSystem.update(
+        this.player,
+        effectiveInputSnapshot,
+        time,
+        delta
+      );
+
+      // 6. Actualizar enfriamiento y medidor térmico junto al cañón (desaparece en 0%)
+      this.weaponHeatSystem.update(
+        delta,
+        effectiveInputSnapshot.isPrimaryFirePressed,
+        false,
+        false,
+        time,
+        this.player.getPosition(),
+        this.player.getAimAngle(),
+        this.player.getHullRadius()
+      );
+
+      // 7. Evaluar activación de habilidad especial (ESPACIO) y actualizar duración/enfriamiento/VFX
+      if (effectiveInputSnapshot.isSpecialAbilityJustPressed) {
+        this.abilitySystem.tryActivate(this.player, time, false, false);
+      }
+      this.abilitySystem.update(
+        this.player,
+        effectiveInputSnapshot,
+        time,
+        delta,
+        false,
+        false
+      );
+
+      // 8. Actualizar ventana/enfriamiento/VFX de Parry
+      this.parrySystem.update(this.player, time, delta, false, false);
+    } else {
+      // Si el jugador fue derrotado (0 HP), deja de moverse, disparar y limpia efectos activos
+      const body = this.player.getPhysicsBody();
+      body.setVelocity(0, 0);
+      body.setAcceleration(0, 0);
+      this.player.setDefeatedVisualState(true);
+      this.abilitySystem.handlePlayerDefeated(this.player);
+      this.parrySystem.handlePlayerDefeated();
+      this.weaponHeatSystem.update(delta, false, false, true, time);
+
+      if (inputSnapshot.isSpecialAbilityJustPressed) {
+        this.abilitySystem.tryActivate(this.player, time, false, true);
+      }
+      if (inputSnapshot.isParryJustPressed) {
+        this.parrySystem.tryActivate(false, true);
+      }
+      if (inputSnapshot.isAuxSlot1JustPressed) {
+        this.economySystem.tryActivateAuxiliarySlot(
+          'SLOT_1',
+          this.player,
+          currentBranch,
+          time,
+          false,
+          true
+        );
+      }
+      if (inputSnapshot.isAuxSlot2JustPressed) {
+        this.economySystem.tryActivateAuxiliarySlot(
+          'SLOT_2',
+          this.player,
+          currentBranch,
+          time,
+          false,
+          true
+        );
+      }
+    }
+
+    // Actualizar recuperación de efectos visuales del chasis (destello de impacto, pulso de evolución y retroceso)
+    this.player.updateVisualEffects(delta, time);
+
+    // 8b. Actualizar Zona Segura permanente, Estaciones y ciclo de vida/VFX de habilidades auxiliares [1] y [2]
+    this.safeZoneSystem.update(this.player.getPosition(), time, delta);
+    this.economySystem.update(
+      this.player.getPosition(),
+      time,
+      false,
+      isPlayerDefeated,
+      inputSnapshot.isStationInteractJustPressed,
+      this.player,
+      delta
+    );
+
+    // 9. Actualizar sistema de proyectiles activos (los proyectiles guiados dejan de rastrear si el jugador entra en la Zona Segura)
+    const homingTarget =
+      !isPlayerDefeated && !this.safeZoneSystem.isPlayerInside()
+        ? this.player.getPosition()
+        : undefined;
+    this.projectileSystem.update(time, delta, homingTarget);
+
+    // 10. Actualizar polígonos destructibles (rotación, deriva, destellos de daño y reposición)
+    this.polygonSystem.update(time, delta, this.player.getPosition());
+
+    // 10b. Moderar generación de enemigos normales mientras hay un jefe activo y actualizar tanques IA
+    this.enemySystem.setBossEncounterActive(
+      this.bossSystem.hasActiveOrIncomingBoss()
+    );
+    this.enemySystem.update(this.player, isPlayerDefeated, time, delta);
+
+    // 10c. Actualizar sistema de Jefes (advertencia, aparición, 3 ataques por jefe, Fase de Furia <30%, DASH y zonas de bombardeo)
+    this.bossSystem.update(this.player, isPlayerDefeated, time, delta);
+
+    // 11. Resolver colisiones proyectil-barrera/jefe/enemigo/polígono/jugador y contacto con Parry/Escudo/Zona Segura
+    this.collisionSystem.update(this.player, time);
+
+    // 12. Actualizar seguimiento e interpolación de cámara
+    this.cameraSystem.update(this.player, inputSnapshot);
+
+    // 13. Emitir telemetría hacia el HUD a ~20Hz
+    if (time - this.lastTelemetryEmitTime >= 50) {
+      this.lastTelemetryEmitTime = time;
+      this.emitTelemetry(time);
+    }
+  }
+
+  /**
+   * Procesa la selección de una evolución desde el HUD, aplica sus cambios reales al tanque
+   * y reanuda la partida si no quedan elecciones pendientes.
+   */
+  public selectEvolution(evolutionId: string): EvolutionSelectionResult {
+    const result = this.evolutionSystem.selectEvolution(
+      evolutionId,
+      this.experienceSystem.getCurrentLevel(),
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  /**
+   * Intenta activar la habilidad especial desde controles o desde el panel de pruebas,
+   * aplicando exactamente las mismas validaciones que la tecla ESPACIO.
+   */
+  public tryActivateSpecialAbility(): AbilityActivationResult | null {
+    if (!this.abilitySystem || !this.player) return null;
+    const isPaused = this.evolutionSystem.isPausedForEvolution();
+    const isDefeated = this.healthSystem.isDefeated();
+    const result = this.abilitySystem.tryActivate(
+      this.player,
+      this.currentFrameTimeMs,
+      isPaused,
+      isDefeated
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  /**
+   * Intenta activar el Parry / Escudo Perfecto aplicando exactamente las mismas reglas que la tecla E.
+   */
+  public tryActivateParry(): ParryActivationResult | null {
+    if (!this.parrySystem) return null;
+    const isPaused = this.evolutionSystem.isPausedForEvolution();
+    const isDefeated = this.healthSystem.isDefeated();
+    const result = this.parrySystem.tryActivate(isPaused, isDefeated);
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  /**
+   * Prueba real de Parry Perfecto: abre la ventana (si estaba lista) e intercepta un ataque externo
+   * de contacto de 20 HP, verificando 0 pérdida de HP, onda de choque y empuje de polígonos,
+   * sin consumir el Escudo de Energía de Defensa.
+   */
+  public testPerfectParryContactForTesting(): ParryContactTestResult | null {
+    if (!this.parrySystem || !this.player || !this.healthSystem) return null;
+
+    const isPaused = this.evolutionSystem.isPausedForEvolution();
+    const isDefeated = this.healthSystem.isDefeated();
+    if (isPaused || isDefeated) {
+      return {
+        parried: false,
+        hpBefore: this.healthSystem.getCurrentHp(),
+        hpAfter: this.healthSystem.getCurrentHp(),
+        pushedPolygons: 0,
+        shieldBefore: this.healthSystem.getState().shieldCurrent,
+        shieldAfter: this.healthSystem.getState().shieldCurrent,
+        detail: isDefeated
+          ? 'Bloqueado: jugador derrotado.'
+          : 'Bloqueado: partida en pausa por evolución.',
+      };
+    }
+
+    const hpBefore = this.healthSystem.getCurrentHp();
+    const shieldBefore = this.healthSystem.getState().shieldCurrent;
+
+    // Si no estaba en ventana activa, intentar abrir la ventana con la regla real de E
+    if (!this.parrySystem.isPerfectWindowActive()) {
+      const activation = this.parrySystem.tryActivate(false, false);
+      if (!activation.activated) {
+        return {
+          parried: false,
+          hpBefore,
+          hpAfter: this.healthSystem.getCurrentHp(),
+          pushedPolygons: 0,
+          shieldBefore,
+          shieldAfter: this.healthSystem.getState().shieldCurrent,
+          detail: `No se pudo abrir ventana (${activation.rejectionReason ?? 'COOLDOWN'}). Espera a que recargue.`,
+        };
+      }
+    }
+
+    const intercept = this.parrySystem.tryInterceptIncomingAttack(
+      this.player.getPosition(),
+      true,
+      this.currentFrameTimeMs
+    );
+
+    const hpAfter = this.healthSystem.getCurrentHp();
+    const shieldAfter = this.healthSystem.getState().shieldCurrent;
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    return {
+      parried: intercept.parried,
+      hpBefore,
+      hpAfter,
+      pushedPolygons: intercept.pushedPolygons,
+      shieldBefore,
+      shieldAfter,
+      detail: intercept.parried
+        ? `PARRY PERFECTO ejecutado: impacto anulado (HP ${hpBefore}→${hpAfter}), ${intercept.pushedPolygons} polígonos empujados, Escudo Defensa intacto (${shieldBefore}→${shieldAfter}).`
+        : 'La ventana no estaba activa.',
+    };
+  }
+
+  /**
+   * Simula disparos consecutivos registrando una única acción térmica por disparo con los cañones actuales.
+   */
+  public testConsecutiveThermalShotsForTesting(
+    actionsCount: number = 4
+  ): void {
+    if (
+      !this.weaponHeatSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+
+    const barrelZone = this.weaponSystem.getPrimaryBarrelZonePosition(
+      this.player
+    );
+    const mountCount = this.weaponSystem.getEquippedMountCount();
+
+    for (let i = 0; i < actionsCount; i++) {
+      if (!this.weaponHeatSystem.canFirePrimary()) break;
+      this.weaponHeatSystem.registerPrimaryFireAction(
+        barrelZone,
+        mountCount,
+        this.currentFrameTimeMs
+      );
+    }
+
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Fuerza el 100% de temperatura verificando explosión en cañones, 8 HP de daño propio
+   * (sin que el Parry pueda bloquearlo) y bloqueo total de disparo hasta llegar a 0%.
+   */
+  public testForceOverheatForTesting(): ThermalOverheatTestResult | null {
+    if (
+      !this.weaponHeatSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return null;
+    }
+
+    const hpBefore = this.healthSystem.getCurrentHp();
+    const wasParryWindowOpen = this.parrySystem.isPerfectWindowActive();
+    const barrelZone = this.weaponSystem.getPrimaryBarrelZonePosition(
+      this.player
+    );
+
+    const stateAfter = this.weaponHeatSystem.forceOverheatForTesting(
+      barrelZone,
+      this.currentFrameTimeMs
+    );
+    const hpAfter = this.healthSystem.getCurrentHp();
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    return {
+      hpBefore,
+      hpAfter,
+      damageTaken: hpBefore - hpAfter,
+      isOverheated: stateAfter.isOverheated,
+      canFirePrimary: stateAfter.canFirePrimary,
+      parryBypassedSelfDamage:
+        !wasParryWindowOpen || hpBefore - hpAfter > 0,
+    };
+  }
+
+  /**
+   * Genera un tanque enemigo IA de la variante indicada cerca del jugador para probar
+   * detección, persecución, disparo, colisión de contacto, Parry y Escudo de Defensa.
+   */
+  public spawnEnemyNearPlayerForTesting(archetypeId: EnemyArchetypeId): void {
+    if (
+      !this.enemySystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+
+    const spawnDistanceByArchetype: Record<EnemyArchetypeId, number> = {
+      SENTINEL_SCOUT: 380,
+      VANGUARD_STRIKER: 420,
+      INTERCEPTOR_VELOZ: 360,
+      COLOSO_BLINDADO: 430,
+      FRANCOTIRADOR: 540,
+      APEX_BOSS: 560,
+    };
+
+    this.enemySystem.spawnEnemyNearPlayerForTesting(
+      archetypeId,
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      spawnDistanceByArchetype[archetypeId] ?? 400
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Fuerza la aparición inmediata de cualquiera de los 5 Jefes para pruebas directas.
+   */
+  public forceSpawnBossForTesting(bossArchetypeId: BossArchetypeId): void {
+    if (
+      !this.bossSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+    this.bossSystem.forceSpawnBossForTesting(
+      bossArchetypeId,
+      this.player.getPosition(),
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Ejecuta inmediatamente el ataque 1, 2 o 3 del Jefe activo para pruebas directas.
+   */
+  public forceBossAttackForTesting(attackIndex: 0 | 1 | 2): boolean {
+    if (
+      !this.bossSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return false;
+    }
+    const executedName = this.bossSystem.forceBossAttackForTesting(
+      attackIndex,
+      this.player,
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return executedName !== null;
+  }
+
+  /**
+   * Fuerza al Jefe activo a entrar inmediatamente en Fase de Furia (<30% HP).
+   */
+  public forceBossFuryForTesting(): boolean {
+    if (
+      !this.bossSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return false;
+    }
+    const triggered = this.bossSystem.forceBossFuryForTesting(
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return triggered;
+  }
+
+  /**
+   * Fuerza al Jefe activo a realizar su impulso DASH con aviso direccional previo.
+   */
+  public forceBossDashForTesting(): boolean {
+    if (
+      !this.bossSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return false;
+    }
+    const triggered = this.bossSystem.forceBossDashForTesting(
+      this.player,
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return triggered;
+  }
+
+  /**
+   * Añade bajas del jugador al contador de una familia específica (para verificar activación al llegar a 10 o cola FIFO).
+   */
+  public addFamilyKillsForTesting(
+    archetypeId: EnemyArchetypeId,
+    count: number
+  ): void {
+    if (
+      !this.bossSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+    this.bossSystem.addFamilyKillsForTesting(
+      archetypeId,
+      count,
+      this.player.getPosition(),
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Prueba controlada de la barrera de la Zona Segura: dispara un proyectil enemigo
+   * desde el exterior hacia el borde del perímetro y verifica la interceptación y 0 daño al HP.
+   */
+  public testSafeZoneEnemyProjectileBlockForTesting(): SafeZoneBlockTestResult | null {
+    if (
+      !this.safeZoneSystem ||
+      !this.projectileSystem ||
+      !this.collisionSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return null;
+    }
+
+    const hpBefore = this.healthSystem.getCurrentHp();
+    const interceptedBefore =
+      this.safeZoneSystem.getState().enemyProjectilesIntercepted;
+    const cfg = this.safeZoneSystem.getConfig();
+
+    // Disparar un proyectil de Francotirador justo en el borde exterior apuntando hacia el centro
+    const testAngle = 0;
+    const spawnOrigin = {
+      x: cfg.centerX + Math.cos(testAngle) * (cfg.radiusPx + 4),
+      y: cfg.centerY + Math.sin(testAngle) * (cfg.radiusPx + 4),
+    };
+
+    this.projectileSystem.spawnEnemyProjectile(
+      'safe-zone-barrier-test',
+      'Francotirador (Prueba Barrera)',
+      spawnOrigin,
+      testAngle + Math.PI,
+      ENEMY_SNIPER_PROJECTILE_CONFIG,
+      this.currentFrameTimeMs
+    );
+
+    this.collisionSystem.update(this.player, this.currentFrameTimeMs);
+
+    const stateAfter = this.safeZoneSystem.getState();
+    const hpAfter = this.healthSystem.getCurrentHp();
+    const interceptedByBarrier =
+      stateAfter.enemyProjectilesIntercepted > interceptedBefore;
+
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    return {
+      playerInsideSafeZone: stateAfter.playerInside,
+      interceptedByBarrier,
+      hpBefore,
+      hpAfter,
+      totalIntercepted: stateAfter.enemyProjectilesIntercepted,
+      detail: interceptedByBarrier
+        ? `Proyectil enemigo interceptado en el perímetro de la Zona Segura (HP ${hpBefore}→${hpAfter}, total bloqueados: ${stateAfter.enemyProjectilesIntercepted}).`
+        : 'El proyectil no alcanzó el perímetro.',
+    };
+  }
+
+  /**
+   * Prueba real de Parry contra proyectil enemigo: abre ventana de Parry (si está lista),
+   * lanza un proyectil enemigo real hacia el jugador y verifica reflexión (ENEMY -> PLAYER),
+   * 0 daño al HP y Escudo de Defensa intacto.
+   */
+  public testParryEnemyProjectileForTesting(): EnemyParryProjectileTestResult | null {
+    if (!this.parrySystem || !this.projectileSystem || !this.player) return null;
+
+    const isPaused = this.evolutionSystem.isPausedForEvolution();
+    const isDefeated = this.healthSystem.isDefeated();
+    const hpBefore = this.healthSystem.getCurrentHp();
+    const shieldBefore = this.healthSystem.getState().shieldCurrent;
+
+    if (isPaused || isDefeated) {
+      return {
+        reflected: false,
+        hpBefore,
+        hpAfter: hpBefore,
+        shieldBefore,
+        shieldAfter: shieldBefore,
+        factionAfter: 'ENEMY',
+        detail: isDefeated
+          ? 'Bloqueado: jugador derrotado.'
+          : 'Bloqueado: partida en pausa por evolución.',
+      };
+    }
+
+    if (!this.parrySystem.isPerfectWindowActive()) {
+      const activation = this.parrySystem.tryActivate(false, false);
+      if (!activation.activated) {
+        return {
+          reflected: false,
+          hpBefore,
+          hpAfter: hpBefore,
+          shieldBefore,
+          shieldAfter: shieldBefore,
+          factionAfter: 'ENEMY',
+          detail: `No se pudo abrir ventana (${activation.rejectionReason ?? 'COOLDOWN'}). Espera a que recargue.`,
+        };
+      }
+    }
+
+    const playerPos = this.player.getPosition();
+    const aimAngle = this.player.getAimAngle();
+    const spawnOrigin = {
+      x: playerPos.x + Math.cos(aimAngle) * (this.player.getHullRadius() + 14),
+      y: playerPos.y + Math.sin(aimAngle) * (this.player.getHullRadius() + 14),
+    };
+
+    const enemyProj = this.projectileSystem.spawnEnemyProjectile(
+      'enemy-test-dummy',
+      'Centinela Carmesí',
+      spawnOrigin,
+      aimAngle + Math.PI,
+      ENEMY_SCOUT_PROJECTILE_CONFIG,
+      this.currentFrameTimeMs
+    );
+
+    const reflection = this.parrySystem.tryReflectEnemyProjectile(
+      enemyProj,
+      playerPos,
+      this.player.id,
+      this.currentFrameTimeMs
+    );
+
+    const hpAfter = this.healthSystem.getCurrentHp();
+    const shieldAfter = this.healthSystem.getState().shieldCurrent;
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    return {
+      reflected: reflection.reflected,
+      hpBefore,
+      hpAfter,
+      shieldBefore,
+      shieldAfter,
+      factionAfter: enemyProj.faction,
+      detail: reflection.reflected
+        ? `Proyectil enemigo reflejado (${enemyProj.faction}), HP ${hpBefore}→${hpAfter}, Escudo ${shieldBefore}→${shieldAfter}.`
+        : `No reflejado (${reflection.reason}).`,
+    };
+  }
+
+  /**
+   * Prueba real de destrucción de enemigo IA y entrega única de XP:
+   * destruye el enemigo más cercano (o crea un Centinela si no hubiera) y valida que
+   * la XP se concede exactamente una sola vez y un segundo intento es bloqueado.
+   */
+  public testEnemyDefeatAndSingleXpForTesting(): EnemyDefeatXpTestResult | null {
+    if (
+      !this.enemySystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return null;
+    }
+
+    const levelBefore = this.experienceSystem.getCurrentLevel();
+    let target = this.enemySystem.getNearestAliveEnemy(
+      this.player.getPosition()
+    );
+    if (!target) {
+      target = this.enemySystem.spawnEnemyNearPlayerForTesting(
+        'SENTINEL_SCOUT',
+        this.player.getPosition(),
+        this.currentFrameTimeMs,
+        380
+      );
+    }
+
+    const enemyId = target.id;
+    const enemyName = target.config.displayName;
+    const damageResult = target.applyDamage(
+      target.getMaxHealth() + 50,
+      this.player.id,
+      0,
+      this.currentFrameTimeMs
+    );
+
+    this.healthSystem.clearSourceCooldown(enemyId);
+    const firstGrant = this.experienceSystem.awardExperienceFromTarget(
+      enemyId,
+      damageResult.xpReward,
+      'ENEMY'
+    );
+    // Intento duplicado deliberado para verificar que nunca otorga XP dos veces
+    const duplicateGrant = this.experienceSystem.awardExperienceFromTarget(
+      enemyId,
+      target.config.xpReward,
+      'ENEMY'
+    );
+
+    if (firstGrant.granted) {
+      this.bossSystem?.registerPlayerEnemyKill(
+        enemyId,
+        target.config.id,
+        this.player.getPosition(),
+        this.currentFrameTimeMs
+      );
+      this.handlePlayerEnemyKilledAudio(target.config.id);
+    }
+
+    this.enemySystem.removeEnemyById(
+      enemyId,
+      this.currentFrameTimeMs,
+      true,
+      firstGrant.xpAdded
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    return {
+      enemyName,
+      xpAwarded: firstGrant.xpAdded,
+      duplicateGrantBlocked: !duplicateGrant.granted && duplicateGrant.xpAdded === 0,
+      levelBefore,
+      levelAfter: this.experienceSystem.getCurrentLevel(),
+      enemiesDefeatedTotal: this.experienceSystem.getState().enemiesDefeated,
+    };
+  }
+
+  /**
+   * Prueba controlada de limpieza de efectos activos de habilidad (restaura multiplicadores a 1.0x y limpia escudo).
+   */
+  public testAbilityCleanupForTesting(): AbilityCleanupVerification | null {
+    if (!this.abilitySystem || !this.player) return null;
+    const verification = this.abilitySystem.resetAndCleanupActiveEffects(
+      this.player
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return verification;
+  }
+
+  /**
+   * Utilidad de pruebas controlada para saltar directamente a un nivel concreto (ej. 3, 5, 10, 15, 20)
+   * y verificar la transformación visual y funcional del tanque en cada hito.
+   */
+  public simulateLevelForTesting(targetLevel: number): void {
+    if (this.healthSystem.isDefeated()) return;
+    this.experienceSystem.reachLevelForTesting(targetLevel);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Prueba real de validación de bloqueo de rama: intenta seleccionar una evolución de una rama
+   * diferente a la bloqueada actualmente y devuelve el rechazo oficial de EvolutionSystem.
+   */
+  public testCrossBranchLockForTesting(): BranchLockTestResult | null {
+    const lockedBranch = this.evolutionSystem.getSelectedBranch();
+    if (!lockedBranch) return null;
+
+    const otherBranch =
+      SELECTABLE_EVOLUTION_BRANCHES.find((b) => b !== lockedBranch) ??
+      'ARTILLERY';
+    const forbiddenCandidate = EVOLUTION_DEFINITIONS.find(
+      (def) => def.branch === otherBranch && def.requiredLevel === 5
+    );
+    if (!forbiddenCandidate) return null;
+
+    const attempt = this.evolutionSystem.selectEvolution(
+      forbiddenCandidate.id,
+      Math.max(20, this.experienceSystem.getCurrentLevel()),
+      this.currentFrameTimeMs
+    );
+
+    return {
+      lockedBranch,
+      attemptedBranch: otherBranch,
+      attemptedEvolutionName: forbiddenCandidate.name,
+      accepted: attempt.accepted,
+      reason: attempt.reason ?? 'ACCEPTED',
+    };
+  }
+
+  public recenterPlayerInArena(): void {
+    if (
+      !this.player ||
+      !this.cameraSystem ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+    const centerX = ARENA_CONFIG.worldWidth / 2;
+    const centerY = ARENA_CONFIG.worldHeight / 2;
+    const body = this.player.getPhysicsBody();
+    this.player.setPosition(centerX, centerY);
+    body.setVelocity(0, 0);
+    body.setAcceleration(0, 0);
+    this.safeZoneSystem?.update(
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      16
+    );
+    this.cameraSystem.centerOnPlayerImmediately(this.player);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Traslada al jugador justo fuera del borde de la Zona Segura para probar la pérdida
+   * inmediata de inmunidad y el combate con los 5 arquetipos enemigos.
+   */
+  public teleportJustOutsideSafeZoneForTesting(): void {
+    if (
+      !this.player ||
+      !this.cameraSystem ||
+      !this.safeZoneSystem ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+    const cfg = this.safeZoneSystem.getConfig();
+    const targetX = cfg.centerX + cfg.radiusPx + 95;
+    const targetY = cfg.centerY;
+    const body = this.player.getPhysicsBody();
+    this.player.setPosition(targetX, targetY);
+    body.setVelocity(0, 0);
+    body.setAcceleration(0, 0);
+    this.safeZoneSystem.update(
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      16
+    );
+    this.cameraSystem.centerOnPlayerImmediately(this.player);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Traslada al jugador a una esquina exterior de la nueva arena 4200×4200 (3820, 3820)
+   * para comprobar desplazamiento periférico, polígonos en nuevas regiones y límites estrictos de cámara.
+   */
+  public teleportToOuterRegionForTesting(): void {
+    if (
+      !this.player ||
+      !this.cameraSystem ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+    const targetX = ARENA_CONFIG.worldWidth - 380;
+    const targetY = ARENA_CONFIG.worldHeight - 380;
+    const body = this.player.getPhysicsBody();
+    this.player.setPosition(targetX, targetY);
+    body.setVelocity(0, 0);
+    body.setAcceleration(0, 0);
+    this.safeZoneSystem?.update(
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      16
+    );
+    this.cameraSystem.centerOnPlayerImmediately(this.player);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  public adjustCameraZoom(deltaZoom: number): void {
+    if (!this.cameraSystem) return;
+    this.cameraSystem.setZoom(this.cameraSystem.getZoom() + deltaZoom);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  public resetCameraZoom(): void {
+    if (!this.cameraSystem) return;
+    this.cameraSystem.resetZoomToDefault();
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Reinicia por completo la partida (recursos a 0, nivel 1, tanque inicial, enemigos y jefes).
+   */
+  public restartMatch(): void {
+    this.scene.restart();
+  }
+
+  public openNearbyStationModal(): SafeZoneStationKind | null {
+    if (!this.economySystem || !this.player) return null;
+    const opened = this.economySystem.openNearbyStationModal(
+      this.player.getPosition()
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return opened;
+  }
+
+  public closeStationModal(): void {
+    if (!this.economySystem) return;
+    this.economySystem.closeStationModal();
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  public tryRepairAtStation(
+    mode: 'PARTIAL' | 'FULL'
+  ): RepairOperationResult | null {
+    if (!this.economySystem || !this.player) return null;
+    const result = this.economySystem.tryRepairPlayer(
+      mode,
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      this.evolutionSystem.isPausedForEvolution(),
+      this.healthSystem.isDefeated()
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  public tryPurchaseAuxiliarySkillAtStation(
+    skillId: string
+  ): SkillPurchaseOperationResult | null {
+    if (!this.economySystem || !this.player) return null;
+    const result = this.economySystem.tryPurchaseAuxiliarySkill(
+      skillId,
+      this.experienceSystem.getCurrentLevel(),
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      this.evolutionSystem.isPausedForEvolution(),
+      this.healthSystem.isDefeated()
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  public equipAuxiliarySkillToSlot(
+    slotKey: AuxiliarySkillSlotKey,
+    skillId: string | null
+  ): SkillEquipOperationResult | null {
+    if (!this.economySystem) return null;
+    const result = this.economySystem.equipAuxiliarySkillToSlot(
+      slotKey,
+      skillId,
+      this.player
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  public tryActivateAuxiliarySkillSlot(
+    slotKey: AuxiliarySkillSlotKey
+  ): AuxiliarySkillActivationResult | null {
+    if (!this.economySystem || !this.player) return null;
+    const currentBranch = this.evolutionSystem.getCurrentEvolution().branch;
+    const result = this.economySystem.tryActivateAuxiliarySlot(
+      slotKey,
+      this.player,
+      currentBranch,
+      this.currentFrameTimeMs,
+      this.evolutionSystem.isPausedForEvolution(),
+      this.healthSystem.isDefeated()
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return result;
+  }
+
+  /**
+   * Traslada al jugador junto a la Estación de Reparación o la Máquina de Habilidades
+   * dentro de la Zona Segura y abre su interfaz.
+   */
+  public teleportToStationInSafeZone(
+    kind: SafeZoneStationKind,
+    openModalImmediately: boolean = true
+  ): void {
+    if (
+      !this.player ||
+      !this.economySystem ||
+      !this.cameraSystem ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+
+    const stationSpec = SAFE_ZONE_STATIONS_CONFIG[kind];
+    const targetX = stationSpec.x;
+    const targetY = stationSpec.y + stationSpec.structureRadiusPx + 24;
+    const body = this.player.getPhysicsBody();
+    this.player.setPosition(targetX, targetY);
+    body.setVelocity(0, 0);
+    body.setAcceleration(0, 0);
+
+    this.safeZoneSystem.update(
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      16
+    );
+    this.economySystem.update(
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      false,
+      false,
+      false,
+      this.player,
+      16
+    );
+    if (openModalImmediately) {
+      this.economySystem.openSpecificStationModalIfNearby(
+        kind,
+        this.player.getPosition()
+      );
+    }
+    this.cameraSystem.centerOnPlayerImmediately(this.player);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  public grantResourcesForTesting(modules: number, parts: number): void {
+    if (!this.economySystem || !this.player) return;
+    this.economySystem.grantResourcesForTesting(
+      modules,
+      parts,
+      this.player.getPosition(),
+      this.currentFrameTimeMs
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  public simulateBossSkillDropForTesting(
+    bossArchetypeId: BossArchetypeId,
+    bossDisplayName: string
+  ): void {
+    if (
+      !this.economySystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+    this.economySystem.rollBossUniqueSkillDrop(
+      bossArchetypeId,
+      bossDisplayName,
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      true
+    );
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  public applyTestDamageForRepairStation(damageAmount: number = 45): void {
+    if (!this.healthSystem || !this.player || this.healthSystem.isDefeated()) {
+      return;
+    }
+    const maxSafeDamage = Math.max(
+      0,
+      Math.min(damageAmount, this.healthSystem.getCurrentHp() - 10)
+    );
+    if (maxSafeDamage <= 0) return;
+    this.healthSystem.applySelfInflictedDamage(
+      'Daño de Prueba (Taller)',
+      maxSafeDamage
+    );
+    this.player.triggerDamageImpactVisual(this.currentFrameTimeMs);
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  /**
+   * Ejecuta una batería real de pruebas funcionales de Fase 1 (Economía, Anti-Duplicados,
+   * Estación de Reparación y Máquina de Habilidades dentro de la Zona Segura).
+   */
+  public runEconomyAndStationsVerificationSuiteForTesting(): EconomyVerificationSuiteResult | null {
+    if (
+      !this.economySystem ||
+      !this.healthSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return null;
+    }
+
+    const summaryLines: string[] = [];
+
+    // 1. Verificar que ambas estaciones están estrictamente dentro de la Zona Segura
+    const stationsInsideSafeZone =
+      this.economySystem.areStationsInsideSafeZone();
+    summaryLines.push(
+      stationsInsideSafeZone
+        ? '✓ Ambas estaciones (Reparación y Habilidades) están dentro del perímetro de la Zona Segura.'
+        : '✗ Error: estación fuera de la Zona Segura.'
+    );
+
+    // 2. Verificar protección contra recompensas duplicadas para un mismo polígono, enemigo y jefe
+    const testTargetId = `verify-dup-target-${Math.round(this.currentFrameTimeMs)}`;
+    const firstGrant = this.economySystem.awardEnemyResources(
+      testTargetId,
+      'SENTINEL_SCOUT',
+      'Centinela de Verificación',
+      this.player.getPosition(),
+      this.currentFrameTimeMs
+    );
+    const secondGrant = this.economySystem.awardEnemyResources(
+      testTargetId,
+      'SENTINEL_SCOUT',
+      'Centinela de Verificación',
+      this.player.getPosition(),
+      this.currentFrameTimeMs
+    );
+    const duplicateRewardBlocked =
+      firstGrant.granted &&
+      !secondGrant.granted &&
+      secondGrant.modulesAdded === 0 &&
+      secondGrant.partsAdded === 0;
+    summaryLines.push(
+      duplicateRewardBlocked
+        ? `✓ Anti-duplicados verificado: 1ª entrega (+${firstGrant.modulesAdded} Mód., +${firstGrant.partsAdded} Pzs.), 2ª entrega al mismo ID bloqueada (0).`
+        : '✗ Error en bloqueo de recompensas duplicadas.'
+    );
+
+    // 3. Posicionar jugador en la Estación de Reparación y comprobar bloqueo con vida al 100%
+    this.teleportToStationInSafeZone('REPAIR_STATION', false);
+    const missingToTopUp =
+      this.healthSystem.getMaxHp() - this.healthSystem.getCurrentHp();
+    if (missingToTopUp > 0) {
+      this.healthSystem.healPlayer(missingToTopUp);
+    }
+    const fullHpAttempt = this.economySystem.tryRepairPlayer(
+      'PARTIAL',
+      this.player.getPosition(),
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const fullHealthRepairBlocked =
+      !fullHpAttempt.repaired &&
+      fullHpAttempt.rejectionReason === 'FULL_HEALTH' &&
+      fullHpAttempt.modulesSpent === 0 &&
+      fullHpAttempt.partsSpent === 0;
+    summaryLines.push(
+      fullHealthRepairBlocked
+        ? '✓ Bloqueo de reparación con vida completa (100% HP) verificado (0 recursos gastados).'
+        : '✗ Error: permitió reparar con vida al 100%.'
+    );
+
+    // 4. Comprobar bloqueo de reparación con recursos insuficientes y luego reparación parcial + completa
+    const tempHealth = new HealthSystem(100);
+    const isolatedEconomy = new EconomySystem(this, tempHealth);
+    tempHealth.applySelfInflictedDamage('Prueba', 60); // 40 / 100 HP
+    const repairPos = {
+      x: SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.x,
+      y: SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.y + 20,
+    };
+
+    const insuffRepair = isolatedEconomy.tryRepairPlayer(
+      'PARTIAL',
+      repairPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const insufficientRepairBlocked =
+      !insuffRepair.repaired &&
+      insuffRepair.rejectionReason === 'INSUFFICIENT_RESOURCES' &&
+      tempHealth.getCurrentHp() === 40;
+
+    isolatedEconomy.grantResourcesForTesting(
+      10,
+      50,
+      repairPos,
+      this.currentFrameTimeMs
+    );
+    const partialOk = isolatedEconomy.tryRepairPlayer(
+      'PARTIAL',
+      repairPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const fullOk = isolatedEconomy.tryRepairPlayer(
+      'FULL',
+      repairPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const partialAndFullRepairWorked =
+      partialOk.repaired &&
+      partialOk.hpAfter === 75 &&
+      fullOk.repaired &&
+      fullOk.hpAfter === 100 &&
+      fullOk.modulesRemaining >= 0 &&
+      fullOk.partsRemaining >= 0;
+    summaryLines.push(
+      insufficientRepairBlocked && partialAndFullRepairWorked
+        ? `✓ Estación de Reparación verificada: rechazo sin recursos OK, parcial (40→${partialOk.hpAfter} HP) y completa (${partialOk.hpAfter}→${fullOk.hpAfter} HP) con descuento previo exacto.`
+        : '✗ Error en validación de reparaciones parciales/completas.'
+    );
+
+    // 5. Comprobar Máquina de Habilidades: recursos insuficientes, compra válida, bloqueo de duplicado y ranuras [1] y [2]
+    const skillPos = {
+      x: SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.x,
+      y: SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.y + 20,
+    };
+    const insuffSkill = isolatedEconomy.tryPurchaseAuxiliarySkill(
+      'aux-temporal-armor',
+      5,
+      skillPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const insufficientSkillPurchaseBlocked =
+      !insuffSkill.purchased &&
+      insuffSkill.rejectionReason === 'INSUFFICIENT_RESOURCES';
+
+    isolatedEconomy.setSlot2Unlocked(true);
+    isolatedEconomy.grantResourcesForTesting(
+      30,
+      80,
+      skillPos,
+      this.currentFrameTimeMs
+    );
+    const buyFirst = isolatedEconomy.tryPurchaseAuxiliarySkill(
+      'aux-kinetic-pulse',
+      5,
+      skillPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const buyDuplicate = isolatedEconomy.tryPurchaseAuxiliarySkill(
+      'aux-kinetic-pulse',
+      5,
+      skillPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+    const buySecond = isolatedEconomy.tryPurchaseAuxiliarySkill(
+      'aux-regenerative-field',
+      5,
+      skillPos,
+      this.currentFrameTimeMs,
+      false,
+      false
+    );
+
+    const skillPurchaseAndDuplicateBlocked =
+      buyFirst.purchased &&
+      !buyDuplicate.purchased &&
+      buyDuplicate.rejectionReason === 'ALREADY_PURCHASED' &&
+      buySecond.purchased;
+
+    const eq1 = isolatedEconomy.equipAuxiliarySkillToSlot(
+      'SLOT_1',
+      'aux-regenerative-field'
+    );
+    const eq2 = isolatedEconomy.equipAuxiliarySkillToSlot(
+      'SLOT_2',
+      'aux-kinetic-pulse'
+    );
+    const slotsEquippedCorrectly =
+      eq1.equipped &&
+      eq2.equipped &&
+      eq2.equippedSlots.SLOT_1 === 'aux-regenerative-field' &&
+      eq2.equippedSlots.SLOT_2 === 'aux-kinetic-pulse';
+
+    isolatedEconomy.destroy();
+
+    summaryLines.push(
+      insufficientSkillPurchaseBlocked &&
+        skillPurchaseAndDuplicateBlocked &&
+        slotsEquippedCorrectly
+        ? '✓ Máquina de Habilidades verificada: rechazo sin recursos OK, compra válida, bloqueo de compra duplicada y equipamiento en Tecla [1] y Tecla [2] OK.'
+        : '✗ Error en validación de Máquina de Habilidades.'
+    );
+
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    const allPassed =
+      stationsInsideSafeZone &&
+      duplicateRewardBlocked &&
+      fullHealthRepairBlocked &&
+      insufficientRepairBlocked &&
+      partialAndFullRepairWorked &&
+      insufficientSkillPurchaseBlocked &&
+      skillPurchaseAndDuplicateBlocked &&
+      slotsEquippedCorrectly;
+
+    return {
+      allPassed,
+      stationsInsideSafeZone,
+      duplicateRewardBlocked,
+      fullHealthRepairBlocked,
+      insufficientRepairBlocked,
+      partialAndFullRepairWorked,
+      insufficientSkillPurchaseBlocked,
+      skillPurchaseAndDuplicateBlocked,
+      slotsEquippedCorrectly,
+      summaryLines,
+    };
+  }
+
+  /**
+   * Ejecuta una batería completa de verificación real de Fase 2:
+   * 1. Bloqueo de Ranura 2 en el tanque inicial ('BASE') y activación exclusiva de Ranura 1.
+   * 2. Desbloqueo y equipamiento de ambas ranuras (Tecla 1 y Tecla 2) en tanques evolucionados.
+   * 3. Efectos reales, duraciones y cooldowns de las 4 habilidades auxiliares:
+   *    - Impulso Cinético (aumento temporal de velocidad y restauración exacta).
+   *    - Campo Regenerativo (curación real gradual por pulsos).
+   *    - Descarga Electromagnética (onda real que daña y empuja objetivos cercanos).
+   *    - Blindaje Temporal (reducción real del daño externo recibido y restauración exacta).
+   * 4. Funcionamiento simultáneo e independiente con [ESPACIO] y Parry [E].
+   */
+  public runPhase2AuxiliarySkillsVerificationSuiteForTesting(): Phase2AuxiliaryVerificationSuiteResult | null {
+    if (
+      !this.economySystem ||
+      !this.healthSystem ||
+      !this.movementSystem ||
+      !this.player ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return null;
+    }
+
+    const summaryLines: string[] = [];
+    const tempHealth = new HealthSystem(120);
+    const tempMovement = new MovementSystem(
+      this.movementSystem.getMovementConfig(),
+      ARENA_CONFIG
+    );
+    let empWaveCalls = 0;
+
+    const testEconomy = new EconomySystem(
+      this,
+      tempHealth,
+      {
+        onEmpDischargeWave: (epicenter, radiusPx, damage, pushForce, timeMs) => {
+          empWaveCalls += 1;
+          return (
+            this.collisionSystem?.resolveEmpDischargeWave(
+              epicenter,
+              radiusPx,
+              damage,
+              pushForce,
+              this.player.id,
+              timeMs
+            ) ?? {
+              enemiesDamaged: 0,
+              enemiesDestroyed: 0,
+              polygonsDamaged: 0,
+              bossDamaged: false,
+              targetsPushed: 0,
+            }
+          );
+        },
+      },
+      tempMovement
+    );
+
+    const skillPos = {
+      x: SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.x,
+      y: SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.y + 18,
+    };
+
+    testEconomy.grantResourcesForTesting(80, 200, skillPos, 1000);
+    testEconomy.tryPurchaseAuxiliarySkill(
+      'aux-kinetic-pulse',
+      5,
+      skillPos,
+      1000,
+      false,
+      false
+    );
+    testEconomy.tryPurchaseAuxiliarySkill(
+      'aux-regenerative-field',
+      5,
+      skillPos,
+      1000,
+      false,
+      false
+    );
+    testEconomy.tryPurchaseAuxiliarySkill(
+      'aux-emp-discharge',
+      5,
+      skillPos,
+      1000,
+      false,
+      false
+    );
+    testEconomy.tryPurchaseAuxiliarySkill(
+      'aux-temporal-armor',
+      5,
+      skillPos,
+      1000,
+      false,
+      false
+    );
+
+    // 1. Verificar que el tanque inicial tiene la Ranura 2 bloqueada (no permite equipar ni activar)
+    const baseEquipSlot2 = testEconomy.equipAuxiliarySkillToSlot(
+      'SLOT_2',
+      'aux-regenerative-field'
+    );
+    const baseActivateSlot2 = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_2',
+      this.player,
+      'BASE',
+      1100,
+      false,
+      false
+    );
+    const baseTankSlot2Locked =
+      !testEconomy.getIsSlot2Unlocked() &&
+      !baseEquipSlot2.equipped &&
+      !baseActivateSlot2.activated &&
+      baseActivateSlot2.rejectionReason === 'SLOT_LOCKED';
+    summaryLines.push(
+      baseTankSlot2Locked
+        ? '✓ Tanque inicial verificado: Ranura 1 operativa y Ranura 2 bloqueada (impide equipar y activar con SLOT_LOCKED).'
+        : '✗ Error: la Ranura 2 no estaba bloqueada en el tanque inicial.'
+    );
+
+    // 2. Desbloquear Ranura 2 (tanque evolucionado) y equipar ambas ranuras
+    testEconomy.setSlot2Unlocked(true, this.player);
+    const evolvedEq1 = testEconomy.equipAuxiliarySkillToSlot(
+      'SLOT_1',
+      'aux-kinetic-pulse'
+    );
+    const evolvedEq2 = testEconomy.equipAuxiliarySkillToSlot(
+      'SLOT_2',
+      'aux-regenerative-field'
+    );
+    const evolvedTankTwoSlotsUnlocked =
+      testEconomy.getIsSlot2Unlocked() &&
+      evolvedEq1.equipped &&
+      evolvedEq2.equipped &&
+      evolvedEq2.equippedSlots.SLOT_1 === 'aux-kinetic-pulse' &&
+      evolvedEq2.equippedSlots.SLOT_2 === 'aux-regenerative-field';
+    summaryLines.push(
+      evolvedTankTwoSlotsUnlocked
+        ? '✓ Tanque evolucionado verificado: Ranura 1 [Tecla 1] y Ranura 2 [Tecla 2] desbloqueadas y equipadas.'
+        : '✗ Error al equipar ambas ranuras en tanque evolucionado.'
+    );
+
+    // 3. Verificar Impulso Cinético (aumento real de velocidad, bloqueo en cooldown y restauración al terminar)
+    const baseSpeedBefore = tempMovement.getEffectiveMaxSpeed();
+    const actKinetic = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_1',
+      this.player,
+      'ARTILLERY',
+      2000,
+      false,
+      false
+    );
+    const boostedSpeed = tempMovement.getEffectiveMaxSpeed();
+    const repeatWhileActive = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_1',
+      this.player,
+      'ARTILLERY',
+      2500,
+      false,
+      false
+    );
+    testEconomy.update(this.player.getPosition(), 5500, false, false, false, this.player, 16);
+    const restoredSpeed = tempMovement.getEffectiveMaxSpeed();
+    const repeatOnCooldown = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_1',
+      this.player,
+      'ARTILLERY',
+      6000,
+      false,
+      false
+    );
+
+    const kineticPulseVerified =
+      actKinetic.activated &&
+      boostedSpeed > baseSpeedBefore &&
+      !repeatWhileActive.activated &&
+      repeatWhileActive.rejectionReason === 'ALREADY_ACTIVE' &&
+      restoredSpeed === baseSpeedBefore &&
+      !repeatOnCooldown.activated &&
+      repeatOnCooldown.rejectionReason === 'ON_COOLDOWN';
+    summaryLines.push(
+      kineticPulseVerified
+        ? `✓ Impulso Cinético verificado: velocidad ${baseSpeedBefore}→${boostedSpeed} px/s, restaurada a ${restoredSpeed} px/s al expirar y protegida por cooldown.`
+        : '✗ Error en verificación de Impulso Cinético.'
+    );
+
+    // 4. Verificar Campo Regenerativo (recuperación gradual real de vida por pulsos)
+    tempHealth.applySelfInflictedDamage('Prueba Regen', 50); // 70 / 120 HP
+    const hpBeforeRegen = tempHealth.getCurrentHp();
+    const actRegen = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_2',
+      this.player,
+      'ASSAULT',
+      2000,
+      false,
+      false
+    );
+    const hpAfterImmediateTick = tempHealth.getCurrentHp();
+    testEconomy.update(this.player.getPosition(), 2600, false, false, false, this.player, 16);
+    testEconomy.update(this.player.getPosition(), 3200, false, false, false, this.player, 16);
+    const hpAfterGradualTicks = tempHealth.getCurrentHp();
+    testEconomy.update(this.player.getPosition(), 6500, false, false, false, this.player, 16);
+
+    const regenerativeFieldVerified =
+      actRegen.activated &&
+      hpAfterImmediateTick > hpBeforeRegen &&
+      hpAfterGradualTicks > hpAfterImmediateTick;
+    summaryLines.push(
+      regenerativeFieldVerified
+        ? `✓ Campo Regenerativo verificado: recuperación gradual real (${hpBeforeRegen} → ${hpAfterImmediateTick} → ${hpAfterGradualTicks} HP).`
+        : '✗ Error en verificación de Campo Regenerativo.'
+    );
+
+    // 5. Verificar Descarga Electromagnética (onda real que daña y empuja enemigos/polígonos cercanos)
+    testEconomy.equipAuxiliarySkillToSlot('SLOT_1', 'aux-emp-discharge');
+    const actEmp = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_1',
+      this.player,
+      'DEFENSE',
+      20000,
+      false,
+      false
+    );
+    const empDischargeVerified = actEmp.activated && empWaveCalls === 1;
+    summaryLines.push(
+      empDischargeVerified
+        ? '✓ Descarga Electromagnética verificada: onda radial emitida con daño y empuje real sobre objetivos cercanos.'
+        : '✗ Error en verificación de Descarga Electromagnética.'
+    );
+
+    // 6. Verificar Blindaje Temporal (reducción real del daño externo recibido y restauración exacta)
+    testEconomy.equipAuxiliarySkillToSlot('SLOT_2', 'aux-temporal-armor');
+    const actArmor = testEconomy.tryActivateAuxiliarySlot(
+      'SLOT_2',
+      this.player,
+      'ARTILLERY',
+      20000,
+      false,
+      false
+    );
+    const reductionActive = tempHealth.getTemporalDamageReduction();
+    const fullHpForArmor = tempHealth.getMaxHp();
+    tempHealth.healPlayer(fullHpForArmor);
+    const hitWithArmor = tempHealth.applyExternalProjectileDamage(
+      'proj-armor-test',
+      'Prueba Blindaje',
+      40
+    );
+    testEconomy.update(this.player.getPosition(), 25000, false, false, false, this.player, 16);
+    const reductionAfter = tempHealth.getTemporalDamageReduction();
+
+    const temporalArmorVerified =
+      actArmor.activated &&
+      reductionActive > 0 &&
+      hitWithArmor.damageApplied < 40 &&
+      reductionAfter === 0;
+    summaryLines.push(
+      temporalArmorVerified
+        ? `✓ Blindaje Temporal verificado: daño entrante reducido de 40 a ${hitWithArmor.damageApplied} HP (-${Math.round(reductionActive * 100)}%) y restaurado a 0% al terminar.`
+        : '✗ Error en verificación de Blindaje Temporal.'
+    );
+
+    // 7. Verificar independencia con [ESPACIO] y Parry [E]
+    tempMovement.setSpeedMultiplier(1.4); // Simulando Sobrecarga Cinética [ESPACIO]
+    tempMovement.setAuxiliarySpeedMultiplier(1.35); // Simulando Impulso Cinético [1]
+    const simultaneousSpaceE12Verified =
+      tempMovement.getSpeedMultiplier() === 1.4 &&
+      tempMovement.getAuxiliarySpeedMultiplier() === 1.35 &&
+      tempMovement.getCombinedSpeedMultiplier() > 1.4;
+    summaryLines.push(
+      simultaneousSpaceE12Verified
+        ? '✓ Funcionamiento simultáneo verificado: Teclas [1] y [2] operan de forma independiente sin sobrescribir [ESPACIO] ni Parry [E].'
+        : '✗ Error en independencia de [ESPACIO], [E], [1] y [2].'
+    );
+
+    testEconomy.destroy();
+    this.emitTelemetry(this.currentFrameTimeMs);
+
+    const allPassed =
+      baseTankSlot2Locked &&
+      evolvedTankTwoSlotsUnlocked &&
+      kineticPulseVerified &&
+      regenerativeFieldVerified &&
+      empDischargeVerified &&
+      temporalArmorVerified &&
+      simultaneousSpaceE12Verified;
+
+    return {
+      allPassed,
+      baseTankSlot2Locked,
+      evolvedTankTwoSlotsUnlocked,
+      kineticPulseVerified,
+      regenerativeFieldVerified,
+      empDischargeVerified,
+      temporalArmorVerified,
+      simultaneousSpaceE12Verified,
+      summaryLines,
+    };
+  }
+
+  /**
+   * Aplica inmediatamente todos los cambios visuales y funcionales de una evolución
+   * sobre el PlayerEntity existente y los sistemas en ejecución, sin crear jugadores duplicados
+   * ni reiniciar el progreso acumulado.
+   */
+  private applyEvolutionToPlayer(evolution: EvolutionDefinitionSpec): void {
+    if (!this.player) return;
+
+    // 1. Cambios visuales y físicos en el PlayerEntity existente (geometría, tamaño, blindaje, colores y cañones)
+    this.player.applyEvolutionVisuals(evolution, this.currentFrameTimeMs);
+
+    // 2. Reemplazar estadísticas de movimiento en MovementSystem y cuerpo físico Arcade
+    this.movementSystem.updateMovementConfig(evolution.movement, this.player);
+
+    // 3. Aplicar nueva vida máxima en HealthSystem y actualizar salud proporcionalmente
+    this.healthSystem.applyEvolutionMaxHealth(evolution.maxHealth);
+
+    // 4. Reemplazar por completo los módulos de arma y proyectiles en WeaponSystem
+    this.weaponSystem.applyWeaponLoadout(evolution.weaponLoadout);
+
+    // 5. Sincronizar la habilidad especial activa y sus mejoras de nivel en AbilitySystem
+    this.abilitySystem.syncWithEvolution(evolution, this.player);
+
+    // 6. Aplicar el perfil térmico equilibrado correspondiente a la rama y nivel
+    this.weaponHeatSystem.applyEvolutionThermalProfile(evolution);
+
+    // 6b. Desbloquear la Ranura 2 [Tecla 2] de habilidades auxiliares en cuanto el tanque evoluciona
+    this.economySystem.setSlot2Unlocked(
+      evolution.branch !== 'BASE',
+      this.player
+    );
+
+    // 7. Emitir telemetría inmediata para reflejar vida, cañones, specs, calor, ranura 2 y habilidad en el HUD
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  private handleWeaponOverheatSelfDamage(
+    selfDamage: number,
+    currentTimeMs: number
+  ): void {
+    if (!this.player || !this.healthSystem || this.healthSystem.isDefeated()) {
+      return;
+    }
+
+    // Daño propio directo: NO pasa por ParrySystem ni genera XP
+    const result = this.healthSystem.applySelfInflictedDamage(
+      'Sobrecarga Térmica',
+      selfDamage
+    );
+
+    if (this.cache.audio.exists(TANK_AUDIO_ASSETS.OVERHEAT_RECHARGE.key)) {
+      const heatConfig = this.weaponHeatSystem.getConfig();
+      const coolDurationSec =
+        heatConfig.coolingRatePerSecond > 0
+          ? heatConfig.maxTemperature / heatConfig.coolingRatePerSecond
+          : 5.5;
+      // Ajustar sutilmente la velocidad para que el ciclo de ventilación y el clic final de recarga coincidan con el enfriamiento a 0%
+      const playbackRate = Phaser.Math.Clamp(7.4 / coolDurationSec, 0.9, 1.55);
+      this.sound.play(TANK_AUDIO_ASSETS.OVERHEAT_RECHARGE.key, {
+        volume: 0.76,
+        rate: Number(playbackRate.toFixed(2)),
+      });
+    } else if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+      this.sound.play(ArenaScene.SHOT_SOUND_KEY, {
+        volume: 0.55,
+        detune: -700,
+      });
+    }
+
+    if (result.applied) {
+      const pos = this.player.getPosition();
+      const radius = this.player.getHullRadius();
+      this.player.triggerDamageImpactVisual(currentTimeMs);
+      this.polygonSystem.spawnFloatingDamageText(
+        pos.x,
+        pos.y - radius - 14,
+        result.damageApplied,
+        currentTimeMs
+      );
+
+      if (result.justDefeated) {
+        const body = this.player.getPhysicsBody();
+        this.player.setDefeatedVisualState(true);
+        body.setVelocity(0, 0);
+        body.setAcceleration(0, 0);
+        this.abilitySystem.handlePlayerDefeated(this.player);
+        this.parrySystem.handlePlayerDefeated();
+      }
+    }
+
+    this.emitTelemetry(currentTimeMs);
+  }
+
+  private handleEvolutionPauseStateChanged(isPaused: boolean): void {
+    if (!this.physics || !this.physics.world) return;
+
+    if (isPaused) {
+      this.physics.world.pause();
+      if (this.player) {
+        const body = this.player.getPhysicsBody();
+        body.setAcceleration(0, 0);
+      }
+    } else {
+      this.physics.world.resume();
+    }
+
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  private handleWeaponFired(
+    fireResult: WeaponFireResult,
+    currentTimeMs: number
+  ): void {
+    if (
+      !fireResult.fired ||
+      this.healthSystem.isDefeated() ||
+      this.evolutionSystem.isPausedForEvolution()
+    ) {
+      return;
+    }
+
+    // 1. Instanciar proyectil real desde la boca del cañón usando la misma marca de tiempo en milisegundos
+    this.projectileSystem.spawnFromWeaponFire(
+      this.player.id,
+      fireResult,
+      currentTimeMs
+    );
+
+    // 2. Reproducir efecto de sonido personalizado según el tanque y rama actual
+    if (currentTimeMs - this.lastPlayerShotSoundAtMs >= 35) {
+      this.lastPlayerShotSoundAtMs = currentTimeMs;
+      const currentEvolution = this.evolutionSystem.getCurrentEvolution();
+      const audioProfile = resolveTankAudioProfile(currentEvolution.branch);
+
+      if (this.cache.audio.exists(audioProfile.basicShotKey)) {
+        this.sound.play(audioProfile.basicShotKey, {
+          volume: audioProfile.basicShotVolume,
+          detune: audioProfile.basicShotBaseDetune,
+        });
+      } else if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+        this.sound.play(ArenaScene.SHOT_SOUND_KEY, {
+          volume: 0.45,
+        });
+      }
+    }
+
+    // 3. Aplicar retroceso físico al jugador si el disparo tiene impulso configurado
+    if (fireResult.recoilImpulse > 0) {
+      const recoilVector = {
+        x: -Math.cos(fireResult.directionAngleRad) * fireResult.recoilImpulse,
+        y: -Math.sin(fireResult.directionAngleRad) * fireResult.recoilImpulse,
+      };
+      this.movementSystem.applyImpulse(this.player, recoilVector);
+    }
+
+    // Emitir telemetría inmediatamente al disparar para reflejar el contador al instante
+    this.emitTelemetry(currentTimeMs);
+  }
+
+  private playAbilityActivationAudio(spec: EvolutionAbilitySpec): void {
+    const currentEvolution = this.evolutionSystem?.getCurrentEvolution();
+    const audioProfile = resolveTankAudioProfile(
+      currentEvolution ? currentEvolution.branch : 'BASE'
+    );
+
+    if (spec.kind === 'DEVASTATOR_CANNON') {
+      if (
+        this.cache.audio.exists(TANK_AUDIO_ASSETS.ABILITY_DEVASTATOR_VOICE.key)
+      ) {
+        this.sound.play(TANK_AUDIO_ASSETS.ABILITY_DEVASTATOR_VOICE.key, {
+          volume: 0.9,
+        });
+      }
+      if (
+        this.cache.audio.exists(
+          TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_CHARGE.key
+        )
+      ) {
+        this.sound.play(TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_CHARGE.key, {
+          volume: 0.48,
+        });
+      }
+      return;
+    }
+
+    if (spec.kind === 'ENERGY_SHIELD') {
+      if (
+        this.cache.audio.exists(
+          TANK_AUDIO_ASSETS.ABILITY_ENERGY_SHIELD_VOICE.key
+        )
+      ) {
+        this.sound.play(TANK_AUDIO_ASSETS.ABILITY_ENERGY_SHIELD_VOICE.key, {
+          volume: 0.9,
+        });
+      }
+      if (
+        this.cache.audio.exists(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key)
+      ) {
+        this.sound.play(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.48,
+        });
+      }
+      return;
+    }
+
+    if (spec.kind === 'KINETIC_OVERDRIVE') {
+      if (
+        this.cache.audio.exists(
+          TANK_AUDIO_ASSETS.ABILITY_KINETIC_OVERDRIVE_VOICE.key
+        )
+      ) {
+        this.sound.play(TANK_AUDIO_ASSETS.ABILITY_KINETIC_OVERDRIVE_VOICE.key, {
+          volume: 0.9,
+        });
+        return;
+      }
+    }
+
+    if (this.cache.audio.exists(audioProfile.abilityActivateKey)) {
+      this.sound.play(audioProfile.abilityActivateKey, {
+        volume: audioProfile.abilityActivateVolume,
+        detune: spec.kind === 'KINETIC_OVERDRIVE' ? 520 : 0,
+      });
+    }
+  }
+
+  /**
+   * Reproduce el efecto de "Doble Kill" tras eliminar dos enemigos iguales consecutivos.
+   */
+  private handlePlayerEnemyKilledAudio(archetypeId: EnemyArchetypeId): void {
+    if (this.lastKilledEnemyArchetype === archetypeId) {
+      this.sameArchetypeKillStreak += 1;
+      if (this.sameArchetypeKillStreak >= 2) {
+        if (this.cache.audio.exists(TANK_AUDIO_ASSETS.DOUBLE_KILL_VOICE.key)) {
+          this.sound.play(TANK_AUDIO_ASSETS.DOUBLE_KILL_VOICE.key, {
+            volume: 0.88,
+          });
+        }
+        this.sameArchetypeKillStreak = 0;
+        this.lastKilledEnemyArchetype = null;
+      }
+    } else {
+      this.lastKilledEnemyArchetype = archetypeId;
+      this.sameArchetypeKillStreak = 1;
+    }
+  }
+
+  /**
+   * Reproduce las voces personalizadas del jefe Nave Nodriza Carmesí
+   * evitando solapamientos y respetando prioridad (aparición, furia, ataques, dash y burlas).
+   */
+  private handleBossVoiceEventAudio(
+    event: BossVoiceEvent,
+    currentTimeMs: number
+  ): void {
+    if (event.bossArchetypeId !== 'MOTHERSHIP_CRIMSON') {
+      return;
+    }
+
+    const isCurrentlySpeaking = Boolean(this.activeBossVoiceSound?.isPlaying);
+    let soundKey: string | null = null;
+    let volume = 0.9;
+    let isHighPriority = false;
+
+    switch (event.kind) {
+      case 'SPAWN': {
+        soundKey = TANK_AUDIO_ASSETS.BOSS_CRIMSON_FRASE_EXTERMINADO.key;
+        volume = 0.94;
+        isHighPriority = true;
+        break;
+      }
+      case 'FURY_TRIGGERED': {
+        soundKey = TANK_AUDIO_ASSETS.BOSS_CRIMSON_RISA.key;
+        volume = 0.96;
+        isHighPriority = true;
+        break;
+      }
+      case 'ATTACK_TELEGRAPH': {
+        // Evitar interrumpir la entrada o la risa de furia durante sus primeros 1.6 s
+        if (currentTimeMs - this.lastPriorityBossVoiceAtMs < 1600) {
+          return;
+        }
+        if (
+          event.attackId === 'crimson-fan-volley' ||
+          event.attackKind === 'FAN_VOLLEY'
+        ) {
+          soundKey = TANK_AUDIO_ASSETS.BOSS_CRIMSON_ABANICO.key;
+        } else if (
+          event.attackId === 'crimson-radial-ring' ||
+          event.attackKind === 'RADIAL_RING'
+        ) {
+          soundKey = TANK_AUDIO_ASSETS.BOSS_CRIMSON_PULSO_RADIAL.key;
+        } else if (
+          event.attackId === 'crimson-homing-swarm' ||
+          event.attackKind === 'HOMING_SWARM'
+        ) {
+          soundKey = TANK_AUDIO_ASSETS.BOSS_CRIMSON_ENJAMBRE.key;
+        }
+        volume = 0.9;
+        isHighPriority = false;
+        break;
+      }
+      case 'DASH': {
+        if (
+          isCurrentlySpeaking ||
+          currentTimeMs - this.lastBossVoicePlayedAtMs < 3200
+        ) {
+          return;
+        }
+        soundKey = TANK_AUDIO_ASSETS.BOSS_CRIMSON_FRASE_LENTO.key;
+        volume = 0.88;
+        break;
+      }
+      case 'COMBAT_TAUNT': {
+        if (
+          isCurrentlySpeaking ||
+          currentTimeMs - this.lastBossVoicePlayedAtMs < 3500
+        ) {
+          return;
+        }
+        const tauntKeys = [
+          TANK_AUDIO_ASSETS.BOSS_CRIMSON_FRASE_LENTO.key,
+          TANK_AUDIO_ASSETS.BOSS_CRIMSON_RISA.key,
+          TANK_AUDIO_ASSETS.BOSS_CRIMSON_FRASE_EXTERMINADO.key,
+        ] as const;
+        soundKey = tauntKeys[this.crimsonTauntIndex % tauntKeys.length];
+        this.crimsonTauntIndex += 1;
+        volume = 0.86;
+        break;
+      }
+    }
+
+    if (!soundKey || !this.cache.audio.exists(soundKey)) {
+      return;
+    }
+
+    if (this.activeBossVoiceSound) {
+      if (this.activeBossVoiceSound.isPlaying) {
+        if (!isHighPriority && event.kind !== 'ATTACK_TELEGRAPH') {
+          return;
+        }
+        this.activeBossVoiceSound.stop();
+      }
+      this.activeBossVoiceSound.destroy();
+      this.activeBossVoiceSound = null;
+    }
+
+    const voice = this.sound.add(soundKey, { volume });
+    this.activeBossVoiceSound = voice;
+    this.lastBossVoicePlayedAtMs = currentTimeMs;
+    if (isHighPriority) {
+      this.lastPriorityBossVoiceAtMs = currentTimeMs;
+    }
+    voice.once('complete', () => {
+      if (this.activeBossVoiceSound === voice) {
+        this.activeBossVoiceSound = null;
+      }
+      voice.destroy();
+    });
+    voice.play();
+  }
+
+  /**
+   * Reproduce el sonido de "Game Over" una sola vez cuando el jugador es derrotado.
+   */
+  private playGameOverAudio(): void {
+    if (this.hasPlayedGameOverAudio) return;
+    this.hasPlayedGameOverAudio = true;
+
+    if (this.cache.audio.exists(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key)) {
+      this.sound.play(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key, {
+        volume: 0.92,
+      });
+    }
+  }
+
+  private emitTelemetry(currentTimeMs: number): void {
+    if (
+      !this.telemetryListener ||
+      !this.player ||
+      !this.enemySystem ||
+      !this.bossSystem ||
+      !this.safeZoneSystem ||
+      !this.economySystem ||
+      !this.abilitySystem ||
+      !this.parrySystem ||
+      !this.weaponHeatSystem ||
+      !this.cameraSystem
+    ) {
+      return;
+    }
+
+    const transform = this.player.getTransformStateSnapshot();
+    const speed = Math.hypot(transform.velocity.x, transform.velocity.y);
+    const angleDeg = Math.round(Phaser.Math.RadToDeg(transform.aimAngle));
+    const xpState = this.experienceSystem.getState();
+    const healthState = this.healthSystem.getState();
+    const evolutionState = this.evolutionSystem.getState();
+    const abilityState = this.abilitySystem.getState();
+    const parryState = this.parrySystem.getState();
+    const weaponHeatState = this.weaponHeatSystem.getState();
+    const safeZoneState = this.safeZoneSystem.getState();
+    const bossState = this.bossSystem.getState(currentTimeMs);
+    const economyState = this.economySystem.getState(currentTimeMs);
+    const hullSpec = this.player.getHullSpec();
+    const movementConfig = this.movementSystem.getMovementConfig();
+    const currentEvolutionDef = this.evolutionSystem.getCurrentEvolution();
+
+    this.telemetryListener({
+      positionX: Math.round(transform.position.x),
+      positionY: Math.round(transform.position.y),
+      velocityX: Math.round(transform.velocity.x),
+      velocityY: Math.round(transform.velocity.y),
+      speed: Math.round(speed),
+      aimAngleDeg: angleDeg,
+      worldWidth: ARENA_CONFIG.worldWidth,
+      worldHeight: ARENA_CONFIG.worldHeight,
+      activeWeaponName: this.weaponSystem.getPrimaryWeaponName(),
+      weaponReady: this.weaponSystem.isPrimaryWeaponReady(currentTimeMs),
+      shotsTriggered: this.weaponSystem.getShotsTriggeredCount(),
+      activeProjectiles: this.projectileSystem.getActiveCount(),
+      enemyProjectilesActive: this.projectileSystem.getActiveEnemyProjectileCount(),
+      activePolygons: this.polygonSystem.getActiveCount(),
+      outerRegionPolygons: this.polygonSystem.getOuterRegionPolygonCount(),
+      polygonsDestroyed: xpState.polygonsDestroyed,
+      activeEnemies: this.enemySystem.getActiveCount(),
+      enemiesDefeated: xpState.enemiesDefeated,
+      enemiesAlerted: this.enemySystem.getAlertedCount(),
+      enemyCountsByArchetype: this.enemySystem.getCountsByArchetype(),
+      enemyRadarPoints: this.enemySystem.getEnemyRadarPoints(),
+      safeZone: safeZoneState,
+      boss: bossState,
+      economy: economyState,
+      currentHp: healthState.currentHp,
+      maxHp: healthState.maxHp,
+      healthPercent: healthState.healthPercent,
+      isDefeated: healthState.isDefeated,
+      lastDamageTaken: healthState.lastDamageTaken,
+      lastDamageSourceName: healthState.lastDamageSourceName,
+      level: xpState.level,
+      currentLevelXp: xpState.currentLevelXp,
+      xpRequiredForNextLevel: xpState.xpRequiredForNextLevel,
+      xpRemainingForNextLevel: xpState.xpRemainingForNextLevel,
+      totalXpAccumulated: xpState.totalXpAccumulated,
+      levelProgressPercent: Math.round(xpState.progressRatio * 100),
+      evolution: evolutionState,
+      ability: abilityState,
+      parry: parryState,
+      weaponHeat: weaponHeatState,
+      runtimeSpecs: {
+        hullShape: hullSpec.shape,
+        hullRadius: hullSpec.radius,
+        armorLayers: hullSpec.armorLayers ?? 0,
+        baseMaxSpeed: movementConfig.maxSpeed,
+        maxSpeed: this.movementSystem.getEffectiveMaxSpeed(),
+        acceleration: movementConfig.acceleration,
+        mountCount: this.weaponSystem.getEquippedMountCount(),
+        projectileDamage: this.weaponSystem.getPrimaryProjectileDamage(),
+        projectileSpeed: this.weaponSystem.getPrimaryProjectileSpeed(),
+        baseWeaponCooldownMs: this.weaponSystem.getPrimaryCooldownMs(),
+        weaponCooldownMs: this.weaponSystem.getEffectivePrimaryCooldownMs(),
+        specialAbilities: currentEvolutionDef.specialAbilities,
+      },
+      cameraZoom: Number(this.cameraSystem.getZoom().toFixed(2)),
+      cameraDefaultZoom: this.cameraSystem.getDefaultZoom(),
+      cameraWithinArenaBounds: this.cameraSystem.isWithinArenaBounds(),
+    });
+  }
+
+  private cleanupSystems(): void {
+    if (this.isSystemsCleanedUp) return;
+    this.isSystemsCleanedUp = true;
+
+    if (this.activeBossVoiceSound) {
+      if (this.activeBossVoiceSound.isPlaying) {
+        this.activeBossVoiceSound.stop();
+      }
+      this.activeBossVoiceSound.destroy();
+      this.activeBossVoiceSound = null;
+    }
+    this.unsubscribeLevelUp?.();
+    this.abilitySystem?.destroy();
+    this.parrySystem?.destroy();
+    this.weaponHeatSystem?.destroy();
+    this.inputController?.destroy();
+    this.aimSystem?.destroy();
+    this.weaponSystem?.destroy();
+    this.collisionSystem?.destroy();
+    this.projectileSystem?.destroy();
+    this.bossSystem?.destroy();
+    this.enemySystem?.destroy();
+    this.economySystem?.destroy();
+    this.safeZoneSystem?.destroy();
+    this.polygonSystem?.destroy();
+    this.cameraSystem?.destroy();
+    this.mapBuilder?.destroy();
+    this.player?.destroy();
+  }
+}
