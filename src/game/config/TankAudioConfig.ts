@@ -24,87 +24,87 @@ export interface TankBranchAudioProfile {
 export const TANK_AUDIO_ASSETS = {
   BASE_BASIC_SHOT: {
     key: 'basic-cannon-shot-sfx',
-    url: '/assets/aistudio/Disparo_de_ca_on__Basico_1_4cfbb725.wav',
+    url: 'assets/aistudio/Disparo_de_ca_on__Basico_1_4cfbb725.wav',
   },
   ARTILLERY_MK2_BASIC: {
     key: 'artillery-calibre-largo-mk2-basic-sfx',
-    url: '/assets/aistudio/Aritelleria_Calibre_Largo_MK.II_Basico__6ed133f3.mp3',
+    url: 'assets/aistudio/Aritelleria_Calibre_Largo_MK.II_Basico__6ed133f3.mp3',
   },
   ARTILLERY_MK2_ABILITY_CHARGE: {
     key: 'artillery-calibre-largo-mk2-ability-1-sfx',
-    url: '/assets/aistudio/Aritelleria_Calibre_Largo_MK.II_Habilidad_1_70e6acd3.mp3',
+    url: 'assets/aistudio/Aritelleria_Calibre_Largo_MK.II_Habilidad_1_70e6acd3.mp3',
   },
   ARTILLERY_MK2_ABILITY_OVERCHARGE: {
     key: 'artillery-calibre-largo-mk2-ability-full-sfx',
-    url: '/assets/aistudio/Aritelleria_Calibre_Largo_MK.II_Habilidad__cf80076b.mp3',
+    url: 'assets/aistudio/Aritelleria_Calibre_Largo_MK.II_Habilidad__cf80076b.mp3',
   },
   DEFENSE_BASTION_BASIC: {
     key: 'bastion-blindado-basic-sfx',
-    url: '/assets/aistudio/Bastion_Blindado_Basico__2816aa3a.mp3',
+    url: 'assets/aistudio/Bastion_Blindado_Basico__2816aa3a.mp3',
   },
   DEFENSE_BASTION_ABILITY: {
     key: 'bastion-blindado-ability-sfx',
-    url: '/assets/aistudio/Bastion_Blindado_Habilidad__cfa13612.mp3',
+    url: 'assets/aistudio/Bastion_Blindado_Habilidad__cfa13612.mp3',
   },
   PERFECT_PARRY_SUCCESS: {
     key: 'esquive-perfecto-sfx',
-    url: '/assets/aistudio/Esquive_Perfecto_661562fd.mp3',
+    url: 'assets/aistudio/Esquive_Perfecto_661562fd.mp3',
   },
   PERFECT_PARRY_FAILED: {
     key: 'esquive-perfecto-fallido-sfx',
-    url: '/assets/aistudio/Esquive_Perfecto_Fallido_519f3ef0.mp3',
+    url: 'assets/aistudio/Esquive_Perfecto_Fallido_519f3ef0.mp3',
   },
   OVERHEAT_RECHARGE: {
     key: 'recarga-sobre-calentamiento-sfx',
-    url: '/assets/aistudio/Recarga_Sobre_calentamiento__3c17b7c0.mp3',
+    url: 'assets/aistudio/Recarga_Sobre_calentamiento__3c17b7c0.mp3',
   },
   ABILITY_DEVASTATOR_VOICE: {
     key: 'canon-devastador-voice-sfx',
-    url: '/assets/aistudio/Ca_on_Devastador_Artilleria_Calibre_Largo_Habilidad__40b07afb.mp3',
+    url: 'assets/aistudio/Ca_on_Devastador_Artilleria_Calibre_Largo_Habilidad__40b07afb.mp3',
   },
   ABILITY_ENERGY_SHIELD_VOICE: {
     key: 'escudo-energia-bastion-voice-sfx',
-    url: '/assets/aistudio/Escudo_de_Energia_Bation_Blindado__c456dcaf.mp3',
+    url: 'assets/aistudio/Escudo_de_Energia_Bation_Blindado__c456dcaf.mp3',
   },
   ABILITY_KINETIC_OVERDRIVE_VOICE: {
     key: 'sobrecarga-cinetica-asalto-voice-sfx',
-    url: '/assets/aistudio/Sobrecarga_Cinetica_Interceptor_de_Asalto_Habilidad__56b28b02.mp3',
+    url: 'assets/aistudio/Sobrecarga_Cinetica_Interceptor_de_Asalto_Habilidad__56b28b02.mp3',
   },
   AUX_KINETIC_PULSE_VOICE: {
     key: 'impulso-cinetico-aux-voice-sfx',
-    url: '/assets/aistudio/Impulso_Cinetico_d9d2b3a5.mp3',
+    url: 'assets/aistudio/Impulso_Cinetico_d9d2b3a5.mp3',
   },
   DOUBLE_KILL_VOICE: {
     key: 'doble-kill-voice-sfx',
-    url: '/assets/aistudio/Doble_Kill_24249231.mp3',
+    url: 'assets/aistudio/Doble_Kill_24249231.mp3',
   },
   GAME_OVER_VOICE: {
     key: 'game-over-voice-sfx',
-    url: '/assets/aistudio/GAME_OVER_aa0e4b4a.mp3',
+    url: 'assets/aistudio/GAME_OVER_aa0e4b4a.mp3',
   },
   BOSS_CRIMSON_ABANICO: {
     key: 'boss-crimson-abanico-voice-sfx',
-    url: '/assets/aistudio/Abanico_Carmesi_74b64ef3.mp3',
+    url: 'assets/aistudio/Abanico_Carmesi_74b64ef3.mp3',
   },
   BOSS_CRIMSON_ENJAMBRE: {
     key: 'boss-crimson-enjambre-voice-sfx',
-    url: '/assets/aistudio/Enjambre_0180dbc2.mp3',
+    url: 'assets/aistudio/Enjambre_0180dbc2.mp3',
   },
   BOSS_CRIMSON_PULSO_RADIAL: {
     key: 'boss-crimson-pulso-radial-voice-sfx',
-    url: '/assets/aistudio/Pulso_Radial_ed701292.mp3',
+    url: 'assets/aistudio/Pulso_Radial_ed701292.mp3',
   },
   BOSS_CRIMSON_FRASE_LENTO: {
     key: 'boss-crimson-frase-lento-voice-sfx',
-    url: '/assets/aistudio/Frase_155e4667.mp3',
+    url: 'assets/aistudio/Frase_155e4667.mp3',
   },
   BOSS_CRIMSON_FRASE_EXTERMINADO: {
     key: 'boss-crimson-frase-exterminado-voice-sfx',
-    url: '/assets/aistudio/Frase2_1812cd3a.mp3',
+    url: 'assets/aistudio/Frase2_1812cd3a.mp3',
   },
   BOSS_CRIMSON_RISA: {
     key: 'boss-crimson-risa-voice-sfx',
-    url: '/assets/aistudio/Risa_786bb8ce.mp3',
+    url: 'assets/aistudio/Risa_786bb8ce.mp3',
   },
 } as const satisfies Readonly<Record<string, AudioAssetSpec>>;
 

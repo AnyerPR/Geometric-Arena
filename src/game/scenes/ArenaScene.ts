@@ -156,7 +156,7 @@ export class ArenaScene extends Phaser.Scene {
   public static readonly KEY = 'ArenaScene';
   public static readonly SHOT_SOUND_KEY = 'basic-cannon-shot-sfx';
   public static readonly SHOT_SOUND_URL =
-    '/assets/aistudio/Disparo_de_ca_on__Basico_1_4cfbb725.wav';
+    'assets/aistudio/Disparo_de_ca_on__Basico_1_4cfbb725.wav';
 
   private mapBuilder!: ArenaMapBuilder;
   private player!: PlayerEntity;
