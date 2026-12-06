@@ -152,6 +152,10 @@ export const EnemySchema = schema(
     aimAngle: t.number().default(0),
     hp: t.uint16().default(80),
     maxHp: t.uint16().default(80),
+    aiState: t.string().default('PATROL'),
+    telegraphActive: t.boolean().default(false),
+    telegraphProgress: t.number().default(0),
+    telegraphRangePx: t.uint16().default(560),
   },
   'EnemySchema'
 );
@@ -159,18 +163,21 @@ export const EnemySchema = schema(
 export type EnemySchema = SchemaType<typeof EnemySchema>;
 
 /**
- * Estado sincronizado de proyectiles autoritativos disparados por jugadores aliados.
+ * Estado sincronizado de proyectiles autoritativos (jugadores aliados y enemigos IA).
  */
 export const ProjectileSchema = schema(
   {
     id: t.string().default(''),
     ownerSessionId: t.string().default(''),
+    faction: t.string().default('PLAYER'),
     x: t.number().default(0),
     y: t.number().default(0),
     vx: t.number().default(0),
     vy: t.number().default(0),
     radius: t.uint8().default(6),
     colorHex: t.string().default('#38bdf8'),
+    shape: t.string().default('CIRCLE'),
+    trailLength: t.uint8().default(16),
     isDevastator: t.boolean().default(false),
   },
   'ProjectileSchema'

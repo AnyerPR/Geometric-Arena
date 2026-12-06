@@ -432,14 +432,21 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       );
     });
 
-    // Proyectiles e impactos a 20 Hz para respuesta táctil precisa
+    // IA enemiga completa y disparos enemigos a 20 Hz (autoridad del servidor)
+    this.worldSimulation.stepEnemiesAI(
+      this.state,
+      this.progression,
+      deltaTimeMs
+    );
+
+    // Proyectiles (aliados y enemigos) e impactos a 20 Hz para respuesta táctil precisa
     this.worldSimulation.stepProjectilesAndCombat(
       this.state,
       this.progression,
       deltaTimeMs
     );
 
-    // Deriva de polígonos y patrulla de enemigos a ~10 Hz para ahorrar ancho de banda
+    // Deriva de polígonos a ~10 Hz para ahorrar ancho de banda
     this.worldStepAccumulatorMs += deltaTimeMs;
     if (this.worldStepAccumulatorMs >= 100) {
       const stepMs = this.worldStepAccumulatorMs;

@@ -14,7 +14,8 @@
     "lint": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "typecheck:client": "tsc --noEmit",
     "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
-    "test:multiplayer": "tsx scripts/test-phase1-multiplayer.ts"
+    "test:multiplayer": "tsx scripts/test-phase1-multiplayer.ts",
+    "test:enemy-ai": "tsx scripts/test-online-enemy-ai.ts"
   },
   "dependencies": {
     "@colyseus/schema": "^5.0.52",

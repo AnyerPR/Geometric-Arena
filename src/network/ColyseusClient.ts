@@ -21,9 +21,11 @@ import {
 import {
   type AuxiliarySkillSlotKey,
   type AuxiliarySlotStatus,
+  type EnemyAIState,
   type EnemyArchetypeId,
   type ParryStatus,
   type PolygonType,
+  type ProjectileShapeType,
   type SelectableEvolutionBranch,
   type SpecialAbilityStatus,
   type WeaponHeatStatus,
@@ -144,17 +146,24 @@ export interface OnlineEnemySnapshot {
   readonly aimAngle: number;
   readonly hp: number;
   readonly maxHp: number;
+  readonly aiState: EnemyAIState;
+  readonly telegraphActive: boolean;
+  readonly telegraphProgress: number;
+  readonly telegraphRangePx: number;
 }
 
 export interface OnlineProjectileSnapshot {
   readonly id: string;
   readonly ownerSessionId: string;
+  readonly faction: 'PLAYER' | 'ENEMY';
   readonly x: number;
   readonly y: number;
   readonly vx: number;
   readonly vy: number;
   readonly radius: number;
   readonly colorHex: string;
+  readonly shape: ProjectileShapeType;
+  readonly trailLength: number;
   readonly isDevastator: boolean;
 }
 
@@ -281,17 +290,24 @@ interface RawColyseusEnemyState {
   aimAngle?: number;
   hp?: number;
   maxHp?: number;
+  aiState?: string;
+  telegraphActive?: boolean;
+  telegraphProgress?: number;
+  telegraphRangePx?: number;
 }
 
 interface RawColyseusProjectileState {
   id?: string;
   ownerSessionId?: string;
+  faction?: string;
   x?: number;
   y?: number;
   vx?: number;
   vy?: number;
   radius?: number;
   colorHex?: string;
+  shape?: string;
+  trailLength?: number;
   isDevastator?: boolean;
 }
 
@@ -738,6 +754,20 @@ const VALID_ENEMY_ARCHETYPES: ReadonlySet<string> = new Set([
   'APEX_BOSS',
 ]);
 
+const VALID_PROJECTILE_SHAPES: ReadonlySet<string> = new Set([
+  'CIRCLE',
+  'DIAMOND',
+  'HEXAGON',
+  'BOLT',
+]);
+
+function parseEnemyAIState(raw: string | undefined): EnemyAIState {
+  if (raw === 'CHASE' || raw === 'COMBAT') {
+    return raw;
+  }
+  return 'PATROL';
+}
+
 function extractEnemiesList(
   rawState: RawColyseusArenaState | undefined
 ): OnlineEnemySnapshot[] {
@@ -761,6 +791,16 @@ function extractEnemiesList(
       aimAngle: typeof enemy.aimAngle === 'number' ? enemy.aimAngle : 0,
       hp: typeof enemy.hp === 'number' ? enemy.hp : 80,
       maxHp: typeof enemy.maxHp === 'number' ? enemy.maxHp : 80,
+      aiState: parseEnemyAIState(enemy.aiState),
+      telegraphActive: Boolean(enemy.telegraphActive),
+      telegraphProgress:
+        typeof enemy.telegraphProgress === 'number'
+          ? enemy.telegraphProgress
+          : 0,
+      telegraphRangePx:
+        typeof enemy.telegraphRangePx === 'number'
+          ? enemy.telegraphRangePx
+          : 560,
     });
   });
 
@@ -779,15 +819,23 @@ function extractProjectilesList(
   }
 
   rawState.projectiles.forEach((proj, key) => {
+    const rawShape = proj.shape || 'CIRCLE';
+    const shape: ProjectileShapeType = VALID_PROJECTILE_SHAPES.has(rawShape)
+      ? (rawShape as ProjectileShapeType)
+      : 'CIRCLE';
     list.push({
       id: proj.id || key,
       ownerSessionId: proj.ownerSessionId || '',
+      faction: proj.faction === 'ENEMY' ? 'ENEMY' : 'PLAYER',
       x: typeof proj.x === 'number' ? proj.x : 0,
       y: typeof proj.y === 'number' ? proj.y : 0,
       vx: typeof proj.vx === 'number' ? proj.vx : 0,
       vy: typeof proj.vy === 'number' ? proj.vy : 0,
       radius: typeof proj.radius === 'number' ? proj.radius : 6,
       colorHex: proj.colorHex || '#38bdf8',
+      shape,
+      trailLength:
+        typeof proj.trailLength === 'number' ? proj.trailLength : 16,
       isDevastator: Boolean(proj.isDevastator),
     });
   });

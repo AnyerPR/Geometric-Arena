@@ -31,10 +31,12 @@ import {
 } from '../../shared/protocol/GameProtocol';
 import {
   type AuxiliarySkillSlotKey,
+  type EnemyArchetypeConfigSpec,
   type EnemyArchetypeId,
   type EvolutionBranch,
   type EvolutionDefinitionSpec,
   type PolygonType,
+  type ProjectileShapeType,
   type SelectableEvolutionBranch,
 } from '../../shared/types/SimulationTypes';
 import {
@@ -53,12 +55,15 @@ const BASE_EVOLUTION =
 
 export interface ServerProjectileRuntime {
   readonly id: string;
-  readonly ownerSessionId: string;
-  readonly damage: number;
+  faction: 'PLAYER' | 'ENEMY';
+  ownerSessionId: string;
+  sourceName: string;
+  damage: number;
   readonly radius: number;
   readonly explosionRadius: number;
   readonly splashDamage: number;
   remainingLifetimeMs: number;
+  consumed: boolean;
 }
 
 interface PlayerAuxSlotRuntime {
@@ -201,7 +206,7 @@ export class ServerPlayerProgression {
     if (state) {
       const toDelete: string[] = [];
       this.projectileRuntime.forEach((proj, id) => {
-        if (proj.ownerSessionId === sessionId) {
+        if (proj.faction === 'PLAYER' && proj.ownerSessionId === sessionId) {
           toDelete.push(id);
         }
       });
@@ -693,7 +698,9 @@ export class ServerPlayerProgression {
           skill.accentColorHex,
           false,
           0,
-          0
+          0,
+          baseProj.shape,
+          baseProj.trailLength
         );
       }
       this.hooks.onActionFeedback(player.sessionId, {
@@ -1081,6 +1088,67 @@ export class ServerPlayerProgression {
   }
 
   /**
+   * Refleja un proyectil enemigo cuando impacta a un jugador con Parry Perfecto [E] activo.
+   * Convierte el proyectil en aliado (1.45x velocidad, 1.5x daño, estela dorada) y lanza onda de empuje.
+   */
+  public reflectEnemyProjectileWithParry(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    proj: ProjectileSchema,
+    rt: ServerProjectileRuntime
+  ): void {
+    const playerRt = this.runtimeBySession.get(player.sessionId);
+
+    player.parryStatus = 'PERFECT_TRIGGERED';
+    player.parryWindowRemainingMs = 0;
+    player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
+    player.parryPerfectCount += 1;
+    if (playerRt) {
+      playerRt.parryBannerRemainingMs = PARRY_DEFAULT_CONFIG.perfectBannerDurationMs;
+    }
+
+    const reflectedVx = -proj.vx * 1.45;
+    const reflectedVy = -proj.vy * 1.45;
+    const speed = Math.hypot(reflectedVx, reflectedVy) || 520;
+    const nx = reflectedVx / speed;
+    const ny = reflectedVy / speed;
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const pushOutDist = evo.hull.radius + rt.radius + 10;
+
+    proj.x = Math.round((player.x + nx * pushOutDist) * 10) / 10;
+    proj.y = Math.round((player.y + ny * pushOutDist) * 10) / 10;
+    proj.vx = Math.round(reflectedVx * 10) / 10;
+    proj.vy = Math.round(reflectedVy * 10) / 10;
+    proj.faction = 'PLAYER';
+    proj.ownerSessionId = player.sessionId;
+    proj.colorHex = '#fef08a';
+
+    rt.faction = 'PLAYER';
+    rt.ownerSessionId = player.sessionId;
+    rt.sourceName = player.name;
+    rt.damage = Math.max(1, Math.round(rt.damage * 1.5));
+    rt.remainingLifetimeMs = Math.max(rt.remainingLifetimeMs, 1200);
+    rt.consumed = false;
+
+    this.hooks.onPushEntitiesNear?.(
+      state,
+      player.x,
+      player.y,
+      PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+      PARRY_DEFAULT_CONFIG.shockwavePushForce,
+      0,
+      player
+    );
+    this.hooks.onCombatEvent({
+      kind: 'PARRY_PERFECT',
+      sessionId: player.sessionId,
+      x: player.x,
+      y: player.y,
+      radiusPx: PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+    });
+  }
+
+  /**
    * Procesa todos los temporizadores por tick (20 Hz): reaparición, disparo primario,
    * enfriamiento térmico, Parry, Habilidad Especial y Ranuras Auxiliares [1]/[2].
    */
@@ -1434,7 +1502,9 @@ export class ServerPlayerProgression {
         colorNumToHex(projSpec.strokeColor),
         false,
         projSpec.explosionRadius ?? 0,
-        projSpec.splashDamage ?? 0
+        projSpec.splashDamage ?? 0,
+        projSpec.shape,
+        projSpec.trailLength
       );
     }
 
@@ -1502,7 +1572,9 @@ export class ServerPlayerProgression {
       colorNumToHex(spec.strokeColor),
       true,
       spec.explosionRadius ?? 120,
-      spec.splashDamage ?? Math.round(spec.damage * 0.6)
+      spec.splashDamage ?? Math.round(spec.damage * 0.6),
+      spec.shape,
+      spec.trailLength
     );
     this.hooks.onCombatEvent({
       kind: 'DEVASTATOR_BLAST',
@@ -1512,6 +1584,58 @@ export class ServerPlayerProgression {
       angleRad: player.aimAngle,
       radiusPx: spec.explosionRadius ?? 120,
     });
+  }
+
+  /**
+   * Crea un proyectil enemigo autoritativo sincronizado con todos los clientes conectados.
+   */
+  public spawnEnemyProjectile(
+    state: ArenaRoomState,
+    enemyId: string,
+    archetype: EnemyArchetypeConfigSpec,
+    x: number,
+    y: number,
+    angleRad: number
+  ): string | null {
+    // Tope amplio de proyectiles totales para proteger ancho de banda sin bloquear disparos enemigos
+    if (this.projectileRuntime.size >= 220) {
+      return null;
+    }
+
+    const spec = archetype.weapon.projectileSpec;
+    this.projectileCounter += 1;
+    const id = `eproj-${this.projectileCounter}`;
+    const vx = Math.cos(angleRad) * spec.speed;
+    const vy = Math.sin(angleRad) * spec.speed;
+
+    const schemaProj = new ProjectileSchema();
+    schemaProj.id = id;
+    schemaProj.ownerSessionId = enemyId;
+    schemaProj.faction = 'ENEMY';
+    schemaProj.x = Math.round(x * 10) / 10;
+    schemaProj.y = Math.round(y * 10) / 10;
+    schemaProj.vx = Math.round(vx * 10) / 10;
+    schemaProj.vy = Math.round(vy * 10) / 10;
+    schemaProj.radius = Math.max(3, Math.min(30, Math.round(spec.radius)));
+    schemaProj.colorHex = colorNumToHex(spec.primaryColor);
+    schemaProj.shape = spec.shape;
+    schemaProj.trailLength = Math.max(8, Math.min(255, Math.round(spec.trailLength)));
+    schemaProj.isDevastator = false;
+
+    state.projectiles.set(id, schemaProj);
+    this.projectileRuntime.set(id, {
+      id,
+      faction: 'ENEMY',
+      ownerSessionId: enemyId,
+      sourceName: archetype.displayName,
+      damage: spec.damage,
+      radius: spec.radius,
+      explosionRadius: spec.explosionRadius ?? 0,
+      splashDamage: spec.splashDamage ?? 0,
+      remainingLifetimeMs: spec.lifetimeMs,
+      consumed: false,
+    });
+    return id;
   }
 
   private spawnPlayerProjectile(
@@ -1527,10 +1651,12 @@ export class ServerPlayerProgression {
     colorHex: string,
     isDevastator: boolean,
     explosionRadius: number,
-    splashDamage: number
+    splashDamage: number,
+    shape: ProjectileShapeType = 'CIRCLE',
+    trailLength: number = 16
   ): void {
     // Limitar proyectiles simultáneos por sala para proteger ancho de banda
-    if (this.projectileRuntime.size >= 140) {
+    if (this.projectileRuntime.size >= 160) {
       return;
     }
 
@@ -1542,23 +1668,29 @@ export class ServerPlayerProgression {
     const schemaProj = new ProjectileSchema();
     schemaProj.id = id;
     schemaProj.ownerSessionId = player.sessionId;
+    schemaProj.faction = 'PLAYER';
     schemaProj.x = Math.round(x * 10) / 10;
     schemaProj.y = Math.round(y * 10) / 10;
     schemaProj.vx = Math.round(vx * 10) / 10;
     schemaProj.vy = Math.round(vy * 10) / 10;
     schemaProj.radius = Math.max(3, Math.min(30, Math.round(radius)));
     schemaProj.colorHex = colorHex;
+    schemaProj.shape = shape;
+    schemaProj.trailLength = Math.max(8, Math.min(255, Math.round(trailLength)));
     schemaProj.isDevastator = isDevastator;
 
     state.projectiles.set(id, schemaProj);
     this.projectileRuntime.set(id, {
       id,
+      faction: 'PLAYER',
       ownerSessionId: player.sessionId,
+      sourceName: player.name,
       damage,
       radius,
       explosionRadius,
       splashDamage,
       remainingLifetimeMs: lifetimeMs,
+      consumed: false,
     });
   }
 

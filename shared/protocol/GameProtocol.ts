@@ -125,6 +125,8 @@ export interface OnlineActionFeedbackPayload {
 
 export type OnlineCombatEventKind =
   | 'SHOT_FIRED'
+  | 'ENEMY_SHOT_FIRED'
+  | 'SAFE_ZONE_INTERCEPTED'
   | 'PROJECTILE_IMPACT'
   | 'POLYGON_DESTROYED'
   | 'ENEMY_DESTROYED'
@@ -148,6 +150,7 @@ export interface OnlineCombatEventPayload {
   readonly eventId: string;
   readonly kind: OnlineCombatEventKind;
   readonly sessionId: string;
+  readonly enemyId?: string;
   readonly x: number;
   readonly y: number;
   readonly angleRad?: number;

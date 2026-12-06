@@ -122,6 +122,69 @@ export class OnlineAudioController {
         return;
       }
 
+      case 'ENEMY_SHOT_FIRED': {
+        const throttleKey = `enemy:${event.enemyId ?? event.archetypeId ?? 'ai'}`;
+        const prevShot = this.lastShotPlayedAtBySession.get(throttleKey) ?? -Infinity;
+        if (nowMs - prevShot < 60) {
+          return;
+        }
+        this.lastShotPlayedAtBySession.set(throttleKey, nowMs);
+
+        const arch = event.archetypeId ?? 'SENTINEL_SCOUT';
+        if (arch === 'COLOSO_BLINDADO') {
+          if (
+            !this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+              volume: 0.44 * spatialGain,
+              detune: -280,
+            })
+          ) {
+            this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+              volume: 0.4 * spatialGain,
+              detune: -520,
+            });
+          }
+          return;
+        }
+        if (arch === 'FRANCOTIRADOR') {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.46 * spatialGain,
+            detune: 540,
+          });
+          return;
+        }
+        if (arch === 'INTERCEPTOR_VELOZ') {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.28 * spatialGain,
+            detune: 360,
+          });
+          return;
+        }
+        if (arch === 'VANGUARD_STRIKER') {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.36 * spatialGain,
+            detune: -160,
+          });
+          return;
+        }
+        this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+          volume: 0.32 * spatialGain,
+          detune: 120,
+        });
+        return;
+      }
+
+      case 'SAFE_ZONE_INTERCEPTED': {
+        if (nowMs - this.lastImpactSoundAtMs < IMPACT_THROTTLE_MS) {
+          return;
+        }
+        this.lastImpactSoundAtMs = nowMs;
+        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.26 * spatialGain,
+          detune: 480,
+        });
+        return;
+      }
+
       case 'PROJECTILE_IMPACT': {
         if (nowMs - this.lastImpactSoundAtMs < IMPACT_THROTTLE_MS) {
           return;

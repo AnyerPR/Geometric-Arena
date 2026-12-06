@@ -52,6 +52,7 @@ import {
   type AuxiliarySlotTelemetryState,
   type BossArchetypeId,
   type BossSystemTelemetryState,
+  type EnemyAIState,
   type EnemyArchetypeId,
   type EnemyRadarPoint,
   type EvolutionDefinitionSpec,
@@ -174,10 +175,12 @@ interface SyncedEnemyActor {
   serverAimAngle: number;
   hp: number;
   maxHp: number;
+  aiState: EnemyAIState;
 }
 
 interface SyncedProjectileActor {
   readonly id: string;
+  faction: 'PLAYER' | 'ENEMY';
   x: number;
   y: number;
   vx: number;
@@ -1048,6 +1051,56 @@ export class OnlineArenaScene extends Phaser.Scene {
         return;
       }
 
+      case 'ENEMY_SHOT_FIRED': {
+        const enemyActor = event.enemyId
+          ? this.enemyActors.get(event.enemyId)
+          : undefined;
+        if (enemyActor) {
+          enemyActor.entity.triggerBarrelRecoil();
+          const spec =
+            ENEMY_ARCHETYPES[enemyActor.archetypeId] ??
+            ENEMY_ARCHETYPES.SENTINEL_SCOUT;
+          for (const mount of spec.weapon.mounts) {
+            const muzzle = enemyActor.entity.getMountMuzzleWorldPosition(mount);
+            this.vfxSystem?.spawnMuzzleFlash(
+              muzzle.position.x,
+              muzzle.position.y,
+              muzzle.directionAngleRad,
+              eventColor,
+              now
+            );
+          }
+        } else {
+          this.vfxSystem?.spawnMuzzleFlash(
+            event.x,
+            event.y,
+            event.angleRad ?? 0,
+            eventColor,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'SAFE_ZONE_INTERCEPTED': {
+        this.vfxSystem?.spawnProjectileImpact(
+          event.x,
+          event.y,
+          event.radiusPx ?? 10,
+          0x34d399,
+          now
+        );
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          36,
+          0x34d399,
+          240,
+          now
+        );
+        return;
+      }
+
       case 'PROJECTILE_IMPACT': {
         this.vfxSystem?.spawnProjectileImpact(
           event.x,
@@ -1576,6 +1629,12 @@ export class OnlineArenaScene extends Phaser.Scene {
         );
         entity.setHullRotation(enemy.hullRotation);
         entity.setAimAngle(enemy.aimAngle);
+        entity.setAIState(enemy.aiState);
+        entity.setTelegraphState(
+          enemy.telegraphActive,
+          enemy.telegraphProgress,
+          enemy.telegraphRangePx
+        );
         const body = entity.getPhysicsBody();
         if (body) {
           body.setVelocity(0, 0);
@@ -1591,6 +1650,7 @@ export class OnlineArenaScene extends Phaser.Scene {
           serverAimAngle: enemy.aimAngle,
           hp: enemy.hp,
           maxHp: enemy.maxHp,
+          aiState: enemy.aiState,
         });
       } else {
         if (enemy.hp < existing.hp && enemy.hp > 0) {
@@ -1602,6 +1662,13 @@ export class OnlineArenaScene extends Phaser.Scene {
         existing.serverAimAngle = enemy.aimAngle;
         existing.hp = enemy.hp;
         existing.maxHp = enemy.maxHp;
+        existing.aiState = enemy.aiState;
+        existing.entity.setAIState(enemy.aiState);
+        existing.entity.setTelegraphState(
+          enemy.telegraphActive,
+          enemy.telegraphProgress,
+          enemy.telegraphRangePx
+        );
       }
     }
 
@@ -1621,21 +1688,26 @@ export class OnlineArenaScene extends Phaser.Scene {
     for (const proj of projectiles) {
       activeIds.add(proj.id);
       const existing = this.projectileActors.get(proj.id);
-      const colorNum = cssHexToColorNumber(proj.colorHex, 0x38bdf8);
-      const ownerActor = this.actors.get(proj.ownerSessionId);
+      const fallbackColor = proj.faction === 'ENEMY' ? 0xf43f5e : 0x38bdf8;
+      const colorNum = cssHexToColorNumber(proj.colorHex, fallbackColor);
+      const ownerActor =
+        proj.faction === 'PLAYER'
+          ? this.actors.get(proj.ownerSessionId)
+          : undefined;
       const ownerEvo = ownerActor
         ? getEvolutionDefOrBase(ownerActor.appliedEvolutionId)
         : null;
       const shape: EvolutionDefinitionSpec['weaponLoadout']['projectileSpec']['shape'] = proj.isDevastator
         ? 'HEXAGON'
-        : (ownerEvo?.weaponLoadout.projectileSpec.shape ?? 'CIRCLE');
+        : proj.shape || ownerEvo?.weaponLoadout.projectileSpec.shape || 'CIRCLE';
       const trailLength = proj.isDevastator
         ? 38
-        : (ownerEvo?.weaponLoadout.projectileSpec.trailLength ?? 16);
+        : proj.trailLength || ownerEvo?.weaponLoadout.projectileSpec.trailLength || 16;
 
       if (!existing) {
         this.projectileActors.set(proj.id, {
           id: proj.id,
+          faction: proj.faction,
           x: proj.x,
           y: proj.y,
           vx: proj.vx,
@@ -1647,6 +1719,7 @@ export class OnlineArenaScene extends Phaser.Scene {
           isDevastator: proj.isDevastator,
         });
       } else {
+        existing.faction = proj.faction;
         existing.x = proj.x;
         existing.y = proj.y;
         existing.vx = proj.vx;
@@ -1710,9 +1783,14 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.projectilesGraphics.fillCircle(proj.x, proj.y, r + 3.5);
       }
 
-      // 3. Geometría fiel al proyectil de la evolución (CIRCLE / DIAMOND / HEXAGON / BOLT)
+      // 3. Geometría fiel al proyectil (CIRCLE / DIAMOND / HEXAGON / BOLT) diferenciando aliados vs enemigos
+      const strokeCol = proj.faction === 'ENEMY' ? 0xffe4e6 : 0xe0f2fe;
       this.projectilesGraphics.fillStyle(proj.colorNum, 0.96);
-      this.projectilesGraphics.lineStyle(1.6, 0xe0f2fe, 0.95);
+      this.projectilesGraphics.lineStyle(
+        proj.faction === 'ENEMY' ? 2 : 1.6,
+        strokeCol,
+        0.95
+      );
 
       if (proj.shape === 'DIAMOND') {
         const pts = [
@@ -2637,17 +2715,28 @@ export class OnlineArenaScene extends Phaser.Scene {
       ...ZERO_ENEMY_COUNTS,
     };
     const enemyRadarPoints: EnemyRadarPoint[] = [];
+    let enemiesAlertedCount = 0;
     this.enemyActors.forEach((enemy) => {
       const pos = enemy.entity.getPosition();
       enemyCountsByArchetype[enemy.archetypeId] =
         (enemyCountsByArchetype[enemy.archetypeId] ?? 0) + 1;
+      if (enemy.aiState !== 'PATROL') {
+        enemiesAlertedCount += 1;
+      }
       enemyRadarPoints.push({
         id: enemy.id,
         x: Math.round(pos.x),
         y: Math.round(pos.y),
         archetypeId: enemy.archetypeId,
-        aiState: 'PATROL',
+        aiState: enemy.aiState,
       });
+    });
+
+    let enemyProjectilesActiveCount = 0;
+    this.projectileActors.forEach((proj) => {
+      if (proj.faction === 'ENEMY') {
+        enemyProjectilesActiveCount += 1;
+      }
     });
 
     const playersDots: OnlineArenaPlayerMinimapDot[] = [];
@@ -2734,13 +2823,13 @@ export class OnlineArenaScene extends Phaser.Scene {
       weaponReady: weaponHeatState.canFirePrimary && !isInsideSafeZone,
       shotsTriggered: fallbackPlayer.shotsFiredCount,
       activeProjectiles: this.projectileActors.size,
-      enemyProjectilesActive: 0,
+      enemyProjectilesActive: enemyProjectilesActiveCount,
       activePolygons: this.polygonActors.size,
       outerRegionPolygons: this.polygonActors.size,
       polygonsDestroyed: fallbackPlayer.polygonsDestroyed,
       activeEnemies: this.enemyActors.size,
       enemiesDefeated: fallbackPlayer.enemiesDefeated,
-      enemiesAlerted: 0,
+      enemiesAlerted: enemiesAlertedCount,
       enemyCountsByArchetype,
       enemyRadarPoints,
       safeZone: safeZoneTelemetry,
