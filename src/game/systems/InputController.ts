@@ -49,6 +49,8 @@ interface GamepadPreviousButtonsState {
   interact: boolean;
   minimap: boolean;
   hud: boolean;
+  evolutionTree: boolean;
+  cancelB: boolean;
 }
 
 const STICK_MOVE_DEADZONE = 0.18;
@@ -93,6 +95,8 @@ export class InputController {
     interact: false,
     minimap: false,
     hud: false,
+    evolutionTree: false,
+    cancelB: false,
   };
 
   private readonly handleWindowPointerMove: (event: PointerEvent) => void;
@@ -328,6 +332,8 @@ export class InputController {
     let gamepadInteractJustPressed = false;
     let gamepadMinimapJustPressed = false;
     let gamepadHudJustPressed = false;
+    let gamepadEvolutionTreeJustPressed = false;
+    let gamepadCancelBJustPressed = false;
 
     if (pad) {
       this.gamepadConnected = true;
@@ -383,6 +389,7 @@ export class InputController {
       // LB (4) o R3 (11): Interactuar con Estación [F]
       // Select/Back (8): Minimapa [M]
       // Start/Options (9): Mostrar/Ocultar HUD [V]
+      // L3 (10): Abrir/Cerrar Árbol de Evoluciones [T]
       const rtPressed = this.isGamepadButtonPressed(
         pad,
         7,
@@ -403,6 +410,7 @@ export class InputController {
         this.isGamepadButtonPressed(pad, 11);
       const selectPressed = this.isGamepadButtonPressed(pad, 8);
       const startPressed = this.isGamepadButtonPressed(pad, 9);
+      const l3Pressed = this.isGamepadButtonPressed(pad, 10);
 
       gamepadPrimaryFire = rtPressed || rbPressed;
       gamepadAbilityPressed = aPressed;
@@ -416,7 +424,8 @@ export class InputController {
         yPressed ||
         lbPressed ||
         selectPressed ||
-        startPressed
+        startPressed ||
+        l3Pressed
       ) {
         this.activeInputMode = 'GAMEPAD';
       }
@@ -431,6 +440,9 @@ export class InputController {
       gamepadMinimapJustPressed =
         selectPressed && !this.prevGamepadButtons.minimap;
       gamepadHudJustPressed = startPressed && !this.prevGamepadButtons.hud;
+      gamepadEvolutionTreeJustPressed =
+        l3Pressed && !this.prevGamepadButtons.evolutionTree;
+      gamepadCancelBJustPressed = bPressed && !this.prevGamepadButtons.cancelB;
 
       this.prevGamepadButtons = {
         ability: gamepadAbilityPressed,
@@ -440,6 +452,8 @@ export class InputController {
         interact: lbPressed,
         minimap: selectPressed,
         hud: startPressed,
+        evolutionTree: l3Pressed,
+        cancelB: bPressed,
       };
     } else if (this.gamepadConnected) {
       this.refreshConnectedGamepadMetadata();
@@ -451,6 +465,8 @@ export class InputController {
         interact: false,
         minimap: false,
         hud: false,
+        evolutionTree: false,
+        cancelB: false,
       };
     }
 
@@ -567,6 +583,8 @@ export class InputController {
       isAuxSlot2JustPressed,
       isMinimapToggleJustPressed,
       isHudToggleJustPressed,
+      isEvolutionTreeToggleJustPressed: gamepadEvolutionTreeJustPressed,
+      isGamepadCancelJustPressed: gamepadCancelBJustPressed,
       timestamp: currentTimeMs,
     };
   }

@@ -34,6 +34,19 @@ export const SELECTABLE_EVOLUTION_BRANCHES: readonly SelectableEvolutionBranch[]
   ['ASSAULT', 'ARTILLERY', 'DEFENSE'];
 
 /**
+ * Las dos habilidades auxiliares de la Máquina de Habilidades con mayor sinergia
+ * y compatibilidad táctica para cada rama de evolución (Ranuras [1] y [2]).
+ */
+export const COMPATIBLE_AUXILIARY_SKILL_IDS_BY_BRANCH: Readonly<
+  Record<EvolutionBranch, readonly [string, string]>
+> = {
+  BASE: ['aux-kinetic-pulse', 'aux-regenerative-field'],
+  ASSAULT: ['aux-kinetic-pulse', 'aux-emp-discharge'],
+  ARTILLERY: ['aux-emp-discharge', 'aux-temporal-armor'],
+  DEFENSE: ['aux-regenerative-field', 'aux-temporal-armor'],
+};
+
+/**
  * Catálogo declarativo del árbol de evoluciones ramificadas.
  * 100% libre de dependencias de Phaser. Cada nivel (5, 10, 15 y 20) define cambios
  * acumulativos reales en silueta, tamaño, blindaje, colores, cañones, proyectiles, movimiento y vida.

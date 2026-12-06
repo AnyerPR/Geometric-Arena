@@ -41,14 +41,16 @@ export interface EvolutionSystemCallbacks {
 }
 
 /**
- * Sistema modular de evoluciones ramificadas, 100% independiente de Phaser.
+ * Sistema modular de evoluciones ramificadas con confirmación manual,
+ * 100% independiente de Phaser.
  *
  * Responsabilidades:
  * - Mantener la evolución actual, la rama excluyente seleccionada y el historial.
- * - Comprobar qué evoluciones están disponibles según el nivel alcanzado y la rama activa.
- * - Validar estrictamente requisitos de nivel, prerequisito anterior y no-duplicación.
- * - Impedir el cambio de rama una vez elegida durante la partida.
- * - Notificar a la escena cuándo debe pausar el combate para presentar una elección.
+ * - Desbloquear la posibilidad de evolucionar al alcanzar niveles 5, 10, 15 y 20
+ *   SIN pausar automáticamente la partida ni abrir menús forzados.
+ * - Validar estrictamente requisitos de nivel, prerequisito anterior, exclusividad de rama
+ *   y no-duplicación al confirmar manualmente desde el Árbol de Evoluciones [T].
+ * - Conservar todo el nivel y la experiencia al posponer evoluciones.
  */
 export class EvolutionSystem {
   private readonly definitionsById: Map<string, EvolutionDefinitionSpec> =
@@ -61,6 +63,7 @@ export class EvolutionSystem {
   private currentEvolutionId: string;
   private selectedBranch: SelectableEvolutionBranch | null = null;
   private pendingChoice: PendingEvolutionChoice | null = null;
+  private lastKnownLevel: number = 1;
 
   constructor(
     definitions: readonly EvolutionDefinitionSpec[] = EVOLUTION_DEFINITIONS,
@@ -114,8 +117,12 @@ export class EvolutionSystem {
     return this.selectedBranch;
   }
 
+  /**
+   * Fase 3: Las evoluciones ya NO pausan automáticamente la partida.
+   * El combate continúa con normalidad hasta que el jugador decide abrir el árbol con [T].
+   */
   public isPausedForEvolution(): boolean {
-    return this.pendingChoice !== null;
+    return false;
   }
 
   /**
@@ -123,7 +130,7 @@ export class EvolutionSystem {
    * la exclusividad de rama y no han sido seleccionadas anteriormente.
    */
   public getAvailableEvolutions(
-    currentLevel: number
+    currentLevel: number = this.lastKnownLevel
   ): EvolutionDefinitionSpec[] {
     const candidates = this.definitionsList.filter((def) => {
       if (def.branch === 'BASE') return false;
@@ -140,29 +147,39 @@ export class EvolutionSystem {
 
     if (candidates.length === 0) return [];
 
-    // Asegurar que siempre se presente el nivel hito más bajo pendiente
+    // Asegurar que siempre se presente únicamente el siguiente hito sin saltar niveles
     const minRequiredLevel = Math.min(
       ...candidates.map((def) => def.requiredLevel)
     );
     return candidates.filter((def) => def.requiredLevel === minRequiredLevel);
   }
 
+  public hasAvailableEvolution(
+    currentLevel: number = this.lastKnownLevel
+  ): boolean {
+    return this.getAvailableEvolutions(currentLevel).length > 0;
+  }
+
   /**
-   * Evalúa si el nivel alcanzado por el jugador desbloquea una elección de evolución.
-   * Los niveles normales (sin evoluciones disponibles) no abren menú ni pausan el juego.
+   * Evalúa si el nivel alcanzado por el jugador desbloquea la posibilidad de evolucionar.
+   * NO pausa la partida ni fuerza la apertura de menús: solamente actualiza las opciones
+   * disponibles y notifica al HUD para mostrar "EVOLUCIÓN DISPONIBLE".
    */
   public handleLevelReached(
     currentLevel: number
   ): PendingEvolutionChoice | null {
-    // Si ya existe una elección pendiente activa, respetarla hasta que el jugador decida
-    if (this.pendingChoice !== null) {
-      return this.pendingChoice;
-    }
+    this.lastKnownLevel = Math.max(this.lastKnownLevel, currentLevel);
 
-    const availableOptions = this.getAvailableEvolutions(currentLevel);
+    const availableOptions = this.getAvailableEvolutions(this.lastKnownLevel);
     if (availableOptions.length === 0) {
+      this.pendingChoice = null;
       return null;
     }
+
+    const hadSameMilestone =
+      this.pendingChoice !== null &&
+      this.pendingChoice.requiredLevel === availableOptions[0].requiredLevel &&
+      this.pendingChoice.options.length === availableOptions.length;
 
     const nextChoice: PendingEvolutionChoice = {
       requiredLevel: availableOptions[0].requiredLevel,
@@ -171,23 +188,27 @@ export class EvolutionSystem {
     };
 
     this.pendingChoice = nextChoice;
-    const snapshot = this.getState();
 
-    this.callbacks.onPauseStateChanged?.(true, snapshot);
-    this.callbacks.onChoiceRequired?.(nextChoice, snapshot);
+    if (!hadSameMilestone) {
+      const snapshot = this.getState();
+      this.callbacks.onChoiceRequired?.(nextChoice, snapshot);
+    }
 
     return nextChoice;
   }
 
   /**
-   * Valida y aplica la selección de una evolución.
-   * Impide seleccionar evoluciones ya desbloqueadas, sin nivel suficiente o de otra rama.
+   * Valida y aplica la confirmación manual de una evolución.
+   * Impide saltar niveles, evolucionar varias veces al mismo nivel, seleccionar
+   * evoluciones ya desbloqueadas, evolucionar sin nivel suficiente o cambiar de rama.
    */
   public selectEvolution(
     evolutionId: string,
     currentLevel: number,
     timestampMs: number
   ): EvolutionSelectionResult {
+    this.lastKnownLevel = Math.max(this.lastKnownLevel, currentLevel);
+
     const targetDef = this.definitionsById.get(evolutionId);
     if (!targetDef) {
       return {
@@ -256,15 +277,20 @@ export class EvolutionSystem {
       selectedAtTimestampMs: Math.round(timestampMs),
     });
 
-    // Limpiar la elección actual y comprobar si queda otro hito pendiente en el nivel actual
+    // Recalcular si el jugador ya posee nivel suficiente para el siguiente hito de su rama
+    // (sin pausar ni saltar niveles: seguirá requiriendo confirmación manual en el árbol)
     this.pendingChoice = null;
+    const nextAvailable = this.getAvailableEvolutions(this.lastKnownLevel);
+    if (nextAvailable.length > 0) {
+      this.pendingChoice = {
+        requiredLevel: nextAvailable[0].requiredLevel,
+        isBranchSelection: false,
+        options: nextAvailable,
+      };
+    }
+
     const stateAfterSelection = this.getState();
     this.callbacks.onEvolutionSelected?.(targetDef, stateAfterSelection);
-
-    const chainedChoice = this.handleLevelReached(currentLevel);
-    if (chainedChoice === null) {
-      this.callbacks.onPauseStateChanged?.(false, this.getState());
-    }
 
     return {
       accepted: true,
@@ -293,6 +319,17 @@ export class EvolutionSystem {
    */
   public getState(): PlayerEvolutionState {
     const current = this.getCurrentEvolution();
+    const availableDefs = this.getAvailableEvolutions(this.lastKnownLevel);
+    const availableIds = availableDefs.map((def) => def.id);
+
+    const syncedPendingChoice: PendingEvolutionChoice | null =
+      availableDefs.length > 0
+        ? {
+            requiredLevel: availableDefs[0].requiredLevel,
+            isBranchSelection: this.selectedBranch === null,
+            options: [...availableDefs],
+          }
+        : null;
 
     return {
       selectedBranch: this.selectedBranch,
@@ -300,14 +337,10 @@ export class EvolutionSystem {
       currentEvolutionName: current.name,
       unlockedEvolutionIds: Array.from(this.unlockedEvolutionIds),
       history: [...this.history],
-      pendingChoice: this.pendingChoice
-        ? {
-            requiredLevel: this.pendingChoice.requiredLevel,
-            isBranchSelection: this.pendingChoice.isBranchSelection,
-            options: [...this.pendingChoice.options],
-          }
-        : null,
-      isPausedForEvolution: this.pendingChoice !== null,
+      pendingChoice: syncedPendingChoice,
+      availableEvolutionIds: availableIds,
+      hasAvailableEvolution: availableIds.length > 0,
+      isPausedForEvolution: false,
       nextEvolutionLevel: this.getNextEvolutionLevel(),
     };
   }

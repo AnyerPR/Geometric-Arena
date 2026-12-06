@@ -33,3 +33,42 @@
     -webkit-overflow-scrolling: touch;
   }
 }
+
+.scifi-btn {
+  background: transparent;
+  border: none;
+  isolation: isolate;
+}
+
+.scifi-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-style: solid;
+  border-width: 1px;
+  border-color: transparent;
+  border-image-source: var(--scifi-btn-normal);
+  border-image-slice: 14 18 14 18 fill;
+  border-image-width: 12px 16px;
+  border-image-repeat: stretch;
+  filter: var(--scifi-btn-filter, none);
+  transition: filter 140ms ease, opacity 140ms ease;
+}
+
+.scifi-btn:not(:disabled):hover::before {
+  border-image-source: var(--scifi-btn-hover);
+}
+
+.scifi-btn:not(:disabled):active::before,
+.scifi-btn.scifi-btn--active:not(:disabled)::before {
+  border-image-source: var(--scifi-btn-active);
+}
+
+.scifi-btn:disabled::before {
+  border-image-source: var(--scifi-btn-disable);
+  filter: none;
+  opacity: 0.78;
+}
+

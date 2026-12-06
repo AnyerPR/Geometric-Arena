@@ -186,6 +186,9 @@ export class ArenaScene extends Phaser.Scene {
   private telemetryListener?: TelemetryListener;
   private onToggleMinimapFromGamepad?: () => void;
   private onToggleHudFromGamepad?: () => void;
+  private onToggleEvolutionTreeFromGamepad?: () => void;
+  private onCloseEvolutionTreeFromGamepad?: () => void;
+  private isEvolutionTreeOpen: boolean = false;
   private lastTelemetryEmitTime: number = 0;
   private currentFrameTimeMs: number = 0;
   private lastPlayerShotSoundAtMs: number = -Infinity;
@@ -210,9 +213,25 @@ export class ArenaScene extends Phaser.Scene {
   public setUiToggleCallbacks(callbacks: {
     onToggleMinimap?: () => void;
     onToggleHud?: () => void;
+    onToggleEvolutionTree?: () => void;
+    onCloseEvolutionTree?: () => void;
   }): void {
     this.onToggleMinimapFromGamepad = callbacks.onToggleMinimap;
     this.onToggleHudFromGamepad = callbacks.onToggleHud;
+    this.onToggleEvolutionTreeFromGamepad = callbacks.onToggleEvolutionTree;
+    this.onCloseEvolutionTreeFromGamepad = callbacks.onCloseEvolutionTree;
+  }
+
+  /**
+   * Activa o desactiva el bloqueo selectivo de controles de combate mientras el Árbol
+   * de Evoluciones [T] está abierto (sin pausar la partida ni interferir con el resto).
+   */
+  public setEvolutionTreeOpen(isOpen: boolean): void {
+    this.isEvolutionTreeOpen = isOpen;
+    if (isOpen) {
+      this.inputController?.resetTouchControls();
+    }
+    this.emitTelemetry(this.currentFrameTimeMs);
   }
 
   public setTouchMoveInput(x: number, y: number): void {
@@ -231,6 +250,12 @@ export class ArenaScene extends Phaser.Scene {
     this.inputController?.resetTouchControls();
   }
 
+  public setAudioMuted(muted: boolean): void {
+    if (this.sound) {
+      this.sound.mute = muted;
+    }
+  }
+
   public preload(): void {
     // 1. Precargar todos los perfiles de sonido por tanque y habilidad especial
     for (const audioAsset of ALL_TANK_AUDIO_ASSETS) {
@@ -245,6 +270,7 @@ export class ArenaScene extends Phaser.Scene {
 
   public create(): void {
     this.isSystemsCleanedUp = false;
+    this.isEvolutionTreeOpen = false;
     this.lastKilledEnemyArchetype = null;
     this.sameArchetypeKillStreak = 0;
     this.hasPlayedGameOverAudio = false;
@@ -726,49 +752,22 @@ export class ArenaScene extends Phaser.Scene {
     if (inputSnapshot.isHudToggleJustPressed) {
       this.onToggleHudFromGamepad?.();
     }
+    if (inputSnapshot.isEvolutionTreeToggleJustPressed) {
+      this.onToggleEvolutionTreeFromGamepad?.();
+    } else if (
+      this.isEvolutionTreeOpen &&
+      inputSnapshot.isGamepadCancelJustPressed
+    ) {
+      this.onCloseEvolutionTreeFromGamepad?.();
+    }
     const isPlayerDefeated = this.healthSystem.isDefeated();
     const isPausedForEvolution =
       this.evolutionSystem.isPausedForEvolution() && !isPlayerDefeated;
 
     const currentBranch = this.evolutionSystem.getCurrentEvolution().branch;
 
-    // Si la partida está en pausa por elección de evolución, bloquear controles y congelar simulación
+    // Si existiera alguna pausa explícita de evolución (desactivada en Fase 3), mantener salvaguarda
     if (isPausedForEvolution) {
-      this.economySystem.update(
-        this.player.getPosition(),
-        time,
-        true,
-        false,
-        false,
-        this.player,
-        delta
-      );
-      if (inputSnapshot.isSpecialAbilityJustPressed) {
-        this.abilitySystem.tryActivate(this.player, time, true, false);
-      }
-      if (inputSnapshot.isParryJustPressed) {
-        this.parrySystem.tryActivate(true, false);
-      }
-      if (inputSnapshot.isAuxSlot1JustPressed) {
-        this.economySystem.tryActivateAuxiliarySlot(
-          'SLOT_1',
-          this.player,
-          currentBranch,
-          time,
-          true,
-          false
-        );
-      }
-      if (inputSnapshot.isAuxSlot2JustPressed) {
-        this.economySystem.tryActivateAuxiliarySlot(
-          'SLOT_2',
-          this.player,
-          currentBranch,
-          time,
-          true,
-          false
-        );
-      }
       if (time - this.lastTelemetryEmitTime >= 50) {
         this.lastTelemetryEmitTime = time;
         this.emitTelemetry(time);
@@ -778,12 +777,24 @@ export class ArenaScene extends Phaser.Scene {
 
     const isStationModalOpen =
       this.economySystem.getState(time).activeStationModal !== null;
-    const effectiveInputSnapshot = isStationModalOpen
+    const effectiveInputSnapshot = this.isEvolutionTreeOpen
       ? {
           ...inputSnapshot,
           isPrimaryFirePressed: false,
+          isSecondaryFirePressed: false,
+          isSpecialAbilityPressed: false,
+          isSpecialAbilityJustPressed: false,
+          isParryJustPressed: false,
+          isAuxSlot1JustPressed: false,
+          isAuxSlot2JustPressed: false,
+          isStationInteractJustPressed: false,
         }
-      : inputSnapshot;
+      : isStationModalOpen
+        ? {
+            ...inputSnapshot,
+            isPrimaryFirePressed: false,
+          }
+        : inputSnapshot;
 
     if (!isPlayerDefeated) {
       // 2. Actualizar movimiento físico y colisión con límites
@@ -944,6 +955,13 @@ export class ArenaScene extends Phaser.Scene {
    * y reanuda la partida si no quedan elecciones pendientes.
    */
   public selectEvolution(evolutionId: string): EvolutionSelectionResult {
+    if (this.healthSystem.isDefeated()) {
+      return {
+        accepted: false,
+        reason: 'INVALID_TARGET',
+        state: this.evolutionSystem.getState(),
+      };
+    }
     const result = this.evolutionSystem.selectEvolution(
       evolutionId,
       this.experienceSystem.getCurrentLevel(),

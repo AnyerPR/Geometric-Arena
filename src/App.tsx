@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Phaser from 'phaser';
 import {
   Crosshair,
@@ -35,7 +35,20 @@ import {
   EyeOff,
   Smartphone,
 } from 'lucide-react';
+import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MobileTouchControls } from './components/MobileTouchControls';
+import {
+  SciFiBar,
+  SciFiButton,
+  SciFiCheckbox,
+  SciFiPanel,
+  SkillArtIcon,
+  UiIcon,
+} from './components/SciFiUiKit';
+import {
+  BOSS_CREST_ICON_URL,
+  UI_CHROME_ASSETS,
+} from './game/config/UiAssetsConfig';
 import { TouchOneShotAction } from './game/systems/InputController';
 import { ARENA_CONFIG } from './game/config/ArenaConfig';
 import {
@@ -123,6 +136,8 @@ const INITIAL_EVOLUTION_STATE: PlayerEvolutionState = {
     },
   ],
   pendingChoice: null,
+  availableEvolutionIds: [],
+  hasAvailableEvolution: false,
   isPausedForEvolution: false,
   nextEvolutionLevel: EVOLUTION_MILESTONE_LEVELS[0],
 };
@@ -665,8 +680,14 @@ export default function App() {
     () => !detectCompactViewport()
   );
   const [showCombatHud, setShowCombatHud] = useState<boolean>(true);
+  const [showEvolutionTree, setShowEvolutionTree] = useState<boolean>(false);
+  const [evolutionTreeFeedback, setEvolutionTreeFeedback] = useState<{
+    kind: 'SUCCESS' | 'ERROR';
+    text: string;
+  } | null>(null);
   const [showMobileMenu, setShowMobileMenu] = useState<boolean>(false);
   const [showControlsGuide, setShowControlsGuide] = useState<boolean>(false);
+  const [isAudioMuted, setIsAudioMuted] = useState<boolean>(false);
   const [showTacticalDetails, setShowTacticalDetails] =
     useState<boolean>(false);
   const [showArchitecturePanel, setShowArchitecturePanel] =
@@ -717,6 +738,17 @@ export default function App() {
     arenaScene.setUiToggleCallbacks({
       onToggleMinimap: () => setShowMinimap((prev) => !prev),
       onToggleHud: () => setShowCombatHud((prev) => !prev),
+      onToggleEvolutionTree: () => {
+        setEvolutionTreeFeedback(null);
+        setShowEvolutionTree((prev) => {
+          const next = !prev;
+          if (next) {
+            sceneRef.current?.closeStationModal();
+          }
+          return next;
+        });
+      },
+      onCloseEvolutionTree: () => setShowEvolutionTree(false),
     });
     sceneRef.current = arenaScene;
 
@@ -729,7 +761,19 @@ export default function App() {
     };
   }, []);
 
-  // Conmutadores rápidos: Tecla M (Minimapa) y Tecla V (HUD de Vida, Parry y Habilidades)
+  // Sincronizar el bloqueo selectivo de combate con ArenaScene al abrir/cerrar el Árbol de Evoluciones [T]
+  useEffect(() => {
+    const isTreeEffectivelyOpen = showEvolutionTree && !telemetry.isDefeated;
+    sceneRef.current?.setEvolutionTreeOpen(isTreeEffectivelyOpen);
+  }, [showEvolutionTree, telemetry.isDefeated]);
+
+  useEffect(() => {
+    if (telemetry.isDefeated && showEvolutionTree) {
+      setShowEvolutionTree(false);
+    }
+  }, [telemetry.isDefeated, showEvolutionTree]);
+
+  // Conmutadores rápidos: Tecla M (Minimapa), Tecla V (HUD), Tecla T (Árbol de Evoluciones) y Escape (Cerrar)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat) return;
@@ -750,6 +794,24 @@ export default function App() {
         event.key === 'V'
       ) {
         setShowCombatHud((prev) => !prev);
+      } else if (
+        event.code === 'KeyT' ||
+        event.key === 't' ||
+        event.key === 'T'
+      ) {
+        setEvolutionTreeFeedback(null);
+        setShowEvolutionTree((prev) => {
+          const next = !prev;
+          if (next) {
+            sceneRef.current?.closeStationModal();
+          }
+          return next;
+        });
+      } else if (event.code === 'Escape' || event.key === 'Escape') {
+        setShowEvolutionTree(false);
+        setShowControlsGuide(false);
+        setShowMobileMenu(false);
+        sceneRef.current?.closeStationModal();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -777,7 +839,17 @@ export default function App() {
     sceneRef.current?.recenterPlayerInArena();
   };
 
+  const handleToggleAudioMute = () => {
+    setIsAudioMuted((prev) => {
+      const next = !prev;
+      sceneRef.current?.setAudioMuted(next);
+      return next;
+    });
+  };
+
   const handleRestartMatch = () => {
+    setShowEvolutionTree(false);
+    setEvolutionTreeFeedback(null);
     setEconomySuiteResult(null);
     setPhase2SuiteResult(null);
     setBranchLockTestResult(null);
@@ -865,7 +937,38 @@ export default function App() {
     setBranchLockTestResult(null);
     setAbilityTestResult(null);
     setCleanupTestResult(null);
-    sceneRef.current?.selectEvolution(evolutionId);
+    const result = sceneRef.current?.selectEvolution(evolutionId);
+    if (!result) return;
+    if (result.accepted && result.selectedEvolution) {
+      setEvolutionTreeFeedback({
+        kind: 'SUCCESS',
+        text: `Evolución confirmada: ${result.selectedEvolution.name}`,
+      });
+    } else {
+      const reasonMap: Record<string, string> = {
+        LEVEL_TOO_LOW: 'Nivel insuficiente para esta evolución.',
+        BRANCH_LOCKED: 'No puedes cambiar de rama durante esta partida.',
+        INVALID_PREREQUISITE: 'Debes evolucionar al nivel anterior primero.',
+        ALREADY_UNLOCKED: 'Esta evolución ya fue desbloqueada.',
+        INVALID_TARGET: 'El chasis inicial no se puede volver a seleccionar.',
+        NOT_FOUND: 'Evolución no encontrada.',
+      };
+      setEvolutionTreeFeedback({
+        kind: 'ERROR',
+        text: reasonMap[result.reason ?? ''] ?? 'Evolución no disponible.',
+      });
+    }
+  };
+
+  const handleToggleEvolutionTree = () => {
+    setEvolutionTreeFeedback(null);
+    setShowEvolutionTree((prev) => {
+      const next = !prev;
+      if (next) {
+        sceneRef.current?.closeStationModal();
+      }
+      return next;
+    });
   };
 
   const handleSimulateLevel = (targetLevel: number) => {
@@ -1009,10 +1112,7 @@ export default function App() {
   const slot1Ui = getAuxiliarySlotUi(slot1State);
   const slot2Ui = getAuxiliarySlotUi(slot2State);
 
-  const isEvolutionModalVisible =
-    evolution.isPausedForEvolution &&
-    evolution.pendingChoice !== null &&
-    !telemetry.isDefeated;
+  const isEvolutionModalVisible = showEvolutionTree && !telemetry.isDefeated;
   const activeBranchLabel = evolution.selectedBranch
     ? EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]
     : 'Base';
@@ -1097,7 +1197,17 @@ export default function App() {
   };
 
   return (
-    <div className="relative w-screen h-dvh overflow-hidden bg-[#070b14] text-slate-100 select-none">
+    <div
+      className="relative w-screen h-dvh overflow-hidden bg-[#040d10] text-slate-100 select-none"
+      style={
+        {
+          '--scifi-btn-normal': `url("${UI_CHROME_ASSETS.BUTTON_NORMAL}")`,
+          '--scifi-btn-hover': `url("${UI_CHROME_ASSETS.BUTTON_HOVER}")`,
+          '--scifi-btn-active': `url("${UI_CHROME_ASSETS.BUTTON_ACTIVE}")`,
+          '--scifi-btn-disable': `url("${UI_CHROME_ASSETS.BUTTON_DISABLE}")`,
+        } as React.CSSProperties
+      }
+    >
       {/* Contenedor del motor Phaser 3 */}
       <div
         ref={gameContainerRef}
@@ -1105,16 +1215,17 @@ export default function App() {
         aria-label="Lienzo interactivo de Geometric Arena"
       />
 
-      {/* Barra Superior discreta en el borde superior (ultra-compacta en móviles) */}
-      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-slate-950/85 backdrop-blur-md border-b border-slate-800/80">
+      {/* Barra Superior sci-fi en el borde superior (ultra-compacta en móviles) */}
+      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-          <span className="text-xs sm:text-base font-bold tracking-tight text-slate-100 whitespace-nowrap">
+          <span className="inline-flex items-center gap-1.5 text-xs sm:text-base font-bold tracking-tight text-teal-50 whitespace-nowrap">
+            <UiIcon name="TARGET" size={16} className="hidden sm:inline-block" />
             <span className="sm:hidden">G. Arena</span>
             <span className="hidden sm:inline">Geometric Arena</span>
           </span>
           {telemetry.safeZone.playerInside && (
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/40 text-[10px] font-mono-tabular text-cyan-300">
-              <ShieldCheck className="w-3 h-3 text-cyan-400 shrink-0" />
+            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-950/85 border border-teal-400/45 text-[10px] font-mono-tabular text-teal-200">
+              <UiIcon name="SHIELD" size={12} />
               <span>Zona Segura</span>
             </span>
           )}
@@ -1122,53 +1233,76 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShowControlsGuide((prev) => !prev)}
-              className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded bg-emerald-950/85 border border-emerald-500/50 text-[10px] font-mono-tabular text-emerald-300 hover:bg-emerald-900/70 transition-colors cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded bg-emerald-950/85 border border-emerald-400/50 text-[10px] font-mono-tabular text-emerald-200 hover:bg-emerald-900/70 transition-colors cursor-pointer shrink-0"
               title={`Mando conectado: ${inputDevice.id ?? 'Gamepad'} · Ver controles`}
             >
-              <Gamepad2 className="w-3 h-3 text-emerald-400 shrink-0" />
+              <UiIcon name="GAMEPAD_CHAT" size={12} />
               <span className="hidden sm:inline">Mando</span>
             </button>
           )}
         </div>
 
-        <nav className="hidden md:flex items-center gap-3.5 text-xs font-medium text-slate-300">
-          <button
-            type="button"
-            onClick={handleRecenter}
-            disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
-            className="hover:text-sky-400 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Centrar Tanque
-          </button>
+        <nav className="hidden md:flex items-center gap-3 text-xs font-medium text-teal-100/80">
           <button
             type="button"
             onClick={handleZoomOut}
-            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Alejar cámara"
           >
-            Alejar
+            <UiIcon name="MINUS" size={12} />
+            <span>Alejar</span>
           </button>
           <button
             type="button"
             onClick={handleZoomIn}
-            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Acercar cámara"
           >
-            Acercar
+            <UiIcon name="PLUS" size={12} />
+            <span>Acercar</span>
           </button>
           <button
             type="button"
             onClick={() => setShowMinimap((prev) => !prev)}
-            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="Mostrar u ocultar el minimapa (Tecla M)"
           >
-            {showMinimap ? 'Ocultar Mapa [M]' : 'Mostrar Mapa [M]'}
+            <UiIcon name="PIN" size={13} className={showMinimap ? '' : 'opacity-45'} />
+            <span>{showMinimap ? 'Mapa [M]' : 'Ver Mapa [M]'}</span>
           </button>
           <button
             type="button"
             onClick={() => setShowCombatHud((prev) => !prev)}
-            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="Mostrar u ocultar estadísticas de Vida, Parry y Habilidades (Tecla V)"
           >
-            {showCombatHud ? 'Ocultar HUD [V]' : 'Mostrar HUD [V]'}
+            <span>{showCombatHud ? 'HUD [V]' : 'Ver HUD [V]'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleEvolutionTree}
+            disabled={telemetry.isDefeated}
+            className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:pointer-events-none ${
+              evolution.hasAvailableEvolution
+                ? 'text-amber-300 hover:text-amber-200 font-bold'
+                : 'hover:text-teal-300'
+            }`}
+            title="Abrir o cerrar el Árbol de Evoluciones (Tecla T)"
+          >
+            <UiIcon
+              name="TREE"
+              size={14}
+              filter={
+                evolution.hasAvailableEvolution
+                  ? 'hue-rotate(-128deg) saturate(1.8) brightness(1.15)'
+                  : undefined
+              }
+            />
+            <span>
+              {evolution.hasAvailableEvolution
+                ? 'Evolución [T]!'
+                : 'Evoluciones [T]'}
+            </span>
           </button>
           <button
             type="button"
@@ -1176,17 +1310,17 @@ export default function App() {
             className={`inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               inputDevice.connected
                 ? 'text-emerald-300 hover:text-emerald-200'
-                : 'hover:text-sky-400'
+                : 'hover:text-teal-300'
             }`}
             title="Ver controles de teclado, táctiles y mando"
           >
-            <Gamepad2 className="w-3.5 h-3.5" />
-            <span>Mando</span>
+            <UiIcon name="GAMEPAD_CHAT" size={13} />
+            <span>Controles</span>
           </button>
           <button
             type="button"
             onClick={() => setShowArchitecturePanel((prev) => !prev)}
-            className="hover:text-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {showArchitecturePanel ? 'Ocultar Pruebas' : 'Pruebas'}
           </button>
@@ -1194,42 +1328,88 @@ export default function App() {
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Contadores visibles y discretos de Recursos (Módulos y Piezas) */}
-          <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] sm:text-xs font-mono-tabular">
+          <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg bg-[#05181c]/95 border border-teal-500/35 text-[11px] sm:text-xs font-mono-tabular">
             <span
-              className="inline-flex items-center gap-1 text-cyan-300 font-semibold"
+              className="inline-flex items-center gap-1 text-teal-200 font-semibold"
               title="Módulos obtenidos de Enemigos y Jefes"
             >
-              <Cpu className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-cyan-400 shrink-0" />
+              <UiIcon name="MODULES" size={14} />
               <span>{economy.modules}</span>
-              <span className="hidden sm:inline text-[10px] text-slate-400 font-sans">
+              <span className="hidden sm:inline text-[10px] text-teal-300/65 font-sans">
                 Mód.
               </span>
             </span>
-            <span className="text-slate-700" aria-hidden="true">
+            <span className="text-teal-800" aria-hidden="true">
               |
             </span>
             <span
               className="inline-flex items-center gap-1 text-amber-300 font-semibold"
               title="Piezas obtenidas de Polígonos y Jefes"
             >
-              <Wrench className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0" />
+              <UiIcon
+                name="PARTS"
+                size={14}
+                filter="hue-rotate(-130deg) saturate(1.6) brightness(1.1)"
+              />
               <span>{economy.parts}</span>
-              <span className="hidden sm:inline text-[10px] text-slate-400 font-sans">
+              <span className="hidden sm:inline text-[10px] text-teal-300/65 font-sans">
                 Pzs.
               </span>
             </span>
           </div>
 
-          {/* Botones rápidos en móviles: HUD, Mapa y Menú plegable (no invaden la pantalla) */}
+          {/* Botón real de Sonido Activo / Silenciado */}
+          <button
+            type="button"
+            onClick={handleToggleAudioMute}
+            aria-label={isAudioMuted ? 'Activar sonido' : 'Silenciar sonido'}
+            title={isAudioMuted ? 'Activar sonido del juego' : 'Silenciar sonido del juego'}
+            className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+              isAudioMuted
+                ? 'bg-rose-950/60 border-rose-500/45'
+                : 'bg-[#05181c]/95 border-teal-500/35 hover:border-teal-300/75'
+            }`}
+          >
+            <UiIcon
+              name={isAudioMuted ? 'SOUND_OFF' : 'SOUND_ON'}
+              size={15}
+              className={isAudioMuted ? 'opacity-65' : ''}
+            />
+          </button>
+
+          {/* Botones rápidos en móviles: Árbol de Evoluciones, HUD, Mapa y Menú plegable */}
           <div className="flex md:hidden items-center gap-1">
+            <button
+              type="button"
+              onClick={handleToggleEvolutionTree}
+              disabled={telemetry.isDefeated}
+              aria-label="Abrir Árbol de Evoluciones"
+              className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 ${
+                showEvolutionTree
+                  ? 'bg-teal-500/25 border-teal-300'
+                  : evolution.hasAvailableEvolution
+                    ? 'bg-amber-950/85 border-amber-400'
+                    : 'bg-[#05181c]/95 border-teal-500/35'
+              }`}
+            >
+              <UiIcon
+                name="TREE"
+                size={14}
+                filter={
+                  evolution.hasAvailableEvolution
+                    ? 'hue-rotate(-128deg) saturate(1.8) brightness(1.15)'
+                    : undefined
+                }
+              />
+            </button>
             <button
               type="button"
               onClick={() => setShowCombatHud((prev) => !prev)}
               aria-label="Mostrar u ocultar HUD"
               className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                 showCombatHud
-                  ? 'bg-slate-900 border-sky-500/45 text-sky-300'
-                  : 'bg-slate-900/80 border-slate-800 text-slate-400'
+                  ? 'bg-[#05181c]/95 border-teal-400/55 text-teal-200'
+                  : 'bg-[#041013]/85 border-teal-900 text-slate-400'
               }`}
             >
               {showCombatHud ? (
@@ -1244,11 +1424,11 @@ export default function App() {
               aria-label="Mostrar u ocultar Minimapa"
               className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                 showMinimap
-                  ? 'bg-slate-900 border-sky-500/45 text-sky-300'
-                  : 'bg-slate-900/80 border-slate-800 text-slate-400'
+                  ? 'bg-[#05181c]/95 border-teal-400/55'
+                  : 'bg-[#041013]/85 border-teal-900 opacity-60'
               }`}
             >
-              <Compass className="w-3.5 h-3.5" />
+              <UiIcon name="PIN" size={14} />
             </button>
             <button
               type="button"
@@ -1256,108 +1436,146 @@ export default function App() {
               aria-label="Abrir menú rápido"
               className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                 showMobileMenu
-                  ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                  : 'bg-slate-900 border-slate-700 text-slate-200'
+                  ? 'bg-teal-500/25 border-teal-300'
+                  : 'bg-[#05181c]/95 border-teal-500/40'
               }`}
             >
-              {showMobileMenu ? (
-                <X className="w-4 h-4" />
-              ) : (
-                <Menu className="w-4 h-4" />
-              )}
+              <UiIcon name={showMobileMenu ? 'CLOSE' : 'MENU'} size={15} />
             </button>
           </div>
 
-          {/* Botones directos en escritorio */}
-          <button
-            type="button"
+          {/* Botones directos con sprites Button_Normal/Hover/Active en escritorio */}
+          <SciFiButton
+            size="sm"
             onClick={handleRecenter}
             disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
-            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-950 bg-sky-400 rounded-lg hover:bg-sky-300 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden md:inline-flex"
+            title="Volver a la Zona Segura"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <UiIcon name="HOME" size={13} />
             <span>Zona Segura</span>
-          </button>
+          </SciFiButton>
 
-          <button
-            type="button"
+          <SciFiButton
+            size="sm"
+            tone="amber"
             onClick={handleRestartMatch}
-            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-200 bg-slate-900 border border-slate-700 rounded-lg hover:border-sky-400 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden md:inline-flex"
             title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
           >
+            <UiIcon name="RESTART" size={13} />
             <span>Nueva Partida</span>
-          </button>
+          </SciFiButton>
         </div>
       </header>
 
-      {/* Menú desplegable compacto para móviles (no tapa la pantalla durante el combate) */}
+      {/* Menú desplegable compacto para móviles con marco Card_X3 y CheckBox sprites */}
       {showMobileMenu && (
-        <div className="pointer-events-auto fixed top-11 right-2 z-30 w-64 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y p-3 rounded-xl bg-slate-950/96 backdrop-blur-md border border-slate-700/90 shadow-2xl space-y-2 text-xs">
-          <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
-            <span className="font-semibold text-slate-100">Menú Rápido</span>
+        <SciFiPanel
+          variant="hud"
+          className="pointer-events-auto fixed top-11 right-2 z-30 w-68 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y p-3.5 space-y-2.5 text-xs"
+        >
+          <div className="flex items-center justify-between pb-1.5 border-b border-teal-500/25">
+            <span className="font-semibold text-teal-50 inline-flex items-center gap-1.5">
+              <UiIcon name="MENU" size={14} />
+              <span>Menú Rápido</span>
+            </span>
             <button
               type="button"
               onClick={() => setShowMobileMenu(false)}
-              className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+              className="p-1 hover:opacity-80 cursor-pointer"
+              aria-label="Cerrar menú rápido"
             >
-              <X className="w-4 h-4" />
+              <UiIcon name="CLOSE" size={14} />
             </button>
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
+            <SciFiButton
+              size="sm"
               onClick={() => {
                 handleRecenter();
                 setShowMobileMenu(false);
               }}
               disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
-              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-sky-400 text-slate-950 font-semibold disabled:opacity-40 cursor-pointer"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
+              <UiIcon name="HOME" size={12} />
               <span>Zona Segura</span>
-            </button>
-            <button
-              type="button"
+            </SciFiButton>
+            <SciFiButton
+              size="sm"
+              tone="amber"
               onClick={() => {
                 handleRestartMatch();
                 setShowMobileMenu(false);
               }}
-              className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-semibold cursor-pointer"
             >
-              Nueva Partida
-            </button>
+              <UiIcon name="RESTART" size={12} />
+              <span>Reiniciar</span>
+            </SciFiButton>
           </div>
 
+          <SciFiButton
+            size="sm"
+            tone={evolution.hasAvailableEvolution ? 'amber' : 'mint'}
+            onClick={() => {
+              handleToggleEvolutionTree();
+              setShowMobileMenu(false);
+            }}
+            disabled={telemetry.isDefeated}
+            className="w-full"
+          >
+            <UiIcon name="TREE" size={14} />
+            <span>
+              {evolution.hasAvailableEvolution
+                ? 'Evolución Disponible'
+                : 'Árbol de Evoluciones'}
+            </span>
+          </SciFiButton>
+
           <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={handleZoomOut}
-              className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
-            >
-              <ZoomOut className="w-3.5 h-3.5 text-sky-400" />
+            <SciFiButton size="sm" onClick={handleZoomOut}>
+              <UiIcon name="MINUS" size={12} />
               <span>Alejar</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleZoomIn}
-              className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
-            >
-              <ZoomIn className="w-3.5 h-3.5 text-sky-400" />
+            </SciFiButton>
+            <SciFiButton size="sm" onClick={handleZoomIn}>
+              <UiIcon name="PLUS" size={12} />
               <span>Acercar</span>
-            </button>
+            </SciFiButton>
+          </div>
+
+          {/* Checkboxes reales del pack UI (CheckBox_True / CheckBox_False) */}
+          <div className="space-y-1.5 pt-1 border-t border-teal-500/20">
+            <SciFiCheckbox
+              checked={showCombatHud}
+              onChange={() => setShowCombatHud((prev) => !prev)}
+              label="HUD de Combate"
+              description="Vida, nivel y habilidades"
+            />
+            <SciFiCheckbox
+              checked={showMinimap}
+              onChange={() => setShowMinimap((prev) => !prev)}
+              label="Minimapa Táctico"
+              description="Radar en esquina superior"
+            />
+            <SciFiCheckbox
+              checked={!isAudioMuted}
+              onChange={handleToggleAudioMute}
+              label="Sonido Activo"
+              description="Voces y efectos de combate"
+            />
           </div>
 
           <button
             type="button"
             onClick={cycleTouchControlsMode}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-[#051518]/90 border border-teal-500/30 text-teal-50 cursor-pointer"
           >
             <span className="inline-flex items-center gap-1.5">
-              <Smartphone className="w-3.5 h-3.5 text-cyan-400" />
+              <Smartphone className="w-3.5 h-3.5 text-teal-300" />
               <span>Controles Táctiles</span>
             </span>
-            <span className="font-mono-tabular font-bold text-cyan-300">
+            <span className="font-mono-tabular font-bold text-teal-300">
               {touchControlsMode === 'AUTO'
                 ? 'Auto'
                 : touchControlsMode === 'ON'
@@ -1372,19 +1590,15 @@ export default function App() {
               setShowControlsGuide(true);
               setShowMobileMenu(false);
             }}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer"
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-[#051518]/90 border border-teal-500/30 text-teal-50 cursor-pointer"
           >
             <span className="inline-flex items-center gap-1.5">
-              <Gamepad2
-                className={`w-3.5 h-3.5 ${
-                  inputDevice.connected ? 'text-emerald-400' : 'text-slate-400'
-                }`}
-              />
+              <UiIcon name="GAMEPAD_CHAT" size={14} />
               <span>Controles y Mando</span>
             </span>
             <span
               className={`font-mono-tabular text-[10px] ${
-                inputDevice.connected ? 'text-emerald-300' : 'text-slate-400'
+                inputDevice.connected ? 'text-emerald-300' : 'text-teal-200/60'
               }`}
             >
               {inputDevice.connected ? 'Conectado' : 'Guía'}
@@ -1397,40 +1611,67 @@ export default function App() {
               setShowArchitecturePanel((prev) => !prev);
               setShowMobileMenu(false);
             }}
-            className="w-full text-left px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800 text-slate-400 cursor-pointer"
+            className="w-full text-left px-3 py-2 rounded-lg bg-[#041013]/85 border border-teal-900/80 text-teal-200/70 cursor-pointer"
           >
             {showArchitecturePanel
               ? 'Ocultar Arquitectura y Pruebas'
               : 'Arquitectura y Pruebas'}
           </button>
-        </div>
+        </SciFiPanel>
       )}
 
-      {/* HUD Superior Central: Solo barra del Jefe cuando hay combate de jefe y avisos transitorios (sin ventanas permanentes) */}
+      {/* HUD Superior Central: Barra del Jefe y avisos discretos transitorios (sin ventanas permanentes) */}
       {!telemetry.isDefeated && !isEvolutionModalVisible && (
         <div className="pointer-events-none fixed top-11 sm:top-12 left-1/2 -translate-x-1/2 z-20 w-full max-w-[calc(100vw-1rem)] sm:max-w-xl px-1 sm:px-4 flex flex-col items-center gap-1 sm:gap-1.5">
+          {/* Notificación discreta de Evolución Manual Disponible */}
+          {evolution.hasAvailableEvolution && (
+            <SciFiButton
+              size="sm"
+              tone="amber"
+              onClick={handleToggleEvolutionTree}
+              className="pointer-events-auto shadow-xl"
+              title="Abrir Árbol de Evoluciones (Tecla T)"
+            >
+              <UiIcon
+                name="TREE"
+                size={14}
+                filter="hue-rotate(-128deg) saturate(1.8) brightness(1.15)"
+              />
+              <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-amber-100">
+                EVOLUCIÓN DISPONIBLE ·{' '}
+                {inputDevice.activeInputMode === 'GAMEPAD'
+                  ? 'Pulsa [L3]'
+                  : isTouchDevice
+                    ? 'Toca para abrir'
+                    : 'Pulsa [T]'}
+              </span>
+            </SciFiButton>
+          )}
+
           {/* Barra de Vida Dedicada del Jefe Activo */}
           {activeBoss && (
-            <div
-              className={`w-full px-2.5 py-1.5 sm:px-4 sm:py-2.5 rounded-xl bg-slate-950/92 backdrop-blur-md border shadow-2xl transition-colors ${
-                activeBoss.isEnraged
-                  ? 'border-rose-500/95 ring-1 ring-amber-400/50'
-                  : 'border-rose-500/55'
+            <SciFiPanel
+              variant="hud"
+              className={`w-full px-3 py-2 sm:px-4 sm:py-2.5 transition-colors ${
+                activeBoss.isEnraged ? 'ring-1 ring-amber-400/75' : ''
               }`}
             >
-              <div className="flex items-center justify-between gap-3 mb-1">
+              <div className="flex items-center justify-between gap-3 mb-1.5">
                 <div className="flex items-center gap-2 min-w-0">
-                  <Skull
-                    className={`w-4 h-4 shrink-0 ${
-                      activeBoss.isEnraged
-                        ? 'text-yellow-300 animate-pulse'
-                        : 'text-rose-400'
+                  <img
+                    src={BOSS_CREST_ICON_URL}
+                    alt=""
+                    aria-hidden="true"
+                    referrerPolicy="no-referrer"
+                    draggable={false}
+                    className={`w-6 h-6 rounded-md border border-rose-400/70 object-cover shrink-0 ${
+                      activeBoss.isEnraged ? 'animate-pulse' : ''
                     }`}
                   />
-                  <span className="text-xs font-bold text-slate-100 truncate">
+                  <span className="text-xs font-bold text-teal-50 truncate">
                     {activeBoss.displayName}
                   </span>
-                  <span className="hidden sm:inline text-[11px] text-slate-400 truncate">
+                  <span className="hidden sm:inline text-[11px] text-teal-200/70 truncate">
                     · {activeBoss.titleLabel}
                   </span>
                   {activeBoss.isEnraged && (
@@ -1452,29 +1693,21 @@ export default function App() {
               </div>
 
               {/* Barra de salud del jefe con marca de umbral de Furia al 30% */}
-              <div className="relative w-full h-2.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-100 ${
-                    activeBoss.isEnraged
-                      ? 'bg-gradient-to-r from-rose-600 via-orange-500 to-yellow-400'
-                      : 'bg-gradient-to-r from-rose-600 to-amber-500'
-                  }`}
-                  style={{
-                    width: `${Math.min(100, Math.max(0, activeBoss.healthPercent))}%`,
-                  }}
-                />
-                {/* Línea divisoria del 30% (Umbral de Fase de Furia) */}
-                <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-yellow-300/80"
-                  style={{ left: '30%' }}
-                  title="Umbral de Fase de Furia (30% HP)"
-                />
-              </div>
+              <SciFiBar
+                percent={activeBoss.healthPercent}
+                heightClass="h-2.5"
+                fillClassName={
+                  activeBoss.isEnraged
+                    ? 'bg-gradient-to-r from-rose-600 via-orange-500 to-yellow-400'
+                    : 'bg-gradient-to-r from-rose-600 to-amber-500'
+                }
+                thresholdMarkerPercent={30}
+              />
 
-              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono-tabular text-slate-300">
+              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono-tabular text-teal-100/80">
                 <span className="truncate">
                   Familia:{' '}
-                  <strong className="text-slate-100">
+                  <strong className="text-teal-50">
                     {ENEMY_ARCHETYPES[activeBoss.familyArchetypeId]?.displayName ??
                       activeBoss.familyArchetypeId}
                   </strong>
@@ -1498,13 +1731,13 @@ export default function App() {
                   </span>
                 )}
               </div>
-            </div>
+            </SciFiPanel>
           )}
 
           {/* Banner de Presentación / Advertencia / Furia / Victoria de Jefe */}
           {boss.bannerNotification && (
             <div
-              className={`px-4 py-1.5 rounded-lg bg-slate-950/92 border shadow-xl flex flex-col items-center text-center ${
+              className={`px-4 py-1.5 rounded-lg bg-[#041215]/95 border shadow-xl flex flex-col items-center text-center ${
                 boss.bannerNotification.kind === 'BOSS_DEFEATED'
                   ? 'border-emerald-400/90'
                   : boss.bannerNotification.kind === 'FURY_TRIGGERED'
@@ -1523,7 +1756,7 @@ export default function App() {
               >
                 {boss.bannerNotification.bossName}
               </span>
-              <span className="text-[11px] text-slate-300">
+              <span className="text-[11px] text-teal-100/80">
                 {boss.bannerNotification.subtitle}
               </span>
               {boss.bannerNotification.rewardText && (
@@ -1538,48 +1771,66 @@ export default function App() {
           {economy.nearbyStation &&
             !economy.activeStationModal &&
             !isTouchControlsVisible && (
-              <button
-                type="button"
-                onClick={handleOpenNearbyStation}
-                className={`pointer-events-auto px-3.5 py-1.5 rounded-lg bg-slate-950/95 border shadow-xl flex items-center gap-2 transition-colors cursor-pointer ${
+              <SciFiButton
+                size="sm"
+                tone={
                   economy.nearbyStation === 'REPAIR_STATION'
-                    ? 'border-emerald-400/90 hover:bg-emerald-950/60 text-emerald-200'
+                    ? 'mint'
                     : economy.nearbyStation === 'INVENTORY_STATION'
-                      ? 'border-amber-400/90 hover:bg-amber-950/60 text-amber-200'
-                      : 'border-violet-400/90 hover:bg-violet-950/60 text-violet-200'
-                }`}
+                      ? 'amber'
+                      : 'violet'
+                }
+                onClick={handleOpenNearbyStation}
+                className="pointer-events-auto shadow-xl"
               >
-                {economy.nearbyStation === 'REPAIR_STATION' ? (
-                  <Wrench className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                ) : economy.nearbyStation === 'INVENTORY_STATION' ? (
-                  <Archive className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                ) : (
-                  <Cpu className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-                )}
+                <UiIcon
+                  name={
+                    economy.nearbyStation === 'REPAIR_STATION'
+                      ? 'HEART'
+                      : economy.nearbyStation === 'INVENTORY_STATION'
+                        ? 'STAR'
+                        : 'SHOP'
+                  }
+                  size={14}
+                />
                 <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
                   {economy.nearbyStationName} cercana ·{' '}
                   {inputDevice.activeInputMode === 'GAMEPAD'
                     ? 'Pulsa [LB] para abrir'
                     : 'Pulsa [F] o Haz Clic'}
                 </span>
-              </button>
+              </SciFiButton>
             )}
 
           {/* Banner dorado cuando un Jefe suelta una de sus 2 Habilidades Únicas */}
           {economy.lastBossSkillDropNotification && (
-            <div className="px-4 py-2 rounded-xl bg-amber-950/95 border border-amber-400/90 shadow-2xl flex flex-col items-center text-center gap-0.5">
-              <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-amber-200">
-                ★ ¡HABILIDAD ÚNICA DE JEFE OBTENIDA!
-              </span>
-              <span className="text-xs font-bold text-white">
-                {economy.lastBossSkillDropNotification.iconSymbol}{' '}
-                {economy.lastBossSkillDropNotification.skillName}
-              </span>
-              <span className="text-[10px] text-amber-300">
-                Botín de {economy.lastBossSkillDropNotification.bossName} ·
-                Guardada en el Inventario de la Zona Segura
-              </span>
-            </div>
+            <SciFiPanel
+              variant="hud"
+              className="px-4 py-2.5 flex items-center gap-3 ring-1 ring-amber-400/80"
+            >
+              <SkillArtIcon
+                skillId={economy.lastBossSkillDropNotification.skillId}
+                size={42}
+                active
+              />
+              <div className="flex flex-col text-left gap-0.5">
+                <span className="inline-flex items-center gap-1 text-[10px] font-mono-tabular font-bold tracking-wide text-amber-300">
+                  <UiIcon
+                    name="STAR"
+                    size={12}
+                    filter="hue-rotate(-128deg) saturate(1.8) brightness(1.15)"
+                  />
+                  <span>¡HABILIDAD ÚNICA DE JEFE OBTENIDA!</span>
+                </span>
+                <span className="text-xs font-bold text-white">
+                  {economy.lastBossSkillDropNotification.skillName}
+                </span>
+                <span className="text-[10px] text-amber-200/85">
+                  Botín de {economy.lastBossSkillDropNotification.bossName} ·
+                  Guardada en el Inventario
+                </span>
+              </div>
+            </SciFiPanel>
           )}
 
           {/* Pequeñas notificaciones discretas al recoger Módulos o Piezas */}
@@ -1588,11 +1839,11 @@ export default function App() {
               {economy.recentNotifications.slice(0, 2).map((notif) => (
                 <div
                   key={notif.id}
-                  className="px-2.5 py-0.5 rounded-md bg-slate-950/90 border border-slate-700/90 text-[10px] font-mono-tabular text-slate-200 shadow flex items-center gap-1.5"
+                  className="px-2.5 py-0.5 rounded-md bg-[#041215]/92 border border-teal-500/35 text-[10px] font-mono-tabular text-teal-50 shadow flex items-center gap-1.5"
                 >
-                  <span className="text-slate-400">{notif.sourceLabel}:</span>
+                  <span className="text-teal-200/70">{notif.sourceLabel}:</span>
                   {notif.modulesAdded > 0 && (
-                    <span className="text-cyan-300 font-bold">
+                    <span className="text-teal-300 font-bold">
                       +{notif.modulesAdded} Mód.
                     </span>
                   )}
@@ -1609,9 +1860,9 @@ export default function App() {
           {/* Notificación discreta transitoria de activación de Habilidad Auxiliar [1] o [2] */}
           {economy.lastAuxiliaryActivationFeedback && (
             <div
-              className={`px-3 py-1 rounded-lg bg-slate-950/92 border shadow-lg text-[11px] font-mono-tabular font-semibold ${
+              className={`px-3 py-1 rounded-lg bg-[#041215]/94 border shadow-lg text-[11px] font-mono-tabular font-semibold ${
                 economy.lastAuxiliaryActivationFeedback.accepted
-                  ? 'border-cyan-400/80 text-cyan-200'
+                  ? 'border-teal-400/80 text-teal-200'
                   : 'border-amber-400/80 text-amber-200'
               }`}
             >
@@ -1619,20 +1870,23 @@ export default function App() {
             </div>
           )}
 
-          {/* Avisos tácticos exclusivamente transitorios (Transición Zona Segura / Parry Perfecto / Cañón Sobrecargado) */}
+          {/* Avisos tácticos exclusivamente transitorios */}
           {telemetry.safeZone.transitionBannerRemainingMs > 0 && (
             <div
-              className={`px-3 py-1 rounded-lg bg-slate-950/90 border shadow-lg flex items-center gap-1.5 ${
+              className={`px-3 py-1 rounded-lg bg-[#041215]/92 border shadow-lg flex items-center gap-1.5 ${
                 telemetry.safeZone.lastTransition === 'ENTERED'
-                  ? 'border-cyan-400/80 text-cyan-200'
+                  ? 'border-teal-400/80 text-teal-200'
                   : 'border-amber-400/80 text-amber-200'
               }`}
             >
-              {telemetry.safeZone.lastTransition === 'ENTERED' ? (
-                <ShieldCheck className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
-              ) : (
-                <ShieldAlert className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              )}
+              <UiIcon
+                name={
+                  telemetry.safeZone.lastTransition === 'ENTERED'
+                    ? 'SHIELD'
+                    : 'ALERT'
+                }
+                size={14}
+              />
               <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
                 {telemetry.safeZone.lastTransition === 'ENTERED'
                   ? 'ENTRANDO EN ZONA SEGURA · INMUNIDAD ACTIVA'
@@ -1641,8 +1895,12 @@ export default function App() {
             </div>
           )}
           {parry.status === 'PERFECT_TRIGGERED' && (
-            <div className="px-3 py-1 rounded-lg bg-slate-950/92 border border-amber-400/90 shadow-lg flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-yellow-300 shrink-0" />
+            <div className="px-3 py-1 rounded-lg bg-[#041215]/94 border border-amber-400/90 shadow-lg flex items-center gap-1.5">
+              <UiIcon
+                name="STAR"
+                size={14}
+                filter="hue-rotate(-128deg) saturate(1.8) brightness(1.15)"
+              />
               <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-yellow-200">
                 PARRY PERFECTO · IMPACTO ANULADO
               </span>
@@ -1650,7 +1908,7 @@ export default function App() {
           )}
           {weaponHeat.isOverheated && (
             <div className="px-3 py-1 rounded-lg bg-rose-950/92 border border-rose-500/90 shadow-lg flex items-center gap-1.5 animate-pulse">
-              <Thermometer className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+              <UiIcon name="ALERT" size={14} />
               <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-rose-100">
                 CAÑÓN SOBRECARGADO ({weaponHeat.temperaturePercent}% → 0%)
               </span>
@@ -1659,217 +1917,68 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal de Elección de Evolución (Partida en pausa y controles bloqueados) */}
-      {isEvolutionModalVisible && evolution.pendingChoice && (
-        <section
-          aria-modal="true"
-          role="dialog"
-          aria-label="Selección de Evolución del Tanque"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-3 sm:p-6"
-        >
-          <div className="w-full max-w-4xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto touch-scroll-y p-4 sm:p-6 rounded-2xl bg-slate-950/95 border border-slate-800 shadow-2xl">
-            <div className="flex flex-wrap items-start justify-between gap-4 pb-4 mb-5 border-b border-slate-800">
-              <div>
-                <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
-                  <GitBranch className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  <span>Partida en pausa</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono-tabular">
-                    Hito Nivel {evolution.pendingChoice.requiredLevel}
-                  </span>
-                </div>
-                <h2 className="text-xl font-bold text-slate-100">
-                  {evolution.pendingChoice.isBranchSelection
-                    ? 'Elige tu Rama de Evolución'
-                    : `Evolución Disponible · Rama ${activeBranchLabel}`}
-                </h2>
-                <p className="text-xs text-slate-400 mt-1">
-                  {evolution.pendingChoice.isBranchSelection
-                    ? 'Las tres ramas son excluyentes: desbloquearás al instante su chasis, armamento, perfil térmico y habilidad activa con ESPACIO.'
-                    : 'Confirma la siguiente evolución dentro de tu rama bloqueada para mejorar tu chasis, armas, eficiencia térmica y habilidad activa.'}
-                </p>
-              </div>
+      {/* Árbol Visual de Evoluciones estilo Diep.io */}
+      <EvolutionTreeModal
+        isOpen={isEvolutionModalVisible}
+        playerLevel={telemetry.level}
+        isDefeated={telemetry.isDefeated}
+        evolution={evolution}
+        runtimeSpecs={runtimeSpecs}
+        feedbackMessage={evolutionTreeFeedback}
+        onClose={() => setShowEvolutionTree(false)}
+        onConfirmEvolution={handleSelectEvolution}
+      />
 
-              {evolution.selectedBranch && (
-                <div className="flex items-center gap-2 text-xs text-slate-300">
-                  <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span>
-                    Rama bloqueada:{' '}
-                    <strong
-                      className={getBranchAccentTextClass(
-                        evolution.selectedBranch
-                      )}
-                    >
-                      {EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]}
-                    </strong>
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div
-              className={`grid gap-4 ${
-                evolution.pendingChoice.options.length >= 3
-                  ? 'grid-cols-1 md:grid-cols-3'
-                  : evolution.pendingChoice.options.length === 2
-                    ? 'grid-cols-1 md:grid-cols-2'
-                    : 'grid-cols-1 max-w-lg mx-auto'
-              }`}
-            >
-              {evolution.pendingChoice.options.map((option) => (
-                <article
-                  key={option.id}
-                  className="flex flex-col justify-between p-5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-sky-500/60 transition-colors"
-                >
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-slate-400 mb-1.5">
-                      <span
-                        className={`font-semibold ${getBranchAccentTextClass(option.branch)}`}
-                      >
-                        {EVOLUTION_BRANCH_LABELS[option.branch]}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-tabular">
-                        Nivel {option.requiredLevel}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {option.hull.shape} r{option.hull.radius}
-                      </span>
-                    </div>
-
-                    <h3 className="text-base font-bold text-slate-100 mb-2">
-                      {option.name}
-                    </h3>
-
-                    <p className="text-xs text-slate-300 leading-relaxed mb-4">
-                      {option.description}
-                    </p>
-
-                    <div className="grid grid-cols-2 gap-2.5 pt-3 mb-4 border-t border-slate-800 text-xs">
-                      <div>
-                        <span className="block text-slate-400">
-                          Vida Máxima
-                        </span>
-                        <span className="font-mono-tabular font-semibold text-slate-100">
-                          {option.maxHealth} HP
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-slate-400">
-                          Velocidad Máx.
-                        </span>
-                        <span className="font-mono-tabular font-semibold text-slate-100">
-                          {option.movement.maxSpeed} px/s
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-slate-400">
-                          Daño / Cadencia
-                        </span>
-                        <span className="font-mono-tabular font-semibold text-slate-100">
-                          {option.weaponLoadout.projectileSpec.damage} DMG ·{' '}
-                          {option.weaponLoadout.mounts[0]?.cooldownMs ?? 0}ms
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-slate-400">
-                          Blindaje Visual
-                        </span>
-                        <span className="font-mono-tabular font-semibold text-slate-100">
-                          {option.hull.armorLayers ?? 0}{' '}
-                          {(option.hull.armorLayers ?? 0) === 1
-                            ? 'capa'
-                            : 'capas'}
-                        </span>
-                      </div>
-                      <div className="col-span-2">
-                        <span className="block text-slate-400">
-                          Armamento Activo
-                        </span>
-                        <span className="font-medium text-slate-200">
-                          {option.weaponLoadout.weaponName} (
-                          {option.weaponLoadout.mounts.length}{' '}
-                          {option.weaponLoadout.mounts.length === 1
-                            ? 'cañón'
-                            : 'cañones'}
-                          )
-                        </span>
-                      </div>
-                      {option.specialAbilities.length > 0 && (
-                        <div className="col-span-2 pt-2 border-t border-slate-800/80">
-                          <span className="block text-slate-400">
-                            Habilidad Activa [ESPACIO] · Grado{' '}
-                            {option.specialAbilities[0].tier}
-                          </span>
-                          <span
-                            className={`block font-semibold ${getBranchAccentTextClass(option.branch)}`}
-                          >
-                            {option.specialAbilities[0].name}
-                          </span>
-                          <span className="block text-[11px] font-mono-tabular text-slate-300 mt-0.5">
-                            {formatAbilitySummary(option.specialAbilities[0])}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleSelectEvolution(option.id)}
-                    className="w-full px-4 py-2.5 text-xs font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Seleccionar Evolución
-                  </button>
-                </article>
-              ))}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Estado de Derrota cuando la vida llega a 0 (sin reinicio automático) */}
+      {/* Estado de Derrota con marco Card_X2 y botón sprite */}
       {telemetry.isDefeated && (
         <section
           aria-live="assertive"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm px-3 sm:px-4"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/80 backdrop-blur-sm px-3 sm:px-4"
         >
-          <div className="w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-5 sm:p-6 rounded-2xl bg-slate-950/95 border border-rose-500/50 shadow-2xl">
-            <div className="flex items-center gap-3 pb-4 mb-4 border-b border-slate-800">
-              <ShieldAlert className="w-7 h-7 text-rose-400 shrink-0" />
+          <SciFiPanel
+            variant="modal-header-line"
+            className="w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-6 sm:p-7"
+          >
+            <div className="flex items-center gap-3 pb-4 mb-4 border-b border-teal-500/25">
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/50">
+                <UiIcon
+                  name="ALERT"
+                  size={24}
+                  filter="hue-rotate(-175deg) saturate(1.7) brightness(1.08)"
+                />
+              </div>
               <div>
-                <h2 className="text-xl font-bold text-slate-100">
+                <h2 className="text-xl font-bold text-teal-50">
                   Chasis Destruido · Derrota
                 </h2>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-teal-200/70">
                   Sistemas de propulsión, armamento, parry y habilidad
                   desactivados (0 / {telemetry.maxHp} HP)
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs mb-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 rounded-xl bg-[#051518]/90 border border-teal-500/25 text-xs mb-4">
               <div>
-                <span className="block text-slate-400">Nivel</span>
-                <span className="font-mono-tabular text-sm font-bold text-sky-400">
+                <span className="block text-teal-200/65">Nivel</span>
+                <span className="font-mono-tabular text-sm font-bold text-teal-300">
                   Nv. {telemetry.level}
                 </span>
               </div>
               <div>
-                <span className="block text-slate-400">XP Total</span>
-                <span className="font-mono-tabular text-sm font-bold text-slate-100">
+                <span className="block text-teal-200/65">XP Total</span>
+                <span className="font-mono-tabular text-sm font-bold text-teal-50">
                   {telemetry.totalXpAccumulated}
                 </span>
               </div>
               <div>
-                <span className="block text-slate-400">Jefes</span>
+                <span className="block text-teal-200/65">Jefes</span>
                 <span className="font-mono-tabular text-sm font-bold text-amber-300">
                   {boss.bossesDefeatedTotal}
                 </span>
               </div>
               <div>
-                <span className="block text-slate-400">Enemigos</span>
+                <span className="block text-teal-200/65">Enemigos</span>
                 <span className="font-mono-tabular text-sm font-bold text-rose-400">
                   {telemetry.enemiesDefeated}
                 </span>
@@ -1877,7 +1986,7 @@ export default function App() {
             </div>
 
             {telemetry.lastDamageSourceName && (
-              <p className="text-xs text-slate-300 leading-relaxed mb-4">
+              <p className="text-xs text-teal-100/85 leading-relaxed mb-5">
                 Impacto crítico final recibido por{' '}
                 <strong className="text-rose-400">
                   {telemetry.lastDamageSourceName} (-{telemetry.lastDamageTaken}{' '}
@@ -1887,18 +1996,20 @@ export default function App() {
               </p>
             )}
 
-            <button
-              type="button"
+            <SciFiButton
+              size="lg"
+              tone="mint"
               onClick={handleRestartMatch}
-              className="w-full px-4 py-2.5 text-xs font-semibold text-slate-950 bg-sky-400 hover:bg-sky-300 rounded-lg transition-colors cursor-pointer"
+              className="w-full"
             >
-              Comenzar Nueva Partida (Reiniciar Recursos y Progreso)
-            </button>
-          </div>
+              <UiIcon name="RESTART" size={16} />
+              <span>Comenzar Nueva Partida</span>
+            </SciFiButton>
+          </SciFiPanel>
         </section>
       )}
 
-      {/* Modal Limpio de Interacción con Estación de Reparación (se cierra al cancelar o alejarse) */}
+      {/* Modal de Interacción con Estación de Reparación */}
       {!telemetry.isDefeated &&
         !isEvolutionModalVisible &&
         economy.activeStationModal === 'REPAIR_STATION' && (
@@ -1908,17 +2019,20 @@ export default function App() {
             aria-label="Estación de Reparación de la Zona Segura"
             className="pointer-events-auto fixed top-12 sm:top-24 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-2.5 sm:px-4"
           >
-            <div className="p-4 sm:p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-emerald-500/60 shadow-2xl max-h-[calc(100dvh-4rem)] overflow-y-auto touch-scroll-y">
-              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
+            <SciFiPanel
+              variant="modal"
+              className="p-5 sm:p-6 max-h-[calc(100dvh-4rem)] overflow-y-auto touch-scroll-y"
+            >
+              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
                 <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
-                    <Wrench className="w-5 h-5" />
+                  <div className="p-2 rounded-xl bg-teal-500/15 border border-teal-400/45">
+                    <UiIcon name="HEART" size={20} />
                   </div>
                   <div>
-                    <h2 className="text-base font-bold text-slate-100">
+                    <h2 className="text-base font-bold text-teal-50">
                       Estación de Reparación · Zona Segura
                     </h2>
-                    <p className="text-[11px] text-slate-400">
+                    <p className="text-[11px] text-teal-200/70">
                       Bahía Octogonal de Mantenimiento · Se cierra al cancelar o
                       alejarte
                     </p>
@@ -1927,17 +2041,18 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleCloseStationModal}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                  className="p-1.5 rounded-lg hover:bg-teal-900/40 transition-colors cursor-pointer"
                   title="Cerrar Estación [F]"
+                  aria-label="Cerrar Estación de Reparación"
                 >
-                  <X className="w-4 h-4" />
+                  <UiIcon name="CLOSE" size={16} />
                 </button>
               </div>
 
               {/* Estado actual de Salud y Recursos disponibles */}
-              <div className="grid grid-cols-3 gap-2.5 p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs mb-4">
+              <div className="grid grid-cols-3 gap-2.5 p-3 rounded-xl bg-[#051518]/90 border border-teal-500/25 text-xs mb-4">
                 <div>
-                  <span className="block text-slate-400 text-[10px]">
+                  <span className="block text-teal-200/65 text-[10px]">
                     Integridad Actual
                   </span>
                   <span
@@ -1947,26 +2062,32 @@ export default function App() {
                   </span>
                 </div>
                 <div>
-                  <span className="block text-slate-400 text-[10px]">
+                  <span className="block text-teal-200/65 text-[10px]">
                     Módulos Disp.
                   </span>
-                  <span className="font-mono-tabular font-bold text-cyan-300">
+                  <span className="inline-flex items-center gap-1 font-mono-tabular font-bold text-teal-200">
+                    <UiIcon name="MODULES" size={12} />
                     {economy.modules} Mód.
                   </span>
                 </div>
                 <div>
-                  <span className="block text-slate-400 text-[10px]">
+                  <span className="block text-teal-200/65 text-[10px]">
                     Piezas Disp.
                   </span>
-                  <span className="font-mono-tabular font-bold text-amber-300">
+                  <span className="inline-flex items-center gap-1 font-mono-tabular font-bold text-amber-300">
+                    <UiIcon
+                      name="PARTS"
+                      size={12}
+                      filter="hue-rotate(-130deg) saturate(1.6) brightness(1.1)"
+                    />
                     {economy.parts} Pzs.
                   </span>
                 </div>
               </div>
 
               {telemetry.currentHp >= telemetry.maxHp && (
-                <div className="mb-4 px-3 py-2 rounded-lg bg-emerald-950/50 border border-emerald-500/40 text-xs text-emerald-200 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="mb-4 px-3 py-2 rounded-lg bg-emerald-950/55 border border-emerald-400/45 text-xs text-emerald-200 flex items-center gap-2">
+                  <UiIcon name="CHECK" size={15} />
                   <span>
                     Tu tanque ya tiene la vida completa (100% HP). No requiere
                     reparaciones.
@@ -1977,31 +2098,31 @@ export default function App() {
               {/* Dos opciones de reparación: Parcial y Completa */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
                 {/* Opción 1: Reparación Parcial */}
-                <div className="p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-3">
+                <div className="p-3.5 rounded-xl bg-[#051518]/90 border border-teal-500/25 flex flex-col justify-between gap-3">
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-xs font-bold text-slate-100">
+                      <span className="text-xs font-bold text-teal-50">
                         Reparación Parcial
                       </span>
                       <span className="text-xs font-mono-tabular font-bold text-emerald-300">
                         +{economy.partialRepairHealAmount} HP
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-400 mb-2.5">
+                    <p className="text-[11px] text-teal-200/70 mb-2.5">
                       Restaura hasta un 35% de la capacidad estructural del
                       chasis.
                     </p>
-                    <div className="flex items-center gap-3 text-[11px] font-mono-tabular pt-2 border-t border-slate-800/80">
+                    <div className="flex items-center gap-3 text-[11px] font-mono-tabular pt-2 border-t border-teal-500/20">
                       <span
                         className={
                           economy.modules >= economy.partialRepairCost.modules
-                            ? 'text-cyan-300'
+                            ? 'text-teal-300'
                             : 'text-rose-400 font-semibold'
                         }
                       >
                         {economy.partialRepairCost.modules} Módulos
                       </span>
-                      <span className="text-slate-600">·</span>
+                      <span className="text-teal-800">·</span>
                       <span
                         className={
                           economy.parts >= economy.partialRepairCost.parts
@@ -2014,49 +2135,50 @@ export default function App() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
+                  <SciFiButton
+                    size="sm"
+                    tone="mint"
                     onClick={() => handleRepairAtStation('PARTIAL')}
                     disabled={
                       telemetry.currentHp >= telemetry.maxHp ||
                       !economy.canAffordPartialRepair
                     }
-                    className="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-400 text-slate-950 hover:bg-emerald-300 disabled:bg-slate-800 disabled:text-slate-500 disabled:pointer-events-none transition-colors cursor-pointer"
+                    className="w-full"
                   >
                     {telemetry.currentHp >= telemetry.maxHp
                       ? 'Vida Completa'
                       : !economy.canAffordPartialRepair
                         ? 'Recursos Insuficientes'
-                        : 'Aplicar Reparación Parcial'}
-                  </button>
+                        : 'Reparación Parcial'}
+                  </SciFiButton>
                 </div>
 
                 {/* Opción 2: Reparación Completa */}
-                <div className="p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-3">
+                <div className="p-3.5 rounded-xl bg-[#051518]/90 border border-teal-500/25 flex flex-col justify-between gap-3">
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-xs font-bold text-slate-100">
+                      <span className="text-xs font-bold text-teal-50">
                         Reparación Completa
                       </span>
                       <span className="text-xs font-mono-tabular font-bold text-emerald-300">
                         +{economy.fullRepairHealAmount} HP (100%)
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-400 mb-2.5">
+                    <p className="text-[11px] text-teal-200/70 mb-2.5">
                       Restaura toda la vida disponible del tanque hasta el
                       máximo.
                     </p>
-                    <div className="flex items-center gap-3 text-[11px] font-mono-tabular pt-2 border-t border-slate-800/80">
+                    <div className="flex items-center gap-3 text-[11px] font-mono-tabular pt-2 border-t border-teal-500/20">
                       <span
                         className={
                           economy.modules >= economy.fullRepairCost.modules
-                            ? 'text-cyan-300'
+                            ? 'text-teal-300'
                             : 'text-rose-400 font-semibold'
                         }
                       >
                         {economy.fullRepairCost.modules} Módulos
                       </span>
-                      <span className="text-slate-600">·</span>
+                      <span className="text-teal-800">·</span>
                       <span
                         className={
                           economy.parts >= economy.fullRepairCost.parts
@@ -2069,21 +2191,22 @@ export default function App() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
+                  <SciFiButton
+                    size="sm"
+                    tone="mint"
                     onClick={() => handleRepairAtStation('FULL')}
                     disabled={
                       telemetry.currentHp >= telemetry.maxHp ||
                       !economy.canAffordFullRepair
                     }
-                    className="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-400 text-slate-950 hover:bg-emerald-300 disabled:bg-slate-800 disabled:text-slate-500 disabled:pointer-events-none transition-colors cursor-pointer"
+                    className="w-full"
                   >
                     {telemetry.currentHp >= telemetry.maxHp
                       ? 'Vida Completa'
                       : !economy.canAffordFullRepair
                         ? 'Recursos Insuficientes'
-                        : 'Reparar Todo el Chasis'}
-                  </button>
+                        : 'Reparar Chasis (100%)'}
+                  </SciFiButton>
                 </div>
               </div>
 
@@ -2091,32 +2214,28 @@ export default function App() {
                 <div
                   className={`mb-3 px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
                     economy.lastStationFeedback.kind === 'SUCCESS'
-                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
-                      : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                      ? 'bg-emerald-950/60 border-emerald-400/55 text-emerald-200'
+                      : 'bg-rose-950/60 border-rose-500/55 text-rose-200'
                   }`}
                 >
                   {economy.lastStationFeedback.message}
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+              <div className="flex items-center justify-between pt-2.5 border-t border-teal-500/20 text-[11px] text-teal-200/70">
                 <span>
                   Reparaciones en partida: {economy.repairsPerformedCount} (+
                   {economy.totalHpRepaired} HP)
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCloseStationModal}
-                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
-                >
-                  Cancelar / Cerrar
-                </button>
+                <SciFiButton size="sm" onClick={handleCloseStationModal}>
+                  <span>Cerrar</span>
+                </SciFiButton>
               </div>
-            </div>
+            </SciFiPanel>
           </section>
         )}
 
-      {/* Modal Limpio de Interacción con Máquina de Habilidades (Catálogo + Ranuras Tecla 1 y Tecla 2) */}
+      {/* Modal de Interacción con Máquina de Habilidades (Catálogo + Iconos 64x64 + Ranuras Tecla 1 y 2) */}
       {!telemetry.isDefeated &&
         !isEvolutionModalVisible &&
         economy.activeStationModal === 'SKILL_MACHINE' && (
@@ -2126,17 +2245,20 @@ export default function App() {
             aria-label="Máquina de Habilidades de la Zona Segura"
             className="pointer-events-auto fixed top-12 sm:top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-2.5 sm:px-4"
           >
-            <div className="p-4 sm:p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-violet-500/60 shadow-2xl max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-6.5rem)] overflow-y-auto touch-scroll-y">
-              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
+            <SciFiPanel
+              variant="modal"
+              className="p-5 sm:p-6 max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-6.5rem)] overflow-y-auto touch-scroll-y"
+            >
+              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
                 <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-violet-500/15 border border-violet-500/40 text-violet-300">
-                    <Cpu className="w-5 h-5" />
+                  <div className="p-2 rounded-xl bg-teal-500/15 border border-teal-400/45">
+                    <UiIcon name="SHOP" size={20} />
                   </div>
                   <div>
-                    <h2 className="text-base font-bold text-slate-100">
+                    <h2 className="text-base font-bold text-teal-50">
                       Máquina de Habilidades · Zona Segura
                     </h2>
-                    <p className="text-[11px] text-slate-400">
+                    <p className="text-[11px] text-teal-200/70">
                       Adquiere módulos tácticos y asígnalos a Tecla [1] y Tecla
                       [2] · Conserva [ESPACIO] y Parry [E]
                     </p>
@@ -2145,21 +2267,22 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleCloseStationModal}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                  className="p-1.5 rounded-lg hover:bg-teal-900/40 transition-colors cursor-pointer"
                   title="Cerrar Máquina de Habilidades [F]"
+                  aria-label="Cerrar Máquina de Habilidades"
                 >
-                  <X className="w-4 h-4" />
+                  <UiIcon name="CLOSE" size={16} />
                 </button>
               </div>
 
               {/* Resumen de Recursos y Ranuras Equipadas Tecla 1 y Tecla 2 */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-4">
-                <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs flex flex-col justify-between">
-                  <span className="text-[10px] text-slate-400">
+                <div className="p-3 rounded-xl bg-[#051518]/90 border border-teal-500/25 text-xs flex flex-col justify-between">
+                  <span className="text-[10px] text-teal-200/65">
                     Recursos y Nivel Actual
                   </span>
                   <div className="flex items-center justify-between font-mono-tabular mt-1">
-                    <span className="text-sky-400 font-bold">
+                    <span className="text-teal-300 font-bold">
                       Nv. {telemetry.level}
                     </span>
                     <span className="text-cyan-300 font-bold">
@@ -2172,59 +2295,72 @@ export default function App() {
                 </div>
 
                 {/* Ranura Tecla 1 */}
-                <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/40 text-xs flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="block text-[10px] font-mono-tabular font-bold text-amber-300">
-                      RANURA 1 · TECLA [1]
-                    </span>
-                    <span className="block font-semibold text-slate-100 truncate">
-                      {slot1Skill
-                        ? `${slot1Skill.iconSymbol} ${slot1Skill.name}`
-                        : 'Vacía (Sin asignar)'}
-                    </span>
+                <div className="p-2.5 rounded-xl bg-[#051518]/90 border border-amber-400/45 text-xs flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <SkillArtIcon
+                      skillId={slot1Skill?.id ?? null}
+                      size={32}
+                      active={Boolean(slot1Skill)}
+                    />
+                    <div className="min-w-0">
+                      <span className="block text-[10px] font-mono-tabular font-bold text-amber-300">
+                        RANURA 1 · [1]
+                      </span>
+                      <span className="block font-semibold text-teal-50 truncate">
+                        {slot1Skill ? slot1Skill.name : 'Vacía'}
+                      </span>
+                    </div>
                   </div>
                   {slot1Skill && (
                     <button
                       type="button"
                       onClick={() => handleEquipAuxiliarySkill('SLOT_1', null)}
-                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                      className="px-2 py-1 text-[10px] rounded bg-[#041013] hover:bg-teal-950 text-teal-200 border border-teal-500/35 shrink-0 cursor-pointer"
                     >
                       Quitar
                     </button>
                   )}
                 </div>
 
-                {/* Ranura Tecla 2 (bloqueada en tanque base, desbloqueada al evolucionar) */}
+                {/* Ranura Tecla 2 */}
                 <div
-                  className={`p-3 rounded-xl bg-slate-900/90 border text-xs flex items-center justify-between gap-2 ${
+                  className={`p-2.5 rounded-xl bg-[#051518]/90 border text-xs flex items-center justify-between gap-2 ${
                     economy.isSlot2Unlocked
-                      ? 'border-violet-500/40'
-                      : 'border-slate-800 opacity-75'
+                      ? 'border-violet-400/45'
+                      : 'border-teal-950 opacity-75'
                   }`}
                 >
-                  <div className="min-w-0">
-                    <span
-                      className={`block text-[10px] font-mono-tabular font-bold ${
-                        economy.isSlot2Unlocked
-                          ? 'text-violet-300'
-                          : 'text-slate-500'
-                      }`}
-                    >
-                      RANURA 2 · TECLA [2]
-                    </span>
-                    <span className="block font-semibold text-slate-100 truncate">
-                      {!economy.isSlot2Unlocked
-                        ? '🔒 Bloqueada (Evoluciona Nv.5)'
-                        : slot2Skill
-                          ? `${slot2Skill.iconSymbol} ${slot2Skill.name}`
-                          : 'Vacía (Sin asignar)'}
-                    </span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <SkillArtIcon
+                      skillId={slot2Skill?.id ?? null}
+                      locked={!economy.isSlot2Unlocked}
+                      size={32}
+                      active={Boolean(economy.isSlot2Unlocked && slot2Skill)}
+                    />
+                    <div className="min-w-0">
+                      <span
+                        className={`block text-[10px] font-mono-tabular font-bold ${
+                          economy.isSlot2Unlocked
+                            ? 'text-violet-300'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        RANURA 2 · [2]
+                      </span>
+                      <span className="block font-semibold text-teal-50 truncate">
+                        {!economy.isSlot2Unlocked
+                          ? 'Bloqueada (Nv.5)'
+                          : slot2Skill
+                            ? slot2Skill.name
+                            : 'Vacía'}
+                      </span>
+                    </div>
                   </div>
                   {economy.isSlot2Unlocked && slot2Skill && (
                     <button
                       type="button"
                       onClick={() => handleEquipAuxiliarySkill('SLOT_2', null)}
-                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                      className="px-2 py-1 text-[10px] rounded bg-[#041013] hover:bg-teal-950 text-teal-200 border border-teal-500/35 shrink-0 cursor-pointer"
                     >
                       Quitar
                     </button>
@@ -2250,52 +2386,61 @@ export default function App() {
                   return (
                     <article
                       key={skill.id}
-                      className={`p-3.5 rounded-xl bg-slate-900/90 border flex flex-col justify-between gap-3 ${
+                      className={`p-3.5 rounded-xl bg-[#051518]/90 border flex flex-col justify-between gap-3 ${
                         isPurchased
-                          ? 'border-violet-500/60'
-                          : 'border-slate-800'
+                          ? 'border-teal-400/60'
+                          : 'border-teal-900/80'
                       }`}
                     >
                       <div>
-                        <div className="flex items-center justify-between gap-2 mb-1">
-                          <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-300">
-                            {skill.iconSymbol} {skill.categoryLabel}
-                          </span>
-                          <span
-                            className={`text-[10px] font-mono-tabular px-1.5 py-0.5 rounded ${
-                              isPurchased
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold'
-                                : meetsLevel
-                                  ? 'bg-slate-950 text-slate-300 border border-slate-800'
-                                  : 'bg-rose-950/70 text-rose-300 border border-rose-500/40'
-                            }`}
-                          >
-                            {isPurchased
-                              ? 'ADQUIRIDA'
-                              : `Req. Nv.${skill.requiredLevel}`}
-                          </span>
+                        <div className="flex items-start gap-3 mb-2">
+                          <SkillArtIcon
+                            skillId={skill.id}
+                            size={46}
+                            active={equippedInSlot1 || equippedInSlot2}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-1.5 mb-0.5">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-300 truncate">
+                                {skill.categoryLabel}
+                              </span>
+                              <span
+                                className={`text-[10px] font-mono-tabular px-1.5 py-0.5 rounded shrink-0 ${
+                                  isPurchased
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/45 font-bold'
+                                    : meetsLevel
+                                      ? 'bg-[#041013] text-teal-200/80 border border-teal-800'
+                                      : 'bg-rose-950/70 text-rose-300 border border-rose-500/40'
+                                }`}
+                              >
+                                {isPurchased
+                                  ? 'ADQUIRIDA'
+                                  : `Req. Nv.${skill.requiredLevel}`}
+                              </span>
+                            </div>
+                            <h3 className="text-sm font-bold text-teal-50 truncate">
+                              {skill.name}
+                            </h3>
+                          </div>
                         </div>
 
-                        <h3 className="text-sm font-bold text-slate-100 mb-1">
-                          {skill.iconSymbol} {skill.name}
-                        </h3>
-                        <p className="text-[11px] text-slate-300 leading-relaxed mb-2.5">
+                        <p className="text-[11px] text-teal-100/80 leading-relaxed mb-2.5">
                           {skill.description}
                         </p>
 
-                        <div className="flex items-center justify-between text-[11px] font-mono-tabular pt-2 border-t border-slate-800/80">
+                        <div className="flex items-center justify-between text-[11px] font-mono-tabular pt-2 border-t border-teal-500/20">
                           <div className="flex items-center gap-2">
                             <span
                               className={
                                 isPurchased ||
                                 economy.modules >= skill.cost.modules
-                                  ? 'text-cyan-300'
+                                  ? 'text-teal-300'
                                   : 'text-rose-400 font-semibold'
                               }
                             >
                               {skill.cost.modules} Mód.
                             </span>
-                            <span className="text-slate-600">·</span>
+                            <span className="text-teal-800">·</span>
                             <span
                               className={
                                 isPurchased || economy.parts >= skill.cost.parts
@@ -2306,7 +2451,7 @@ export default function App() {
                               {skill.cost.parts} Pzs.
                             </span>
                           </div>
-                          <span className="text-slate-400">
+                          <span className="text-teal-200/70">
                             {skill.durationMs > 0
                               ? `Dur. ${formatSeconds(skill.durationMs)} · `
                               : ''}
@@ -2316,58 +2461,66 @@ export default function App() {
                       </div>
 
                       {!isPurchased ? (
-                        <button
-                          type="button"
+                        <SciFiButton
+                          size="sm"
+                          tone="violet"
                           onClick={() => handlePurchaseAuxiliarySkill(skill.id)}
                           disabled={!meetsLevel || !canAfford}
-                          className="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-violet-400 text-slate-950 hover:bg-violet-300 disabled:bg-slate-800 disabled:text-slate-500 disabled:pointer-events-none transition-colors cursor-pointer"
+                          className="w-full"
                         >
                           {!meetsLevel
                             ? `Requiere Nivel ${skill.requiredLevel}`
                             : !canAfford
                               ? 'Recursos Insuficientes'
                               : 'Comprar Habilidad'}
-                        </button>
+                        </SciFiButton>
                       ) : (
                         <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
+                          <SciFiButton
+                            size="sm"
+                            tone="amber"
+                            active={equippedInSlot1}
                             onClick={() =>
                               handleEquipAuxiliarySkill('SLOT_1', skill.id)
                             }
-                            className={`px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer ${
-                              equippedInSlot1
-                                ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                : 'bg-slate-950 text-amber-300 border-amber-500/40 hover:border-amber-300'
-                            }`}
                           >
-                            {equippedInSlot1
-                              ? '✓ En Tecla [1]'
-                              : 'Equipar [1]'}
-                          </button>
-                          <button
-                            type="button"
+                            {equippedInSlot1 ? (
+                              <>
+                                <UiIcon name="CHECK" size={12} />
+                                <span>En [1]</span>
+                              </>
+                            ) : (
+                              <span>Equipar [1]</span>
+                            )}
+                          </SciFiButton>
+                          <SciFiButton
+                            size="sm"
+                            tone="violet"
+                            active={equippedInSlot2}
                             disabled={!economy.isSlot2Unlocked}
                             onClick={() =>
                               handleEquipAuxiliarySkill('SLOT_2', skill.id)
                             }
-                            className={`px-2.5 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer disabled:bg-slate-950 disabled:text-slate-600 disabled:border-slate-800 disabled:pointer-events-none ${
-                              equippedInSlot2
-                                ? 'bg-violet-400 text-slate-950 border-violet-300'
-                                : 'bg-slate-950 text-violet-300 border-violet-500/40 hover:border-violet-300'
-                            }`}
                             title={
                               !economy.isSlot2Unlocked
                                 ? 'La Ranura 2 se desbloquea al evolucionar tu tanque (Nivel 5)'
                                 : 'Asignar habilidad a la Tecla [2]'
                             }
                           >
-                            {!economy.isSlot2Unlocked
-                              ? '🔒 Ranura 2 (Nv.5)'
-                              : equippedInSlot2
-                                ? '✓ En Tecla [2]'
-                                : 'Equipar [2]'}
-                          </button>
+                            {!economy.isSlot2Unlocked ? (
+                              <>
+                                <UiIcon name="LOCK" size={12} />
+                                <span>Nv.5</span>
+                              </>
+                            ) : equippedInSlot2 ? (
+                              <>
+                                <UiIcon name="CHECK" size={12} />
+                                <span>En [2]</span>
+                              </>
+                            ) : (
+                              <span>Equipar [2]</span>
+                            )}
+                          </SciFiButton>
                         </div>
                       )}
                     </article>
@@ -2379,15 +2532,15 @@ export default function App() {
                 <div
                   className={`mb-3 px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
                     economy.lastStationFeedback.kind === 'SUCCESS'
-                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
-                      : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                      ? 'bg-emerald-950/60 border-emerald-400/55 text-emerald-200'
+                      : 'bg-rose-950/60 border-rose-500/55 text-rose-200'
                   }`}
                 >
                   {economy.lastStationFeedback.message}
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+              <div className="flex items-center justify-between pt-2.5 border-t border-teal-500/20 text-[11px] text-teal-200/70">
                 <span>
                   Habilidades adquiridas: {economy.purchasedSkillIds.length} /{' '}
                   {AUXILIARY_SKILL_CATALOG.length} ·{' '}
@@ -2395,19 +2548,15 @@ export default function App() {
                     ? '2 ranuras activas ([1] y [2])'
                     : 'Tanque base: 1 ranura activa ([1])'}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCloseStationModal}
-                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
-                >
-                  Cancelar / Cerrar
-                </button>
+                <SciFiButton size="sm" onClick={handleCloseStationModal}>
+                  <span>Cerrar</span>
+                </SciFiButton>
               </div>
-            </div>
+            </SciFiPanel>
           </section>
         )}
 
-      {/* Modal de Estación INVENTARIO (Habilidades Únicas de los 5 Jefes) */}
+      {/* Modal de Estación INVENTARIO (Habilidades Únicas de los 5 Jefes con iconos 64x64) */}
       {!telemetry.isDefeated &&
         !isEvolutionModalVisible &&
         economy.activeStationModal === 'INVENTORY_STATION' && (
@@ -2417,17 +2566,24 @@ export default function App() {
             aria-label="Inventario de Habilidades Únicas de Jefes"
             className="pointer-events-auto fixed top-12 sm:top-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-2.5 sm:px-4"
           >
-            <div className="p-4 sm:p-5 rounded-2xl bg-slate-950/95 backdrop-blur-md border border-amber-500/60 shadow-2xl max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-5.5rem)] overflow-y-auto touch-scroll-y">
-              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-slate-800">
+            <SciFiPanel
+              variant="modal"
+              className="p-5 sm:p-6 max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-5.5rem)] overflow-y-auto touch-scroll-y"
+            >
+              <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
                 <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300">
-                    <Archive className="w-5 h-5" />
+                  <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/45">
+                    <UiIcon
+                      name="STAR"
+                      size={20}
+                      filter="hue-rotate(-128deg) saturate(1.7) brightness(1.1)"
+                    />
                   </div>
                   <div>
-                    <h2 className="text-base font-bold text-slate-100">
+                    <h2 className="text-base font-bold text-teal-50">
                       Inventario · Habilidades Únicas de Jefes
                     </h2>
-                    <p className="text-[11px] text-slate-400">
+                    <p className="text-[11px] text-teal-200/70">
                       Cada jefe puede soltar con probabilidad baja una de sus 2
                       habilidades características (nunca juntas). Equípalas en
                       Tecla [1] o Tecla [2].
@@ -2437,17 +2593,18 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleCloseStationModal}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                  className="p-1.5 rounded-lg hover:bg-teal-900/40 transition-colors cursor-pointer"
                   title="Cerrar Inventario [F]"
+                  aria-label="Cerrar Inventario"
                 >
-                  <X className="w-4 h-4" />
+                  <UiIcon name="CLOSE" size={16} />
                 </button>
               </div>
 
               {/* Resumen de Colección y Ranuras Equipadas [1] y [2] */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-4">
-                <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/35 text-xs flex flex-col justify-between">
-                  <span className="text-[10px] text-slate-400">
+                <div className="p-3 rounded-xl bg-[#051518]/90 border border-amber-400/40 text-xs flex flex-col justify-between">
+                  <span className="text-[10px] text-teal-200/65">
                     Reliquias de Jefes
                   </span>
                   <div className="flex items-center justify-between font-mono-tabular mt-1">
@@ -2455,28 +2612,33 @@ export default function App() {
                       {economy.collectedBossSkillIds.length} /{' '}
                       {BOSS_UNIQUE_SKILL_CATALOG.length}
                     </span>
-                    <span className="text-[10px] text-slate-400">
+                    <span className="text-[10px] text-teal-200/65">
                       Desbloqueadas
                     </span>
                   </div>
                 </div>
 
-                <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/40 text-xs flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="block text-[10px] font-mono-tabular font-bold text-amber-300">
-                      RANURA 1 · TECLA [1]
-                    </span>
-                    <span className="block font-semibold text-slate-100 truncate">
-                      {slot1Skill
-                        ? `${slot1Skill.iconSymbol} ${slot1Skill.name}`
-                        : 'Vacía (Sin asignar)'}
-                    </span>
+                <div className="p-2.5 rounded-xl bg-[#051518]/90 border border-amber-400/45 text-xs flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <SkillArtIcon
+                      skillId={slot1Skill?.id ?? null}
+                      size={32}
+                      active={Boolean(slot1Skill)}
+                    />
+                    <div className="min-w-0">
+                      <span className="block text-[10px] font-mono-tabular font-bold text-amber-300">
+                        RANURA 1 · [1]
+                      </span>
+                      <span className="block font-semibold text-teal-50 truncate">
+                        {slot1Skill ? slot1Skill.name : 'Vacía'}
+                      </span>
+                    </div>
                   </div>
                   {slot1Skill && (
                     <button
                       type="button"
                       onClick={() => handleEquipAuxiliarySkill('SLOT_1', null)}
-                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                      className="px-2 py-1 text-[10px] rounded bg-[#041013] hover:bg-teal-950 text-teal-200 border border-teal-500/35 shrink-0 cursor-pointer"
                     >
                       Quitar
                     </button>
@@ -2484,35 +2646,43 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`p-3 rounded-xl bg-slate-900/90 border text-xs flex items-center justify-between gap-2 ${
+                  className={`p-2.5 rounded-xl bg-[#051518]/90 border text-xs flex items-center justify-between gap-2 ${
                     economy.isSlot2Unlocked
-                      ? 'border-violet-500/40'
-                      : 'border-slate-800 opacity-75'
+                      ? 'border-violet-400/45'
+                      : 'border-teal-950 opacity-75'
                   }`}
                 >
-                  <div className="min-w-0">
-                    <span
-                      className={`block text-[10px] font-mono-tabular font-bold ${
-                        economy.isSlot2Unlocked
-                          ? 'text-violet-300'
-                          : 'text-slate-500'
-                      }`}
-                    >
-                      RANURA 2 · TECLA [2]
-                    </span>
-                    <span className="block font-semibold text-slate-100 truncate">
-                      {!economy.isSlot2Unlocked
-                        ? '🔒 Bloqueada (Evoluciona Nv.5)'
-                        : slot2Skill
-                          ? `${slot2Skill.iconSymbol} ${slot2Skill.name}`
-                          : 'Vacía (Sin asignar)'}
-                    </span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <SkillArtIcon
+                      skillId={slot2Skill?.id ?? null}
+                      locked={!economy.isSlot2Unlocked}
+                      size={32}
+                      active={Boolean(economy.isSlot2Unlocked && slot2Skill)}
+                    />
+                    <div className="min-w-0">
+                      <span
+                        className={`block text-[10px] font-mono-tabular font-bold ${
+                          economy.isSlot2Unlocked
+                            ? 'text-violet-300'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        RANURA 2 · [2]
+                      </span>
+                      <span className="block font-semibold text-teal-50 truncate">
+                        {!economy.isSlot2Unlocked
+                          ? 'Bloqueada (Nv.5)'
+                          : slot2Skill
+                            ? slot2Skill.name
+                            : 'Vacía'}
+                      </span>
+                    </div>
                   </div>
                   {economy.isSlot2Unlocked && slot2Skill && (
                     <button
                       type="button"
                       onClick={() => handleEquipAuxiliarySkill('SLOT_2', null)}
-                      className="px-2 py-1 text-[10px] rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                      className="px-2 py-1 text-[10px] rounded bg-[#041013] hover:bg-teal-950 text-teal-200 border border-teal-500/35 shrink-0 cursor-pointer"
                     >
                       Quitar
                     </button>
@@ -2520,7 +2690,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Catálogo agrupado por cada uno de los 5 Jefes (2 habilidades únicas cada uno) */}
+              {/* Catálogo agrupado por cada uno de los 5 Jefes */}
               <div className="space-y-3 mb-4">
                 {ALL_BOSS_ARCHETYPE_IDS.map((bossId) => {
                   const bossCfg = BOSS_ARCHETYPES[bossId];
@@ -2532,7 +2702,7 @@ export default function App() {
                   return (
                     <div
                       key={bossId}
-                      className="p-3 rounded-xl bg-slate-900/75 border border-slate-800/90 space-y-2.5"
+                      className="p-3 rounded-xl bg-[#041215]/85 border border-teal-500/25 space-y-2.5"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
@@ -2540,10 +2710,10 @@ export default function App() {
                             className="w-2.5 h-2.5 rounded-full shrink-0"
                             style={{ backgroundColor: bossCfg.radarColorHex }}
                           />
-                          <span className="text-xs font-bold text-slate-100 truncate">
+                          <span className="text-xs font-bold text-teal-50 truncate">
                             {bossCfg.displayName}
                           </span>
-                          <span className="hidden sm:inline text-[10px] text-slate-400 truncate">
+                          <span className="hidden sm:inline text-[10px] text-teal-200/60 truncate">
                             · {bossCfg.titleLabel}
                           </span>
                         </div>
@@ -2566,44 +2736,55 @@ export default function App() {
                               key={skill.id}
                               className={`p-3 rounded-xl border flex flex-col justify-between gap-2.5 ${
                                 isCollected
-                                  ? 'bg-slate-950/90 border-amber-500/60'
-                                  : 'bg-slate-950/55 border-slate-800/80 opacity-75'
+                                  ? 'bg-[#06181c]/95 border-amber-400/60'
+                                  : 'bg-[#040f12]/70 border-teal-950/90 opacity-80'
                               }`}
                             >
                               <div>
-                                <div className="flex items-center justify-between gap-2 mb-1">
-                                  <span
-                                    className="text-[10px] font-semibold uppercase tracking-wider truncate"
-                                    style={{
-                                      color: isCollected
-                                        ? skill.accentColorHex
-                                        : '#94a3b8',
-                                    }}
-                                  >
-                                    {skill.iconSymbol} {skill.categoryLabel}
-                                  </span>
-                                  <span
-                                    className={`text-[10px] font-mono-tabular px-1.5 py-0.5 rounded shrink-0 ${
-                                      isCollected
-                                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
-                                        : 'bg-slate-900 text-slate-400 border border-slate-800'
-                                    }`}
-                                  >
-                                    {isCollected ? 'OBTENIDA' : 'BLOQUEADA'}
-                                  </span>
+                                <div className="flex items-start gap-2.5 mb-2">
+                                  <SkillArtIcon
+                                    skillId={skill.id}
+                                    locked={!isCollected}
+                                    active={
+                                      isCollected &&
+                                      (equippedInSlot1 || equippedInSlot2)
+                                    }
+                                    size={44}
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center justify-between gap-1.5 mb-0.5">
+                                      <span
+                                        className="text-[10px] font-semibold uppercase tracking-wider truncate"
+                                        style={{
+                                          color: isCollected
+                                            ? skill.accentColorHex
+                                            : '#94a3b8',
+                                        }}
+                                      >
+                                        {skill.categoryLabel}
+                                      </span>
+                                      <span
+                                        className={`text-[10px] font-mono-tabular px-1.5 py-0.5 rounded shrink-0 ${
+                                          isCollected
+                                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/45 font-bold'
+                                            : 'bg-[#041013] text-slate-400 border border-teal-950'
+                                        }`}
+                                      >
+                                        {isCollected ? 'OBTENIDA' : 'BLOQUEADA'}
+                                      </span>
+                                    </div>
+                                    <h3 className="text-xs font-bold text-teal-50 truncate">
+                                      {skill.name}
+                                    </h3>
+                                  </div>
                                 </div>
 
-                                <h3 className="text-xs font-bold text-slate-100 mb-1">
-                                  {isCollected
-                                    ? `${skill.iconSymbol} ${skill.name}`
-                                    : `🔒 ${skill.name}`}
-                                </h3>
-                                <p className="text-[11px] text-slate-300 leading-relaxed mb-2">
+                                <p className="text-[11px] text-teal-100/80 leading-relaxed mb-2">
                                   {isCollected
                                     ? skill.description
                                     : `Botín raro al derrotar a ${bossCfg.displayName}. Nunca caen las 2 habilidades juntas.`}
                                 </p>
-                                <div className="text-[10px] font-mono-tabular text-slate-400">
+                                <div className="text-[10px] font-mono-tabular text-teal-200/65">
                                   {skill.durationMs > 0
                                     ? `Dur. ${formatSeconds(skill.durationMs)} · `
                                     : ''}
@@ -2613,26 +2794,30 @@ export default function App() {
 
                               {isCollected ? (
                                 <div className="grid grid-cols-2 gap-1.5">
-                                  <button
-                                    type="button"
+                                  <SciFiButton
+                                    size="sm"
+                                    tone="amber"
+                                    active={equippedInSlot1}
                                     onClick={() =>
                                       handleEquipAuxiliarySkill(
                                         'SLOT_1',
                                         skill.id
                                       )
                                     }
-                                    className={`px-2 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer ${
-                                      equippedInSlot1
-                                        ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                        : 'bg-slate-900 text-amber-300 border-amber-500/40 hover:border-amber-300'
-                                    }`}
                                   >
-                                    {equippedInSlot1
-                                      ? '✓ En Tecla [1]'
-                                      : 'Equipar [1]'}
-                                  </button>
-                                  <button
-                                    type="button"
+                                    {equippedInSlot1 ? (
+                                      <>
+                                        <UiIcon name="CHECK" size={11} />
+                                        <span>En [1]</span>
+                                      </>
+                                    ) : (
+                                      <span>Equipar [1]</span>
+                                    )}
+                                  </SciFiButton>
+                                  <SciFiButton
+                                    size="sm"
+                                    tone="violet"
+                                    active={equippedInSlot2}
                                     disabled={!economy.isSlot2Unlocked}
                                     onClick={() =>
                                       handleEquipAuxiliarySkill(
@@ -2640,26 +2825,29 @@ export default function App() {
                                         skill.id
                                       )
                                     }
-                                    className={`px-2 py-1.5 text-[11px] font-mono-tabular font-semibold rounded-lg border transition-colors cursor-pointer disabled:bg-slate-950 disabled:text-slate-600 disabled:border-slate-800 disabled:pointer-events-none ${
-                                      equippedInSlot2
-                                        ? 'bg-violet-400 text-slate-950 border-violet-300'
-                                        : 'bg-slate-900 text-violet-300 border-violet-500/40 hover:border-violet-300'
-                                    }`}
                                     title={
                                       !economy.isSlot2Unlocked
                                         ? 'La Ranura 2 se desbloquea al evolucionar tu tanque (Nivel 5)'
                                         : 'Asignar habilidad única a la Tecla [2]'
                                     }
                                   >
-                                    {!economy.isSlot2Unlocked
-                                      ? '🔒 Ranura 2'
-                                      : equippedInSlot2
-                                        ? '✓ En Tecla [2]'
-                                        : 'Equipar [2]'}
-                                  </button>
+                                    {!economy.isSlot2Unlocked ? (
+                                      <>
+                                        <UiIcon name="LOCK" size={11} />
+                                        <span>Nv.5</span>
+                                      </>
+                                    ) : equippedInSlot2 ? (
+                                      <>
+                                        <UiIcon name="CHECK" size={11} />
+                                        <span>En [2]</span>
+                                      </>
+                                    ) : (
+                                      <span>Equipar [2]</span>
+                                    )}
+                                  </SciFiButton>
                                 </div>
                               ) : (
-                                <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-[10px] font-mono-tabular text-slate-500 text-center">
+                                <div className="px-2.5 py-1.5 rounded-lg bg-[#041013] border border-teal-950 text-[10px] font-mono-tabular text-slate-500 text-center">
                                   Derrota a {bossCfg.displayName} para intentar
                                   desbloquearla
                                 </div>
@@ -2677,67 +2865,63 @@ export default function App() {
                 <div
                   className={`mb-3 px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
                     economy.lastStationFeedback.kind === 'SUCCESS'
-                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
-                      : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                      ? 'bg-emerald-950/60 border-emerald-400/55 text-emerald-200'
+                      : 'bg-rose-950/60 border-rose-500/55 text-rose-200'
                   }`}
                 >
                   {economy.lastStationFeedback.message}
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+              <div className="flex items-center justify-between pt-2.5 border-t border-teal-500/20 text-[11px] text-teal-200/70">
                 <span>
                   Habilidades únicas en Inventario:{' '}
                   {economy.collectedBossSkillIds.length} /{' '}
                   {BOSS_UNIQUE_SKILL_CATALOG.length} · Pulsa [F] para cerrar
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCloseStationModal}
-                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
-                >
-                  Cerrar Inventario
-                </button>
+                <SciFiButton size="sm" onClick={handleCloseStationModal}>
+                  <span>Cerrar Inventario</span>
+                </SciFiButton>
               </div>
-            </div>
+            </SciFiPanel>
           </section>
         )}
 
-      {/* Micro-HUD ultra-discreto para móviles (esquina superior izquierda: nunca tapa los joysticks ni el combate) */}
+      {/* Micro-HUD ultra-discreto para móviles (esquina superior izquierda) */}
       {showCombatHud && isCompactViewport && !isAnyOverlayModalOpen && (
         <aside
           aria-label="Indicadores compactos de Vida y Nivel"
-          className="pointer-events-none fixed top-11 left-2 z-10 w-36 sm:w-44 p-1.5 rounded-lg bg-slate-950/70 backdrop-blur-sm border border-slate-800/70 shadow-md space-y-1"
+          className="pointer-events-none fixed top-11 left-2 z-10 w-38 sm:w-44"
         >
-          <div className="flex items-center justify-between gap-1 text-[9px] font-mono-tabular">
-            <span className={`font-bold ${healthTextColorClass}`}>
-              HP {telemetry.currentHp}/{telemetry.maxHp}
-            </span>
-            <span className="text-sky-300 font-bold">
-              Nv.{telemetry.level}
-            </span>
-          </div>
-          <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
-            <div
-              className={`h-full transition-all duration-150 ${healthBarColorClass}`}
-              style={{
-                width: `${Math.min(100, Math.max(0, telemetry.healthPercent))}%`,
-              }}
-            />
-          </div>
-          <div className="w-full h-1 rounded-full bg-slate-900 overflow-hidden">
-            <div
-              className="h-full bg-sky-400 transition-all duration-150"
-              style={{
-                width: `${Math.min(100, Math.max(0, telemetry.levelProgressPercent))}%`,
-              }}
-            />
-          </div>
-          {economy.activeTemporalDamageReductionPercent > 0 && (
-            <div className="text-[8px] font-mono-tabular text-cyan-300">
-              ⬡ Blindaje -{economy.activeTemporalDamageReductionPercent}%
+          <SciFiPanel variant="hud" className="p-2 space-y-1">
+            <div className="flex items-center justify-between gap-1 text-[9px] font-mono-tabular">
+              <span
+                className={`inline-flex items-center gap-1 font-bold ${healthTextColorClass}`}
+              >
+                <UiIcon name="HEART" size={10} />
+                {telemetry.currentHp}/{telemetry.maxHp}
+              </span>
+              <span className="inline-flex items-center gap-0.5 text-teal-300 font-bold">
+                <UiIcon name="XP" size={11} />
+                Nv.{telemetry.level}
+              </span>
             </div>
-          )}
+            <SciFiBar
+              percent={telemetry.healthPercent}
+              heightClass="h-1.5"
+              fillClassName={healthBarColorClass}
+            />
+            <SciFiBar
+              percent={telemetry.levelProgressPercent}
+              heightClass="h-1"
+              useMintSpriteFill
+            />
+            {economy.activeTemporalDamageReductionPercent > 0 && (
+              <div className="text-[8px] font-mono-tabular text-teal-200">
+                ⬡ Blindaje -{economy.activeTemporalDamageReductionPercent}%
+              </div>
+            )}
+          </SciFiPanel>
         </aside>
       )}
 
@@ -2746,11 +2930,12 @@ export default function App() {
         isCompactViewport &&
         !isTouchControlsVisible &&
         !isAnyOverlayModalOpen && (
-          <div className="pointer-events-none fixed bottom-2 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-950/78 backdrop-blur-sm border border-slate-800/80 text-[9px] font-mono-tabular">
-            <span className={parryUi.textClass}>
-              LT/B: {parryUi.label}
-            </span>
-            <span className="text-slate-700">|</span>
+          <SciFiPanel
+            variant="hud"
+            className="pointer-events-none fixed bottom-2 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 px-2.5 py-1 text-[9px] font-mono-tabular"
+          >
+            <span className={parryUi.textClass}>LT/B: {parryUi.label}</span>
+            <span className="text-teal-800">|</span>
             <span
               className={
                 ability.status === 'READY' || ability.status === 'ACTIVE'
@@ -2760,36 +2945,39 @@ export default function App() {
             >
               A: {abilityStatusText}
             </span>
-            <span className="text-slate-700">|</span>
+            <span className="text-teal-800">|</span>
             <span className={slot1Ui.textClass}>
-              X:{slot1State.iconSymbol || '1'} {slot1Ui.statusLabel}
+              X: {slot1Ui.statusLabel}
             </span>
             {economy.isSlot2Unlocked && (
               <>
-                <span className="text-slate-700">|</span>
+                <span className="text-teal-800">|</span>
                 <span className={slot2Ui.textClass}>
-                  Y:{slot2State.iconSymbol || '2'} {slot2Ui.statusLabel}
+                  Y: {slot2Ui.statusLabel}
                 </span>
               </>
             )}
-          </div>
+          </SciFiPanel>
         )}
 
-      {/* HUD de Combate en el borde inferior izquierdo (Escritorio): Visible por defecto y ocultable con la tecla V */}
+      {/* HUD de Combate en el borde inferior izquierdo (Escritorio): Marco Card_X3 + Iconos 64x64 reales */}
       {showCombatHud && !isCompactViewport && (
         <aside
           aria-label="Panel de combate: Vida, Nivel, Parry y Habilidades (Tecla V para mostrar u ocultar)"
-          className="pointer-events-none fixed bottom-3 left-3 z-10 w-64 sm:w-72 flex flex-col gap-1.5"
+          className="pointer-events-none fixed bottom-3 left-3 z-10 w-72 sm:w-80 flex flex-col gap-1.5"
         >
           {/* Panel opcional de estadísticas avanzadas del tanque y familias IA */}
           {showTacticalDetails && (
-            <div className="pointer-events-auto p-2.5 rounded-xl bg-slate-950/92 backdrop-blur-md border border-slate-800 shadow-xl text-[10px] space-y-2">
-              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
+            <SciFiPanel
+              variant="hud"
+              className="pointer-events-auto p-3 text-[10px] space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-teal-500/25">
                 <div className="min-w-0">
-                  <span className="block text-[11px] font-semibold text-slate-100 truncate">
+                  <span className="block text-[11px] font-semibold text-teal-50 truncate">
                     {evolution.currentEvolutionName} ({activeBranchLabel})
                   </span>
-                  <span className="block text-slate-400 truncate">
+                  <span className="block text-teal-200/70 truncate">
                     {runtimeSpecs.mountCount}{' '}
                     {runtimeSpecs.mountCount === 1 ? 'cañón' : 'cañones'} · Vel.
                     Aux: x{economy.activeAuxiliarySpeedMultiplier}
@@ -2798,41 +2986,41 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setShowTacticalDetails(false)}
-                  className="p-1 text-slate-400 hover:text-slate-100 rounded hover:bg-slate-800 cursor-pointer"
+                  className="p-1 rounded hover:bg-teal-900/40 cursor-pointer"
                   title="Ocultar detalles avanzados"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <UiIcon name="CLOSE" size={12} />
                 </button>
               </div>
 
               <div className="grid grid-cols-3 gap-1.5 font-mono-tabular">
                 <div>
-                  <span className="block text-slate-400">Vel.</span>
-                  <span className="font-semibold text-sky-400">
+                  <span className="block text-teal-200/65">Vel.</span>
+                  <span className="font-semibold text-teal-300">
                     {telemetry.speed}/{runtimeSpecs.maxSpeed}
                   </span>
                 </div>
                 <div>
-                  <span className="block text-slate-400">DMG/CD</span>
-                  <span className="font-semibold text-slate-100">
+                  <span className="block text-teal-200/65">DMG/CD</span>
+                  <span className="font-semibold text-teal-50">
                     {runtimeSpecs.projectileDamage}/
                     {runtimeSpecs.weaponCooldownMs}ms
                   </span>
                 </div>
                 <div>
-                  <span className="block text-slate-400">Proyectiles</span>
-                  <span className="font-semibold text-slate-200 truncate block">
-                    <Crosshair className="inline w-2.5 h-2.5 text-sky-400 mr-0.5" />
+                  <span className="block text-teal-200/65">Proyectiles</span>
+                  <span className="inline-flex items-center gap-1 font-semibold text-teal-100">
+                    <UiIcon name="CROSSHAIR" size={10} />
                     {telemetry.activeProjectiles}
                   </span>
                 </div>
               </div>
 
               {/* Contadores de Familias IA (10 → Jefe) */}
-              <div className="pt-1.5 border-t border-slate-800/80">
+              <div className="pt-1.5 border-t border-teal-500/20">
                 <div className="flex items-center justify-between text-[10px] font-semibold mb-1">
                   <span className="inline-flex items-center gap-1 text-rose-300">
-                    <Swords className="w-3 h-3 text-rose-400 shrink-0" />
+                    <UiIcon name="TARGET" size={11} />
                     <span>Familias IA (10 → Jefe)</span>
                   </span>
                   <span className="font-mono-tabular text-amber-300">
@@ -2840,7 +3028,7 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-5 gap-1 text-[10px] font-mono-tabular text-slate-300">
+                <div className="grid grid-cols-5 gap-1 text-[10px] font-mono-tabular text-teal-100">
                   {ACTIVE_ENEMY_ARCHETYPE_IDS.map((archetypeId) => {
                     const spec = ENEMY_ARCHETYPES[archetypeId];
                     const kills = boss.familyKillCounts[archetypeId] ?? 0;
@@ -2866,10 +3054,10 @@ export default function App() {
                           className="w-1.5 h-1.5 rounded-full"
                           style={{ backgroundColor: spec.radarColorHex }}
                         />
-                        <span className="text-[9px] text-slate-400">
+                        <span className="text-[9px] text-teal-200/65">
                           {shortTag}
                         </span>
-                        <span className="font-bold text-slate-100">
+                        <span className="font-bold text-teal-50">
                           {progressInCycle}/{KILLS_PER_FAMILY_FOR_BOSS}
                         </span>
                       </div>
@@ -2877,21 +3065,21 @@ export default function App() {
                   })}
                 </div>
               </div>
-            </div>
+            </SciFiPanel>
           )}
 
-          {/* Bloque principal de combate: Vida, Nivel/XP, Parry [E], Habilidad [ESPACIO] y Ranuras [1] y [2] */}
-          <div className="p-2.5 rounded-xl bg-slate-950/88 backdrop-blur-md border border-slate-800/80 shadow-lg space-y-2">
+          {/* Bloque principal de combate con marco sci-fi Card_X3 */}
+          <SciFiPanel variant="hud" className="p-3 space-y-2">
             {/* Encabezado compacto con atajo [V] y botón de detalles */}
-            <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-800/70">
-              <span className="text-[10px] font-semibold text-slate-300 truncate">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-teal-500/25">
+              <span className="text-[11px] font-bold text-teal-50 truncate">
                 {evolution.currentEvolutionName}
               </span>
               <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setShowTacticalDetails((prev) => !prev)}
-                  className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 transition-colors cursor-pointer"
+                  className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-[#05181c] hover:bg-teal-950 text-teal-200 border border-teal-500/35 transition-colors cursor-pointer"
                   title="Mostrar u ocultar estadísticas detalladas y contadores de jefes"
                 >
                   {showTacticalDetails ? '- Stats' : '+ Stats'}
@@ -2899,7 +3087,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setShowCombatHud(false)}
-                  className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-sky-300 border border-slate-700/80 transition-colors cursor-pointer"
+                  className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-[#05181c] hover:bg-teal-950 text-teal-300 border border-teal-500/35 transition-colors cursor-pointer"
                   title="Ocultar HUD de combate (Tecla V)"
                 >
                   [V]
@@ -2911,14 +3099,12 @@ export default function App() {
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Heart
-                    className={`w-3.5 h-3.5 shrink-0 ${healthTextColorClass}`}
-                  />
-                  <span className="text-[10px] font-bold text-slate-100 truncate">
+                  <UiIcon name="HEART" size={13} />
+                  <span className="text-[10px] font-bold text-teal-50 truncate">
                     VIDA
                   </span>
                   {economy.activeTemporalDamageReductionPercent > 0 && (
-                    <span className="px-1 py-0.2 rounded bg-cyan-950/90 border border-cyan-400/60 text-[9px] font-mono-tabular text-cyan-300 shrink-0">
+                    <span className="px-1 py-0.2 rounded bg-teal-950/90 border border-teal-400/60 text-[9px] font-mono-tabular text-teal-200 shrink-0">
                       ⬡ -{economy.activeTemporalDamageReductionPercent}%
                     </span>
                   )}
@@ -2930,48 +3116,49 @@ export default function App() {
                   {telemetry.healthPercent}%)
                 </span>
               </div>
-              <div className="w-full h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-150 ${healthBarColorClass}`}
-                  style={{
-                    width: `${Math.min(100, Math.max(0, telemetry.healthPercent))}%`,
-                  }}
-                />
-              </div>
+              <SciFiBar
+                percent={telemetry.healthPercent}
+                heightClass="h-2"
+                fillClassName={healthBarColorClass}
+              />
             </div>
 
             {/* Nivel y Experiencia */}
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Award className="w-3 h-3 text-sky-400 shrink-0" />
-                  <span className="text-[10px] font-bold text-slate-100">
+                  <UiIcon name="XP" size={14} />
+                  <span className="text-[10px] font-bold text-teal-50">
                     Nv. {telemetry.level}
                   </span>
                 </div>
-                <span className="text-[10px] font-mono-tabular text-sky-400 shrink-0">
+                <span className="text-[10px] font-mono-tabular text-teal-300 shrink-0">
                   {telemetry.currentLevelXp}/{telemetry.xpRequiredForNextLevel}{' '}
                   XP
                 </span>
               </div>
-              <div className="w-full h-1 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
-                <div
-                  className="h-full bg-sky-400 transition-all duration-150"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, telemetry.levelProgressPercent))}%`,
-                  }}
-                />
-              </div>
+              <SciFiBar
+                percent={telemetry.levelProgressPercent}
+                heightClass="h-1.5"
+                useMintSpriteFill
+              />
             </div>
 
             {/* Parry [E] */}
-            <div className="pt-1.5 border-t border-slate-800/80">
+            <div className="pt-1.5 border-t border-teal-500/20">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Sparkles
-                    className={`w-3 h-3 shrink-0 ${parryUi.textClass}`}
+                  <UiIcon
+                    name="SHIELD"
+                    size={13}
+                    filter={
+                      parry.status === 'WINDOW_ACTIVE' ||
+                      parry.status === 'PERFECT_TRIGGERED'
+                        ? 'hue-rotate(-128deg) saturate(1.8) brightness(1.15)'
+                        : undefined
+                    }
                   />
-                  <span className="text-[10px] font-bold text-slate-100 truncate">
+                  <span className="text-[10px] font-bold text-teal-50 truncate">
                     PARRY [E]
                   </span>
                 </div>
@@ -2981,93 +3168,97 @@ export default function App() {
                   {parryUi.label}
                 </span>
               </div>
-              <div className="w-full h-1 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-75 ${parryUi.barClass}`}
-                  style={{
-                    width: `${Math.min(100, Math.max(0, parryBarPercent))}%`,
-                  }}
-                />
-              </div>
+              <SciFiBar
+                percent={parryBarPercent}
+                heightClass="h-1.5"
+                fillClassName={parryUi.barClass}
+              />
             </div>
 
-            {/* Habilidad Original de Evolución [ESPACIO] */}
+            {/* Habilidad Original de Evolución [ESPACIO] con icono 64x64 real */}
             <div className={`pt-1.5 border-t ${abilityCardBorder}`}>
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  {renderAbilityIcon(
-                    ability.kind,
-                    `w-3 h-3 shrink-0 ${abilityTheme.text}`
-                  )}
-                  <span className="text-[10px] font-bold text-slate-100 truncate">
-                    {ability.equipped ? ability.name : 'HABILIDAD [ESPACIO]'}
-                  </span>
-                </div>
-                <span
-                  className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${
-                    ability.status === 'ACTIVE' || ability.status === 'READY'
-                      ? abilityTheme.text
-                      : 'text-slate-400'
-                  }`}
-                >
-                  {abilityStatusText}
-                </span>
-              </div>
-              <div className="w-full h-1 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-100 ${abilityBarColor}`}
-                  style={{
-                    width: `${Math.min(100, Math.max(0, abilityBarPercent))}%`,
-                  }}
+              <div className="flex items-center gap-2.5">
+                <SkillArtIcon
+                  abilityKind={ability.kind}
+                  locked={ability.status === 'LOCKED'}
+                  active={ability.status === 'ACTIVE'}
+                  dimmed={ability.status === 'COOLDOWN'}
+                  size={34}
                 />
-              </div>
-              {ability.status === 'ACTIVE' &&
-                ability.kind === 'ENERGY_SHIELD' && (
-                  <div className="mt-1 text-[10px] font-mono-tabular text-emerald-300">
-                    Escudo: {ability.shieldCurrent}/{ability.shieldMax} HP
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5 mb-1">
+                    <span className="text-[10px] font-bold text-teal-50 truncate">
+                      {ability.equipped ? ability.name : 'HABILIDAD [ESPACIO]'}
+                    </span>
+                    <span
+                      className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${
+                        ability.status === 'ACTIVE' || ability.status === 'READY'
+                          ? abilityTheme.text
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {abilityStatusText}
+                    </span>
                   </div>
-                )}
+                  <SciFiBar
+                    percent={abilityBarPercent}
+                    heightClass="h-1.5"
+                    fillClassName={abilityBarColor}
+                  />
+                  {ability.status === 'ACTIVE' &&
+                    ability.kind === 'ENERGY_SHIELD' && (
+                      <div className="mt-1 text-[10px] font-mono-tabular text-emerald-300">
+                        Escudo: {ability.shieldCurrent}/{ability.shieldMax} HP
+                      </div>
+                    )}
+                </div>
+              </div>
             </div>
 
-            {/* Indicadores de Habilidades Auxiliares / Únicas de Jefes: Ranura 1 (Tecla [1]) y Ranura 2 (Tecla [2]) */}
-            <div className="pt-1.5 border-t border-slate-800/80 grid grid-cols-2 gap-1.5">
+            {/* Ranuras Auxiliares / Únicas de Jefes: [1] y [2] con iconos 64x64 reales */}
+            <div className="pt-1.5 border-t border-teal-500/20 grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 onClick={() => handleActivateAuxiliarySlot('SLOT_1')}
-                className={`pointer-events-auto text-left p-2 rounded-lg bg-slate-900/95 border transition-colors cursor-pointer ${slot1Ui.borderClass}`}
+                className={`pointer-events-auto text-left p-2 rounded-lg bg-[#051518]/95 border transition-colors cursor-pointer ${slot1Ui.borderClass}`}
                 title={
                   slot1Skill
                     ? `Tecla [1]: ${slot1Skill.name} (${slot1Ui.statusLabel})`
                     : 'Ranura 1 vacía · Equipa una habilidad en la Máquina o el Inventario'
                 }
               >
-                <div className="flex items-center justify-between gap-1 mb-0.5 font-mono-tabular text-[10px]">
-                  <span className="font-bold text-amber-300">
-                    [1] {slot1State.iconSymbol}
-                  </span>
-                  <span
-                    className={`font-semibold truncate ${slot1Ui.textClass}`}
-                  >
-                    {slot1Ui.statusLabel}
-                  </span>
-                </div>
-                <div className="text-[10px] font-semibold text-slate-100 truncate mb-1">
-                  {slot1Skill ? slot1Skill.name : 'Vacía'}
-                </div>
-                <div className="w-full h-1 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-75 ${slot1Ui.barClass}`}
-                    style={{
-                      width: `${Math.min(100, Math.max(0, slot1Ui.barPercent))}%`,
-                    }}
+                <div className="flex items-center gap-2 mb-1.5">
+                  <SkillArtIcon
+                    skillId={slot1State.skillId}
+                    active={slot1State.status === 'ACTIVE'}
+                    dimmed={slot1State.status === 'COOLDOWN'}
+                    size={28}
                   />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1 font-mono-tabular text-[9px]">
+                      <span className="font-bold text-amber-300">[1]</span>
+                      <span
+                        className={`font-semibold truncate ${slot1Ui.textClass}`}
+                      >
+                        {slot1Ui.statusLabel}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-semibold text-teal-50 truncate">
+                      {slot1Skill ? slot1Skill.name : 'Vacía'}
+                    </div>
+                  </div>
                 </div>
+                <SciFiBar
+                  percent={slot1Ui.barPercent}
+                  heightClass="h-1"
+                  fillClassName={slot1Ui.barClass}
+                />
               </button>
 
               <button
                 type="button"
                 onClick={() => handleActivateAuxiliarySlot('SLOT_2')}
-                className={`pointer-events-auto text-left p-2 rounded-lg bg-slate-900/95 border transition-colors cursor-pointer ${slot2Ui.borderClass}`}
+                className={`pointer-events-auto text-left p-2 rounded-lg bg-[#051518]/95 border transition-colors cursor-pointer ${slot2Ui.borderClass}`}
                 title={
                   !economy.isSlot2Unlocked
                     ? 'Tecla [2] bloqueada en el tanque inicial (evoluciona en Nivel 5 para desbloquear)'
@@ -3076,67 +3267,73 @@ export default function App() {
                       : 'Ranura 2 vacía · Equipa una habilidad en la Máquina o el Inventario'
                 }
               >
-                <div className="flex items-center justify-between gap-1 mb-0.5 font-mono-tabular text-[10px]">
-                  <span
-                    className={`font-bold ${
-                      economy.isSlot2Unlocked
-                        ? 'text-violet-300'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    [2] {slot2State.iconSymbol}
-                  </span>
-                  <span
-                    className={`font-semibold truncate ${slot2Ui.textClass}`}
-                  >
-                    {slot2Ui.statusLabel}
-                  </span>
-                </div>
-                <div className="text-[10px] font-semibold text-slate-100 truncate mb-1">
-                  {!economy.isSlot2Unlocked
-                    ? 'Bloqueada'
-                    : slot2Skill
-                      ? slot2Skill.name
-                      : 'Vacía'}
-                </div>
-                <div className="w-full h-1 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-75 ${slot2Ui.barClass}`}
-                    style={{
-                      width: `${Math.min(100, Math.max(0, slot2Ui.barPercent))}%`,
-                    }}
+                <div className="flex items-center gap-2 mb-1.5">
+                  <SkillArtIcon
+                    skillId={slot2State.skillId}
+                    locked={!economy.isSlot2Unlocked}
+                    active={slot2State.status === 'ACTIVE'}
+                    dimmed={slot2State.status === 'COOLDOWN'}
+                    size={28}
                   />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1 font-mono-tabular text-[9px]">
+                      <span
+                        className={`font-bold ${
+                          economy.isSlot2Unlocked
+                            ? 'text-violet-300'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        [2]
+                      </span>
+                      <span
+                        className={`font-semibold truncate ${slot2Ui.textClass}`}
+                      >
+                        {slot2Ui.statusLabel}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-semibold text-teal-50 truncate">
+                      {!economy.isSlot2Unlocked
+                        ? 'Bloqueada'
+                        : slot2Skill
+                          ? slot2Skill.name
+                          : 'Vacía'}
+                    </div>
+                  </div>
                 </div>
+                <SciFiBar
+                  percent={slot2Ui.barPercent}
+                  heightClass="h-1"
+                  fillClassName={slot2Ui.barClass}
+                />
               </button>
             </div>
-          </div>
+          </SciFiPanel>
         </aside>
       )}
 
-      {/* Minimapa táctico: abajo-derecha en escritorio, arriba-derecha compacto en móviles para no tapar el joystick */}
+      {/* Minimapa táctico con marco Card_X3 */}
       {showMinimap && !isAnyOverlayModalOpen && (
         <aside
           aria-label="Minimapa táctico en esquina (Tecla M para mostrar u ocultar)"
           className={`pointer-events-none fixed z-10 flex flex-col items-end ${
-            isCompactViewport
-              ? 'top-11 right-2'
-              : 'bottom-3 right-3'
+            isCompactViewport ? 'top-11 right-2' : 'bottom-3 right-3'
           }`}
         >
-          <div className="p-1.5 sm:p-2 rounded-xl bg-slate-950/82 backdrop-blur-md border border-slate-800/80 shadow-lg">
-            <div className="flex items-center justify-between gap-2 mb-1 text-[9px] sm:text-[10px] text-slate-400">
-              <span className="inline-flex items-center gap-1 font-medium text-slate-200">
-                <Compass className="w-3 h-3 text-sky-400" />
+          <SciFiPanel variant="hud" className="p-2 sm:p-2.5">
+            <div className="flex items-center justify-between gap-2 mb-1 text-[9px] sm:text-[10px] text-teal-200/75">
+              <span className="inline-flex items-center gap-1 font-semibold text-teal-50">
+                <UiIcon name="PIN" size={12} />
                 <span>{isCompactViewport ? 'Mapa' : 'Mapa [M]'}</span>
               </span>
-              <span className="font-mono-tabular text-[9px]">
+              <span className="font-mono-tabular text-[9px] text-teal-300">
                 IA: {telemetry.activeEnemies}
               </span>
             </div>
 
-            {/* Mini-mapa geométrico pequeño en esquina con Zona Segura circular, jugador, enemigos IA y Jefe Activo */}
+            {/* Mini-mapa geométrico pequeño en esquina */}
             <div
-              className={`relative rounded-lg bg-slate-900/90 border border-sky-500/40 overflow-hidden ${
+              className={`relative rounded-lg bg-[#041114]/95 border border-teal-400/45 overflow-hidden ${
                 isCompactViewport
                   ? 'w-20 h-20'
                   : 'w-28 h-28 sm:w-32 sm:h-32'
@@ -3147,14 +3344,14 @@ export default function App() {
                 {Array.from({ length: 16 }).map((_, idx) => (
                   <div
                     key={idx}
-                    className="border-[0.5px] border-slate-800/60"
+                    className="border-[0.5px] border-teal-500/20"
                   />
                 ))}
               </div>
 
               {/* Perímetro circular permanente de la Zona Segura en el radar */}
               <div
-                className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-cyan-400/80 bg-cyan-400/15"
+                className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-teal-300/85 bg-teal-400/15"
                 style={{
                   left: `${safeZoneRadarLeftPercent}%`,
                   top: `${safeZoneRadarTopPercent}%`,
@@ -3227,7 +3424,7 @@ export default function App() {
 
               {/* Posición actual del jugador en tiempo real */}
               <div
-                className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-sky-400 ring-2 ring-sky-300/60"
+                className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-teal-300 ring-2 ring-teal-200/70"
                 style={{
                   left: `${radarPercentX}%`,
                   top: `${radarPercentY}%`,
@@ -3235,13 +3432,13 @@ export default function App() {
               />
             </div>
 
-            <div className="mt-1 flex items-center justify-between text-[9px] font-mono-tabular text-slate-400">
+            <div className="mt-1 flex items-center justify-between text-[9px] font-mono-tabular text-teal-200/70">
               <span>
                 {telemetry.positionX}, {telemetry.positionY}
               </span>
               <span>{telemetry.cameraZoom.toFixed(2)}x</span>
             </div>
-          </div>
+          </SciFiPanel>
         </aside>
       )}
 
@@ -3261,25 +3458,28 @@ export default function App() {
         onOpenNearbyStation={handleOpenNearbyStation}
       />
 
-      {/* Modal de Guía de Controles (Mando PC/Móvil, Táctil y Teclado) */}
+      {/* Modal de Guía de Controles y Preferencias (Card_X3 + CheckBox sprites + SciFiButton) */}
       {showControlsGuide && (
         <section
           aria-modal="true"
           role="dialog"
           aria-label="Controles de Mando, Móvil y Teclado"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-4"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/80 backdrop-blur-sm p-3 sm:p-4"
         >
-          <div className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-4 sm:p-5 rounded-2xl bg-slate-950/96 border border-slate-700/90 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
+          <SciFiPanel
+            variant="modal"
+            className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-teal-500/25">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
-                  <Gamepad2 className="w-5 h-5" />
+                <div className="p-2 rounded-xl bg-teal-500/15 border border-teal-400/45">
+                  <UiIcon name="GAMEPAD_CHAT" size={20} />
                 </div>
                 <div>
-                  <h2 className="text-sm sm:text-base font-bold text-slate-100">
+                  <h2 className="text-sm sm:text-base font-bold text-teal-50">
                     Controles · Mando, Móvil y PC
                   </h2>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-[11px] text-teal-200/70">
                     Compatible con mandos Xbox, PlayStation, Switch y Bluetooth/USB en PC y móvil
                   </p>
                 </div>
@@ -3287,17 +3487,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowControlsGuide(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+                className="p-1.5 rounded-lg hover:bg-teal-900/40 cursor-pointer"
+                aria-label="Cerrar guía de controles"
               >
-                <X className="w-4 h-4" />
+                <UiIcon name="CLOSE" size={16} />
               </button>
             </div>
 
             <div
               className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
                 inputDevice.connected
-                  ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200'
-                  : 'bg-slate-900/90 border-slate-800 text-slate-300'
+                  ? 'bg-emerald-950/55 border-emerald-400/55 text-emerald-200'
+                  : 'bg-[#051518]/90 border-teal-500/25 text-teal-100'
               }`}
             >
               <span className="truncate">
@@ -3305,13 +3506,32 @@ export default function App() {
                   ? `Mando detectado: ${inputDevice.id ?? 'Controlador estándar'}`
                   : 'Ningún mando activo: conéctalo por Bluetooth/USB y pulsa cualquier botón.'}
               </span>
-              <span className="font-mono-tabular text-[10px] shrink-0 px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-700">
+              <span className="font-mono-tabular text-[10px] shrink-0 px-1.5 py-0.5 rounded bg-[#041013] border border-teal-500/35 text-teal-200">
                 {inputDevice.activeInputMode === 'GAMEPAD'
                   ? 'MANDO'
                   : inputDevice.activeInputMode === 'TOUCH'
                     ? 'TÁCTIL'
                     : 'PC'}
               </span>
+            </div>
+
+            {/* Preferencias rápidas usando CheckBox_True / CheckBox_False */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <SciFiCheckbox
+                checked={showCombatHud}
+                onChange={() => setShowCombatHud((prev) => !prev)}
+                label="HUD [V]"
+              />
+              <SciFiCheckbox
+                checked={showMinimap}
+                onChange={() => setShowMinimap((prev) => !prev)}
+                label="Mapa [M]"
+              />
+              <SciFiCheckbox
+                checked={!isAudioMuted}
+                onChange={handleToggleAudioMute}
+                label="Sonido"
+              />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
@@ -3324,43 +3544,44 @@ export default function App() {
                 ['Ranura Auxiliar 1', 'X (□) · [1]'],
                 ['Ranura Auxiliar 2', 'Y (△) · [2]'],
                 ['Abrir Estación', 'LB / L1 / R3 · [F]'],
+                ['Árbol de Evoluciones', 'L3 (Stick Izq.) · [T]'],
+                ['Cerrar Árbol / Menú', 'B (○) · [Esc]'],
                 ['Mostrar/Ocultar Mapa', 'Select / Back · [M]'],
                 ['Mostrar/Ocultar HUD', 'Start / Options · [V]'],
               ].map(([action, binding]) => (
                 <div
                   key={action}
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800/80"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-teal-500/20"
                 >
-                  <span className="text-slate-300">{action}</span>
-                  <span className="font-mono-tabular text-[10px] font-semibold text-sky-300 text-right">
+                  <span className="text-teal-100/85">{action}</span>
+                  <span className="font-mono-tabular text-[10px] font-semibold text-teal-300 text-right">
                     {binding}
                   </span>
                 </div>
               ))}
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800 text-[11px] text-slate-400">
-              <button
-                type="button"
-                onClick={cycleTouchControlsMode}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-cyan-300 hover:border-cyan-400 cursor-pointer"
-              >
-                Táctil:{' '}
-                {touchControlsMode === 'AUTO'
-                  ? 'Auto'
-                  : touchControlsMode === 'ON'
-                    ? 'Siempre activo'
-                    : 'Oculto'}
-              </button>
-              <button
-                type="button"
+            <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-teal-500/25 text-[11px]">
+              <SciFiButton size="sm" onClick={cycleTouchControlsMode}>
+                <span>
+                  Táctil:{' '}
+                  {touchControlsMode === 'AUTO'
+                    ? 'Auto'
+                    : touchControlsMode === 'ON'
+                      ? 'Siempre activo'
+                      : 'Oculto'}
+                </span>
+              </SciFiButton>
+              <SciFiButton
+                size="sm"
+                tone="mint"
                 onClick={() => setShowControlsGuide(false)}
-                className="px-3.5 py-1.5 rounded-lg bg-sky-400 text-slate-950 font-semibold hover:bg-sky-300 cursor-pointer"
               >
-                Entendido
-              </button>
+                <UiIcon name="CHECK" size={13} />
+                <span>Entendido</span>
+              </SciFiButton>
             </div>
-          </div>
+          </SciFiPanel>
         </section>
       )}
 

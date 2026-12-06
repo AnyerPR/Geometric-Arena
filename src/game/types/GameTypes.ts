@@ -36,6 +36,8 @@ export interface PlayerInputSnapshot {
   isAuxSlot2JustPressed: boolean;
   isMinimapToggleJustPressed: boolean;
   isHudToggleJustPressed: boolean;
+  isEvolutionTreeToggleJustPressed: boolean;
+  isGamepadCancelJustPressed: boolean;
   timestamp: number;
 }
 
@@ -722,6 +724,8 @@ export interface PlayerEvolutionState {
   readonly unlockedEvolutionIds: readonly string[];
   readonly history: readonly EvolutionHistoryEntry[];
   readonly pendingChoice: PendingEvolutionChoice | null;
+  readonly availableEvolutionIds: readonly string[];
+  readonly hasAvailableEvolution: boolean;
   readonly isPausedForEvolution: boolean;
   readonly nextEvolutionLevel: number | null;
 }

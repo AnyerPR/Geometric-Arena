@@ -1,22 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Archive,
-  Cpu,
-  Crosshair,
-  Flame,
-  Lock,
-  Shield,
-  Sparkles,
-  Wrench,
-  Zap,
-} from 'lucide-react';
-import {
   AuxiliarySlotTelemetryState,
   PlayerAbilityState,
   PlayerParryState,
   SafeZoneStationKind,
 } from '../game/types/GameTypes';
 import { TouchOneShotAction } from '../game/systems/InputController';
+import { SkillArtIcon, UiIcon } from './SciFiUiKit';
 
 interface MobileTouchControlsProps {
   readonly visible: boolean;
@@ -192,25 +182,12 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   const isSlot2Active = slot2State.status === 'ACTIVE';
   const isSlot2Empty = slot2State.status === 'EMPTY';
 
-  const renderAbilityIcon = () => {
-    switch (ability.kind) {
-      case 'KINETIC_OVERDRIVE':
-        return <Zap className="w-4 h-4" />;
-      case 'DEVASTATOR_CANNON':
-        return <Flame className="w-4 h-4" />;
-      case 'ENERGY_SHIELD':
-        return <Shield className="w-4 h-4" />;
-      default:
-        return <Lock className="w-4 h-4" />;
-    }
-  };
-
   return (
     <div
       aria-label="Controles táctiles de movimiento, apuntado y habilidades"
       className="pointer-events-none fixed inset-0 z-15 select-none"
     >
-      {/* Botón contextual de Estación cercana (solo aparece al estar cerca de una estación en Zona Segura) */}
+      {/* Botón contextual de Estación cercana */}
       {nearbyStation && (
         <button
           type="button"
@@ -218,21 +195,24 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onOpenNearbyStation();
           }}
-          className={`pointer-events-auto fixed bottom-[max(9.25rem,calc(env(safe-area-inset-bottom)+8.25rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-full backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
+          className={`pointer-events-auto fixed bottom-[max(9.25rem,calc(env(safe-area-inset-bottom)+8.25rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
             nearbyStation === 'REPAIR_STATION'
-              ? 'bg-emerald-950/85 border-emerald-400/80 text-emerald-200'
+              ? 'bg-[#051d1a]/92 border-teal-400/80 text-teal-100'
               : nearbyStation === 'INVENTORY_STATION'
-                ? 'bg-amber-950/85 border-amber-400/80 text-amber-200'
-                : 'bg-violet-950/85 border-violet-400/80 text-violet-200'
+                ? 'bg-amber-950/90 border-amber-400/80 text-amber-100'
+                : 'bg-violet-950/90 border-violet-400/80 text-violet-100'
           }`}
         >
-          {nearbyStation === 'REPAIR_STATION' ? (
-            <Wrench className="w-4 h-4 shrink-0" />
-          ) : nearbyStation === 'INVENTORY_STATION' ? (
-            <Archive className="w-4 h-4 shrink-0" />
-          ) : (
-            <Cpu className="w-4 h-4 shrink-0" />
-          )}
+          <UiIcon
+            name={
+              nearbyStation === 'REPAIR_STATION'
+                ? 'HEART'
+                : nearbyStation === 'INVENTORY_STATION'
+                  ? 'STAR'
+                  : 'SHOP'
+            }
+            size={15}
+          />
           <span className="whitespace-nowrap">
             {nearbyStationName ?? 'Estación'}
           </span>
@@ -288,13 +268,13 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             isParryWindow
               ? 'bg-amber-400/85 border-yellow-200 text-slate-950 shadow-lg'
               : isParryReady
-                ? 'bg-slate-950/75 border-cyan-400/80 text-cyan-200'
-                : 'bg-slate-950/55 border-slate-700/70 text-slate-400'
+                ? 'bg-[#05181c]/88 border-teal-400/85 text-teal-100'
+                : 'bg-[#041013]/70 border-teal-900/70 text-slate-400'
           }`}
           style={{ touchAction: 'none' }}
           aria-label="Activar Parry"
         >
-          <Sparkles className="w-4 h-4" />
+          <UiIcon name="SHIELD" size={16} />
           <span className="text-[9px] font-mono-tabular font-bold leading-none mt-0.5">
             {parry.status === 'COOLDOWN'
               ? formatShortSec(parry.cooldownRemainingMs)
@@ -302,7 +282,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </span>
         </button>
 
-        {/* Botón Habilidad de Evolución [ESPACIO] */}
+        {/* Botón Habilidad de Evolución [ESPACIO] con icono artístico 64x64 */}
         <button
           type="button"
           disabled={isAbilityLocked}
@@ -310,18 +290,25 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onTriggerAction('ABILITY');
           }}
-          className={`pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer disabled:opacity-45 ${
+          className={`pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-45 ${
             isAbilityActive
-              ? 'bg-sky-400/85 border-sky-100 text-slate-950 shadow-lg'
+              ? 'bg-teal-400/25 border-teal-200 shadow-lg'
               : isAbilityReady
-                ? 'bg-slate-950/75 border-sky-400/80 text-sky-200'
-                : 'bg-slate-950/55 border-slate-700/70 text-slate-400'
+                ? 'bg-[#05181c]/90 border-teal-400/85 text-teal-100'
+                : 'bg-[#041013]/70 border-teal-900/70 text-slate-400'
           }`}
           style={{ touchAction: 'none' }}
           aria-label="Habilidad Especial"
         >
-          {renderAbilityIcon()}
-          <span className="text-[9px] font-mono-tabular font-bold leading-none mt-0.5">
+          <SkillArtIcon
+            abilityKind={ability.kind}
+            locked={isAbilityLocked}
+            active={isAbilityActive}
+            dimmed={ability.status === 'COOLDOWN'}
+            size={26}
+            className="rounded-full"
+          />
+          <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">
             {isAbilityLocked
               ? 'Nv5'
               : ability.status === 'COOLDOWN'
@@ -332,7 +319,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </span>
         </button>
 
-        {/* Botón Ranura Auxiliar [1] */}
+        {/* Botón Ranura Auxiliar [1] con icono artístico 64x64 */}
         <button
           type="button"
           disabled={isSlot1Empty}
@@ -340,18 +327,24 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onTriggerAction('SLOT_1');
           }}
-          className={`pointer-events-auto absolute right-[72px] bottom-[122px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
+          className={`pointer-events-auto absolute right-[72px] bottom-[122px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
             isSlot1Active
-              ? 'bg-amber-400/85 border-amber-100 text-slate-950 shadow-lg'
+              ? 'bg-amber-400/25 border-amber-200 shadow-lg'
               : isSlot1Ready
-                ? 'bg-slate-950/75 border-amber-400/80 text-amber-200'
-                : 'bg-slate-950/55 border-slate-700/70 text-slate-400'
+                ? 'bg-[#05181c]/90 border-amber-400/85 text-amber-100'
+                : 'bg-[#041013]/70 border-teal-900/70 text-slate-400'
           }`}
           style={{ touchAction: 'none' }}
           aria-label="Habilidad Ranura 1"
         >
-          <span className="text-sm leading-none">{slot1State.iconSymbol}</span>
-          <span className="text-[9px] font-mono-tabular font-bold leading-none mt-0.5">
+          <SkillArtIcon
+            skillId={slot1State.skillId}
+            active={isSlot1Active}
+            dimmed={slot1State.status === 'COOLDOWN'}
+            size={26}
+            className="rounded-full"
+          />
+          <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">
             {slot1State.status === 'COOLDOWN'
               ? formatShortSec(slot1State.cooldownRemainingMs)
               : isSlot1Active
@@ -360,7 +353,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </span>
         </button>
 
-        {/* Botón Ranura Auxiliar [2] (solo visible al desbloquear evolución Nv.5) */}
+        {/* Botón Ranura Auxiliar [2] (visible al desbloquear evolución Nv.5) */}
         {isSlot2Unlocked && (
           <button
             type="button"
@@ -369,18 +362,24 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               e.stopPropagation();
               onTriggerAction('SLOT_2');
             }}
-            className={`pointer-events-auto absolute right-[12px] bottom-[130px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
+            className={`pointer-events-auto absolute right-[12px] bottom-[130px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
               isSlot2Active
-                ? 'bg-violet-400/85 border-violet-100 text-slate-950 shadow-lg'
+                ? 'bg-violet-400/25 border-violet-200 shadow-lg'
                 : isSlot2Ready
-                  ? 'bg-slate-950/75 border-violet-400/80 text-violet-200'
-                  : 'bg-slate-950/55 border-slate-700/70 text-slate-400'
+                  ? 'bg-[#05181c]/90 border-violet-400/85 text-violet-100'
+                  : 'bg-[#041013]/70 border-teal-900/70 text-slate-400'
             }`}
             style={{ touchAction: 'none' }}
             aria-label="Habilidad Ranura 2"
           >
-            <span className="text-sm leading-none">{slot2State.iconSymbol}</span>
-            <span className="text-[9px] font-mono-tabular font-bold leading-none mt-0.5">
+            <SkillArtIcon
+              skillId={slot2State.skillId}
+              active={isSlot2Active}
+              dimmed={slot2State.status === 'COOLDOWN'}
+              size={26}
+              className="rounded-full"
+            />
+            <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">
               {slot2State.status === 'COOLDOWN'
                 ? formatShortSec(slot2State.cooldownRemainingMs)
                 : isSlot2Active
@@ -400,8 +399,8 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             aimKnob.firing
               ? 'bg-rose-950/45 border-rose-400/85 shadow-[0_0_16px_rgba(251,113,133,0.3)]'
               : aimKnob.active
-                ? 'bg-sky-950/40 border-sky-400/75'
-                : 'bg-slate-950/30 border-rose-400/35'
+                ? 'bg-teal-950/45 border-teal-400/75'
+                : 'bg-[#041013]/40 border-teal-400/35'
           }`}
           style={{ touchAction: 'none' }}
         >
@@ -410,14 +409,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               aimKnob.firing
                 ? 'bg-rose-500/75 border-rose-200 text-white'
                 : aimKnob.active
-                  ? 'bg-sky-400/55 border-sky-200 text-white'
-                  : 'bg-slate-900/65 border-rose-400/50 text-rose-300/85'
+                  ? 'bg-teal-400/45 border-teal-200 text-white'
+                  : 'bg-[#05181c]/75 border-teal-400/55'
             }`}
             style={{
               transform: `translate3d(${aimKnob.x}px, ${aimKnob.y}px, 0)`,
             }}
           >
-            <Crosshair className="w-5 h-5" />
+            <UiIcon name="CROSSHAIR" size={18} />
           </div>
         </div>
       </div>
