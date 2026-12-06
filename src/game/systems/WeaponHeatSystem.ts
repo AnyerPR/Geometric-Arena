@@ -1,5 +1,12 @@
 import Phaser from 'phaser';
 import {
+  clamp,
+  clampDeltaMs,
+  computeWeaponHeatPercent,
+  computeWeaponHeatStatus,
+  stepWeaponCooling,
+} from '../../../shared/math';
+import {
   BASE_WEAPON_HEAT_CONFIG,
   resolveThermalConfigForEvolution,
 } from '../config/WeaponHeatConfig';
@@ -8,7 +15,6 @@ import {
   PlayerWeaponHeatState,
   Vector2D,
   WeaponHeatConfigSpec,
-  WeaponHeatStatus,
 } from '../types/GameTypes';
 
 export interface WeaponHeatCallbacks {
@@ -94,7 +100,7 @@ export class WeaponHeatSystem {
       evolution.branch,
       evolution.requiredLevel
     );
-    this.temperature = Phaser.Math.Clamp(
+    this.temperature = clamp(
       this.temperature,
       0,
       this.config.maxTemperature
@@ -191,24 +197,23 @@ export class WeaponHeatSystem {
       return;
     }
 
-    const safeDeltaMs = Math.max(0, Math.min(deltaMs, 100));
-    const dtSec = safeDeltaMs / 1000;
+    const safeDeltaMs = clampDeltaMs(deltaMs, 100);
 
     // Enfriar cuando el cañón está sobrecalentado o cuando el jugador deja de disparar
-    const shouldCool = this.isOverheated || !isPrimaryFireTriggerHeld;
-    if (shouldCool && this.temperature > 0) {
-      this.temperature = Math.max(
-        0,
-        this.temperature - this.config.coolingRatePerSecond * dtSec
-      );
+    const coolingResult = stepWeaponCooling(
+      this.temperature,
+      this.isOverheated,
+      isPrimaryFireTriggerHeld,
+      this.config.coolingRatePerSecond,
+      safeDeltaMs
+    );
+    this.temperature = coolingResult.nextTemperature;
 
-      // Desbloquear automáticamente el disparo únicamente al llegar exactamente a 0%
-      if (this.isOverheated && this.temperature <= 0) {
-        this.temperature = 0;
-        this.isOverheated = false;
-        this.callbacks.onOverheatCleared?.();
-        this.callbacks.onStateChanged?.();
-      }
+    // Desbloquear automáticamente el disparo únicamente al llegar exactamente a 0%
+    if (coolingResult.overheatCleared) {
+      this.isOverheated = false;
+      this.callbacks.onOverheatCleared?.();
+      this.callbacks.onStateChanged?.();
     }
 
     this.renderThermalEffects(
@@ -225,26 +230,20 @@ export class WeaponHeatSystem {
   }
 
   public getState(): PlayerWeaponHeatState {
-    const clampedTemp = Phaser.Math.Clamp(
+    const clampedTemp = clamp(
       this.temperature,
       0,
       this.config.maxTemperature
     );
-    const percent =
-      this.config.maxTemperature > 0
-        ? Math.round((clampedTemp / this.config.maxTemperature) * 100)
-        : 0;
-
-    let status: WeaponHeatStatus;
-    if (this.isOverheated) {
-      status = 'OVERHEATED';
-    } else if (clampedTemp >= this.config.criticalThreshold) {
-      status = 'CRITICAL';
-    } else if (clampedTemp >= this.config.warmThreshold) {
-      status = 'WARM';
-    } else {
-      status = 'COLD';
-    }
+    const percent = computeWeaponHeatPercent(
+      clampedTemp,
+      this.config.maxTemperature
+    );
+    const status = computeWeaponHeatStatus(
+      clampedTemp,
+      this.isOverheated,
+      this.config
+    );
 
     return {
       temperature: Number(clampedTemp.toFixed(1)),
@@ -272,7 +271,7 @@ export class WeaponHeatSystem {
   ): void {
     if (amount <= 0) return;
 
-    this.temperature = Phaser.Math.Clamp(
+    this.temperature = clamp(
       this.temperature + amount,
       0,
       this.config.maxTemperature
@@ -363,7 +362,7 @@ export class WeaponHeatSystem {
     this.graphics.clear();
 
     // Medidor térmico compacto junto al cañón en el mundo (desaparece por completo en 0%)
-    const clampedTemp = Phaser.Math.Clamp(
+    const clampedTemp = clamp(
       this.temperature,
       0,
       this.config.maxTemperature
@@ -451,7 +450,7 @@ export class WeaponHeatSystem {
     );
 
     for (const exp of this.explosions) {
-      const progress = Phaser.Math.Clamp(
+      const progress = clamp(
         (currentTimeMs - exp.createdAtMs) / exp.durationMs,
         0,
         1
@@ -497,7 +496,7 @@ export class WeaponHeatSystem {
       ember.vx *= 0.93;
       ember.vy *= 0.93;
 
-      const progress = Phaser.Math.Clamp(elapsed / ember.durationMs, 0, 1);
+      const progress = clamp(elapsed / ember.durationMs, 0, 1);
       const alpha = (1 - progress) * 0.92;
 
       this.graphics.fillStyle(ember.color, alpha);
@@ -517,7 +516,7 @@ export class WeaponHeatSystem {
         banner.textObj.destroy();
         continue;
       }
-      const progress = Phaser.Math.Clamp(elapsed / banner.durationMs, 0, 1);
+      const progress = clamp(elapsed / banner.durationMs, 0, 1);
       banner.textObj.setY(banner.startY - progress * 28);
       banner.textObj.setAlpha(1 - Math.pow(progress, 1.7));
       remainingBanners.push(banner);

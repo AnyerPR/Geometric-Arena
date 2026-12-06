@@ -1,4 +1,9 @@
-import Phaser from 'phaser';
+import {
+  clampCircleWithinRect,
+  clampVectorMagnitude,
+  computeMovementIntent,
+  rotateTo,
+} from '../../../shared/math';
 import { ArenaConfigSpec } from '../config/ArenaConfig';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
@@ -10,6 +15,7 @@ import {
 /**
  * Sistema modular de movimiento y colisión con límites del mapa.
  * Aplica aceleración vectorial normalizada, fricción y restricción espacial dentro de la arena.
+ * Nota Fase 0: la matemática de intención, rotación de chasis y límites está desacoplada en shared/math/.
  */
 export class MovementSystem {
   private movementConfig: MovementStatsConfig;
@@ -96,30 +102,31 @@ export class MovementSystem {
     body.setDrag(drag, drag);
 
     // Normalizar dirección y respetar magnitud analógica (0..1) para joysticks de móvil y mando
-    const length = Math.hypot(input.moveX, input.moveY);
-    if (length > 0.01) {
-      const clampedMagnitude = Math.min(1, length);
-      const normX = input.moveX / length;
-      const normY = input.moveY / length;
-      const targetMaxSpeed = effectiveMaxSpeed * clampedMagnitude;
+    const intent = computeMovementIntent(
+      input.moveX,
+      input.moveY,
+      effectiveMaxSpeed,
+      effectiveAcceleration,
+      0.01
+    );
 
-      body.setAcceleration(
-        normX * effectiveAcceleration * clampedMagnitude,
-        normY * effectiveAcceleration * clampedMagnitude
-      );
+    if (intent.active && intent.targetHullAngle !== null) {
+      body.setAcceleration(intent.accelX, intent.accelY);
 
       // Limitar la magnitud de la velocidad máxima circularmente
-      const currentSpeed = Math.hypot(body.velocity.x, body.velocity.y);
-      if (currentSpeed > targetMaxSpeed && currentSpeed > 0) {
-        const scale = targetMaxSpeed / currentSpeed;
-        body.setVelocity(body.velocity.x * scale, body.velocity.y * scale);
+      const cappedVel = clampVectorMagnitude(
+        body.velocity.x,
+        body.velocity.y,
+        intent.targetMaxSpeed
+      );
+      if (cappedVel.x !== body.velocity.x || cappedVel.y !== body.velocity.y) {
+        body.setVelocity(cappedVel.x, cappedVel.y);
       }
 
       // Rotar suavemente el chasis geométrico hacia la dirección de desplazamiento
-      const targetHullAngle = Math.atan2(normY, normX);
-      const nextHullAngle = Phaser.Math.Angle.RotateTo(
+      const nextHullAngle = rotateTo(
         player.getHullRotation(),
-        targetHullAngle,
+        intent.targetHullAngle,
         hullTurnLerp
       );
       player.setHullRotation(nextHullAngle);
@@ -139,10 +146,13 @@ export class MovementSystem {
     body.setMaxVelocity(effectiveMaxSpeed, effectiveMaxSpeed);
     body.setDrag(this.movementConfig.drag, this.movementConfig.drag);
 
-    const currentSpeed = Math.hypot(body.velocity.x, body.velocity.y);
-    if (currentSpeed > effectiveMaxSpeed && currentSpeed > 0) {
-      const scale = effectiveMaxSpeed / currentSpeed;
-      body.setVelocity(body.velocity.x * scale, body.velocity.y * scale);
+    const cappedVel = clampVectorMagnitude(
+      body.velocity.x,
+      body.velocity.y,
+      effectiveMaxSpeed
+    );
+    if (cappedVel.x !== body.velocity.x || cappedVel.y !== body.velocity.y) {
+      body.setVelocity(cappedVel.x, cappedVel.y);
     }
   }
 
@@ -165,32 +175,24 @@ export class MovementSystem {
     const pos = player.getPosition();
     const body = player.getPhysicsBody();
 
-    const minX = radius;
-    const maxX = this.arenaConfig.worldWidth - radius;
-    const minY = radius;
-    const maxY = this.arenaConfig.worldHeight - radius;
+    const clamped = clampCircleWithinRect(
+      pos.x,
+      pos.y,
+      radius,
+      this.arenaConfig.worldWidth,
+      this.arenaConfig.worldHeight,
+      body.velocity.x,
+      body.velocity.y
+    );
 
-    let clampedX = pos.x;
-    let clampedY = pos.y;
-
-    if (pos.x < minX) {
-      clampedX = minX;
-      if (body.velocity.x < 0) body.setVelocityX(0);
-    } else if (pos.x > maxX) {
-      clampedX = maxX;
-      if (body.velocity.x > 0) body.setVelocityX(0);
+    if (clamped.vx !== body.velocity.x) {
+      body.setVelocityX(clamped.vx);
     }
-
-    if (pos.y < minY) {
-      clampedY = minY;
-      if (body.velocity.y < 0) body.setVelocityY(0);
-    } else if (pos.y > maxY) {
-      clampedY = maxY;
-      if (body.velocity.y > 0) body.setVelocityY(0);
+    if (clamped.vy !== body.velocity.y) {
+      body.setVelocityY(clamped.vy);
     }
-
-    if (clampedX !== pos.x || clampedY !== pos.y) {
-      player.setPosition(clampedX, clampedY);
+    if (clamped.clamped) {
+      player.setPosition(clamped.x, clamped.y);
     }
   }
 }

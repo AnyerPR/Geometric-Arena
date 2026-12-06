@@ -1,3 +1,7 @@
+import {
+  circleIntersection,
+  computeCircleOverlap,
+} from '../../../shared/math';
 import { EnemyTankEntity } from '../entities/EnemyTankEntity';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import { PolygonEntity } from '../entities/PolygonEntity';
@@ -251,11 +255,17 @@ export class CollisionSystem {
       }
 
       const projPos = projectile.getPosition();
-      const combinedRadius = projectile.getRadius() + bossRadius;
-      const dx = projPos.x - bossPos.x;
-      const dy = projPos.y - bossPos.y;
 
-      if (dx * dx + dy * dy <= combinedRadius * combinedRadius) {
+      if (
+        circleIntersection(
+          projPos.x,
+          projPos.y,
+          projectile.getRadius(),
+          bossPos.x,
+          bossPos.y,
+          bossRadius
+        )
+      ) {
         this.markProjectileConsumed(projectile.id);
         boss.registerProjectileHit(projectile.id);
 
@@ -367,11 +377,17 @@ export class CollisionSystem {
         }
 
         const enemyPos = enemy.getPosition();
-        const combinedRadius = projRadius + enemy.getRadius();
-        const dx = projPos.x - enemyPos.x;
-        const dy = projPos.y - enemyPos.y;
 
-        if (dx * dx + dy * dy <= combinedRadius * combinedRadius) {
+        if (
+          circleIntersection(
+            projPos.x,
+            projPos.y,
+            projRadius,
+            enemyPos.x,
+            enemyPos.y,
+            enemy.getRadius()
+          )
+        ) {
           this.markProjectileConsumed(projectile.id);
           enemy.registerProjectileHit(projectile.id);
 
@@ -486,13 +502,17 @@ export class CollisionSystem {
         }
 
         const polyPos = polygon.getPosition();
-        const combinedRadius = projRadius + polygon.getRadius();
 
-        const dx = projPos.x - polyPos.x;
-        const dy = projPos.y - polyPos.y;
-        const distanceSq = dx * dx + dy * dy;
-
-        if (distanceSq <= combinedRadius * combinedRadius) {
+        if (
+          circleIntersection(
+            projPos.x,
+            projPos.y,
+            projRadius,
+            polyPos.x,
+            polyPos.y,
+            polygon.getRadius()
+          )
+        ) {
           this.markProjectileConsumed(projectile.id);
           polygon.registerProjectileHit(projectile.id);
 
@@ -601,11 +621,19 @@ export class CollisionSystem {
       }
 
       const projPos = projectile.getPosition();
-      const combinedRadius = playerRadius + projectile.getRadius();
       const dx = projPos.x - playerPos.x;
       const dy = projPos.y - playerPos.y;
 
-      if (dx * dx + dy * dy <= combinedRadius * combinedRadius) {
+      if (
+        circleIntersection(
+          projPos.x,
+          projPos.y,
+          projectile.getRadius(),
+          playerPos.x,
+          playerPos.y,
+          playerRadius
+        )
+      ) {
         // 1a. Si el proyectil es reflejable, intentar reflexión por Parry Perfecto (E)
         if (
           projectile.isReflectable() &&
@@ -708,16 +736,21 @@ export class CollisionSystem {
 
       const playerPos = player.getPosition();
       const enemyPos = enemy.getPosition();
-      const minDistance = playerRadius + enemy.getRadius();
+      const contact = computeCircleOverlap(
+        enemyPos.x,
+        enemyPos.y,
+        enemy.getRadius(),
+        playerPos.x,
+        playerPos.y,
+        playerRadius,
+        1,
+        false
+      );
 
-      const dx = enemyPos.x - playerPos.x;
-      const dy = enemyPos.y - playerPos.y;
-      const dist = Math.hypot(dx, dy);
-
-      if (dist > 0 && dist <= minDistance + 1) {
-        const overlap = Math.max(0, minDistance - dist);
-        const nx = dx / dist;
-        const ny = dy / dist;
+      if (contact.intersects) {
+        const overlap = contact.overlap;
+        const nx = contact.normalX;
+        const ny = contact.normalY;
 
         if (overlap > 0) {
           enemy.setPosition(
@@ -807,16 +840,21 @@ export class CollisionSystem {
     const playerBody = player.getPhysicsBody();
     const playerPos = player.getPosition();
     const bossPos = boss.getPosition();
-    const minDistance = playerRadius + boss.getRadius();
+    const contact = computeCircleOverlap(
+      bossPos.x,
+      bossPos.y,
+      boss.getRadius(),
+      playerPos.x,
+      playerPos.y,
+      playerRadius,
+      1,
+      false
+    );
 
-    const dx = bossPos.x - playerPos.x;
-    const dy = bossPos.y - playerPos.y;
-    const dist = Math.hypot(dx, dy);
-
-    if (dist > 0 && dist <= minDistance + 1) {
-      const overlap = Math.max(0, minDistance - dist);
-      const nx = dx / dist;
-      const ny = dy / dist;
+    if (contact.intersects) {
+      const overlap = contact.overlap;
+      const nx = contact.normalX;
+      const ny = contact.normalY;
 
       if (overlap > 0) {
         boss.setPosition(
@@ -906,9 +944,17 @@ export class CollisionSystem {
       const targetPos = target.getPosition();
       const dx = targetPos.x - epicenter.x;
       const dy = targetPos.y - epicenter.y;
-      const effectiveRadius = explosionRadius + target.getRadius();
 
-      if (dx * dx + dy * dy <= effectiveRadius * effectiveRadius) {
+      if (
+        circleIntersection(
+          targetPos.x,
+          targetPos.y,
+          target.getRadius(),
+          epicenter.x,
+          epicenter.y,
+          explosionRadius
+        )
+      ) {
         target.registerProjectileHit(splashHitKey);
         const knockbackAngle = Math.atan2(dy, dx);
         const splashResult = target.applyDamage(
@@ -959,9 +1005,17 @@ export class CollisionSystem {
       const targetPos = target.getPosition();
       const dx = targetPos.x - epicenter.x;
       const dy = targetPos.y - epicenter.y;
-      const effectiveRadius = explosionRadius + target.getRadius();
 
-      if (dx * dx + dy * dy <= effectiveRadius * effectiveRadius) {
+      if (
+        circleIntersection(
+          targetPos.x,
+          targetPos.y,
+          target.getRadius(),
+          epicenter.x,
+          epicenter.y,
+          explosionRadius
+        )
+      ) {
         target.registerProjectileHit(splashHitKey);
         const knockbackAngle = Math.atan2(dy, dx);
         const splashResult = target.applyDamage(
@@ -1023,8 +1077,16 @@ export class CollisionSystem {
         const ePos = enemy.getPosition();
         const dx = ePos.x - epicenter.x;
         const dy = ePos.y - epicenter.y;
-        const maxDist = radiusPx + enemy.getRadius();
-        if (dx * dx + dy * dy <= maxDist * maxDist) {
+        if (
+          circleIntersection(
+            ePos.x,
+            ePos.y,
+            enemy.getRadius(),
+            epicenter.x,
+            epicenter.y,
+            radiusPx
+          )
+        ) {
           enemy.registerProjectileHit(empHitKey);
           const angle = Math.atan2(dy, dx);
           const dmgRes = enemy.applyDamage(
@@ -1060,8 +1122,16 @@ export class CollisionSystem {
       const pPos = polygon.getPosition();
       const dx = pPos.x - epicenter.x;
       const dy = pPos.y - epicenter.y;
-      const maxDist = radiusPx + polygon.getRadius();
-      if (dx * dx + dy * dy <= maxDist * maxDist) {
+      if (
+        circleIntersection(
+          pPos.x,
+          pPos.y,
+          polygon.getRadius(),
+          epicenter.x,
+          epicenter.y,
+          radiusPx
+        )
+      ) {
         polygon.registerProjectileHit(empHitKey);
         const angle = Math.atan2(dy, dx);
         const dmgRes = polygon.applyDamage(
@@ -1090,8 +1160,16 @@ export class CollisionSystem {
       const bPos = boss.getPosition();
       const dx = bPos.x - epicenter.x;
       const dy = bPos.y - epicenter.y;
-      const maxDist = radiusPx + boss.getRadius();
-      if (dx * dx + dy * dy <= maxDist * maxDist) {
+      if (
+        circleIntersection(
+          bPos.x,
+          bPos.y,
+          boss.getRadius(),
+          epicenter.x,
+          epicenter.y,
+          radiusPx
+        )
+      ) {
         boss.registerProjectileHit(empHitKey);
         const angle = Math.atan2(dy, dx);
         const dmgRes = boss.applyDamage(
@@ -1289,18 +1367,23 @@ export class CollisionSystem {
 
       const playerPos = player.getPosition();
       const polyPos = polygon.getPosition();
-      const minDistance = playerRadius + polygon.getRadius();
+      const contact = computeCircleOverlap(
+        polyPos.x,
+        polyPos.y,
+        polygon.getRadius(),
+        playerPos.x,
+        playerPos.y,
+        playerRadius,
+        1,
+        false
+      );
 
-      const dx = polyPos.x - playerPos.x;
-      const dy = polyPos.y - playerPos.y;
-      const dist = Math.hypot(dx, dy);
-
-      if (dist > 0 && dist <= minDistance + 1) {
+      if (contact.intersects) {
         processedPolygonIdsThisStep.add(polygon.id);
 
-        const overlap = Math.max(0, minDistance - dist);
-        const nx = dx / dist;
-        const ny = dy / dist;
+        const overlap = contact.overlap;
+        const nx = contact.normalX;
+        const ny = contact.normalY;
 
         if (overlap > 0) {
           const polyContainer = polygon.getContainer();
@@ -1427,15 +1510,21 @@ export class CollisionSystem {
         const b = enemies[j];
         if (!b.isAlive()) continue;
         const posB = b.getPosition();
-        const minDist = radA + b.getRadius() + 4;
-        const dx = posB.x - posA.x;
-        const dy = posB.y - posA.y;
-        const dist = Math.hypot(dx, dy);
+        const sep = computeCircleOverlap(
+          posB.x,
+          posB.y,
+          b.getRadius() + 4,
+          posA.x,
+          posA.y,
+          radA,
+          0,
+          true
+        );
 
-        if (dist > 0 && dist < minDist) {
-          const overlap = (minDist - dist) * 0.5;
-          const nx = dx / dist;
-          const ny = dy / dist;
+        if (sep.intersects) {
+          const overlap = sep.overlap * 0.5;
+          const nx = sep.normalX;
+          const ny = sep.normalY;
           a.setPosition(posA.x - nx * overlap, posA.y - ny * overlap);
           b.setPosition(posB.x + nx * overlap, posB.y + ny * overlap);
         }
@@ -1454,15 +1543,21 @@ export class CollisionSystem {
         const poly = polygons[j];
         if (!poly.isAlive()) continue;
         const pPos = poly.getPosition();
-        const minDist = eRad + poly.getRadius();
-        const dx = pPos.x - ePos.x;
-        const dy = pPos.y - ePos.y;
-        const dist = Math.hypot(dx, dy);
+        const sep = computeCircleOverlap(
+          pPos.x,
+          pPos.y,
+          poly.getRadius(),
+          ePos.x,
+          ePos.y,
+          eRad,
+          0,
+          true
+        );
 
-        if (dist > 0 && dist < minDist) {
-          const overlap = minDist - dist;
-          const nx = dx / dist;
-          const ny = dy / dist;
+        if (sep.intersects) {
+          const overlap = sep.overlap;
+          const nx = sep.normalX;
+          const ny = sep.normalY;
           poly.getContainer().setPosition(
             pPos.x + nx * overlap * 0.72,
             pPos.y + ny * overlap * 0.72
@@ -1506,16 +1601,21 @@ export class CollisionSystem {
         const b = polygons[j];
         if (!b.isAlive()) continue;
         const posB = b.getPosition();
-        const minDist = radA + b.getRadius();
+        const sep = computeCircleOverlap(
+          posB.x,
+          posB.y,
+          b.getRadius(),
+          posA.x,
+          posA.y,
+          radA,
+          0,
+          true
+        );
 
-        const dx = posB.x - posA.x;
-        const dy = posB.y - posA.y;
-        const dist = Math.hypot(dx, dy);
-
-        if (dist > 0 && dist < minDist) {
-          const overlap = (minDist - dist) * 0.5;
-          const nx = dx / dist;
-          const ny = dy / dist;
+        if (sep.intersects) {
+          const overlap = sep.overlap * 0.5;
+          const nx = sep.normalX;
+          const ny = sep.normalY;
 
           a.getContainer().setPosition(
             posA.x - nx * overlap,

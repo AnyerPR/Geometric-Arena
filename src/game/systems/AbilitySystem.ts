@@ -1,4 +1,10 @@
 import Phaser from 'phaser';
+import {
+  clamp,
+  clampDeltaMs,
+  computeCooldownProgressPercent,
+  computeRemainingProgressPercent,
+} from '../../../shared/math';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
   EvolutionAbilitySpec,
@@ -314,7 +320,7 @@ export class AbilitySystem {
       return;
     }
 
-    const safeDeltaMs = Math.max(0, Math.min(deltaMs, 100));
+    const safeDeltaMs = clampDeltaMs(deltaMs, 100);
 
     if (this.status === 'ACTIVE' && this.currentSpec) {
       this.activeRemainingMs = Math.max(0, this.activeRemainingMs - safeDeltaMs);
@@ -396,18 +402,13 @@ export class AbilitySystem {
     const cooldownMs = this.currentSpec?.cooldownMs ?? 0;
 
     const activeProgressPercent =
-      this.status === 'ACTIVE' && durationMs > 0
-        ? Math.round(
-            Phaser.Math.Clamp(this.activeRemainingMs / durationMs, 0, 1) * 100
-          )
+      this.status === 'ACTIVE'
+        ? computeRemainingProgressPercent(this.activeRemainingMs, durationMs)
         : 0;
 
     const cooldownProgressPercent =
       this.status === 'COOLDOWN' && cooldownMs > 0
-        ? Math.round(
-            Phaser.Math.Clamp(1 - this.cooldownRemainingMs / cooldownMs, 0, 1) *
-              100
-          )
+        ? computeCooldownProgressPercent(this.cooldownRemainingMs, cooldownMs)
         : this.status === 'READY'
           ? 100
           : 0;
@@ -682,7 +683,7 @@ export class AbilitySystem {
     currentTimeMs: number
   ): void {
     const duration = Math.max(1, spec.durationMs);
-    const chargeProgress = Phaser.Math.Clamp(
+    const chargeProgress = clamp(
       1 - this.activeRemainingMs / duration,
       0,
       1
@@ -749,7 +750,7 @@ export class AbilitySystem {
     const healthState = this.healthSystem.getState();
     const integrityRatio =
       healthState.shieldMax > 0
-        ? Phaser.Math.Clamp(healthState.shieldCurrent / healthState.shieldMax, 0, 1)
+        ? clamp(healthState.shieldCurrent / healthState.shieldMax, 0, 1)
         : 1;
 
     const hitElapsed = currentTimeMs - this.lastShieldHitFlashMs;
@@ -818,7 +819,7 @@ export class AbilitySystem {
 
       spark.x += spark.vx * dtSec;
       spark.y += spark.vy * dtSec;
-      const progress = Phaser.Math.Clamp(elapsed / spark.durationMs, 0, 1);
+      const progress = clamp(elapsed / spark.durationMs, 0, 1);
       const alpha = (1 - progress) * 0.85;
 
       this.underEffectsGraphics.fillStyle(0x38bdf8, alpha);
@@ -840,7 +841,7 @@ export class AbilitySystem {
     );
 
     for (const ripple of this.shieldRipples) {
-      const progress = Phaser.Math.Clamp(
+      const progress = clamp(
         (currentTimeMs - ripple.createdAtMs) / ripple.durationMs,
         0,
         1
@@ -862,7 +863,7 @@ export class AbilitySystem {
     );
 
     for (const flash of this.launchFlashes) {
-      const progress = Phaser.Math.Clamp(
+      const progress = clamp(
         (currentTimeMs - flash.createdAtMs) / flash.durationMs,
         0,
         1

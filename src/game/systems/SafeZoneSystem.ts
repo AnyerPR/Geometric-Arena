@@ -1,5 +1,11 @@
 import Phaser from 'phaser';
 import {
+  clamp,
+  clampDeltaMs,
+  enforceOutsideCircularBoundary,
+  isPointInsideCircle,
+} from '../../../shared/math';
+import {
   SAFE_ZONE_CONFIG,
   SAFE_ZONE_PAVER_TEXTURES,
 } from '../config/SafeZoneConfig';
@@ -177,10 +183,13 @@ export class SafeZoneSystem {
    * Comprueba si un punto está dentro del radio de la Zona Segura (+ margen opcional).
    */
   public isPointInside(position: Vector2D, marginPx: number = 0): boolean {
-    const dx = position.x - this.config.centerX;
-    const dy = position.y - this.config.centerY;
-    const limit = Math.max(0, this.config.radiusPx + marginPx);
-    return dx * dx + dy * dy <= limit * limit;
+    return isPointInsideCircle(
+      position.x,
+      position.y,
+      this.config.centerX,
+      this.config.centerY,
+      this.config.radiusPx + marginPx
+    );
   }
 
   /**
@@ -203,39 +212,35 @@ export class SafeZoneSystem {
     enemyRadius: number,
     currentTimeMs: number
   ): EnemySafeZoneClampResult {
-    const dx = enemyPos.x - this.config.centerX;
-    const dy = enemyPos.y - this.config.centerY;
-    const dist = Math.hypot(dx, dy);
-    const minAllowedDist = this.config.radiusPx + enemyRadius + 6;
+    const result = enforceOutsideCircularBoundary(
+      enemyPos,
+      enemyRadius,
+      this.config.centerX,
+      this.config.centerY,
+      this.config.radiusPx,
+      6,
+      Math.random() * Math.PI * 2
+    );
 
-    if (dist >= minAllowedDist) {
+    if (!result.clamped) {
       return {
         clamped: false,
-        position: enemyPos,
-        outwardNormal:
-          dist > 0.001 ? { x: dx / dist, y: dy / dist } : { x: 1, y: 0 },
+        position: result.position,
+        outwardNormal: result.outwardNormal,
       };
     }
-
-    const angle =
-      dist > 0.001 ? Math.atan2(dy, dx) : Math.random() * Math.PI * 2;
-    const nx = Math.cos(angle);
-    const ny = Math.sin(angle);
 
     const lastBlockMs = this.lastEntryBlockTimeByEnemyId.get(enemyId) ?? -Infinity;
     if (currentTimeMs - lastBlockMs >= 450) {
       this.lastEntryBlockTimeByEnemyId.set(enemyId, currentTimeMs);
       this.enemyEntriesBlocked += 1;
-      this.triggerBarrierRipple(angle, currentTimeMs, 0.7);
+      this.triggerBarrierRipple(result.angleRad, currentTimeMs, 0.7);
     }
 
     return {
       clamped: true,
-      position: {
-        x: this.config.centerX + nx * minAllowedDist,
-        y: this.config.centerY + ny * minAllowedDist,
-      },
-      outwardNormal: { x: nx, y: ny },
+      position: result.position,
+      outwardNormal: result.outwardNormal,
     };
   }
 
@@ -276,7 +281,7 @@ export class SafeZoneSystem {
     currentTimeMs: number,
     deltaMs: number
   ): void {
-    const safeDeltaMs = Math.max(0, Math.min(deltaMs, 100));
+    const safeDeltaMs = clampDeltaMs(deltaMs, 100);
     const nowInside = this.isPointInside(playerPosition, 0);
 
     if (nowInside !== this.playerInside) {
@@ -454,7 +459,7 @@ export class SafeZoneSystem {
     const { centerX, centerY, radiusPx, pulseColor, borderColor } = this.config;
 
     for (const ripple of this.ripples) {
-      const progress = Phaser.Math.Clamp(
+      const progress = clamp(
         (currentTimeMs - ripple.createdAtMs) / ripple.durationMs,
         0,
         1
@@ -497,7 +502,7 @@ export class SafeZoneSystem {
         notice.textObj.destroy();
         continue;
       }
-      const progress = Phaser.Math.Clamp(elapsed / notice.durationMs, 0, 1);
+      const progress = clamp(elapsed / notice.durationMs, 0, 1);
       notice.textObj.setY(notice.startY - progress * 28);
       notice.textObj.setAlpha(1 - Math.pow(progress, 1.8));
       remaining.push(notice);

@@ -1,5 +1,4 @@
-import { ARENA_CONFIG } from './ArenaConfig';
-import { SafeZoneConfigSpec } from '../types/GameTypes';
+export { SAFE_ZONE_CONFIG } from '../../../shared/config/SafeZoneConfig';
 
 export interface SafeZoneTextureAssetSpec {
   readonly key: string;
@@ -8,6 +7,7 @@ export interface SafeZoneTextureAssetSpec {
 
 /**
  * Texturas PBR de baldosas (Cozy Sidewalk Pavers 2K) para el pavimento de la Zona Segura.
+ * Recurso estrictamente visual del cliente (no se importa en el servidor).
  */
 export const SAFE_ZONE_PAVER_TEXTURES = {
   BASECOLOR: {
@@ -34,20 +34,3 @@ export const SAFE_ZONE_PAVER_TEXTURES = {
 
 export const ALL_SAFE_ZONE_PAVER_TEXTURES: readonly SafeZoneTextureAssetSpec[] =
   Object.values(SAFE_ZONE_PAVER_TEXTURES);
-
-/**
- * Configuración centralizada de la Zona Segura permanente.
- * Centrada de forma fija en el punto inicial de aparición del jugador (centro de la arena 4200×4200).
- */
-export const SAFE_ZONE_CONFIG: SafeZoneConfigSpec = {
-  centerX: ARENA_CONFIG.worldWidth / 2,
-  centerY: ARENA_CONFIG.worldHeight / 2,
-  radiusPx: 340,
-  enemyRepelMarginPx: 72,
-  enemySpawnBufferPx: 180,
-  fillColor: 0x0ea5e9,
-  fillAlpha: 0.075,
-  borderColor: 0x38bdf8,
-  borderGlowColor: 0x22d3ee,
-  pulseColor: 0x7dd3fc,
-};

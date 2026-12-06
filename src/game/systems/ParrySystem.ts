@@ -1,4 +1,9 @@
 import Phaser from 'phaser';
+import {
+  clamp,
+  clampDeltaMs,
+  computeCooldownProgressPercent,
+} from '../../../shared/math';
 import { PARRY_DEFAULT_CONFIG } from '../config/ParryConfig';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
@@ -272,7 +277,7 @@ export class ParrySystem {
       return;
     }
 
-    const safeDeltaMs = Math.max(0, Math.min(deltaMs, 100));
+    const safeDeltaMs = clampDeltaMs(deltaMs, 100);
     const playerPos = player.getPosition();
 
     if (this.status === 'WINDOW_ACTIVE') {
@@ -335,15 +340,10 @@ export class ParrySystem {
     const cooldownProgressPercent =
       this.status === 'READY' || this.status === 'WINDOW_ACTIVE'
         ? 100
-        : this.config.cooldownMs > 0
-          ? Math.round(
-              Phaser.Math.Clamp(
-                1 - this.cooldownRemainingMs / this.config.cooldownMs,
-                0,
-                1
-              ) * 100
-            )
-          : 100;
+        : computeCooldownProgressPercent(
+            this.cooldownRemainingMs,
+            this.config.cooldownMs
+          );
 
     return {
       status: this.status,
@@ -443,7 +443,7 @@ export class ParrySystem {
 
     // 1. Visual activo durante la ventana perfecta de 200ms (anillo geométrico dorado-blanco)
     if (this.status === 'WINDOW_ACTIVE' && this.windowRemainingMs > 0) {
-      const ratio = Phaser.Math.Clamp(
+      const ratio = clamp(
         this.windowRemainingMs / Math.max(1, this.config.perfectWindowMs),
         0,
         1
@@ -478,7 +478,7 @@ export class ParrySystem {
     );
 
     for (const wave of this.shockwaves) {
-      const progress = Phaser.Math.Clamp(
+      const progress = clamp(
         (currentTimeMs - wave.createdAtMs) / wave.durationMs,
         0,
         1
@@ -540,7 +540,7 @@ export class ParrySystem {
       p.vx *= 0.94;
       p.vy *= 0.94;
 
-      const progress = Phaser.Math.Clamp(elapsed / p.durationMs, 0, 1);
+      const progress = clamp(elapsed / p.durationMs, 0, 1);
       const alpha = (1 - progress) * 0.95;
       const sz = Math.max(1.5, p.size * (1 - progress * 0.55));
 
@@ -566,7 +566,7 @@ export class ParrySystem {
         b.textObj.destroy();
         continue;
       }
-      const progress = Phaser.Math.Clamp(elapsed / b.durationMs, 0, 1);
+      const progress = clamp(elapsed / b.durationMs, 0, 1);
       b.textObj.setY(b.startY - progress * 32);
       b.textObj.setAlpha(1 - Math.pow(progress, 1.8));
       remainingBanners.push(b);
