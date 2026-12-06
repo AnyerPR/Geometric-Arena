@@ -97,6 +97,18 @@ export class PolygonEntity implements IDamageableTarget {
     };
   }
 
+  public setPosition(x: number, y: number): void {
+    this.rootContainer.setPosition(x, y);
+  }
+
+  public getRotation(): number {
+    return this.shapeContainer.rotation;
+  }
+
+  public setRotation(angleRad: number): void {
+    this.shapeContainer.setRotation(angleRad);
+  }
+
   public getRadius(): number {
     return this.config.radius;
   }
@@ -193,6 +205,17 @@ export class PolygonEntity implements IDamageableTarget {
       xpReward: 0,
       targetPosition: position,
     };
+  }
+
+  /**
+   * Activa únicamente el destello y pulso elástico de impacto para entidades sincronizadas en red
+   * (sin modificar la vida autoritativa ni el estado de combate OFFLINE).
+   */
+  public triggerNetworkHitVisual(currentTimeMs: number): void {
+    if (!this.isAlive()) return;
+    this.lastHitTimestampMs = currentTimeMs;
+    this.shapeContainer.setScale(1.14);
+    this.renderPolygonGeometry(true);
   }
 
   /**

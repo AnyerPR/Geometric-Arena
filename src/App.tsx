@@ -34,9 +34,15 @@ import {
   Eye,
   EyeOff,
   Smartphone,
+  Wifi,
+  Copy,
+  Check,
+  Users,
+  LogOut,
 } from 'lucide-react';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MobileTouchControls } from './components/MobileTouchControls';
+import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import {
   SciFiBar,
   SciFiButton,
@@ -91,6 +97,15 @@ import {
   SafeZoneBlockTestResult,
   ThermalOverheatTestResult,
 } from './game/scenes/ArenaScene';
+import {
+  OnlineArenaScene,
+  type OnlineArenaExtraState,
+} from './game/scenes/OnlineArenaScene';
+import {
+  onlineRoomService,
+  type OnlineSessionSnapshot,
+} from './network/ColyseusClient';
+import { type GameSessionMode } from '../shared/protocol/GameProtocol';
 import {
   AbilityActivationResult,
   AbilityCleanupVerification,
@@ -665,6 +680,28 @@ function renderAbilityIcon(
 export default function App() {
   const gameContainerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<ArenaScene | null>(null);
+  const onlineSceneRef = useRef<OnlineArenaScene | null>(null);
+  const wasInOnlineGameRef = useRef<boolean>(false);
+  const [sessionMode, setSessionMode] = useState<GameSessionMode>('OFFLINE');
+  const [showOnlineModal, setShowOnlineModal] = useState<boolean>(false);
+  const [onlineSession, setOnlineSession] = useState<OnlineSessionSnapshot>(
+    () => onlineRoomService.getSnapshot()
+  );
+  const [onlineExtras, setOnlineExtras] = useState<OnlineArenaExtraState>(
+    () => ({
+      roomCode: '',
+      localSessionId: '',
+      localPlayerName: 'Piloto',
+      isLocalHost: false,
+      playerCount: 0,
+      maxPlayers: 8,
+      respawnRemainingMs: 0,
+      players: [],
+    })
+  );
+  const [showOnlineSquadPanel, setShowOnlineSquadPanel] =
+    useState<boolean>(false);
+  const [copiedRoomCode, setCopiedRoomCode] = useState<boolean>(false);
   const [telemetry, setTelemetry] =
     useState<ArenaTelemetryState>(INITIAL_TELEMETRY);
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
@@ -728,14 +765,64 @@ export default function App() {
     };
   }, []);
 
+  // Suscripción reactiva al servicio Colyseus y resultados autoritativos de evolución
+  useEffect(() => {
+    const unsubscribe = onlineRoomService.subscribe((nextSession) => {
+      setOnlineSession(nextSession);
+      const isNowInOnlineGame =
+        nextSession.connectionState === 'CONNECTED' &&
+        nextSession.phase === 'IN_GAME';
+
+      if (isNowInOnlineGame && !wasInOnlineGameRef.current) {
+        // Ejecutar cierre de modales de sala ÚNICAMENTE en la transición inicial a IN_GAME
+        // (nunca en cada parche de estado 20 Hz, que cerraba inmediatamente el árbol [T])
+        wasInOnlineGameRef.current = true;
+        setShowOnlineModal(false);
+        setShowMobileMenu(false);
+        setShowEvolutionTree(false);
+        setShowArchitecturePanel(false);
+        setSessionMode('ONLINE_COOP');
+      } else if (!isNowInOnlineGame) {
+        wasInOnlineGameRef.current = false;
+      }
+    });
+
+    const unsubscribeEvo = onlineRoomService.subscribeEvolutionResult(
+      (result) => {
+        if (result.accepted) {
+          setEvolutionTreeFeedback({
+            kind: 'SUCCESS',
+            text: `Evolución confirmada: ${result.evolutionName ?? result.evolutionId}`,
+          });
+        } else {
+          const reasonMap: Record<string, string> = {
+            LEVEL_TOO_LOW: 'Nivel insuficiente para esta evolución.',
+            BRANCH_LOCKED: 'No puedes cambiar de rama durante esta partida.',
+            INVALID_PREREQUISITE: 'Debes evolucionar al nivel anterior primero.',
+            ALREADY_UNLOCKED: 'Esta evolución ya fue desbloqueada.',
+            INVALID_TARGET: 'El chasis inicial no se puede volver a seleccionar.',
+            DEFEATED: 'No puedes evolucionar mientras reapareces.',
+            NOT_FOUND: 'Evolución no encontrada.',
+          };
+          setEvolutionTreeFeedback({
+            kind: 'ERROR',
+            text: reasonMap[result.reason ?? ''] ?? 'Evolución no disponible.',
+          });
+        }
+      }
+    );
+
+    return () => {
+      unsubscribe();
+      unsubscribeEvo();
+    };
+  }, []);
+
   useEffect(() => {
     const container = gameContainerRef.current;
     if (!container) return;
 
-    const arenaScene = new ArenaScene((nextTelemetry) => {
-      setTelemetry(nextTelemetry);
-    });
-    arenaScene.setUiToggleCallbacks({
+    const uiToggleCallbacks = {
       onToggleMinimap: () => setShowMinimap((prev) => !prev),
       onToggleHud: () => setShowCombatHud((prev) => !prev),
       onToggleEvolutionTree: () => {
@@ -744,13 +831,41 @@ export default function App() {
           const next = !prev;
           if (next) {
             sceneRef.current?.closeStationModal();
+            onlineSceneRef.current?.closeStationModal();
           }
           return next;
         });
       },
       onCloseEvolutionTree: () => setShowEvolutionTree(false),
+    };
+
+    if (sessionMode === 'ONLINE_COOP') {
+      const onlineScene = new OnlineArenaScene(
+        (nextTelemetry, nextOnlineExtras) => {
+          setTelemetry(nextTelemetry);
+          setOnlineExtras(nextOnlineExtras);
+        }
+      );
+      onlineScene.setUiToggleCallbacks(uiToggleCallbacks);
+      onlineSceneRef.current = onlineScene;
+      sceneRef.current = null;
+
+      const config = createPhaserGameConfig(container, [onlineScene]);
+      const game = new Phaser.Game(config);
+
+      return () => {
+        onlineSceneRef.current = null;
+        game.destroy(true);
+      };
+    }
+
+    setTelemetry(INITIAL_TELEMETRY);
+    const arenaScene = new ArenaScene((nextTelemetry) => {
+      setTelemetry(nextTelemetry);
     });
+    arenaScene.setUiToggleCallbacks(uiToggleCallbacks);
     sceneRef.current = arenaScene;
+    onlineSceneRef.current = null;
 
     const config = createPhaserGameConfig(container, [arenaScene]);
     const game = new Phaser.Game(config);
@@ -759,13 +874,23 @@ export default function App() {
       sceneRef.current = null;
       game.destroy(true);
     };
-  }, []);
+  }, [sessionMode]);
 
-  // Sincronizar el bloqueo selectivo de combate con ArenaScene al abrir/cerrar el Árbol de Evoluciones [T]
+  // Sincronizar estado de silencio de audio tanto en modo OFFLINE como en ONLINE_COOP
   useEffect(() => {
-    const isTreeEffectivelyOpen = showEvolutionTree && !telemetry.isDefeated;
-    sceneRef.current?.setEvolutionTreeOpen(isTreeEffectivelyOpen);
-  }, [showEvolutionTree, telemetry.isDefeated]);
+    sceneRef.current?.setAudioMuted(isAudioMuted);
+    onlineSceneRef.current?.setAudioMuted(isAudioMuted);
+  }, [isAudioMuted, sessionMode]);
+
+  // Sincronizar bloqueo selectivo de combate SOLO para el jugador local al abrir modales (sin pausar sala online)
+  useEffect(() => {
+    const shouldLockCombat =
+      (showEvolutionTree && !telemetry.isDefeated) ||
+      showOnlineModal ||
+      showControlsGuide;
+    sceneRef.current?.setEvolutionTreeOpen(shouldLockCombat);
+    onlineSceneRef.current?.setCombatBlocked(shouldLockCombat);
+  }, [showEvolutionTree, telemetry.isDefeated, showOnlineModal, showControlsGuide]);
 
   useEffect(() => {
     if (telemetry.isDefeated && showEvolutionTree) {
@@ -788,6 +913,13 @@ export default function App() {
       }
       if (event.code === 'KeyM' || event.key === 'm' || event.key === 'M') {
         setShowMinimap((prev) => !prev);
+      } else if (showOnlineModal) {
+        if (event.code === 'Escape' || event.key === 'Escape') {
+          if (onlineRoomService.getSnapshot().connectionState !== 'CONNECTED') {
+            setShowOnlineModal(false);
+          }
+        }
+        return;
       } else if (
         event.code === 'KeyV' ||
         event.key === 'v' ||
@@ -804,6 +936,7 @@ export default function App() {
           const next = !prev;
           if (next) {
             sceneRef.current?.closeStationModal();
+            onlineSceneRef.current?.closeStationModal();
           }
           return next;
         });
@@ -811,38 +944,91 @@ export default function App() {
         setShowEvolutionTree(false);
         setShowControlsGuide(false);
         setShowMobileMenu(false);
+        setShowOnlineSquadPanel(false);
         sceneRef.current?.closeStationModal();
+        onlineSceneRef.current?.closeStationModal();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
+  }, [showOnlineModal]);
+
+  const handleLeaveOnlineToOffline = useCallback(async () => {
+    await onlineRoomService.leaveRoom();
+    setShowOnlineModal(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setSessionMode('OFFLINE');
   }, []);
 
-  const handleTouchMove = useCallback((x: number, y: number) => {
-    sceneRef.current?.setTouchMoveInput(x, y);
+  const handleLeaveOnlineToMenu = useCallback(async () => {
+    await onlineRoomService.leaveRoom();
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setSessionMode('OFFLINE');
+    setShowOnlineModal(true);
   }, []);
+
+  const handleCopyOnlineRoomCode = useCallback(async () => {
+    const code = onlineExtras.roomCode || onlineSession.roomCode;
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedRoomCode(true);
+      window.setTimeout(() => setCopiedRoomCode(false), 1800);
+    } catch {
+      // Ignorar si el portapapeles no está disponible en el navegador
+    }
+  }, [onlineExtras.roomCode, onlineSession.roomCode]);
+
+  const handleTouchMove = useCallback(
+    (x: number, y: number) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineSceneRef.current?.setTouchMoveInput(x, y);
+      } else {
+        sceneRef.current?.setTouchMoveInput(x, y);
+      }
+    },
+    [sessionMode]
+  );
 
   const handleTouchAim = useCallback(
     (x: number, y: number, isFiring: boolean) => {
-      sceneRef.current?.setTouchAimInput(x, y, isFiring);
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineSceneRef.current?.setTouchAimInput(x, y, isFiring);
+      } else {
+        sceneRef.current?.setTouchAimInput(x, y, isFiring);
+      }
     },
-    []
+    [sessionMode]
   );
 
-  const handleTouchAction = useCallback((action: TouchOneShotAction) => {
-    sceneRef.current?.triggerTouchAction(action);
-  }, []);
+  const handleTouchAction = useCallback(
+    (action: TouchOneShotAction) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineSceneRef.current?.triggerTouchAction(action);
+      } else {
+        sceneRef.current?.triggerTouchAction(action);
+      }
+    },
+    [sessionMode]
+  );
 
   const handleRecenter = () => {
-    sceneRef.current?.recenterPlayerInArena();
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.recenterCamera();
+    } else {
+      sceneRef.current?.recenterPlayerInArena();
+    }
   };
 
   const handleToggleAudioMute = () => {
     setIsAudioMuted((prev) => {
       const next = !prev;
       sceneRef.current?.setAudioMuted(next);
+      onlineSceneRef.current?.setAudioMuted(next);
       return next;
     });
   };
@@ -865,30 +1051,51 @@ export default function App() {
   };
 
   const handleOpenNearbyStation = () => {
-    sceneRef.current?.openNearbyStationModal();
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.openNearbyStationModal();
+    } else {
+      sceneRef.current?.openNearbyStationModal();
+    }
   };
 
   const handleCloseStationModal = () => {
     sceneRef.current?.closeStationModal();
+    onlineSceneRef.current?.closeStationModal();
   };
 
   const handleRepairAtStation = (mode: 'PARTIAL' | 'FULL') => {
-    sceneRef.current?.tryRepairAtStation(mode);
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineRoomService.requestStationRepair(mode);
+    } else {
+      sceneRef.current?.tryRepairAtStation(mode);
+    }
   };
 
   const handlePurchaseAuxiliarySkill = (skillId: string) => {
-    sceneRef.current?.tryPurchaseAuxiliarySkillAtStation(skillId);
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineRoomService.requestBuyAuxiliarySkill(skillId);
+    } else {
+      sceneRef.current?.tryPurchaseAuxiliarySkillAtStation(skillId);
+    }
   };
 
   const handleEquipAuxiliarySkill = (
     slotKey: AuxiliarySkillSlotKey,
     skillId: string | null
   ) => {
-    sceneRef.current?.equipAuxiliarySkillToSlot(slotKey, skillId);
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineRoomService.requestEquipAuxiliarySkill(slotKey, skillId);
+    } else {
+      sceneRef.current?.equipAuxiliarySkillToSlot(slotKey, skillId);
+    }
   };
 
   const handleActivateAuxiliarySlot = (slotKey: AuxiliarySkillSlotKey) => {
-    sceneRef.current?.tryActivateAuxiliarySkillSlot(slotKey);
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineRoomService.activateAuxiliarySkill(slotKey);
+    } else {
+      sceneRef.current?.tryActivateAuxiliarySkillSlot(slotKey);
+    }
   };
 
   const handleTeleportToStation = (kind: SafeZoneStationKind) => {
@@ -922,18 +1129,35 @@ export default function App() {
   };
 
   const handleZoomIn = () => {
-    sceneRef.current?.adjustCameraZoom(0.1);
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.adjustZoom(0.1);
+    } else {
+      sceneRef.current?.adjustCameraZoom(0.1);
+    }
   };
 
   const handleZoomOut = () => {
-    sceneRef.current?.adjustCameraZoom(-0.1);
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.adjustZoom(-0.1);
+    } else {
+      sceneRef.current?.adjustCameraZoom(-0.1);
+    }
   };
 
   const handleResetZoom = () => {
-    sceneRef.current?.resetCameraZoom();
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.resetZoom();
+    } else {
+      sceneRef.current?.resetCameraZoom();
+    }
   };
 
   const handleSelectEvolution = (evolutionId: string) => {
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineRoomService.selectEvolution(evolutionId);
+      return;
+    }
+
     setBranchLockTestResult(null);
     setAbilityTestResult(null);
     setCleanupTestResult(null);
@@ -966,6 +1190,7 @@ export default function App() {
       const next = !prev;
       if (next) {
         sceneRef.current?.closeStationModal();
+        onlineSceneRef.current?.closeStationModal();
       }
       return next;
     });
@@ -1174,7 +1399,8 @@ export default function App() {
     economy.activeStationModal !== null ||
     showArchitecturePanel ||
     showMobileMenu ||
-    showControlsGuide;
+    showControlsGuide ||
+    showOnlineModal;
 
   const isTouchControlsWanted =
     touchControlsMode === 'ON'
@@ -1208,14 +1434,14 @@ export default function App() {
         } as React.CSSProperties
       }
     >
-      {/* Contenedor del motor Phaser 3 */}
+      {/* Contenedor del motor Phaser */}
       <div
         ref={gameContainerRef}
         className="w-full h-full"
         aria-label="Lienzo interactivo de Geometric Arena"
       />
 
-      {/* Barra Superior sci-fi en el borde superior (ultra-compacta en móviles) */}
+      {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
       <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <span className="inline-flex items-center gap-1.5 text-xs sm:text-base font-bold tracking-tight text-teal-50 whitespace-nowrap">
@@ -1223,6 +1449,36 @@ export default function App() {
             <span className="sm:hidden">G. Arena</span>
             <span className="hidden sm:inline">Geometric Arena</span>
           </span>
+          {sessionMode === 'ONLINE_COOP' && (
+            <>
+              <button
+                type="button"
+                onClick={handleCopyOnlineRoomCode}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-cyan-950/90 border border-cyan-400/50 text-[10px] font-mono-tabular font-bold text-cyan-200 hover:bg-cyan-900/75 transition-colors cursor-pointer shrink-0"
+                title="Copiar código de la sala cooperativa"
+              >
+                <Wifi className="w-3 h-3 text-emerald-300" />
+                <span>{onlineExtras.roomCode || onlineSession.roomCode || '------'}</span>
+                {copiedRoomCode ? (
+                  <Check className="w-3 h-3 text-emerald-300" />
+                ) : (
+                  <Copy className="w-3 h-3 text-cyan-300/80" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowOnlineSquadPanel((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#05181c]/95 border border-teal-500/40 text-[10px] font-mono-tabular text-teal-100 hover:border-teal-300/70 transition-colors cursor-pointer shrink-0"
+                title="Ver escuadrón aliado conectado"
+              >
+                <Users className="w-3 h-3 text-cyan-300" />
+                <span>
+                  {onlineExtras.playerCount || onlineSession.players.length}/
+                  {onlineExtras.maxPlayers || onlineSession.maxPlayers}
+                </span>
+              </button>
+            </>
+          )}
           {telemetry.safeZone.playerInside && (
             <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-950/85 border border-teal-400/45 text-[10px] font-mono-tabular text-teal-200">
               <UiIcon name="SHIELD" size={12} />
@@ -1317,13 +1573,29 @@ export default function App() {
             <UiIcon name="GAMEPAD_CHAT" size={13} />
             <span>Controles</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setShowArchitecturePanel((prev) => !prev)}
-            className="hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {showArchitecturePanel ? 'Ocultar Pruebas' : 'Pruebas'}
-          </button>
+          {sessionMode === 'OFFLINE' && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowArchitecturePanel((prev) => !prev)}
+                className="hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {showArchitecturePanel ? 'Ocultar Pruebas' : 'Pruebas'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onlineRoomService.clearFeedback();
+                  setShowOnlineModal(true);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-cyan-400/50 bg-cyan-950/60 text-cyan-200 hover:bg-cyan-900/70 hover:text-cyan-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer font-semibold"
+                title="Crear o unirse a una sala cooperativa online"
+              >
+                <Wifi className="w-3.5 h-3.5" />
+                <span>Online Coop</span>
+              </button>
+            </>
+          )}
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -1450,24 +1722,92 @@ export default function App() {
             onClick={handleRecenter}
             disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
             className="hidden md:inline-flex"
-            title="Volver a la Zona Segura"
+            title={
+              sessionMode === 'ONLINE_COOP'
+                ? 'Centrar cámara sobre tu tanque'
+                : 'Volver a la Zona Segura'
+            }
           >
             <UiIcon name="HOME" size={13} />
-            <span>Zona Segura</span>
+            <span>{sessionMode === 'ONLINE_COOP' ? 'Centrar' : 'Zona Segura'}</span>
           </SciFiButton>
 
-          <SciFiButton
-            size="sm"
-            tone="amber"
-            onClick={handleRestartMatch}
-            className="hidden md:inline-flex"
-            title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
-          >
-            <UiIcon name="RESTART" size={13} />
-            <span>Nueva Partida</span>
-          </SciFiButton>
+          {sessionMode === 'ONLINE_COOP' ? (
+            <SciFiButton
+              size="sm"
+              tone="rose"
+              onClick={handleLeaveOnlineToOffline}
+              className="hidden md:inline-flex"
+              title="Salir de la sala cooperativa y volver al modo Offline"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Salir Sala</span>
+            </SciFiButton>
+          ) : (
+            <SciFiButton
+              size="sm"
+              tone="amber"
+              onClick={handleRestartMatch}
+              className="hidden md:inline-flex"
+              title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
+            >
+              <UiIcon name="RESTART" size={13} />
+              <span>Nueva Partida</span>
+            </SciFiButton>
+          )}
         </div>
       </header>
+
+      {/* Popover compacto del Escuadrón Aliado en modo ONLINE_COOP */}
+      {sessionMode === 'ONLINE_COOP' && showOnlineSquadPanel && (
+        <SciFiPanel
+          variant="hud"
+          className="pointer-events-auto fixed top-12 left-3 z-30 w-64 max-h-72 overflow-y-auto p-3 space-y-2 text-xs"
+        >
+          <div className="flex items-center justify-between pb-1.5 border-b border-teal-500/25">
+            <span className="font-bold text-cyan-200 inline-flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5" />
+              <span>
+                Escuadrón ({onlineExtras.playerCount}/{onlineExtras.maxPlayers})
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowOnlineSquadPanel(false)}
+              className="p-0.5 text-teal-300/75 hover:text-teal-100 cursor-pointer"
+              aria-label="Cerrar lista de escuadrón"
+            >
+              <UiIcon name="CLOSE" size={13} />
+            </button>
+          </div>
+          <ul className="space-y-1.5">
+            {onlineExtras.players.map((p) => (
+              <li
+                key={p.sessionId}
+                className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#051518]/90 border border-teal-500/25"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: p.colorHex }}
+                  />
+                  <span className="truncate font-semibold text-teal-50">
+                    {p.isHost ? '★ ' : ''}
+                    {p.name}
+                    {p.isLocal ? ' (Tú)' : ''}
+                  </span>
+                </div>
+                <span className="font-mono-tabular text-[10px] text-teal-300 shrink-0">
+                  Nv.{p.level} · {p.isDefeated ? 'Respawn' : `${p.currentHp}/${p.maxHp}`}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-[10px] text-teal-200/65">
+            PvE Cooperativo · Sin fuego amigo · Reaparición 5s en Zona Segura
+          </p>
+        </SciFiPanel>
+      )}
 
       {/* Menú desplegable compacto para móviles con marco Card_X3 y CheckBox sprites */}
       {showMobileMenu && (
@@ -1500,20 +1840,70 @@ export default function App() {
               disabled={telemetry.isDefeated || evolution.isPausedForEvolution}
             >
               <UiIcon name="HOME" size={12} />
-              <span>Zona Segura</span>
+              <span>{sessionMode === 'ONLINE_COOP' ? 'Centrar' : 'Zona Segura'}</span>
             </SciFiButton>
+            {sessionMode === 'ONLINE_COOP' ? (
+              <SciFiButton
+                size="sm"
+                tone="rose"
+                onClick={() => {
+                  setShowMobileMenu(false);
+                  void handleLeaveOnlineToOffline();
+                }}
+              >
+                <LogOut className="w-3 h-3" />
+                <span>Salir Sala</span>
+              </SciFiButton>
+            ) : (
+              <SciFiButton
+                size="sm"
+                tone="amber"
+                onClick={() => {
+                  handleRestartMatch();
+                  setShowMobileMenu(false);
+                }}
+              >
+                <UiIcon name="RESTART" size={12} />
+                <span>Reiniciar</span>
+              </SciFiButton>
+            )}
+          </div>
+
+          {sessionMode === 'ONLINE_COOP' ? (
             <SciFiButton
               size="sm"
-              tone="amber"
+              tone="mint"
               onClick={() => {
-                handleRestartMatch();
-                setShowMobileMenu(false);
+                void handleCopyOnlineRoomCode();
               }}
+              className="w-full"
             >
-              <UiIcon name="RESTART" size={12} />
-              <span>Reiniciar</span>
+              {copiedRoomCode ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {copiedRoomCode
+                  ? 'Código copiado'
+                  : `Código Sala: ${onlineExtras.roomCode || onlineSession.roomCode}`}
+              </span>
             </SciFiButton>
-          </div>
+          ) : (
+            <SciFiButton
+              size="sm"
+              tone="mint"
+              onClick={() => {
+                onlineRoomService.clearFeedback();
+                setShowMobileMenu(false);
+                setShowOnlineModal(true);
+              }}
+              className="w-full"
+            >
+              <Wifi className="w-3.5 h-3.5" />
+              <span>Multijugador Online</span>
+            </SciFiButton>
+          )}
 
           <SciFiButton
             size="sm"
@@ -1605,18 +1995,20 @@ export default function App() {
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setShowArchitecturePanel((prev) => !prev);
-              setShowMobileMenu(false);
-            }}
-            className="w-full text-left px-3 py-2 rounded-lg bg-[#041013]/85 border border-teal-900/80 text-teal-200/70 cursor-pointer"
-          >
-            {showArchitecturePanel
-              ? 'Ocultar Arquitectura y Pruebas'
-              : 'Arquitectura y Pruebas'}
-          </button>
+          {sessionMode === 'OFFLINE' && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowArchitecturePanel((prev) => !prev);
+                setShowMobileMenu(false);
+              }}
+              className="w-full text-left px-3 py-2 rounded-lg bg-[#041013]/85 border border-teal-900/80 text-teal-200/70 cursor-pointer"
+            >
+              {showArchitecturePanel
+                ? 'Ocultar Arquitectura y Pruebas'
+                : 'Arquitectura y Pruebas'}
+            </button>
+          )}
         </SciFiPanel>
       )}
 
@@ -1929,11 +2321,11 @@ export default function App() {
         onConfirmEvolution={handleSelectEvolution}
       />
 
-      {/* Estado de Derrota con marco Card_X2 y botón sprite */}
+      {/* Estado de Derrota (OFFLINE) o Reaparición Cooperativa en Zona Segura (ONLINE_COOP) */}
       {telemetry.isDefeated && (
         <section
           aria-live="assertive"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/80 backdrop-blur-sm px-3 sm:px-4"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/78 backdrop-blur-sm px-3 sm:px-4"
         >
           <SciFiPanel
             variant="modal-header-line"
@@ -1949,11 +2341,14 @@ export default function App() {
               </div>
               <div>
                 <h2 className="text-xl font-bold text-teal-50">
-                  Chasis Destruido · Derrota
+                  {sessionMode === 'ONLINE_COOP'
+                    ? 'Chasis Dañado · Reapareciendo'
+                    : 'Chasis Destruido · Derrota'}
                 </h2>
                 <p className="text-xs text-teal-200/70">
-                  Sistemas de propulsión, armamento, parry y habilidad
-                  desactivados (0 / {telemetry.maxHp} HP)
+                  {sessionMode === 'ONLINE_COOP'
+                    ? 'Reconstruyendo unidad en Zona Segura sin perder tu progreso'
+                    : `Sistemas de propulsión, armamento, parry y habilidad desactivados (0 / ${telemetry.maxHp} HP)`}
                 </p>
               </div>
             </div>
@@ -1972,9 +2367,13 @@ export default function App() {
                 </span>
               </div>
               <div>
-                <span className="block text-teal-200/65">Jefes</span>
+                <span className="block text-teal-200/65">
+                  {sessionMode === 'ONLINE_COOP' ? 'Polígonos' : 'Jefes'}
+                </span>
                 <span className="font-mono-tabular text-sm font-bold text-amber-300">
-                  {boss.bossesDefeatedTotal}
+                  {sessionMode === 'ONLINE_COOP'
+                    ? telemetry.polygonsDestroyed
+                    : boss.bossesDefeatedTotal}
                 </span>
               </div>
               <div>
@@ -1996,15 +2395,30 @@ export default function App() {
               </p>
             )}
 
-            <SciFiButton
-              size="lg"
-              tone="mint"
-              onClick={handleRestartMatch}
-              className="w-full"
-            >
-              <UiIcon name="RESTART" size={16} />
-              <span>Comenzar Nueva Partida</span>
-            </SciFiButton>
+            {sessionMode === 'ONLINE_COOP' ? (
+              <div className="p-3.5 rounded-xl bg-cyan-950/55 border border-cyan-400/45 text-center space-y-1.5">
+                <div className="text-sm font-mono-tabular font-bold text-cyan-200">
+                  Reaparición en Zona Segura en{' '}
+                  {Math.max(0.1, onlineExtras.respawnRemainingMs / 1000).toFixed(
+                    1
+                  )}
+                  s
+                </div>
+                <p className="text-[11px] text-teal-200/75">
+                  Conservarás tu nivel, evolución, habilidades y recursos.
+                </p>
+              </div>
+            ) : (
+              <SciFiButton
+                size="lg"
+                tone="mint"
+                onClick={handleRestartMatch}
+                className="w-full"
+              >
+                <UiIcon name="RESTART" size={16} />
+                <span>Comenzar Nueva Partida</span>
+              </SciFiButton>
+            )}
           </SciFiPanel>
         </section>
       )}
@@ -2916,6 +3330,23 @@ export default function App() {
               heightClass="h-1"
               useMintSpriteFill
             />
+            {(weaponHeat.temperaturePercent > 0 || weaponHeat.isOverheated) && (
+              <div className="space-y-0.5 pt-0.5">
+                <div className="flex items-center justify-between text-[8px] font-mono-tabular">
+                  <span className={heatUi.textClass}>
+                    {weaponHeat.isOverheated ? 'SOBRECALENTADO' : 'CALOR'}
+                  </span>
+                  <span className={heatUi.textClass}>
+                    {weaponHeat.temperaturePercent}%
+                  </span>
+                </div>
+                <SciFiBar
+                  percent={weaponHeat.temperaturePercent}
+                  heightClass="h-1"
+                  fillClassName={heatUi.barClass}
+                />
+              </div>
+            )}
             {economy.activeTemporalDamageReductionPercent > 0 && (
               <div className="text-[8px] font-mono-tabular text-teal-200">
                 ⬡ Blindaje -{economy.activeTemporalDamageReductionPercent}%
@@ -3141,6 +3572,30 @@ export default function App() {
                 percent={telemetry.levelProgressPercent}
                 heightClass="h-1.5"
                 useMintSpriteFill
+              />
+            </div>
+
+            {/* Calor del Arma y Sobrecalentamiento */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Thermometer
+                    className={`w-3.5 h-3.5 shrink-0 ${heatUi.textClass}`}
+                  />
+                  <span className="text-[10px] font-bold text-teal-50 truncate">
+                    CALOR CAÑÓN
+                  </span>
+                </div>
+                <span
+                  className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${heatUi.textClass}`}
+                >
+                  {weaponHeat.temperaturePercent}% · {heatUi.label}
+                </span>
+              </div>
+              <SciFiBar
+                percent={weaponHeat.temperaturePercent}
+                heightClass="h-1.5"
+                fillClassName={heatUi.barClass}
               />
             </div>
 
@@ -3421,6 +3876,34 @@ export default function App() {
                   }}
                 />
               )}
+
+              {/* Jugadores aliados en modo ONLINE_COOP */}
+              {sessionMode === 'ONLINE_COOP' &&
+                onlineExtras.players
+                  .filter((p) => !p.isLocal)
+                  .map((ally) => {
+                    const ax = Math.min(
+                      100,
+                      Math.max(0, (ally.x / telemetry.worldWidth) * 100)
+                    );
+                    const ay = Math.min(
+                      100,
+                      Math.max(0, (ally.y / telemetry.worldHeight) * 100)
+                    );
+                    return (
+                      <div
+                        key={ally.sessionId}
+                        title={`${ally.name} (Nv.${ally.level})`}
+                        className="absolute w-2 h-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white/75"
+                        style={{
+                          left: `${ax}%`,
+                          top: `${ay}%`,
+                          backgroundColor: ally.colorHex,
+                          opacity: ally.connected ? 1 : 0.4,
+                        }}
+                      />
+                    );
+                  })}
 
               {/* Posición actual del jugador en tiempo real */}
               <div
@@ -4513,6 +4996,59 @@ export default function App() {
           </div>
         </section>
       )}
+
+      {/* Modal de Recuperación si se pierde la conexión en partida ONLINE_COOP */}
+      {sessionMode === 'ONLINE_COOP' &&
+        onlineSession.connectionState !== 'CONNECTED' && (
+          <section
+            aria-modal="true"
+            role="dialog"
+            aria-label="Conexión perdida con la sala"
+            className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-4"
+          >
+            <SciFiPanel variant="modal" className="w-full max-w-md p-6 space-y-4">
+              <div className="flex items-center gap-3 pb-3 border-b border-teal-500/25">
+                <div className="p-2 rounded-xl bg-rose-500/15 border border-rose-400/50">
+                  <UiIcon name="ALERT" size={22} />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-teal-50">
+                    Conexión perdida con la sala
+                  </h2>
+                  <p className="text-xs text-teal-200/75">
+                    {onlineSession.errorMessage ||
+                      'La conexión con el servidor multijugador se ha interrumpido.'}
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <SciFiButton
+                  size="sm"
+                  tone="mint"
+                  onClick={() => void handleLeaveOnlineToMenu()}
+                >
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span>Volver al Menú Online</span>
+                </SciFiButton>
+                <SciFiButton
+                  size="sm"
+                  tone="amber"
+                  onClick={() => void handleLeaveOnlineToOffline()}
+                >
+                  <UiIcon name="HOME" size={14} />
+                  <span>Ir a Modo Offline</span>
+                </SciFiButton>
+              </div>
+            </SciFiPanel>
+          </section>
+        )}
+
+      {/* Modal de Multijugador Online Cooperativo (Menú + Sala de Espera) */}
+      <OnlineMultiplayerModal
+        isOpen={showOnlineModal}
+        session={onlineSession}
+        onCloseToOffline={() => setShowOnlineModal(false)}
+      />
     </div>
   );
 }

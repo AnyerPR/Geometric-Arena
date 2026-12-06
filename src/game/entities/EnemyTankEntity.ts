@@ -338,6 +338,20 @@ export class EnemyTankEntity implements IDamageableTarget {
     };
   }
 
+  /**
+   * Activa únicamente el destello y rebote elástico de impacto para enemigos sincronizados por red
+   * (sin modificar la vida autoritativa ni la lógica de combate OFFLINE).
+   */
+  public triggerNetworkHitVisual(currentTimeMs: number): void {
+    if (!this.isAlive()) return;
+    this.lastHitTimestampMs = currentTimeMs;
+    this.isHitFlashing = true;
+    this.hullContainer.setScale(
+      this.config.hullShape === 'COLOSSUS_OCTAGON' ? 1.07 : 1.14
+    );
+    this.renderHull(true);
+  }
+
   public updateVisuals(currentTimeMs: number, deltaMs: number): void {
     if (!this.isAlive()) return;
 

@@ -1,0 +1,466 @@
+import Phaser from 'phaser';
+import {
+  ALL_TANK_AUDIO_ASSETS,
+  resolveTankAudioProfile,
+  TANK_AUDIO_ASSETS,
+} from '../config/TankAudioConfig';
+import { type OnlineCombatEventPayload } from '../../../shared/protocol/GameProtocol';
+import { type EvolutionBranch, type Vector2D } from '../types/GameTypes';
+
+const MAX_REMOTE_AUDIBLE_DISTANCE_PX = 1250;
+const SHOT_THROTTLE_MS = 38;
+const IMPACT_THROTTLE_MS = 45;
+
+/**
+ * Controlador de audio autoritativo para el modo ONLINE_COOP.
+ * - Precarga y conecta los mismos assets de sonido reales de TankAudioConfig.ts que el modo OFFLINE.
+ * - Desbloquea el WebAudio AudioContext tras la primera interacción del usuario sin bloquear el juego.
+ * - Aplica atenuación espacial para aliados remotos y control de saturación por jugador/evento.
+ * - Respeta el conmutador global de silencio (mute).
+ */
+export class OnlineAudioController {
+  private readonly scene: Phaser.Scene;
+  private muted: boolean = false;
+  private readonly lastShotPlayedAtBySession = new Map<string, number>();
+  private lastImpactSoundAtMs: number = -Infinity;
+  private lastDestroySoundAtMs: number = -Infinity;
+  private unlockListenersBound: boolean = false;
+
+  constructor(scene: Phaser.Scene, initialMuted: boolean = false) {
+    this.scene = scene;
+    this.muted = initialMuted;
+    if (this.scene.sound) {
+      this.scene.sound.mute = initialMuted;
+    }
+    this.bindAudioUnlockListeners();
+  }
+
+  public static preloadAssets(scene: Phaser.Scene): void {
+    for (const audioAsset of ALL_TANK_AUDIO_ASSETS) {
+      if (!scene.cache.audio.exists(audioAsset.key)) {
+        scene.load.audio(audioAsset.key, audioAsset.url);
+      }
+    }
+  }
+
+  public setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (this.scene.sound) {
+      this.scene.sound.mute = muted;
+    }
+  }
+
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public unlockAudioIfNeeded(): void {
+    const soundMgr = this.scene.sound as Phaser.Sound.BaseSoundManager & {
+      locked?: boolean;
+      unlock?: () => void;
+      context?: AudioContext;
+    };
+    if (!soundMgr) return;
+
+    try {
+      if (soundMgr.locked && typeof soundMgr.unlock === 'function') {
+        soundMgr.unlock();
+      }
+      if (soundMgr.context && soundMgr.context.state === 'suspended') {
+        void soundMgr.context.resume().catch(() => {
+          // El navegador puede requerir otra interacción explícita
+        });
+      }
+    } catch {
+      // Ignorar errores de política de autoplay sin romper la escena
+    }
+  }
+
+  /**
+   * Reproduce el sonido correspondiente a un evento autoritativo del servidor.
+   * La deduplicación por `eventId` ocurre en `OnlineArenaScene` antes de invocar este método.
+   */
+  public playForCombatEvent(
+    event: OnlineCombatEventPayload,
+    localSessionId: string,
+    listenerPosition: Vector2D,
+    nowMs: number,
+    coolDurationSecFallback: number = 5.5
+  ): void {
+    if (this.muted || !this.scene.sound) {
+      return;
+    }
+    this.unlockAudioIfNeeded();
+
+    const isLocal = Boolean(localSessionId) && event.sessionId === localSessionId;
+    const spatialGain = isLocal
+      ? 1
+      : this.computeSpatialGain(event.x, event.y, listenerPosition);
+
+    if (!isLocal && spatialGain <= 0.04) {
+      return;
+    }
+
+    switch (event.kind) {
+      case 'SHOT_FIRED': {
+        const prevShot = this.lastShotPlayedAtBySession.get(event.sessionId) ?? -Infinity;
+        if (nowMs - prevShot < SHOT_THROTTLE_MS) {
+          return;
+        }
+        this.lastShotPlayedAtBySession.set(event.sessionId, nowMs);
+        const branch: EvolutionBranch = event.branch ?? 'BASE';
+        const profile = resolveTankAudioProfile(branch);
+        const remoteScale = isLocal ? 1 : 0.58 * spatialGain;
+        if (!this.tryPlayKey(profile.basicShotKey, {
+          volume: profile.basicShotVolume * remoteScale,
+          detune: profile.basicShotBaseDetune + (isLocal ? 0 : -40),
+        })) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.42 * remoteScale,
+          });
+        }
+        return;
+      }
+
+      case 'PROJECTILE_IMPACT': {
+        if (nowMs - this.lastImpactSoundAtMs < IMPACT_THROTTLE_MS) {
+          return;
+        }
+        this.lastImpactSoundAtMs = nowMs;
+        const detune = event.targetKind === 'ENEMY' ? -180 : 340;
+        this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+          volume: (isLocal ? 0.17 : 0.1 * spatialGain),
+          detune,
+        });
+        return;
+      }
+
+      case 'POLYGON_DESTROYED': {
+        if (nowMs - this.lastDestroySoundAtMs < 32) {
+          return;
+        }
+        this.lastDestroySoundAtMs = nowMs;
+        const detune =
+          event.polygonType === 'PENTAGON'
+            ? -260
+            : event.polygonType === 'TRIANGLE'
+              ? 180
+              : 420;
+        const vol = (isLocal ? 0.34 : 0.2 * spatialGain);
+        this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+          volume: vol,
+          detune,
+        });
+        return;
+      }
+
+      case 'ENEMY_DESTROYED': {
+        const vol = isLocal ? 0.54 : 0.34 * spatialGain;
+        if (!this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+          volume: vol,
+          detune: -320,
+        })) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: vol,
+            detune: -580,
+          });
+        }
+        return;
+      }
+
+      case 'DOUBLE_KILL': {
+        if (isLocal) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.DOUBLE_KILL_VOICE.key, {
+            volume: 0.88,
+          });
+        }
+        return;
+      }
+
+      case 'EVOLUTION_CONFIRMED': {
+        const vol = isLocal ? 0.72 : 0.38 * spatialGain;
+        if (!this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+          volume: vol,
+          detune: 180,
+        })) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+            volume: vol * 0.8,
+            detune: 240,
+          });
+        }
+        return;
+      }
+
+      case 'PARRY_ACTIVATED': {
+        if (isLocal) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.24,
+            detune: 880,
+          });
+        }
+        return;
+      }
+
+      case 'PARRY_PERFECT': {
+        const vol = isLocal ? 0.78 : 0.45 * spatialGain;
+        if (!this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+          volume: vol,
+        })) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: vol * 0.7,
+            detune: 1050,
+          });
+        }
+        return;
+      }
+
+      case 'PARRY_FAILED': {
+        if (isLocal) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_FAILED.key, {
+            volume: 0.65,
+          });
+        }
+        return;
+      }
+
+      case 'ABILITY_ACTIVATED': {
+        const scale = isLocal ? 1 : 0.45 * spatialGain;
+        if (event.abilityKind === 'DEVASTATOR_CANNON') {
+          if (isLocal) {
+            this.tryPlayKey(TANK_AUDIO_ASSETS.ABILITY_DEVASTATOR_VOICE.key, {
+              volume: 0.9,
+            });
+          }
+          this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_CHARGE.key, {
+            volume: 0.5 * scale,
+          });
+          return;
+        }
+        if (event.abilityKind === 'ENERGY_SHIELD') {
+          if (isLocal) {
+            this.tryPlayKey(TANK_AUDIO_ASSETS.ABILITY_ENERGY_SHIELD_VOICE.key, {
+              volume: 0.9,
+            });
+          }
+          this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+            volume: 0.5 * scale,
+          });
+          return;
+        }
+        if (event.abilityKind === 'KINETIC_OVERDRIVE') {
+          if (isLocal) {
+            if (
+              this.tryPlayKey(
+                TANK_AUDIO_ASSETS.ABILITY_KINETIC_OVERDRIVE_VOICE.key,
+                { volume: 0.9 }
+              )
+            ) {
+              return;
+            }
+          }
+          const profile = resolveTankAudioProfile(event.branch ?? 'ASSAULT');
+          this.tryPlayKey(profile.abilityActivateKey, {
+            volume: profile.abilityActivateVolume * scale,
+            detune: 520,
+          });
+          return;
+        }
+        const profile = resolveTankAudioProfile(event.branch ?? 'BASE');
+        this.tryPlayKey(profile.abilityActivateKey, {
+          volume: profile.abilityActivateVolume * scale,
+        });
+        return;
+      }
+
+      case 'DEVASTATOR_BLAST': {
+        const scale = isLocal ? 1 : 0.55 * spatialGain;
+        if (!this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+          volume: 0.64 * scale,
+          detune: -420,
+        })) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.55 * scale,
+            detune: -760,
+          });
+        }
+        return;
+      }
+
+      case 'SHIELD_ABSORB': {
+        const scale = isLocal ? 1 : 0.45 * spatialGain;
+        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: (event.shieldBroken ? 0.52 : 0.34) * scale,
+          detune: event.shieldBroken ? -320 : 280,
+        });
+        return;
+      }
+
+      case 'AUX_SKILL_ACTIVATED': {
+        const kind = event.auxSkillKind ?? '';
+        const scale = isLocal ? 1 : 0.45 * spatialGain;
+        if (kind === 'KINETIC_PULSE' && isLocal) {
+          if (
+            this.tryPlayKey(TANK_AUDIO_ASSETS.AUX_KINETIC_PULSE_VOICE.key, {
+              volume: 0.88,
+            })
+          ) {
+            return;
+          }
+        }
+        if (kind === 'BOSS_CRIMSON_RADIAL' && isLocal) {
+          if (
+            this.tryPlayKey(TANK_AUDIO_ASSETS.BOSS_CRIMSON_PULSO_RADIAL.key, {
+              volume: 0.9,
+            })
+          ) {
+            return;
+          }
+        }
+        if (kind === 'BOSS_CRIMSON_SWARM' && isLocal) {
+          if (
+            this.tryPlayKey(TANK_AUDIO_ASSETS.BOSS_CRIMSON_ENJAMBRE.key, {
+              volume: 0.9,
+            })
+          ) {
+            return;
+          }
+        }
+        const detune =
+          kind === 'KINETIC_PULSE' || kind === 'BOSS_VORTEX_LUNGE'
+            ? 720
+            : kind === 'REGENERATIVE_FIELD'
+              ? 540
+              : kind === 'EMP_DISCHARGE' || kind === 'BOSS_TITAN_QUAKE'
+                ? -360
+                : kind === 'BOSS_SOLAR_SUPERNOVA'
+                  ? -580
+                  : kind === 'BOSS_VOID_LANCE'
+                    ? 860
+                    : 240;
+        this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+          volume: 0.46 * scale,
+          detune,
+        });
+        return;
+      }
+
+      case 'OVERHEAT_EXPLOSION': {
+        const scale = isLocal ? 1 : 0.4 * spatialGain;
+        const playbackRate = Phaser.Math.Clamp(
+          7.4 / Math.max(1.5, coolDurationSecFallback),
+          0.9,
+          1.55
+        );
+        if (
+          !this.tryPlayKey(TANK_AUDIO_ASSETS.OVERHEAT_RECHARGE.key, {
+            volume: 0.76 * scale,
+            rate: Number(playbackRate.toFixed(2)),
+          })
+        ) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.55 * scale,
+            detune: -700,
+          });
+        }
+        return;
+      }
+
+      case 'STATION_USED': {
+        if (isLocal) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+            volume: 0.55,
+            detune: 320,
+          });
+        }
+        return;
+      }
+
+      case 'PLAYER_DAMAGED': {
+        if (isLocal) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.36,
+            detune: -640,
+          });
+        }
+        return;
+      }
+
+      case 'PLAYER_DEFEATED': {
+        if (isLocal) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key, {
+            volume: 0.92,
+          });
+        } else {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+            volume: 0.35 * spatialGain,
+            detune: -500,
+          });
+        }
+        return;
+      }
+
+      case 'PLAYER_RESPAWNED': {
+        const scale = isLocal ? 1 : 0.4 * spatialGain;
+        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.48 * scale,
+          detune: 360,
+        });
+        return;
+      }
+    }
+  }
+
+  private tryPlayKey(
+    key: string,
+    config?: Phaser.Types.Sound.SoundConfig
+  ): boolean {
+    if (!this.scene.cache?.audio?.exists(key)) {
+      return false;
+    }
+    try {
+      this.scene.sound.play(key, config);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private computeSpatialGain(
+    x: number,
+    y: number,
+    listenerPosition: Vector2D
+  ): number {
+    const dist = Math.hypot(x - listenerPosition.x, y - listenerPosition.y);
+    if (dist >= MAX_REMOTE_AUDIBLE_DISTANCE_PX) {
+      return 0;
+    }
+    const normalized = 1 - dist / MAX_REMOTE_AUDIBLE_DISTANCE_PX;
+    return normalized * normalized;
+  }
+
+  private readonly handleUserGestureUnlock = (): void => {
+    this.unlockAudioIfNeeded();
+  };
+
+  private bindAudioUnlockListeners(): void {
+    if (this.unlockListenersBound || typeof window === 'undefined') {
+      return;
+    }
+    this.unlockListenersBound = true;
+    window.addEventListener('pointerdown', this.handleUserGestureUnlock, {
+      passive: true,
+    });
+    window.addEventListener('keydown', this.handleUserGestureUnlock, {
+      passive: true,
+    });
+  }
+
+  public destroy(): void {
+    if (this.unlockListenersBound && typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.handleUserGestureUnlock);
+      window.removeEventListener('keydown', this.handleUserGestureUnlock);
+      this.unlockListenersBound = false;
+    }
+    this.lastShotPlayedAtBySession.clear();
+  }
+}

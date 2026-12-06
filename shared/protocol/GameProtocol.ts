@@ -5,9 +5,8 @@ import {
 } from '../types/SimulationTypes';
 
 /**
- * Contratos base de protocolo preparados para la futura comunicación Cliente <-> Servidor (Fase 1+).
- * En Fase 0 este archivo solo define tipos y reglas de diseño confirmadas; no contiene
- * ninguna dependencia de Colyseus ni lógica de red activa.
+ * Contratos de protocolo compartidos entre Cliente y Servidor (Fase 0 + Fase 1).
+ * 100% libre de Phaser y código exclusivo del navegador.
  */
 
 export type GameSessionMode = 'OFFLINE' | 'ONLINE_COOP';
@@ -30,7 +29,271 @@ export const ONLINE_COOP_RULES: OnlineCoopRulesSpec = {
 };
 
 /**
- * Paquete mínimo de entrada de gameplay que el cliente enviará al servidor en modo Online.
+ * Constantes de protocolo de Salas Online (Fase 1).
+ */
+export const ARENA_ROOM_NAME = 'arena_coop';
+export const MAX_ROOM_PLAYERS = 8;
+export const ROOM_CODE_LENGTH = 6;
+export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const PLAYER_NAME_MAX_LENGTH = 18;
+
+export type OnlineRoomPhase = 'WAITING' | 'IN_GAME';
+
+export type OnlineErrorCode =
+  | 'INVALID_CODE'
+  | 'ROOM_NOT_FOUND'
+  | 'ROOM_FULL'
+  | 'MATCH_ALREADY_STARTED'
+  | 'NOT_HOST'
+  | 'RATE_LIMITED'
+  | 'SERVER_UNAVAILABLE'
+  | 'CONNECTION_LOST';
+
+export const PHASE1_MESSAGE_TYPES = {
+  PLAYER_INPUT: 'player_input',
+  START_MATCH: 'start_match',
+  ROOM_ERROR: 'room_error',
+  MATCH_STARTED: 'match_started',
+  SELECT_EVOLUTION: 'select_evolution',
+  EVOLUTION_RESULT: 'evolution_result',
+  ACTIVATE_PARRY: 'activate_parry',
+  ACTIVATE_ABILITY: 'activate_ability',
+  ACTIVATE_AUX_SKILL: 'activate_aux_skill',
+  STATION_REPAIR: 'station_repair',
+  STATION_BUY_SKILL: 'station_buy_skill',
+  EQUIP_AUX_SKILL: 'equip_aux_skill',
+  SET_COMBAT_BLOCKED: 'set_combat_blocked',
+  ACTION_FEEDBACK: 'action_feedback',
+  COMBAT_EVENT: 'combat_event',
+} as const;
+
+export interface Phase1PlayerInputPayload {
+  readonly seq: number;
+  readonly moveX: number;
+  readonly moveY: number;
+  readonly aimAngle: number;
+  readonly isPrimaryFirePressed?: boolean;
+}
+
+export interface SelectEvolutionPayload {
+  readonly evolutionId: string;
+}
+
+export interface EvolutionResultPayload {
+  readonly accepted: boolean;
+  readonly evolutionId: string;
+  readonly evolutionName?: string;
+  readonly reason?:
+    | 'NOT_FOUND'
+    | 'ALREADY_UNLOCKED'
+    | 'LEVEL_TOO_LOW'
+    | 'BRANCH_LOCKED'
+    | 'INVALID_PREREQUISITE'
+    | 'INVALID_TARGET'
+    | 'DEFEATED';
+}
+
+export interface ActivateAuxSkillPayload {
+  readonly slotKey: AuxiliarySkillSlotKey;
+}
+
+export interface StationRepairPayload {
+  readonly mode: 'PARTIAL' | 'FULL';
+}
+
+export interface StationBuySkillPayload {
+  readonly skillId: string;
+}
+
+export interface EquipAuxSkillPayload {
+  readonly slotKey: AuxiliarySkillSlotKey;
+  readonly skillId: string | null;
+}
+
+export interface SetCombatBlockedPayload {
+  readonly blocked: boolean;
+}
+
+export interface OnlineActionFeedbackPayload {
+  readonly scope: 'STATION' | 'AUX_SKILL' | 'ABILITY' | 'PARRY' | 'RESOURCE';
+  readonly accepted: boolean;
+  readonly message: string;
+  readonly modulesAdded?: number;
+  readonly partsAdded?: number;
+  readonly sourceLabel?: string;
+}
+
+export type OnlineCombatEventKind =
+  | 'SHOT_FIRED'
+  | 'PROJECTILE_IMPACT'
+  | 'POLYGON_DESTROYED'
+  | 'ENEMY_DESTROYED'
+  | 'DOUBLE_KILL'
+  | 'EVOLUTION_CONFIRMED'
+  | 'PARRY_ACTIVATED'
+  | 'PARRY_PERFECT'
+  | 'PARRY_FAILED'
+  | 'ABILITY_ACTIVATED'
+  | 'SHIELD_ABSORB'
+  | 'AUX_SKILL_ACTIVATED'
+  | 'OVERHEAT_EXPLOSION'
+  | 'EMP_PULSE'
+  | 'DEVASTATOR_BLAST'
+  | 'STATION_USED'
+  | 'PLAYER_DAMAGED'
+  | 'PLAYER_DEFEATED'
+  | 'PLAYER_RESPAWNED';
+
+export interface OnlineCombatEventPayload {
+  readonly eventId: string;
+  readonly kind: OnlineCombatEventKind;
+  readonly sessionId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly angleRad?: number;
+  readonly radiusPx?: number;
+  readonly amount?: number;
+  readonly colorHex?: string;
+  readonly branch?: 'BASE' | 'ASSAULT' | 'ARTILLERY' | 'DEFENSE';
+  readonly evolutionId?: string;
+  readonly polygonType?: 'SQUARE' | 'TRIANGLE' | 'PENTAGON';
+  readonly archetypeId?: string;
+  readonly abilityKind?: string;
+  readonly auxSkillKind?: string;
+  readonly stationKind?: 'REPAIR_STATION' | 'SKILL_MACHINE' | 'INVENTORY_STATION';
+  readonly targetKind?: 'POLYGON' | 'ENEMY' | 'PLAYER';
+  readonly shieldBroken?: boolean;
+  readonly label?: string;
+}
+
+export type OnlineCombatEventInput = Omit<OnlineCombatEventPayload, 'eventId'>;
+
+export interface RoomErrorPayload {
+  readonly code: OnlineErrorCode;
+  readonly message: string;
+}
+
+export interface RoomResolveResponse {
+  readonly roomId: string;
+  readonly roomCode: string;
+  readonly phase: OnlineRoomPhase;
+  readonly playerCount: number;
+  readonly maxPlayers: number;
+}
+
+export interface OnlinePlayerColorPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly hex: string;
+  readonly strokeColor: number;
+  readonly coreColor: number;
+  readonly primaryColor: number;
+}
+
+/**
+ * Paleta aliada diferenciada para hasta 8 jugadores cooperativos en la misma arena.
+ */
+export const ONLINE_PLAYER_COLOR_PRESETS: readonly OnlinePlayerColorPreset[] = [
+  {
+    id: 'CYAN',
+    label: 'Cian',
+    hex: '#38bdf8',
+    strokeColor: 0x38bdf8,
+    coreColor: 0x0ea5e9,
+    primaryColor: 0x0f172a,
+  },
+  {
+    id: 'EMERALD',
+    label: 'Esmeralda',
+    hex: '#34d399',
+    strokeColor: 0x34d399,
+    coreColor: 0x10b981,
+    primaryColor: 0x0b2220,
+  },
+  {
+    id: 'AMBER',
+    label: 'Ámbar',
+    hex: '#fbbf24',
+    strokeColor: 0xfbbf24,
+    coreColor: 0xf59e0b,
+    primaryColor: 0x221a0c,
+  },
+  {
+    id: 'VIOLET',
+    label: 'Violeta',
+    hex: '#a78bfa',
+    strokeColor: 0xa78bfa,
+    coreColor: 0x8b5cf6,
+    primaryColor: 0x1a1330,
+  },
+  {
+    id: 'ROSE',
+    label: 'Coral',
+    hex: '#fb7185',
+    strokeColor: 0xfb7185,
+    coreColor: 0xf43f5e,
+    primaryColor: 0x261019,
+  },
+  {
+    id: 'LIME',
+    label: 'Lima',
+    hex: '#a3e635',
+    strokeColor: 0xa3e635,
+    coreColor: 0x84cc16,
+    primaryColor: 0x16220c,
+  },
+  {
+    id: 'TEAL',
+    label: 'Turquesa',
+    hex: '#2dd4bf',
+    strokeColor: 0x2dd4bf,
+    coreColor: 0x14b8a6,
+    primaryColor: 0x092224,
+  },
+  {
+    id: 'ORANGE',
+    label: 'Naranja',
+    hex: '#fb923c',
+    strokeColor: 0xfb923c,
+    coreColor: 0xf97316,
+    primaryColor: 0x26150b,
+  },
+];
+
+const ROOM_CODE_REGEX = new RegExp(
+  `^[${ROOM_CODE_ALPHABET}]{${ROOM_CODE_LENGTH}}$`
+);
+
+export function normalizeRoomCode(raw: string): string {
+  return raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, ROOM_CODE_LENGTH);
+}
+
+export function isValidRoomCode(code: string): boolean {
+  return ROOM_CODE_REGEX.test(code);
+}
+
+export function sanitizePlayerName(
+  raw: unknown,
+  fallbackNumber: number = 1
+): string {
+  if (typeof raw !== 'string') {
+    return `Piloto ${fallbackNumber}`;
+  }
+  const cleaned = raw
+    // Eliminar caracteres de control y saltos de línea
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, PLAYER_NAME_MAX_LENGTH);
+
+  return cleaned.length > 0 ? cleaned : `Piloto ${fallbackNumber}`;
+}
+
+/**
+ * Paquete completo de entrada de gameplay reservado para fases posteriores (combate autoritativo).
  * Excluye explícitamente atajos locales de UI (minimapa M, HUD V, árbol T, cancelar modal).
  */
 export interface ClientNetworkInputMessage {
