@@ -30,6 +30,8 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build application
+        env:
+          VITE_COLYSEUS_URL: ${{ vars.VITE_COLYSEUS_URL || 'https://geometric-arena.onrender.com' }}
         run: npm run build
 
       - name: Setup Pages
