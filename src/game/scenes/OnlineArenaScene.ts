@@ -540,6 +540,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       const isActionBlocked =
         this.externalModalBlocked ||
         this.activeStationModal !== null ||
+        this.inputController.isGameplayInputBlocked() ||
         localPlayerSnap.isDefeated;
 
       // Acciones de combate one-shot hacia el servidor autoritativo
@@ -772,12 +773,15 @@ export class OnlineArenaScene extends Phaser.Scene {
   }
 
   /**
-   * Bloquea las acciones de combate SOLO de este jugador cuando tiene un modal abierto
-   * (como el Árbol de Evoluciones [T]), sin pausar la sala para el resto de jugadores.
+   * Bloquea las acciones de movimiento y combate SOLO de este jugador cuando tiene un menú,
+   * modal o campo de texto abierto, sin pausar la sala para el resto de jugadores.
    */
   public setCombatBlocked(blocked: boolean): void {
     this.externalModalBlocked = blocked;
-    if (blocked) {
+    const effectiveBlocked =
+      this.externalModalBlocked || this.activeStationModal !== null;
+    this.inputController?.setGameplayInputBlocked(effectiveBlocked);
+    if (effectiveBlocked) {
       this.inputController?.resetTouchControls();
     }
     this.syncCombatBlockedToServer();
@@ -796,6 +800,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       return false;
     }
     this.activeStationModal = this.nearbyStation;
+    this.inputController?.setGameplayInputBlocked(true);
     this.inputController?.resetTouchControls();
     this.syncCombatBlockedToServer();
     this.emitTelemetry(this.currentFrameTimeMs);
@@ -805,6 +810,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   public closeStationModal(): void {
     if (this.activeStationModal === null) return;
     this.activeStationModal = null;
+    this.inputController?.setGameplayInputBlocked(this.externalModalBlocked);
     this.syncCombatBlockedToServer();
     this.emitTelemetry(this.currentFrameTimeMs);
   }

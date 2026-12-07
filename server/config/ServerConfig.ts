@@ -27,10 +27,25 @@ function parseAllowedOrigins(raw: string | undefined): readonly string[] {
   if (!raw || raw.trim().length === 0) {
     return [];
   }
-  return raw
-    .split(',')
-    .map((origin) => origin.trim().replace(/\/+$/, ''))
-    .filter((origin) => origin.length > 0);
+  const normalizedSet = new Set<string>();
+  for (const item of raw.split(',')) {
+    const trimmed = item.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    if (trimmed === '*') {
+      normalizedSet.add('*');
+      continue;
+    }
+    normalizedSet.add(trimmed);
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.origin && parsed.origin !== 'null') {
+        normalizedSet.add(parsed.origin);
+      }
+    } catch {
+      // Conservar valor original si no es una URL completa
+    }
+  }
+  return Array.from(normalizedSet);
 }
 
 export function loadServerConfig(): ServerConfigSpec {

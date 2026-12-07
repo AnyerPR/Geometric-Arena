@@ -5,6 +5,8 @@ import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { BASE_WEAPON_HEAT_CONFIG } from '../../shared/config/WeaponHeatConfig';
 import {
   ARENA_ROOM_NAME,
+  buildColyseusEndpointsFromUrl,
+  DEFAULT_PRODUCTION_COLYSEUS_URL,
   isValidRoomCode,
   MAX_ROOM_PLAYERS,
   normalizeRoomCode,
@@ -408,9 +410,15 @@ function parseAuxSlotStatus(
   return fallback;
 }
 
+export {
+  buildColyseusEndpointsFromUrl,
+  DEFAULT_PRODUCTION_COLYSEUS_URL,
+};
+
 /**
- * Resuelve la URL HTTP y WebSocket del servidor Colyseus a partir de VITE_COLYSEUS_URL
- * o usando window.location.origin cuando el cliente corre servido junto al backend.
+ * Resuelve la URL HTTP y WebSocket del servidor Colyseus a partir de VITE_COLYSEUS_URL.
+ * Si el juego se ejecuta en un alojamiento estático como GitHub Pages (*.github.io)
+ * sin VITE_COLYSEUS_URL inyectado, utiliza automáticamente el servidor de producción en Render.
  */
 export function resolveColyseusEndpoints(): ResolvedColyseusEndpoints {
   const configuredRaw =
@@ -420,48 +428,24 @@ export function resolveColyseusEndpoints(): ResolvedColyseusEndpoints {
       ? import.meta.env.VITE_COLYSEUS_URL.trim()
       : '';
 
-  const fallbackOrigin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'http://localhost:3000';
-
-  const baseInput = configuredRaw.length > 0 ? configuredRaw : fallbackOrigin;
-  const normalized = baseInput.replace(/\/+$/, '');
-
-  if (normalized.startsWith('wss://')) {
-    return {
-      httpBaseUrl: normalized.replace(/^wss:\/\//, 'https://'),
-      wsEndpoint: normalized,
-      label: normalized,
-    };
-  }
-  if (normalized.startsWith('ws://')) {
-    return {
-      httpBaseUrl: normalized.replace(/^ws:\/\//, 'http://'),
-      wsEndpoint: normalized,
-      label: normalized,
-    };
-  }
-  if (normalized.startsWith('https://')) {
-    return {
-      httpBaseUrl: normalized,
-      wsEndpoint: normalized.replace(/^https:\/\//, 'wss://'),
-      label: normalized,
-    };
-  }
-  if (normalized.startsWith('http://')) {
-    return {
-      httpBaseUrl: normalized,
-      wsEndpoint: normalized.replace(/^http:\/\//, 'ws://'),
-      label: normalized,
-    };
+  if (configuredRaw.length > 0) {
+    return buildColyseusEndpointsFromUrl(configuredRaw);
   }
 
-  return {
-    httpBaseUrl: `https://${normalized}`,
-    wsEndpoint: `wss://${normalized}`,
-    label: `https://${normalized}`,
-  };
+  if (typeof window !== 'undefined' && window.location) {
+    const hostname = window.location.hostname || '';
+    if (
+      hostname === 'anyerpr.github.io' ||
+      hostname.endsWith('.github.io')
+    ) {
+      return buildColyseusEndpointsFromUrl(DEFAULT_PRODUCTION_COLYSEUS_URL);
+    }
+    if (window.location.origin) {
+      return buildColyseusEndpointsFromUrl(window.location.origin);
+    }
+  }
+
+  return buildColyseusEndpointsFromUrl('http://localhost:3000');
 }
 
 function createInitialSnapshot(): OnlineSessionSnapshot {
@@ -843,7 +827,10 @@ function extractProjectilesList(
   return list;
 }
 
-function mapConnectionErrorToSpanish(error: unknown): string {
+function mapConnectionErrorToSpanish(
+  error: unknown,
+  endpointLabel?: string
+): string {
   const rawMessage =
     error instanceof Error
       ? error.message
@@ -862,16 +849,19 @@ function mapConnectionErrorToSpanish(error: unknown): string {
   }
   if (
     rawMessage.includes('not found') ||
-    rawMessage.includes('ROOM_NOT_FOUND')
+    rawMessage.includes('ROOM_NOT_FOUND') ||
+    rawMessage.includes('not available')
   ) {
-    return 'No se encontró ninguna sala activa con ese código.';
+    return 'No se encontró ninguna sala activa con ese código o la sala acaba de cerrarse.';
   }
   if (
     rawMessage.includes('Failed to fetch') ||
     rawMessage.includes('NetworkError') ||
+    rawMessage.includes('Load failed') ||
     rawMessage.includes('ECONNREFUSED')
   ) {
-    return 'No se pudo conectar con el servidor multijugador. Comprueba que el servidor Colyseus esté activo o revisa VITE_COLYSEUS_URL.';
+    const targetInfo = endpointLabel ? ` (${endpointLabel})` : '';
+    return `No se pudo conectar con el servidor multijugador${targetInfo}. Si el servidor en Render estaba inactivo, espera unos segundos mientras despierta y vuelve a intentarlo.`;
   }
   return rawMessage.trim().length > 0
     ? rawMessage
@@ -963,7 +953,7 @@ export class OnlineRoomService {
     } catch (error) {
       this.updateSnapshot({
         connectionState: 'ERROR',
-        errorMessage: mapConnectionErrorToSpanish(error),
+        errorMessage: mapConnectionErrorToSpanish(error, endpoints.label),
       });
       return false;
     }
@@ -985,43 +975,98 @@ export class OnlineRoomService {
 
     await this.leaveRoomInternal(true);
 
-    const endpoints = resolveColyseusEndpoints();
+    let activeEndpoints = resolveColyseusEndpoints();
     const safeName = sanitizePlayerName(playerName, 2);
 
     this.updateSnapshot({
       connectionState: 'CONNECTING',
       errorMessage: null,
       noticeMessage: null,
-      serverEndpointLabel: endpoints.label,
+      serverEndpointLabel: activeEndpoints.label,
     });
 
-    try {
-      const resolveResponse = await fetch(
-        `${endpoints.httpBaseUrl}/api/rooms/resolve/${encodeURIComponent(normalizedCode)}`,
+    const queryResolveEndpoint = async (
+      targetEndpoints: ResolvedColyseusEndpoints
+    ): Promise<Response> => {
+      return fetch(
+        `${targetEndpoints.httpBaseUrl}/api/rooms/resolve/${encodeURIComponent(normalizedCode)}`,
         {
           method: 'GET',
           headers: { Accept: 'application/json' },
+          cache: 'no-store',
         }
       );
+    };
 
-      if (!resolveResponse.ok) {
-        let serverMessage = 'No se pudo validar el código de sala.';
+    try {
+      let resolveResponse = await queryResolveEndpoint(activeEndpoints);
+
+      // Si el cliente se abrió desde un entorno distinto a Render (ej. AI Studio o caché sin variable)
+      // y el servidor local devuelve 404, probar automáticamente en el servidor público de Render.
+      const renderEndpoints = buildColyseusEndpointsFromUrl(
+        DEFAULT_PRODUCTION_COLYSEUS_URL
+      );
+      if (
+        resolveResponse.status === 404 &&
+        activeEndpoints.httpBaseUrl !== renderEndpoints.httpBaseUrl
+      ) {
         try {
-          const errJson = (await resolveResponse.json()) as {
-            message?: string;
-          };
-          if (typeof errJson.message === 'string' && errJson.message.trim()) {
-            serverMessage = errJson.message;
+          const fallbackResponse = await queryResolveEndpoint(renderEndpoints);
+          if (fallbackResponse.ok || fallbackResponse.status === 409) {
+            resolveResponse = fallbackResponse;
+            activeEndpoints = renderEndpoints;
+            this.updateSnapshot({
+              serverEndpointLabel: activeEndpoints.label,
+            });
           }
         } catch {
-          if (resolveResponse.status === 404) {
-            serverMessage =
-              'No se encontró el servidor multijugador o la sala indicada.';
-          }
+          // Conservar la respuesta original si el fallback tampoco está accesible
         }
+      }
+
+      if (!resolveResponse.ok) {
+        let serverCode = '';
+        let serverMessage = '';
+        try {
+          const errJson = (await resolveResponse.json()) as {
+            code?: string;
+            message?: string;
+          };
+          if (typeof errJson.code === 'string') {
+            serverCode = errJson.code;
+          }
+          if (typeof errJson.message === 'string' && errJson.message.trim()) {
+            serverMessage = errJson.message.trim();
+          }
+        } catch {
+          // Respuesta no JSON (p. ej. 404 HTML o 502 Bad Gateway de proxy)
+        }
+
+        let finalErrorMessage: string;
+        if (
+          resolveResponse.status === 404 &&
+          serverCode === 'ROOM_NOT_FOUND'
+        ) {
+          finalErrorMessage = `No existe ninguna sala activa con el código ${normalizedCode}. Verifica que los 6 caracteres sean correctos y que el anfitrión mantenga la sala abierta.`;
+        } else if (resolveResponse.status === 404) {
+          finalErrorMessage =
+            serverMessage ||
+            `No se encontró ninguna sala activa con el código ${normalizedCode} en ${activeEndpoints.label}.`;
+        } else if (
+          resolveResponse.status === 502 ||
+          resolveResponse.status === 503 ||
+          resolveResponse.status === 504
+        ) {
+          finalErrorMessage = `El servidor multijugador (${activeEndpoints.label}) está despertando o temporalmente ocupado. Espera unos segundos y vuelve a intentarlo.`;
+        } else if (serverMessage) {
+          finalErrorMessage = serverMessage;
+        } else {
+          finalErrorMessage = `No se pudo validar el código de sala (HTTP ${resolveResponse.status}).`;
+        }
+
         this.updateSnapshot({
           connectionState: 'ERROR',
-          errorMessage: serverMessage,
+          errorMessage: finalErrorMessage,
         });
         return false;
       }
@@ -1035,14 +1080,14 @@ export class OnlineRoomService {
         return false;
       }
 
-      const client = new Client(endpoints.wsEndpoint);
+      const client = new Client(activeEndpoints.wsEndpoint);
       const room = await client.joinById(resolved.roomId, { name: safeName });
-      this.attachRoom(room, endpoints.label);
+      this.attachRoom(room, activeEndpoints.label);
       return true;
     } catch (error) {
       this.updateSnapshot({
         connectionState: 'ERROR',
-        errorMessage: mapConnectionErrorToSpanish(error),
+        errorMessage: mapConnectionErrorToSpanish(error, activeEndpoints.label),
       });
       return false;
     }

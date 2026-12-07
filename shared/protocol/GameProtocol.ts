@@ -295,6 +295,56 @@ export function sanitizePlayerName(
   return cleaned.length > 0 ? cleaned : `Piloto ${fallbackNumber}`;
 }
 
+export const DEFAULT_PRODUCTION_COLYSEUS_URL =
+  'https://geometric-arena.onrender.com';
+
+export interface ResolvedColyseusEndpointsSpec {
+  readonly httpBaseUrl: string;
+  readonly wsEndpoint: string;
+  readonly label: string;
+}
+
+export function buildColyseusEndpointsFromUrl(
+  rawUrl: string
+): ResolvedColyseusEndpointsSpec {
+  const normalized = rawUrl.trim().replace(/\/+$/, '');
+
+  if (normalized.startsWith('wss://')) {
+    return {
+      httpBaseUrl: normalized.replace(/^wss:\/\//, 'https://'),
+      wsEndpoint: normalized,
+      label: normalized.replace(/^wss:\/\//, 'https://'),
+    };
+  }
+  if (normalized.startsWith('ws://')) {
+    return {
+      httpBaseUrl: normalized.replace(/^ws:\/\//, 'http://'),
+      wsEndpoint: normalized,
+      label: normalized.replace(/^ws:\/\//, 'http://'),
+    };
+  }
+  if (normalized.startsWith('https://')) {
+    return {
+      httpBaseUrl: normalized,
+      wsEndpoint: normalized.replace(/^https:\/\//, 'wss://'),
+      label: normalized,
+    };
+  }
+  if (normalized.startsWith('http://')) {
+    return {
+      httpBaseUrl: normalized,
+      wsEndpoint: normalized.replace(/^http:\/\//, 'ws://'),
+      label: normalized,
+    };
+  }
+
+  return {
+    httpBaseUrl: `https://${normalized}`,
+    wsEndpoint: `wss://${normalized}`,
+    label: `https://${normalized}`,
+  };
+}
+
 /**
  * Paquete completo de entrada de gameplay reservado para fases posteriores (combate autoritativo).
  * Excluye explícitamente atajos locales de UI (minimapa M, HUD V, árbol T, cancelar modal).

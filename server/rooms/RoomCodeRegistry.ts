@@ -55,6 +55,19 @@ class RoomCodeRegistryImpl {
     return this.roomIdToCode.get(roomId) ?? null;
   }
 
+  public registerCodeForRoom(roomId: string, rawCode: string): void {
+    const normalized = normalizeRoomCode(rawCode);
+    if (!isValidRoomCode(normalized) || !roomId) {
+      return;
+    }
+    this.codeToEntry.set(normalized, {
+      roomId,
+      roomCode: normalized,
+      createdAtMs: Date.now(),
+    });
+    this.roomIdToCode.set(roomId, normalized);
+  }
+
   public releaseRoom(roomId: string): void {
     const code = this.roomIdToCode.get(roomId);
     if (code) {

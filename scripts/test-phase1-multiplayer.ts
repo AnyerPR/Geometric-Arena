@@ -625,6 +625,94 @@ async function runPhase1IntegrationSuite(): Promise<void> {
     assert.equal(fullErr.code, 'ROOM_FULL');
     console.log(`✓ 11. Sala llena (${MAX_ROOM_PLAYERS}/${MAX_ROOM_PLAYERS}) rechaza al jugador #${MAX_ROOM_PLAYERS + 1} con ROOM_FULL`);
 
+    // 12. Verificar CORS para GitHub Pages (Origin: https://anyerpr.github.io),
+    // fallback de resolución por matchMaker.query y bloqueo de teclado en menús/inputs
+    const corsRoom = await clientA.create<RawState>(ARENA_ROOM_NAME, {
+      name: 'GitHubPagesHost',
+    });
+    await waitForCondition(
+      () => Boolean(corsRoom.state?.roomCode),
+      2000,
+      'código sala prueba CORS y matchMaker fallback'
+    );
+    const corsRoomCode = corsRoom.state.roomCode;
+
+    // Simular pérdida en RoomCodeRegistry para verificar que /api/rooms/resolve/:code
+    // recupera automáticamente la sala desde Colyseus matchMaker.query()
+    const { RoomCodeRegistry } = await import('../server/rooms/RoomCodeRegistry');
+    RoomCodeRegistry.releaseRoom(corsRoom.roomId);
+    assert.equal(RoomCodeRegistry.resolveRoomId(corsRoomCode), null);
+
+    const corsResolveRes = await fetch(
+      `${baseUrl}/api/rooms/resolve/${corsRoomCode}`,
+      {
+        headers: {
+          Origin: 'https://anyerpr.github.io',
+          Accept: 'application/json',
+        },
+      }
+    );
+    assert.equal(corsResolveRes.status, 200);
+    assert.equal(
+      corsResolveRes.headers.get('access-control-allow-origin'),
+      'https://anyerpr.github.io'
+    );
+    assert(
+      (corsResolveRes.headers.get('cache-control') || '').includes('no-store'),
+      'Debe incluir Cache-Control: no-store'
+    );
+    const corsResolved = (await corsResolveRes.json()) as RoomResolveResponse;
+    assert.equal(corsResolved.roomId, corsRoom.roomId);
+    assert.equal(corsResolved.roomCode, corsRoomCode);
+
+    const joinedFromDevice2 = await clientB.joinById<RawState>(
+      corsResolved.roomId,
+      { name: 'Device2Ally' }
+    );
+    await waitForCondition(
+      () =>
+        corsRoom.state.players.size === 2 &&
+        joinedFromDevice2.state.players.size === 2,
+      2500,
+      'segundo dispositivo unido tras resolución CORS + matchMaker'
+    );
+
+    const {
+      buildColyseusEndpointsFromUrl,
+      DEFAULT_PRODUCTION_COLYSEUS_URL,
+    } = await import('../shared/protocol/GameProtocol');
+    const renderEndpoints = buildColyseusEndpointsFromUrl(
+      DEFAULT_PRODUCTION_COLYSEUS_URL
+    );
+    assert.equal(
+      renderEndpoints.httpBaseUrl,
+      'https://geometric-arena.onrender.com'
+    );
+    assert.equal(
+      renderEndpoints.wsEndpoint,
+      'wss://geometric-arena.onrender.com'
+    );
+
+    // Verificar también que ALLOWED_ORIGINS con subruta de GitHub Pages (/Geometric-Arena/)
+    // se normaliza correctamente al origen https://anyerpr.github.io
+    const prevAllowedOrigins = process.env.ALLOWED_ORIGINS;
+    process.env.ALLOWED_ORIGINS = 'https://anyerpr.github.io/Geometric-Arena/';
+    const cfgWithRepoPath = loadServerConfig();
+    assert(
+      cfgWithRepoPath.allowedOrigins.includes('https://anyerpr.github.io'),
+      'ALLOWED_ORIGINS debe extraer el origen base https://anyerpr.github.io'
+    );
+    if (prevAllowedOrigins === undefined) {
+      delete process.env.ALLOWED_ORIGINS;
+    } else {
+      process.env.ALLOWED_ORIGINS = prevAllowedOrigins;
+    }
+
+    await Promise.all([corsRoom.leave(true), joinedFromDevice2.leave(true)]);
+    console.log(
+      '✓ 12. CORS GitHub Pages, normalización de ALLOWED_ORIGINS, resolución por código con fallback matchMaker y endpoints Render (HTTPS/WSS) verificados'
+    );
+
     // Limpieza ordenada de clientes
     await Promise.all([
       roomD.leave(true),

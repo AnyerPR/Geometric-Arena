@@ -128,10 +128,17 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
     onCloseToOffline();
   };
 
+  const stopInputKeyPropagation = (
+    event: React.KeyboardEvent<HTMLInputElement>
+  ) => {
+    event.stopPropagation();
+  };
+
   return (
     <div
       role="dialog"
       aria-modal="true"
+      data-gameplay-modal="true"
       aria-label="Multijugador Cooperativo Online"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#02080d]/82 backdrop-blur-sm p-2.5 sm:p-4"
     >
@@ -195,6 +202,8 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
                 maxLength={PLAYER_NAME_MAX_LENGTH}
                 value={playerName}
                 onChange={(e) => setPlayerName(e.target.value)}
+                onKeyDown={stopInputKeyPropagation}
+                onKeyUp={stopInputKeyPropagation}
                 placeholder="Ej. Comandante Vega"
                 disabled={isBusy}
                 className="w-full rounded-lg border border-teal-500/40 bg-[#030e12] px-3 py-2 text-sm text-teal-50 placeholder:text-teal-200/35 focus:border-teal-300 focus:outline-none"
@@ -252,6 +261,8 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
                       onlineRoomService.clearFeedback();
                       setJoinCodeInput(normalizeRoomCode(e.target.value));
                     }}
+                    onKeyDown={stopInputKeyPropagation}
+                    onKeyUp={stopInputKeyPropagation}
                     placeholder="EJ: K7M4P9"
                     disabled={isBusy}
                     className="w-full rounded-lg border border-teal-500/45 bg-[#030e12] px-3 py-2 text-center font-mono-tabular text-base sm:text-lg font-bold tracking-[0.25em] text-cyan-200 placeholder:text-teal-200/30 placeholder:tracking-normal focus:border-cyan-300 focus:outline-none"

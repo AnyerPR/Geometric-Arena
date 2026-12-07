@@ -882,15 +882,27 @@ export default function App() {
     onlineSceneRef.current?.setAudioMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode]);
 
-  // Sincronizar bloqueo selectivo de combate SOLO para el jugador local al abrir modales (sin pausar sala online)
+  // Sincronizar bloqueo de controles del jugador local al abrir cualquier menú, modal, sala de espera o estación
   useEffect(() => {
     const shouldLockCombat =
       (showEvolutionTree && !telemetry.isDefeated) ||
       showOnlineModal ||
-      showControlsGuide;
+      showControlsGuide ||
+      showMobileMenu ||
+      showOnlineSquadPanel ||
+      telemetry.economy.activeStationModal !== null;
     sceneRef.current?.setEvolutionTreeOpen(shouldLockCombat);
     onlineSceneRef.current?.setCombatBlocked(shouldLockCombat);
-  }, [showEvolutionTree, telemetry.isDefeated, showOnlineModal, showControlsGuide]);
+  }, [
+    showEvolutionTree,
+    telemetry.isDefeated,
+    showOnlineModal,
+    showControlsGuide,
+    showMobileMenu,
+    showOnlineSquadPanel,
+    telemetry.economy.activeStationModal,
+    sessionMode,
+  ]);
 
   useEffect(() => {
     if (telemetry.isDefeated && showEvolutionTree) {
@@ -903,23 +915,31 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat) return;
       const target = event.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
+        (target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)) ||
+        (activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT' ||
+            activeEl.isContentEditable))
       ) {
         return;
       }
-      if (event.code === 'KeyM' || event.key === 'm' || event.key === 'M') {
-        setShowMinimap((prev) => !prev);
-      } else if (showOnlineModal) {
+      if (showOnlineModal) {
         if (event.code === 'Escape' || event.key === 'Escape') {
           if (onlineRoomService.getSnapshot().connectionState !== 'CONNECTED') {
             setShowOnlineModal(false);
           }
         }
         return;
+      }
+      if (event.code === 'KeyM' || event.key === 'm' || event.key === 'M') {
+        setShowMinimap((prev) => !prev);
       } else if (
         event.code === 'KeyV' ||
         event.key === 'v' ||

@@ -223,13 +223,24 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   /**
-   * Activa o desactiva el bloqueo selectivo de controles de combate mientras el Árbol
-   * de Evoluciones [T] está abierto (sin pausar la partida ni interferir con el resto).
+   * Activa o desactiva el bloqueo de controles de movimiento y combate mientras un menú,
+   * modal (ONLINE COOP, Árbol de Evoluciones [T], Guía, Estación) o campo de texto está abierto.
    */
   public setEvolutionTreeOpen(isOpen: boolean): void {
     this.isEvolutionTreeOpen = isOpen;
+    const isStationOpen =
+      this.economySystem?.getState(this.currentFrameTimeMs).activeStationModal !==
+        null &&
+      this.economySystem?.getState(this.currentFrameTimeMs).activeStationModal !==
+        undefined;
+    this.inputController?.setGameplayInputBlocked(isOpen || Boolean(isStationOpen));
     if (isOpen) {
       this.inputController?.resetTouchControls();
+      if (this.player) {
+        const body = this.player.getPhysicsBody();
+        body?.setVelocity(0, 0);
+        body?.setAcceleration(0, 0);
+      }
     }
     this.emitTelemetry(this.currentFrameTimeMs);
   }
@@ -777,9 +788,15 @@ export class ArenaScene extends Phaser.Scene {
 
     const isStationModalOpen =
       this.economySystem.getState(time).activeStationModal !== null;
-    const effectiveInputSnapshot = this.isEvolutionTreeOpen
+    const isMenuOrInputBlocked =
+      this.isEvolutionTreeOpen ||
+      isStationModalOpen ||
+      this.inputController.isGameplayInputBlocked();
+    const effectiveInputSnapshot = isMenuOrInputBlocked
       ? {
           ...inputSnapshot,
+          moveX: 0,
+          moveY: 0,
           isPrimaryFirePressed: false,
           isSecondaryFirePressed: false,
           isSpecialAbilityPressed: false,
@@ -789,12 +806,7 @@ export class ArenaScene extends Phaser.Scene {
           isAuxSlot2JustPressed: false,
           isStationInteractJustPressed: false,
         }
-      : isStationModalOpen
-        ? {
-            ...inputSnapshot,
-            isPrimaryFirePressed: false,
-          }
-        : inputSnapshot;
+      : inputSnapshot;
 
     if (!isPlayerDefeated) {
       // 2. Actualizar movimiento físico y colisión con límites

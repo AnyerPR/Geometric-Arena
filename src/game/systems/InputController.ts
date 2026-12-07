@@ -59,6 +59,53 @@ const TRIGGER_PRESS_THRESHOLD = 0.28;
 const VIRTUAL_AIM_PROJECTION_DIST_PX = 280;
 
 /**
+ * Determina si existe un campo de texto con foco activo en el DOM (INPUT, TEXTAREA, SELECT, contentEditable).
+ */
+export function isDomTextInputFocused(): boolean {
+  if (typeof document === 'undefined') {
+    return false;
+  }
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (!activeEl) {
+    return false;
+  }
+  const tagName = activeEl.tagName?.toUpperCase();
+  if (
+    tagName === 'INPUT' ||
+    tagName === 'TEXTAREA' ||
+    tagName === 'SELECT' ||
+    activeEl.isContentEditable
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determina si el juego debe bloquear las entradas de movimiento y combate
+ * porque hay un menú, modal, sala de espera o campo de texto abierto o activo.
+ */
+export function isDomTextInputOrModalActive(
+  explicitBlocked: boolean = false
+): boolean {
+  if (explicitBlocked) {
+    return true;
+  }
+  if (isDomTextInputFocused()) {
+    return true;
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const openDialog = document.querySelector(
+      '[role="dialog"][aria-modal="true"], [data-gameplay-modal="true"]'
+    );
+    if (openDialog !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Captura de forma unificada las entradas de:
  * - Teclado + Ratón (WASD / Flechas / ESPACIO / E / F / 1 / 2 / M)
  * - Controles Táctiles (Joysticks gemelos + botones ergonómicos en móvil/tablet)
@@ -68,6 +115,9 @@ export class InputController {
   private readonly scene: Phaser.Scene;
   private keys: WASDKeyMap | null = null;
   private sequenceCounter: number = 0;
+  private gameplayInputBlocked: boolean = false;
+  private lastAimWorldX: number = 2100;
+  private lastAimWorldY: number = 2100;
 
   private activeInputMode: ActiveInputMode = 'KEYBOARD_MOUSE';
   private virtualAimAngleRad: number = 0;
@@ -146,33 +196,52 @@ export class InputController {
     const keyboard = this.scene.input.keyboard;
     if (!keyboard) return;
 
-    this.keys = keyboard.addKeys({
-      W: Phaser.Input.Keyboard.KeyCodes.W,
-      A: Phaser.Input.Keyboard.KeyCodes.A,
-      S: Phaser.Input.Keyboard.KeyCodes.S,
-      D: Phaser.Input.Keyboard.KeyCodes.D,
-      UP: Phaser.Input.Keyboard.KeyCodes.UP,
-      LEFT: Phaser.Input.Keyboard.KeyCodes.LEFT,
-      DOWN: Phaser.Input.Keyboard.KeyCodes.DOWN,
-      RIGHT: Phaser.Input.Keyboard.KeyCodes.RIGHT,
-      SPACE: Phaser.Input.Keyboard.KeyCodes.SPACE,
-      E: Phaser.Input.Keyboard.KeyCodes.E,
-      F: Phaser.Input.Keyboard.KeyCodes.F,
-      ONE: Phaser.Input.Keyboard.KeyCodes.ONE,
-      TWO: Phaser.Input.Keyboard.KeyCodes.TWO,
-      NUMPAD_ONE: Phaser.Input.Keyboard.KeyCodes.NUMPAD_ONE,
-      NUMPAD_TWO: Phaser.Input.Keyboard.KeyCodes.NUMPAD_TWO,
-      M: Phaser.Input.Keyboard.KeyCodes.M,
-    }) as WASDKeyMap;
+    // Registrar teclas con enableCapture = false para no interceptar ni bloquear
+    // la escritura normal (W, A, S, D, E, F, 1, 2, ESPACIO, M) en campos <input> HTML.
+    this.keys = keyboard.addKeys(
+      {
+        W: Phaser.Input.Keyboard.KeyCodes.W,
+        A: Phaser.Input.Keyboard.KeyCodes.A,
+        S: Phaser.Input.Keyboard.KeyCodes.S,
+        D: Phaser.Input.Keyboard.KeyCodes.D,
+        UP: Phaser.Input.Keyboard.KeyCodes.UP,
+        LEFT: Phaser.Input.Keyboard.KeyCodes.LEFT,
+        DOWN: Phaser.Input.Keyboard.KeyCodes.DOWN,
+        RIGHT: Phaser.Input.Keyboard.KeyCodes.RIGHT,
+        SPACE: Phaser.Input.Keyboard.KeyCodes.SPACE,
+        E: Phaser.Input.Keyboard.KeyCodes.E,
+        F: Phaser.Input.Keyboard.KeyCodes.F,
+        ONE: Phaser.Input.Keyboard.KeyCodes.ONE,
+        TWO: Phaser.Input.Keyboard.KeyCodes.TWO,
+        NUMPAD_ONE: Phaser.Input.Keyboard.KeyCodes.NUMPAD_ONE,
+        NUMPAD_TWO: Phaser.Input.Keyboard.KeyCodes.NUMPAD_TWO,
+        M: Phaser.Input.Keyboard.KeyCodes.M,
+      },
+      false
+    ) as WASDKeyMap;
 
-    // Evitar que ESPACIO, E, F, 1 o 2 activen controles del navegador o desplacen la página
-    keyboard.addCapture([
-      Phaser.Input.Keyboard.KeyCodes.SPACE,
-      Phaser.Input.Keyboard.KeyCodes.E,
-      Phaser.Input.Keyboard.KeyCodes.F,
-      Phaser.Input.Keyboard.KeyCodes.ONE,
-      Phaser.Input.Keyboard.KeyCodes.TWO,
-    ]);
+    keyboard.clearCaptures();
+  }
+
+  public setGameplayInputBlocked(blocked: boolean): void {
+    const wasBlocked = this.gameplayInputBlocked;
+    this.gameplayInputBlocked = blocked;
+    if (blocked || (wasBlocked && !blocked)) {
+      this.resetKeyboardKeys();
+      this.resetTouchControls();
+    }
+  }
+
+  public isGameplayInputBlocked(): boolean {
+    return isDomTextInputOrModalActive(this.gameplayInputBlocked);
+  }
+
+  public resetKeyboardKeys(): void {
+    if (!this.keys) return;
+    const keyList = Object.values(this.keys) as Phaser.Input.Keyboard.Key[];
+    for (const key of keyList) {
+      key?.reset();
+    }
   }
 
   public setTouchMoveVector(x: number, y: number): void {
@@ -290,6 +359,52 @@ export class InputController {
     currentTimeMs: number,
     playerWorldPos?: Vector2D
   ): PlayerInputSnapshot {
+    // Si hay un menú, modal, sala de espera o campo de texto activo, no interpretar
+    // teclas de movimiento ni de combate y limpiar estados retenidos de Phaser.
+    if (this.isGameplayInputBlocked()) {
+      this.resetKeyboardKeys();
+      this.resetTouchControls();
+
+      let gamepadEvolutionTreeJustPressed = false;
+      let gamepadCancelBJustPressed = false;
+      const pad = this.getActiveGamepad();
+      if (pad && !isDomTextInputFocused()) {
+        const bPressed = this.isGamepadButtonPressed(pad, 1);
+        const l3Pressed = this.isGamepadButtonPressed(pad, 10);
+        gamepadEvolutionTreeJustPressed =
+          l3Pressed && !this.prevGamepadButtons.evolutionTree;
+        gamepadCancelBJustPressed =
+          bPressed && !this.prevGamepadButtons.cancelB;
+        this.prevGamepadButtons = {
+          ...this.prevGamepadButtons,
+          evolutionTree: l3Pressed,
+          cancelB: bPressed,
+        };
+      }
+
+      this.sequenceCounter += 1;
+      return {
+        sequenceNumber: this.sequenceCounter,
+        moveX: 0,
+        moveY: 0,
+        aimWorldX: this.lastAimWorldX,
+        aimWorldY: this.lastAimWorldY,
+        isPrimaryFirePressed: false,
+        isSecondaryFirePressed: false,
+        isSpecialAbilityPressed: false,
+        isSpecialAbilityJustPressed: false,
+        isParryJustPressed: false,
+        isStationInteractJustPressed: false,
+        isAuxSlot1JustPressed: false,
+        isAuxSlot2JustPressed: false,
+        isMinimapToggleJustPressed: false,
+        isHudToggleJustPressed: false,
+        isEvolutionTreeToggleJustPressed: gamepadEvolutionTreeJustPressed,
+        isGamepadCancelJustPressed: gamepadCancelBJustPressed,
+        timestamp: currentTimeMs,
+      };
+    }
+
     let moveX = 0;
     let moveY = 0;
 
@@ -511,6 +626,8 @@ export class InputController {
         playerWorldPos.y +
         Math.sin(this.virtualAimAngleRad) * VIRTUAL_AIM_PROJECTION_DIST_PX;
     }
+    this.lastAimWorldX = aimWorldX;
+    this.lastAimWorldY = aimWorldY;
 
     // 5. Combinar acciones de teclado/ratón + táctil + mando
     // En modo táctil evitamos que el toque en pantalla dispare por el activePointer de Phaser

@@ -2,6 +2,7 @@ import cors from 'cors';
 import express, { type Express, type Request, type Response } from 'express';
 import { matchMaker } from 'colyseus';
 import {
+  ARENA_ROOM_NAME,
   isValidRoomCode,
   normalizeRoomCode,
   type OnlineErrorCode,
@@ -30,27 +31,34 @@ function isOriginAllowed(
     return true;
   }
 
-  const normalizedOrigin = origin.replace(/\/+$/, '');
+  const normalizedOrigin = origin.trim().replace(/\/+$/, '');
 
-  if (config.allowedOrigins.length > 0) {
-    return config.allowedOrigins.includes(normalizedOrigin);
+  if (
+    config.allowedOrigins.includes('*') ||
+    config.allowedOrigins.includes(normalizedOrigin)
+  ) {
+    return true;
   }
 
-  // En desarrollo local sin ALLOWED_ORIGINS explícito, permitir orígenes locales habituales
-  if (!config.isProduction) {
-    try {
-      const parsed = new URL(normalizedOrigin);
-      if (
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === '[::1]' ||
-        parsed.hostname.endsWith('.run.app')
-      ) {
-        return true;
-      }
-    } catch {
-      return false;
+  try {
+    const parsed = new URL(normalizedOrigin);
+    if (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '[::1]' ||
+      parsed.hostname === 'anyerpr.github.io' ||
+      parsed.hostname.endsWith('.github.io') ||
+      parsed.hostname.endsWith('.onrender.com') ||
+      parsed.hostname.endsWith('.run.app')
+    ) {
+      return true;
     }
+  } catch {
+    return false;
+  }
+
+  if (config.allowedOrigins.length === 0 && !config.isProduction) {
+    return true;
   }
 
   return false;
@@ -76,11 +84,12 @@ export function createHttpApp(config: ServerConfigSpec): Express {
         callback(null, false);
       },
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Accept'],
+      allowedHeaders: ['Content-Type', 'Accept', 'Cache-Control', 'Pragma'],
     })
   );
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       ok: true,
       service: 'hex-arena-colyseus',
@@ -91,6 +100,9 @@ export function createHttpApp(config: ServerConfigSpec): Express {
   });
 
   app.get('/api/rooms/resolve/:code', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!resolveRateLimiter.allow(clientIp)) {
       sendApiError(
@@ -116,18 +128,35 @@ export function createHttpApp(config: ServerConfigSpec): Express {
       return;
     }
 
-    const roomId = RoomCodeRegistry.resolveRoomId(normalizedCode);
-    if (!roomId) {
-      sendApiError(
-        res,
-        404,
-        'ROOM_NOT_FOUND',
-        'No se encontró ninguna sala activa con ese código.'
-      );
-      return;
-    }
+    let roomId = RoomCodeRegistry.resolveRoomId(normalizedCode);
 
     try {
+      // Si el registro en memoria no tenía el código, consultar directamente las salas activas de Colyseus matchMaker
+      if (!roomId) {
+        const activeRooms = await matchMaker.query({ name: ARENA_ROOM_NAME });
+        const matched = activeRooms.find((listing) => {
+          const meta = (listing.metadata ?? {}) as Partial<ArenaRoomMetadata>;
+          return (
+            typeof meta.roomCode === 'string' &&
+            normalizeRoomCode(meta.roomCode) === normalizedCode
+          );
+        });
+        if (matched?.roomId) {
+          roomId = matched.roomId;
+          RoomCodeRegistry.registerCodeForRoom(roomId, normalizedCode);
+        }
+      }
+
+      if (!roomId) {
+        sendApiError(
+          res,
+          404,
+          'ROOM_NOT_FOUND',
+          `No se encontró ninguna sala activa con el código ${normalizedCode}.`
+        );
+        return;
+      }
+
       const roomCache = await matchMaker.getRoomById(roomId);
       if (!roomCache) {
         RoomCodeRegistry.releaseRoom(roomId);
