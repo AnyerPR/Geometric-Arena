@@ -7,7 +7,6 @@ import {
   Crown,
   LogOut,
   Play,
-  Shield,
   Users,
   Wifi,
 } from 'lucide-react';
@@ -21,12 +20,18 @@ import {
   onlineRoomService,
   type OnlineSessionSnapshot,
 } from '../network/ColyseusClient';
-import { SciFiButton, SciFiPanel, UiIcon } from './SciFiUiKit';
+import {
+  GreenBadgeIcon,
+  SciFiButton,
+  SciFiPanel,
+  TacticalPips,
+} from './SciFiUiKit';
 
 interface OnlineMultiplayerModalProps {
   readonly isOpen: boolean;
   readonly session: OnlineSessionSnapshot;
   readonly onCloseToOffline: () => void;
+  readonly backButtonLabel?: string;
 }
 
 const PLAYER_NAME_STORAGE_KEY = 'hex_arena_online_player_name';
@@ -47,6 +52,7 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
   isOpen,
   session,
   onCloseToOffline,
+  backButtonLabel = 'Volver al Menú Principal',
 }) => {
   const [playerName, setPlayerName] = useState<string>(() =>
     loadSavedPlayerName()
@@ -148,29 +154,37 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
       >
         {/* Cabecera */}
         <div className="flex items-start justify-between gap-3 pb-3 border-b border-teal-500/30">
-          <div className="min-w-0">
-            <div className="inline-flex items-center gap-2 text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300">
-              <Wifi className="w-3.5 h-3.5 shrink-0" />
-              <span>Cooperativo PvE · Salas Privadas</span>
+          <div className="flex items-start gap-3 min-w-0">
+            <GreenBadgeIcon
+              name="DISCORD"
+              tone="cyan"
+              size={40}
+              className="shrink-0 mt-0.5"
+            />
+            <div className="min-w-0">
+              <div className="inline-flex items-center gap-2 text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300">
+                <Wifi className="w-3.5 h-3.5 shrink-0" />
+                <span>Cooperativo PvE · Salas Privadas</span>
+              </div>
+              <h2 className="mt-0.5 text-lg sm:text-xl font-bold tracking-tight text-teal-50">
+                {isInWaitingRoom
+                  ? 'Sala de Espera Online'
+                  : 'Multijugador Online Cooperativo'}
+              </h2>
+              <p className="mt-0.5 text-xs text-teal-200/75">
+                {isInWaitingRoom
+                  ? 'Comparte el código para que otros pilotos aliados se unan antes o durante la partida.'
+                  : 'Todos los jugadores son aliados sin fuego amigo. El modo Supervivencia Offline permanece intacto.'}
+              </p>
             </div>
-            <h2 className="mt-1 text-lg sm:text-xl font-bold tracking-tight text-teal-50">
-              {isInWaitingRoom
-                ? 'Sala de Espera Online'
-                : 'Multijugador Online (Fase 1)'}
-            </h2>
-            <p className="mt-0.5 text-xs text-teal-200/75">
-              {isInWaitingRoom
-                ? 'Comparte el código para que otros pilotos aliados se unan antes de desplegar en la arena.'
-                : 'Todos los jugadores son aliados sin fuego amigo. El modo individual Offline permanece intacto.'}
-            </p>
           </div>
           <button
             type="button"
             onClick={handleBackOffline}
-            aria-label="Cerrar menú online y volver a modo Offline"
-            className="p-1.5 rounded-lg border border-teal-500/30 bg-[#05181c]/90 hover:border-teal-300/70 transition-colors cursor-pointer shrink-0"
+            aria-label="Cerrar menú online y volver"
+            className="p-1 rounded-lg border border-teal-500/30 bg-[#05181c]/90 hover:border-teal-300/70 transition-all hover:scale-105 cursor-pointer shrink-0"
           >
-            <UiIcon name="CLOSE" size={16} />
+            <GreenBadgeIcon name="CLOSE" tone="slate" size={24} />
           </button>
         </div>
 
@@ -215,8 +229,8 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
               {/* Crear partida */}
               <div className="flex flex-col justify-between rounded-xl border border-teal-500/35 bg-[#05191f]/85 p-4 space-y-3">
                 <div className="space-y-1.5">
-                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-200">
-                    <Crown className="w-4 h-4 text-amber-300" />
+                  <div className="inline-flex items-center gap-2 text-xs font-semibold text-teal-100">
+                    <GreenBadgeIcon name="STAR" tone="amber" size={24} />
                     <span>Crear Partida Privada</span>
                   </div>
                   <p className="text-xs text-teal-100/70 leading-relaxed">
@@ -244,8 +258,8 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
                 className="flex flex-col justify-between rounded-xl border border-teal-500/35 bg-[#05191f]/85 p-4 space-y-3"
               >
                 <div className="space-y-2">
-                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-200">
-                    <Users className="w-4 h-4 text-cyan-300" />
+                  <div className="inline-flex items-center gap-2 text-xs font-semibold text-teal-100">
+                    <GreenBadgeIcon name="SHARE" tone="cyan" size={24} />
                     <span>Unirse con Código</span>
                   </div>
                   <input
@@ -284,12 +298,19 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
 
             {/* Nota de reglas PvE cooperativas */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/20 bg-[#031014]/80 px-3.5 py-2.5 text-[11px] text-teal-200/75">
-              <span className="inline-flex items-center gap-1.5">
-                <Shield className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span className="inline-flex items-center gap-2">
+                <GreenBadgeIcon name="SHIELD" tone="emerald" size={20} />
                 <span>Cooperativo PvE · Sin fuego amigo · Sincronización en tiempo real</span>
               </span>
-              <span className="font-mono-tabular text-teal-300/70">
-                Máx. {session.maxPlayers} pilotos/sala
+              <span className="inline-flex items-center gap-2 font-mono-tabular text-teal-300/80">
+                <TacticalPips
+                  filled={session.maxPlayers}
+                  total={session.maxPlayers}
+                  variant="dots"
+                  tone="cyan"
+                  size={8}
+                />
+                <span>Máx. {session.maxPlayers} pilotos/sala</span>
               </span>
             </div>
 
@@ -302,7 +323,7 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
                 disabled={isBusy}
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Volver al Modo Offline</span>
+                <span>{backButtonLabel}</span>
               </SciFiButton>
             </div>
           </div>
@@ -341,14 +362,24 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
 
             {/* Lista de jugadores conectados en tiempo real */}
             <div className="rounded-xl border border-teal-500/30 bg-[#041418]/90 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-100">
                   <Users className="w-4 h-4 text-teal-300" />
                   <span>Pilotos Conectados</span>
                 </span>
-                <span className="font-mono-tabular text-xs font-bold text-cyan-300">
-                  {session.players.length} / {session.maxPlayers}
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <TacticalPips
+                    filled={session.players.length}
+                    total={session.maxPlayers}
+                    variant="dots"
+                    tone="cyan"
+                    size={11}
+                    ariaLabel={`${session.players.length} de ${session.maxPlayers} pilotos`}
+                  />
+                  <span className="font-mono-tabular text-xs font-bold text-cyan-300">
+                    {session.players.length} / {session.maxPlayers}
+                  </span>
+                </div>
               </div>
 
               <ul className="space-y-1.5 max-h-56 overflow-y-auto touch-scroll-y pr-1">

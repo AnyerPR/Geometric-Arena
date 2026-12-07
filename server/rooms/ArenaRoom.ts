@@ -121,16 +121,20 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   }
 
   public onAuth(_client: Client, _options: unknown): boolean {
-    if (this.state.phase !== 'WAITING') {
-      throw new Error('MATCH_ALREADY_STARTED');
-    }
-    if (this.state.players.size >= this.state.maxPlayers) {
+    if (
+      this.state.players.size >= this.state.maxPlayers ||
+      this.clients.length >= this.maxClients
+    ) {
       throw new Error('ROOM_FULL');
     }
     return true;
   }
 
   public async onJoin(client: Client, rawOptions?: unknown): Promise<void> {
+    if (this.state.players.size >= this.state.maxPlayers) {
+      throw new Error('ROOM_FULL');
+    }
+
     this.nextPlayerOrder += 1;
     const validated = validateJoinOptions(rawOptions, this.nextPlayerOrder);
 
@@ -149,9 +153,19 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
     const colorPreset = ONLINE_PLAYER_COLOR_PRESETS[colorIndex];
 
+    // Si la partida ya está en curso (IN_GAME), asignar posición en el anillo de la Zona Segura
+    // exclusivamente al nuevo jugador, sin alterar posiciones ni velocidades de quienes ya están jugando.
+    const isJoiningMidMatch = this.state.phase === 'IN_GAME';
+    const spawnSlotIndex = isJoiningMidMatch
+      ? (this.nextPlayerOrder - 1) % this.state.maxPlayers
+      : this.state.players.size;
+    const spawnSlotTotal = isJoiningMidMatch
+      ? this.state.maxPlayers
+      : Math.max(1, this.state.players.size + 1);
+
     const spawn = computeSafeZoneSpawnPosition(
-      this.state.players.size,
-      Math.max(1, this.state.players.size + 1),
+      spawnSlotIndex,
+      spawnSlotTotal,
       this.serverConfig.spawnRingRadiusPx
     );
 
@@ -184,7 +198,16 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.state.players.set(client.sessionId, player);
     this.simulation.registerPlayer(client.sessionId, spawn.initialAngle);
     this.progression.registerPlayer(player);
-    this.rebalanceWaitingSpawnPositions();
+
+    if (this.state.phase === 'WAITING') {
+      this.rebalanceWaitingSpawnPositions();
+    } else {
+      client.send(PHASE1_MESSAGE_TYPES.MATCH_STARTED, {
+        roomCode: this.state.roomCode,
+        startedAtMs: Date.now(),
+      });
+    }
+
     await this.syncRoomMetadata();
   }
 
@@ -268,7 +291,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
         this.state.phase = 'IN_GAME';
         this.rebalanceWaitingSpawnPositions();
-        await this.lock();
+        // No bloquear la sala al iniciar: se permite la entrada de nuevos jugadores
+        // durante la partida mientras haya menos de maxPlayers (8 jugadores).
         await this.syncRoomMetadata();
 
         this.broadcast(PHASE1_MESSAGE_TYPES.MATCH_STARTED, {
@@ -468,6 +492,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
     const wasHost = this.state.hostSessionId === sessionId;
     this.state.players.delete(sessionId);
+
+    if (
+      this.locked &&
+      this.state.players.size < this.state.maxPlayers &&
+      this.clients.length < this.maxClients
+    ) {
+      void this.unlock();
+    }
 
     if (wasHost) {
       this.reassignHost();

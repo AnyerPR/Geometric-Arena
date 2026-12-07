@@ -323,14 +323,20 @@ async function runPhase1IntegrationSuite(): Promise<void> {
       'transición global a IN_GAME'
     );
 
-    // Verificar que una partida ya iniciada rechaza nuevos intentos por código
+    // Verificar que una partida ya iniciada con menos de 8 jugadores sigue admitiendo jugadores por código
     const startedResolveRes = await fetch(
       `${baseUrl}/api/rooms/resolve/${roomCode}`
     );
-    assert.equal(startedResolveRes.status, 409);
-    const startedErr = (await startedResolveRes.json()) as { code: string };
-    assert.equal(startedErr.code, 'MATCH_ALREADY_STARTED');
-    console.log('✓ 7. Anfitrión inicia partida: todos entran en IN_GAME y sala queda bloqueada');
+    assert.equal(startedResolveRes.status, 200);
+    const startedResolved =
+      (await startedResolveRes.json()) as RoomResolveResponse;
+    assert.equal(startedResolved.roomId, resolved.roomId);
+    assert.equal(startedResolved.phase, 'IN_GAME');
+    assert.equal(startedResolved.playerCount, 3);
+    assert.equal(startedResolved.maxPlayers, MAX_ROOM_PLAYERS);
+    console.log(
+      '✓ 7. Anfitrión inicia partida: todos entran en IN_GAME y la sala sigue abierta para nuevos jugadores (< 8)'
+    );
 
     // 8. Sincronización autoritativa de movimiento, rotación y apuntado en tiempo real
     const startPosB = {
@@ -592,38 +598,226 @@ async function runPhase1IntegrationSuite(): Promise<void> {
     );
     console.log('✓ 10. Desconexión abrupta en partida transfiere anfitrión y limpia sin dejar fantasmas');
 
-    // 11. Verificar rechazo de sala llena (8/8 jugadores)
-    const fullRoomClients: Array<{ leave: (consented?: boolean) => Promise<number> }> = [];
-    const hostFull = await clientA.create<RawState>(ARENA_ROOM_NAME, {
-      name: 'FullHost',
+    // 11. Verificar unión a partida YA INICIADA (jugadores 2, 3, 4..8 en IN_GAME),
+    // aparición en Zona Segura, preservación del mundo/progreso sin reinicios ni duplicados,
+    // y rechazo del 9.º jugador con ROOM_FULL ("La sala está llena")
+    const midMatchClients: Array<{
+      sessionId: string;
+      state: RawState;
+      send: (type: string, payload: unknown) => void;
+      leave: (consented?: boolean) => Promise<number>;
+    }> = [];
+
+    const hostMid = await clientA.create<RawState>(ARENA_ROOM_NAME, {
+      name: 'MidMatchHost',
     });
-    fullRoomClients.push(hostFull);
+    midMatchClients.push(hostMid);
     await waitForCondition(
-      () => Boolean(hostFull.state?.roomCode),
+      () => Boolean(hostMid.state?.roomCode) && hostMid.state.players.size === 1,
       2000,
-      'código sala llena'
+      'creación sala para prueba mid-match'
     );
-    const fullCode = hostFull.state.roomCode;
-    for (let i = 2; i <= MAX_ROOM_PLAYERS; i++) {
-      const c = new Client(wsUrl);
-      const joined = await c.joinById<RawState>(hostFull.roomId, {
-        name: `Pilot${i}`,
-      });
-      fullRoomClients.push(joined);
-    }
+    const midCode = hostMid.state.roomCode;
+
+    // El anfitrión inicia la partida estando solo (1/8 jugadores)
+    hostMid.onMessage(PHASE1_MESSAGE_TYPES.MATCH_STARTED, () => {});
+    hostMid.onMessage(PHASE1_MESSAGE_TYPES.COMBAT_EVENT, () => {});
+    hostMid.send(PHASE1_MESSAGE_TYPES.START_MATCH, {});
     await waitForCondition(
-      () => hostFull.state.players.size === MAX_ROOM_PLAYERS,
-      3000,
-      '8/8 jugadores conectados'
+      () => hostMid.state.phase === 'IN_GAME',
+      2000,
+      'partida mid-match iniciada por anfitrión'
     );
 
+    // Mover al anfitrión fuera de la Zona Segura y disparar para tener progreso y posición activa en combate
+    for (let seq = 1; seq <= 35; seq++) {
+      hostMid.send(PHASE1_MESSAGE_TYPES.PLAYER_INPUT, {
+        seq,
+        moveX: 1,
+        moveY: 0,
+        aimAngle: 0,
+        isPrimaryFirePressed: true,
+      });
+      await delay(35);
+      const pHost = hostMid.state.players.get(hostMid.sessionId);
+      if (
+        pHost &&
+        distanceBetween(
+          pHost.x,
+          pHost.y,
+          SAFE_ZONE_CONFIG.centerX,
+          SAFE_ZONE_CONFIG.centerY
+        ) >
+          SAFE_ZONE_CONFIG.radiusPx + 30 &&
+        pHost.shotsFiredCount > 0
+      ) {
+        break;
+      }
+    }
+
+    // Detener el movimiento del anfitrión fuera de la Zona Segura y esperar a que desacelere por completo
+    hostMid.send(PHASE1_MESSAGE_TYPES.PLAYER_INPUT, {
+      seq: 36,
+      moveX: 0,
+      moveY: 0,
+      aimAngle: 0,
+      isPrimaryFirePressed: false,
+    });
+    await waitForCondition(() => {
+      const pHost = hostMid.state.players.get(hostMid.sessionId);
+      return Boolean(
+        pHost && Math.abs((pHost as unknown as { vx?: number }).vx ?? 0) < 2
+      );
+    }, 1500, 'desaceleración completa del anfitrión');
+    await delay(120);
+
+    const hostBeforeJoin = hostMid.state.players.get(hostMid.sessionId)!;
+    const hostPosBeforeJoin = { x: hostBeforeJoin.x, y: hostBeforeJoin.y };
+    const hostShotsBeforeJoin = hostBeforeJoin.shotsFiredCount;
+    assert(
+      distanceBetween(
+        hostPosBeforeJoin.x,
+        hostPosBeforeJoin.y,
+        SAFE_ZONE_CONFIG.centerX,
+        SAFE_ZONE_CONFIG.centerY
+      ) > SAFE_ZONE_CONFIG.radiusPx,
+      'El anfitrión debe estar fuera de la Zona Segura antes de que entren nuevos jugadores'
+    );
+    assert(
+      hostShotsBeforeJoin > 0,
+      'El anfitrión debe haber registrado disparos antes de que entren nuevos jugadores'
+    );
+
+    // Unir progresivamente a los jugadores 2, 3, 4, 5, 6, 7 y 8 mientras la partida YA ESTÁ EN CURSO (IN_GAME)
+    for (let i = 2; i <= MAX_ROOM_PLAYERS; i++) {
+      const resolveMidRes = await fetch(
+        `${baseUrl}/api/rooms/resolve/${midCode}`
+      );
+      assert.equal(
+        resolveMidRes.status,
+        200,
+        `El jugador #${i} debe poder resolver el código con la partida en curso`
+      );
+      const resolvedMid =
+        (await resolveMidRes.json()) as RoomResolveResponse;
+      assert.equal(resolvedMid.phase, 'IN_GAME');
+      assert.equal(resolvedMid.roomId, hostMid.roomId);
+
+      const joinerClient = new Client(wsUrl);
+      const joinedRoom = await joinerClient.joinById<RawState>(
+        resolvedMid.roomId,
+        { name: `MidPilot${i}` }
+      );
+      joinedRoom.onMessage(PHASE1_MESSAGE_TYPES.MATCH_STARTED, () => {});
+      joinedRoom.onMessage(PHASE1_MESSAGE_TYPES.COMBAT_EVENT, () => {});
+      midMatchClients.push(joinedRoom);
+
+      await waitForCondition(
+        () =>
+          hostMid.state.players.size === i &&
+          joinedRoom.state.players.size === i &&
+          joinedRoom.state.phase === 'IN_GAME' &&
+          joinedRoom.state.polygons.size === POLYGON_SPAWNER_CONFIG.initialCount &&
+          joinedRoom.state.enemies.size === ENEMY_SPAWNER_CONFIG.initialCount,
+        3000,
+        `sincronización completa al entrar el jugador #${i} en partida iniciada`
+      );
+
+      // Verificar que el nuevo jugador aparece en la Zona Segura
+      const newPlayerInState = hostMid.state.players.get(joinedRoom.sessionId)!;
+      const spawnDistFromCenter = distanceBetween(
+        newPlayerInState.x,
+        newPlayerInState.y,
+        SAFE_ZONE_CONFIG.centerX,
+        SAFE_ZONE_CONFIG.centerY
+      );
+      assert(
+        spawnDistFromCenter < SAFE_ZONE_CONFIG.radiusPx,
+        `El jugador #${i} que entró en partida iniciada debe aparecer en la Zona Segura (dist=${spawnDistFromCenter})`
+      );
+
+      // Verificar que el anfitrión NO fue teletransportado a la Zona Segura ni perdió su progreso
+      const hostAfterJoin = hostMid.state.players.get(hostMid.sessionId)!;
+      assert(
+        distanceBetween(
+          hostAfterJoin.x,
+          hostAfterJoin.y,
+          SAFE_ZONE_CONFIG.centerX,
+          SAFE_ZONE_CONFIG.centerY
+        ) > SAFE_ZONE_CONFIG.radiusPx,
+        `La entrada del jugador #${i} no debe devolver al anfitrión a la Zona Segura`
+      );
+      assert(
+        Math.hypot(
+          hostAfterJoin.x - hostPosBeforeJoin.x,
+          hostAfterJoin.y - hostPosBeforeJoin.y
+        ) < 60,
+        `La entrada del jugador #${i} no debe reiniciar ni mover la posición del anfitrión`
+      );
+      assert(
+        hostAfterJoin.shotsFiredCount >= hostShotsBeforeJoin,
+        'El progreso del anfitrión no debe reiniciarse'
+      );
+      assert.equal(
+        hostMid.state.hostSessionId,
+        hostMid.sessionId,
+        'El anfitrión debe conservar su rol cuando entran nuevos jugadores'
+      );
+    }
+
+    // Verificar que el jugador recién unido (#2) puede moverse normalmente en la partida en curso
+    const secondRoom = midMatchClients[1]!;
+    const secondStartPos = {
+      x: hostMid.state.players.get(secondRoom.sessionId)!.x,
+      y: hostMid.state.players.get(secondRoom.sessionId)!.y,
+    };
+    for (let seq = 1; seq <= 8; seq++) {
+      secondRoom.send(PHASE1_MESSAGE_TYPES.PLAYER_INPUT, {
+        seq,
+        moveX: 0,
+        moveY: -1,
+        aimAngle: -1.57,
+      });
+      await delay(35);
+    }
+    await waitForCondition(() => {
+      const p2 = hostMid.state.players.get(secondRoom.sessionId);
+      return Boolean(p2 && p2.y < secondStartPos.y - 20);
+    }, 2500, 'el nuevo jugador unido a mitad de partida puede moverse y el anfitrión lo ve');
+
+    // Verificar rechazo del 9.º jugador cuando ya hay 8/8 jugadores en la partida iniciada
     const fullResolveRes = await fetch(
-      `${baseUrl}/api/rooms/resolve/${fullCode}`
+      `${baseUrl}/api/rooms/resolve/${midCode}`
     );
     assert.equal(fullResolveRes.status, 409);
-    const fullErr = (await fullResolveRes.json()) as { code: string };
+    const fullErr = (await fullResolveRes.json()) as {
+      code: string;
+      message: string;
+    };
     assert.equal(fullErr.code, 'ROOM_FULL');
-    console.log(`✓ 11. Sala llena (${MAX_ROOM_PLAYERS}/${MAX_ROOM_PLAYERS}) rechaza al jugador #${MAX_ROOM_PLAYERS + 1} con ROOM_FULL`);
+    assert(
+      fullErr.message.includes('La sala está llena'),
+      `El mensaje debe indicar que la sala está llena: ${fullErr.message}`
+    );
+
+    // También verificar que un joinById directo del 9.º jugador es rechazado por el servidor
+    let ninthJoinRejected = false;
+    try {
+      const ninthClient = new Client(wsUrl);
+      await ninthClient.joinById<RawState>(hostMid.roomId, {
+        name: 'NinthPilot',
+      });
+    } catch {
+      ninthJoinRejected = true;
+    }
+    assert.equal(
+      ninthJoinRejected,
+      true,
+      'El servidor Colyseus debe rechazar la conexión directa del 9.º jugador'
+    );
+    console.log(
+      `✓ 11. Unión en partida iniciada (jugadores 2..${MAX_ROOM_PLAYERS}), aparición en Zona Segura, preservación del mundo/progreso sin reinicios y rechazo del 9.º jugador (ROOM_FULL) verificados`
+    );
 
     // 12. Verificar CORS para GitHub Pages (Origin: https://anyerpr.github.io),
     // fallback de resolución por matchMaker.query y bloqueo de teclado en menús/inputs
@@ -716,7 +910,7 @@ async function runPhase1IntegrationSuite(): Promise<void> {
     // Limpieza ordenada de clientes
     await Promise.all([
       roomD.leave(true),
-      ...fullRoomClients.map((r) => r.leave(true)),
+      ...midMatchClients.map((r) => r.leave(true)),
     ]);
 
     console.log('\n[TEST] TODAS LAS PRUEBAS AUTOMATIZADAS MULTIJUGADOR PASARON CORRECTAMENTE.');

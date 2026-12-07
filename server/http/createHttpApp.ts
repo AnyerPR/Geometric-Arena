@@ -180,32 +180,16 @@ export function createHttpApp(config: ServerConfigSpec): Express {
           ? metadata.playerCount
           : roomCache.clients;
 
-      if (phase === 'IN_GAME') {
-        sendApiError(
-          res,
-          409,
-          'MATCH_ALREADY_STARTED',
-          'La partida ya ha comenzado y no admite nuevos jugadores.'
-        );
-        return;
-      }
-
-      if (playerCount >= maxPlayers || roomCache.clients >= maxPlayers) {
+      if (
+        playerCount >= maxPlayers ||
+        roomCache.clients >= maxPlayers ||
+        roomCache.locked
+      ) {
         sendApiError(
           res,
           409,
           'ROOM_FULL',
           `La sala está llena (${maxPlayers}/${maxPlayers} jugadores).`
-        );
-        return;
-      }
-
-      if (roomCache.locked) {
-        sendApiError(
-          res,
-          409,
-          'MATCH_ALREADY_STARTED',
-          'La sala está bloqueada y no admite nuevos jugadores.'
         );
         return;
       }

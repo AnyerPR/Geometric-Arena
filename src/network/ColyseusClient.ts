@@ -838,14 +838,15 @@ function mapConnectionErrorToSpanish(
         ? error
         : '';
 
-  if (rawMessage.includes('ROOM_FULL') || rawMessage.includes('is full')) {
-    return `La sala está llena (${MAX_ROOM_PLAYERS}/${MAX_ROOM_PLAYERS} jugadores).`;
-  }
   if (
-    rawMessage.includes('MATCH_ALREADY_STARTED') ||
+    rawMessage.includes('ROOM_FULL') ||
+    rawMessage.includes('is full') ||
     rawMessage.includes('locked')
   ) {
-    return 'La partida ya ha comenzado y no admite nuevos jugadores.';
+    return `La sala está llena (${MAX_ROOM_PLAYERS}/${MAX_ROOM_PLAYERS} jugadores).`;
+  }
+  if (rawMessage.includes('MATCH_ALREADY_STARTED')) {
+    return 'La partida ya está en curso.';
   }
   if (
     rawMessage.includes('not found') ||
@@ -1082,7 +1083,12 @@ export class OnlineRoomService {
 
       const client = new Client(activeEndpoints.wsEndpoint);
       const room = await client.joinById(resolved.roomId, { name: safeName });
-      this.attachRoom(room, activeEndpoints.label);
+      this.attachRoom(
+        room,
+        activeEndpoints.label,
+        resolved.phase,
+        resolved.roomCode || normalizedCode
+      );
       return true;
     } catch (error) {
       this.updateSnapshot({
@@ -1194,7 +1200,12 @@ export class OnlineRoomService {
     }
   }
 
-  private attachRoom(room: Room, endpointLabel: string): void {
+  private attachRoom(
+    room: Room,
+    endpointLabel: string,
+    initialPhase?: OnlineRoomPhase,
+    initialRoomCode?: string
+  ): void {
     this.room = room;
     this.isIntentionalLeave = false;
 
@@ -1207,11 +1218,15 @@ export class OnlineRoomService {
       const projectiles = extractProjectilesList(rawState);
       const hostSessionId = rawState?.hostSessionId || '';
       const phase: OnlineRoomPhase =
-        rawState?.phase === 'IN_GAME' ? 'IN_GAME' : 'WAITING';
+        rawState?.phase === 'IN_GAME' ||
+        (!rawState?.phase && initialPhase === 'IN_GAME')
+          ? 'IN_GAME'
+          : 'WAITING';
 
       this.updateSnapshot({
         connectionState: 'CONNECTED',
-        roomCode: rawState?.roomCode || this.snapshot.roomCode,
+        roomCode:
+          rawState?.roomCode || initialRoomCode || this.snapshot.roomCode,
         roomId: room.roomId,
         phase,
         localSessionId: room.sessionId,

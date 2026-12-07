@@ -41,14 +41,17 @@ import {
   LogOut,
 } from 'lucide-react';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
+import { MainMenuScreen } from './components/MainMenuScreen';
 import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import {
+  GreenBadgeIcon,
   SciFiBar,
   SciFiButton,
-  SciFiCheckbox,
   SciFiPanel,
+  SciFiSwitch,
   SkillArtIcon,
+  TacticalPips,
   UiIcon,
 } from './components/SciFiUiKit';
 import {
@@ -423,14 +426,51 @@ function detectCompactViewport(): boolean {
   return window.innerWidth < 768 || window.innerHeight < 520;
 }
 
-function detectTouchDevice(): boolean {
-  if (typeof window === 'undefined') return false;
-  return (
-    'ontouchstart' in window ||
-    navigator.maxTouchPoints > 0 ||
-    (typeof window.matchMedia === 'function' &&
-      window.matchMedia('(pointer: coarse)').matches)
-  );
+/**
+ * Comprueba si el dispositivo dispone de capacidades táctiles reales en hardware/navegador.
+ */
+function hasHardwareTouchCapability(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return false;
+  }
+  const hasMaxTouchPoints = (navigator.maxTouchPoints ?? 0) > 0;
+  const hasCoarsePointer =
+    typeof window.matchMedia === 'function' &&
+    (window.matchMedia('(pointer: coarse)').matches ||
+      window.matchMedia('(any-pointer: coarse)').matches);
+  const hasOnTouchStart = 'ontouchstart' in window;
+  return hasMaxTouchPoints || hasCoarsePointer || hasOnTouchStart;
+}
+
+/**
+ * Detección fiable de dispositivo táctil activo:
+ * - No depende del ancho de pantalla (un navegador de PC estrecho nunca activa controles táctiles).
+ * - En móviles y tablets (pointer: coarse + maxTouchPoints > 0 / ontouchstart), activa controles táctiles.
+ * - En PC sin pantalla táctil, devuelve siempre false.
+ * - En portátiles híbridos (puntero primario fine con pantalla táctil secundaria), mantiene ocultos
+ *   los controles táctiles mientras se usa teclado y ratón, y los muestra si se detecta interacción táctil real.
+ */
+function detectTouchDevice(hasObservedTouchInteraction = false): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return false;
+  }
+  if (!hasHardwareTouchCapability()) {
+    return false;
+  }
+  const isPrimaryPointerCoarse =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+  const isPrimaryPointerFine =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: fine)').matches;
+
+  if (isPrimaryPointerCoarse) {
+    return true;
+  }
+  if (isPrimaryPointerFine) {
+    return hasObservedTouchInteraction;
+  }
+  return (navigator.maxTouchPoints ?? 0) > 0 || 'ontouchstart' in window;
 }
 
 function getBranchAccentTextClass(branch: EvolutionBranch): string {
@@ -682,6 +722,10 @@ export default function App() {
   const sceneRef = useRef<ArenaScene | null>(null);
   const onlineSceneRef = useRef<OnlineArenaScene | null>(null);
   const wasInOnlineGameRef = useRef<boolean>(false);
+  const hasObservedTouchRef = useRef<boolean>(false);
+  const [isInMainMenu, setIsInMainMenu] = useState<boolean>(true);
+  const [showReturnToMainMenuConfirm, setShowReturnToMainMenuConfirm] =
+    useState<boolean>(false);
   const [sessionMode, setSessionMode] = useState<GameSessionMode>('OFFLINE');
   const [showOnlineModal, setShowOnlineModal] = useState<boolean>(false);
   const [onlineSession, setOnlineSession] = useState<OnlineSessionSnapshot>(
@@ -708,7 +752,7 @@ export default function App() {
     detectCompactViewport()
   );
   const [isTouchDevice, setIsTouchDevice] = useState<boolean>(() =>
-    detectTouchDevice()
+    detectTouchDevice(false)
   );
   const [touchControlsMode, setTouchControlsMode] = useState<
     'AUTO' | 'ON' | 'OFF'
@@ -753,15 +797,55 @@ export default function App() {
     useState<Phase2AuxiliaryVerificationSuiteResult | null>(null);
 
   useEffect(() => {
-    const updateViewport = () => {
+    const updateViewportAndTouch = () => {
       setIsCompactViewport(detectCompactViewport());
-      setIsTouchDevice(detectTouchDevice());
+      setIsTouchDevice(detectTouchDevice(hasObservedTouchRef.current));
     };
-    window.addEventListener('resize', updateViewport);
-    window.addEventListener('orientationchange', updateViewport);
+
+    const handleTouchObserved = () => {
+      if (!hasObservedTouchRef.current) {
+        hasObservedTouchRef.current = true;
+        setIsTouchDevice(detectTouchDevice(true));
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') {
+        handleTouchObserved();
+      } else if (
+        event.pointerType === 'mouse' &&
+        hasObservedTouchRef.current &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: fine)').matches &&
+        !window.matchMedia('(pointer: coarse)').matches
+      ) {
+        // En portátiles híbridos con ratón principal, volver a ocultar los sticks si el usuario retoma el ratón
+        hasObservedTouchRef.current = false;
+        setIsTouchDevice(detectTouchDevice(false));
+      }
+    };
+
+    const coarseMediaQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(pointer: coarse)')
+        : null;
+
+    window.addEventListener('resize', updateViewportAndTouch);
+    window.addEventListener('orientationchange', updateViewportAndTouch);
+    window.addEventListener('touchstart', handleTouchObserved, {
+      passive: true,
+    });
+    window.addEventListener('pointerdown', handlePointerDown, {
+      passive: true,
+    });
+    coarseMediaQuery?.addEventListener?.('change', updateViewportAndTouch);
+
     return () => {
-      window.removeEventListener('resize', updateViewport);
-      window.removeEventListener('orientationchange', updateViewport);
+      window.removeEventListener('resize', updateViewportAndTouch);
+      window.removeEventListener('orientationchange', updateViewportAndTouch);
+      window.removeEventListener('touchstart', handleTouchObserved);
+      window.removeEventListener('pointerdown', handlePointerDown);
+      coarseMediaQuery?.removeEventListener?.('change', updateViewportAndTouch);
     };
   }, []);
 
@@ -778,10 +862,12 @@ export default function App() {
         // (nunca en cada parche de estado 20 Hz, que cerraba inmediatamente el árbol [T])
         wasInOnlineGameRef.current = true;
         setShowOnlineModal(false);
+        setShowReturnToMainMenuConfirm(false);
         setShowMobileMenu(false);
         setShowEvolutionTree(false);
         setShowArchitecturePanel(false);
         setSessionMode('ONLINE_COOP');
+        setIsInMainMenu(false);
       } else if (!isNowInOnlineGame) {
         wasInOnlineGameRef.current = false;
       }
@@ -819,6 +905,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    // Mientras el jugador está en el Menú Principal, no se inicia ninguna partida offline ni online
+    if (isInMainMenu) {
+      sceneRef.current = null;
+      onlineSceneRef.current = null;
+      return;
+    }
+
     const container = gameContainerRef.current;
     if (!container) return;
 
@@ -874,17 +967,19 @@ export default function App() {
       sceneRef.current = null;
       game.destroy(true);
     };
-  }, [sessionMode]);
+  }, [sessionMode, isInMainMenu]);
 
   // Sincronizar estado de silencio de audio tanto en modo OFFLINE como en ONLINE_COOP
   useEffect(() => {
     sceneRef.current?.setAudioMuted(isAudioMuted);
     onlineSceneRef.current?.setAudioMuted(isAudioMuted);
-  }, [isAudioMuted, sessionMode]);
+  }, [isAudioMuted, sessionMode, isInMainMenu]);
 
   // Sincronizar bloqueo de controles del jugador local al abrir cualquier menú, modal, sala de espera o estación
   useEffect(() => {
     const shouldLockCombat =
+      isInMainMenu ||
+      showReturnToMainMenuConfirm ||
       (showEvolutionTree && !telemetry.isDefeated) ||
       showOnlineModal ||
       showControlsGuide ||
@@ -894,6 +989,8 @@ export default function App() {
     sceneRef.current?.setEvolutionTreeOpen(shouldLockCombat);
     onlineSceneRef.current?.setCombatBlocked(shouldLockCombat);
   }, [
+    isInMainMenu,
+    showReturnToMainMenuConfirm,
     showEvolutionTree,
     telemetry.isDefeated,
     showOnlineModal,
@@ -938,6 +1035,18 @@ export default function App() {
         }
         return;
       }
+      if (showReturnToMainMenuConfirm) {
+        if (event.code === 'Escape' || event.key === 'Escape') {
+          setShowReturnToMainMenuConfirm(false);
+        }
+        return;
+      }
+      if (isInMainMenu) {
+        if (event.code === 'Escape' || event.key === 'Escape') {
+          setShowControlsGuide(false);
+        }
+        return;
+      }
       if (event.code === 'KeyM' || event.key === 'm' || event.key === 'M') {
         setShowMinimap((prev) => !prev);
       } else if (
@@ -973,21 +1082,69 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [showOnlineModal]);
+  }, [showOnlineModal, showReturnToMainMenuConfirm, isInMainMenu]);
+
+  const handleSelectSurvivalFromMainMenu = useCallback(async () => {
+    if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
+      await onlineRoomService.leaveRoom();
+    } else {
+      onlineRoomService.clearFeedback();
+    }
+    setShowOnlineModal(false);
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowArchitecturePanel(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(false);
+  }, []);
+
+  const handleSelectOnlineCoopFromMainMenu = useCallback(() => {
+    onlineRoomService.clearFeedback();
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineModal(true);
+  }, []);
+
+  const handleRequestReturnToMainMenu = useCallback(() => {
+    setShowMobileMenu(false);
+    setShowOnlineSquadPanel(false);
+    setShowReturnToMainMenuConfirm(true);
+  }, []);
+
+  const handleConfirmReturnToMainMenu = useCallback(async () => {
+    if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
+      await onlineRoomService.leaveRoom();
+    } else {
+      onlineRoomService.clearFeedback();
+    }
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineModal(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowArchitecturePanel(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
+  }, []);
 
   const handleLeaveOnlineToOffline = useCallback(async () => {
     await onlineRoomService.leaveRoom();
     setShowOnlineModal(false);
+    setShowReturnToMainMenuConfirm(false);
     setShowOnlineSquadPanel(false);
     setShowEvolutionTree(false);
     setSessionMode('OFFLINE');
+    setIsInMainMenu(false);
   }, []);
 
   const handleLeaveOnlineToMenu = useCallback(async () => {
     await onlineRoomService.leaveRoom();
+    setShowReturnToMainMenuConfirm(false);
     setShowOnlineSquadPanel(false);
     setShowEvolutionTree(false);
     setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
     setShowOnlineModal(true);
   }, []);
 
@@ -1414,6 +1571,8 @@ export default function App() {
   const { inputDevice } = telemetry;
 
   const isAnyOverlayModalOpen =
+    isInMainMenu ||
+    showReturnToMainMenuConfirm ||
     telemetry.isDefeated ||
     isEvolutionModalVisible ||
     economy.activeStationModal !== null ||
@@ -1423,15 +1582,16 @@ export default function App() {
     showOnlineModal;
 
   const isTouchControlsWanted =
-    touchControlsMode === 'ON'
+    !isInMainMenu &&
+    (touchControlsMode === 'ON'
       ? true
       : touchControlsMode === 'OFF'
         ? false
-        : (isTouchDevice || isCompactViewport) &&
+        : isTouchDevice &&
           !(
             inputDevice.connected &&
             inputDevice.activeInputMode === 'GAMEPAD'
-          );
+          ));
 
   const isTouchControlsVisible =
     isTouchControlsWanted && !isAnyOverlayModalOpen;
@@ -1461,10 +1621,25 @@ export default function App() {
         aria-label="Lienzo interactivo de Geometric Arena"
       />
 
-      {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
-      <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-          <span className="inline-flex items-center gap-1.5 text-xs sm:text-base font-bold tracking-tight text-teal-50 whitespace-nowrap">
+      {/* Menú Principal al abrir la aplicación (no inicia partida hasta elegir modo) */}
+      {isInMainMenu && (
+        <MainMenuScreen
+          onSelectSurvival={() => void handleSelectSurvivalFromMainMenu()}
+          onSelectOnlineCoop={handleSelectOnlineCoopFromMainMenu}
+          isAudioMuted={isAudioMuted}
+          onToggleAudioMute={handleToggleAudioMute}
+          onOpenControlsGuide={() => setShowControlsGuide(true)}
+          isTouchDevice={isTouchDevice}
+          isGamepadConnected={inputDevice.connected}
+        />
+      )}
+
+      {!isInMainMenu && (
+        <>
+          {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
+          <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <span className="inline-flex items-center gap-1.5 text-xs sm:text-base font-bold tracking-tight text-teal-50 whitespace-nowrap shrink-0">
             <UiIcon name="TARGET" size={16} className="hidden sm:inline-block" />
             <span className="sm:hidden">G. Arena</span>
             <span className="hidden sm:inline">Geometric Arena</span>
@@ -1500,7 +1675,7 @@ export default function App() {
             </>
           )}
           {telemetry.safeZone.playerInside && (
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-950/85 border border-teal-400/45 text-[10px] font-mono-tabular text-teal-200">
+            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-950/85 border border-teal-400/45 text-[10px] font-mono-tabular text-teal-200 whitespace-nowrap shrink-0">
               <UiIcon name="SHIELD" size={12} />
               <span>Zona Segura</span>
             </span>
@@ -1510,7 +1685,7 @@ export default function App() {
               type="button"
               onClick={() => setShowControlsGuide((prev) => !prev)}
               className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded bg-emerald-950/85 border border-emerald-400/50 text-[10px] font-mono-tabular text-emerald-200 hover:bg-emerald-900/70 transition-colors cursor-pointer shrink-0"
-              title={`Mando conectado: ${inputDevice.id ?? 'Gamepad'} · Ver controles`}
+              title={`Mando conectado: ${inputDevice.id ?? 'Gamepad'} · Abrir Ajustes`}
             >
               <UiIcon name="GAMEPAD_CHAT" size={12} />
               <span className="hidden sm:inline">Mando</span>
@@ -1518,80 +1693,25 @@ export default function App() {
           )}
         </div>
 
-        <nav className="hidden md:flex items-center gap-3 text-xs font-medium text-teal-100/80">
-          <button
-            type="button"
-            onClick={handleZoomOut}
-            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Alejar cámara"
-          >
-            <UiIcon name="MINUS" size={12} />
-            <span>Alejar</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleZoomIn}
-            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Acercar cámara"
-          >
-            <UiIcon name="PLUS" size={12} />
-            <span>Acercar</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowMinimap((prev) => !prev)}
-            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Mostrar u ocultar el minimapa (Tecla M)"
-          >
-            <UiIcon name="PIN" size={13} className={showMinimap ? '' : 'opacity-45'} />
-            <span>{showMinimap ? 'Mapa [M]' : 'Ver Mapa [M]'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowCombatHud((prev) => !prev)}
-            className="inline-flex items-center gap-1 hover:text-teal-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Mostrar u ocultar estadísticas de Vida, Parry y Habilidades (Tecla V)"
-          >
-            <span>{showCombatHud ? 'HUD [V]' : 'Ver HUD [V]'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleToggleEvolutionTree}
-            disabled={telemetry.isDefeated}
-            className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:pointer-events-none ${
-              evolution.hasAvailableEvolution
-                ? 'text-amber-300 hover:text-amber-200 font-bold'
-                : 'hover:text-teal-300'
-            }`}
-            title="Abrir o cerrar el Árbol de Evoluciones (Tecla T)"
-          >
-            <UiIcon
-              name="TREE"
-              size={14}
-              filter={
-                evolution.hasAvailableEvolution
-                  ? 'hue-rotate(-128deg) saturate(1.8) brightness(1.15)'
-                  : undefined
-              }
-            />
-            <span>
-              {evolution.hasAvailableEvolution
-                ? 'Evolución [T]!'
-                : 'Evoluciones [T]'}
-            </span>
-          </button>
+        <nav className="hidden md:flex items-center gap-3 text-xs font-medium text-teal-100/80 shrink-0">
           <button
             type="button"
             onClick={() => setShowControlsGuide((prev) => !prev)}
-            className={`inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              inputDevice.connected
-                ? 'text-emerald-300 hover:text-emerald-200'
-                : 'hover:text-teal-300'
+            className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              evolution.hasAvailableEvolution
+                ? 'text-amber-300 hover:text-amber-200 font-bold'
+                : inputDevice.connected
+                  ? 'text-emerald-300 hover:text-emerald-200'
+                  : 'hover:text-teal-300'
             }`}
-            title="Ver controles de teclado, táctiles y mando"
+            title="Abrir ajustes de cámara, mapa, HUD, evoluciones y controles"
           >
-            <UiIcon name="GAMEPAD_CHAT" size={13} />
-            <span>Controles</span>
+            <GreenBadgeIcon
+              name="OPTIONS"
+              tone={evolution.hasAvailableEvolution ? 'amber' : 'emerald'}
+              size={16}
+            />
+            <span>Ajustes</span>
           </button>
           {sessionMode === 'OFFLINE' && (
             <>
@@ -1656,16 +1776,16 @@ export default function App() {
             onClick={handleToggleAudioMute}
             aria-label={isAudioMuted ? 'Activar sonido' : 'Silenciar sonido'}
             title={isAudioMuted ? 'Activar sonido del juego' : 'Silenciar sonido del juego'}
-            className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+            className={`p-1 rounded-lg border transition-all hover:scale-105 cursor-pointer ${
               isAudioMuted
-                ? 'bg-rose-950/60 border-rose-500/45'
-                : 'bg-[#05181c]/95 border-teal-500/35 hover:border-teal-300/75'
+                ? 'bg-rose-950/65 border-rose-500/45'
+                : 'bg-[#05181c]/95 border-emerald-400/40 hover:border-emerald-300/80'
             }`}
           >
-            <UiIcon
-              name={isAudioMuted ? 'SOUND_OFF' : 'SOUND_ON'}
-              size={15}
-              className={isAudioMuted ? 'opacity-65' : ''}
+            <GreenBadgeIcon
+              name={isAudioMuted ? 'MUSIC_OFF' : 'MUSIC_ON'}
+              tone={isAudioMuted ? 'rose' : 'emerald'}
+              size={20}
             />
           </button>
 
@@ -1756,24 +1876,36 @@ export default function App() {
             <SciFiButton
               size="sm"
               tone="rose"
-              onClick={handleLeaveOnlineToOffline}
+              onClick={handleRequestReturnToMainMenu}
               className="hidden md:inline-flex"
-              title="Salir de la sala cooperativa y volver al modo Offline"
+              title="Salir de la sala cooperativa o volver al Menú Principal"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Salir Sala</span>
+              <span>Menú / Salir</span>
             </SciFiButton>
           ) : (
-            <SciFiButton
-              size="sm"
-              tone="amber"
-              onClick={handleRestartMatch}
-              className="hidden md:inline-flex"
-              title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
-            >
-              <UiIcon name="RESTART" size={13} />
-              <span>Nueva Partida</span>
-            </SciFiButton>
+            <>
+              <SciFiButton
+                size="sm"
+                tone="amber"
+                onClick={handleRestartMatch}
+                className="hidden md:inline-flex"
+                title="Iniciar una partida nueva (reinicia recursos, nivel y estaciones)"
+              >
+                <UiIcon name="RESTART" size={13} />
+                <span>Nueva Partida</span>
+              </SciFiButton>
+              <SciFiButton
+                size="sm"
+                tone="rose"
+                onClick={handleRequestReturnToMainMenu}
+                className="hidden md:inline-flex"
+                title="Volver al Menú Principal (pide confirmación)"
+              >
+                <UiIcon name="EXIT" size={13} />
+                <span>Menú</span>
+              </SciFiButton>
+            </>
           )}
         </div>
       </header>
@@ -1784,20 +1916,31 @@ export default function App() {
           variant="hud"
           className="pointer-events-auto fixed top-12 left-3 z-30 w-64 max-h-72 overflow-y-auto p-3 space-y-2 text-xs"
         >
-          <div className="flex items-center justify-between pb-1.5 border-b border-teal-500/25">
-            <span className="font-bold text-cyan-200 inline-flex items-center gap-1.5">
-              <Users className="w-3.5 h-3.5" />
-              <span>
-                Escuadrón ({onlineExtras.playerCount}/{onlineExtras.maxPlayers})
+          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-teal-500/25">
+            <div className="space-y-1">
+              <span className="font-bold text-cyan-200 inline-flex items-center gap-1.5">
+                <GreenBadgeIcon name="DISCORD" tone="cyan" size={18} />
+                <span>
+                  Escuadrón ({onlineExtras.playerCount}/{onlineExtras.maxPlayers})
+                </span>
               </span>
-            </span>
+              <div>
+                <TacticalPips
+                  filled={onlineExtras.playerCount}
+                  total={onlineExtras.maxPlayers}
+                  variant="dots"
+                  tone="cyan"
+                  size={8}
+                />
+              </div>
+            </div>
             <button
               type="button"
               onClick={() => setShowOnlineSquadPanel(false)}
               className="p-0.5 text-teal-300/75 hover:text-teal-100 cursor-pointer"
               aria-label="Cerrar lista de escuadrón"
             >
-              <UiIcon name="CLOSE" size={13} />
+              <GreenBadgeIcon name="CLOSE" tone="slate" size={18} />
             </button>
           </div>
           <ul className="space-y-1.5">
@@ -1866,13 +2009,10 @@ export default function App() {
               <SciFiButton
                 size="sm"
                 tone="rose"
-                onClick={() => {
-                  setShowMobileMenu(false);
-                  void handleLeaveOnlineToOffline();
-                }}
+                onClick={handleRequestReturnToMainMenu}
               >
                 <LogOut className="w-3 h-3" />
-                <span>Salir Sala</span>
+                <span>Menú / Salir</span>
               </SciFiButton>
             ) : (
               <SciFiButton
@@ -1910,19 +2050,28 @@ export default function App() {
               </span>
             </SciFiButton>
           ) : (
-            <SciFiButton
-              size="sm"
-              tone="mint"
-              onClick={() => {
-                onlineRoomService.clearFeedback();
-                setShowMobileMenu(false);
-                setShowOnlineModal(true);
-              }}
-              className="w-full"
-            >
-              <Wifi className="w-3.5 h-3.5" />
-              <span>Multijugador Online</span>
-            </SciFiButton>
+            <div className="grid grid-cols-2 gap-1.5">
+              <SciFiButton
+                size="sm"
+                tone="mint"
+                onClick={() => {
+                  onlineRoomService.clearFeedback();
+                  setShowMobileMenu(false);
+                  setShowOnlineModal(true);
+                }}
+              >
+                <Wifi className="w-3.5 h-3.5" />
+                <span>Online Coop</span>
+              </SciFiButton>
+              <SciFiButton
+                size="sm"
+                tone="rose"
+                onClick={handleRequestReturnToMainMenu}
+              >
+                <UiIcon name="EXIT" size={12} />
+                <span>Menú Principal</span>
+              </SciFiButton>
+            </div>
           )}
 
           <SciFiButton
@@ -1954,21 +2103,21 @@ export default function App() {
             </SciFiButton>
           </div>
 
-          {/* Checkboxes reales del pack UI (CheckBox_True / CheckBox_False) */}
+          {/* Interruptores deslizantes tácticos (Switch_2Green + Switch_2_BtnGreen) */}
           <div className="space-y-1.5 pt-1 border-t border-teal-500/20">
-            <SciFiCheckbox
+            <SciFiSwitch
               checked={showCombatHud}
               onChange={() => setShowCombatHud((prev) => !prev)}
               label="HUD de Combate"
               description="Vida, nivel y habilidades"
             />
-            <SciFiCheckbox
+            <SciFiSwitch
               checked={showMinimap}
               onChange={() => setShowMinimap((prev) => !prev)}
               label="Minimapa Táctico"
               description="Radar en esquina superior"
             />
-            <SciFiCheckbox
+            <SciFiSwitch
               checked={!isAudioMuted}
               onChange={handleToggleAudioMute}
               label="Sonido Activo"
@@ -2104,15 +2253,16 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Barra de salud del jefe con marca de umbral de Furia al 30% */}
+              {/* Barra de salud del jefe segmentada con marca de umbral de Furia al 30% */}
               <SciFiBar
                 percent={activeBoss.healthPercent}
-                heightClass="h-2.5"
+                heightClass="h-3"
                 fillClassName={
                   activeBoss.isEnraged
                     ? 'bg-gradient-to-r from-rose-600 via-orange-500 to-yellow-400'
                     : 'bg-gradient-to-r from-rose-600 to-amber-500'
                 }
+                segmented
                 thresholdMarkerPercent={30}
               />
 
@@ -2429,15 +2579,26 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <SciFiButton
-                size="lg"
-                tone="mint"
-                onClick={handleRestartMatch}
-                className="w-full"
-              >
-                <UiIcon name="RESTART" size={16} />
-                <span>Comenzar Nueva Partida</span>
-              </SciFiButton>
+              <div className="space-y-2">
+                <SciFiButton
+                  size="lg"
+                  tone="mint"
+                  onClick={handleRestartMatch}
+                  className="w-full"
+                >
+                  <UiIcon name="RESTART" size={16} />
+                  <span>Comenzar Nueva Partida</span>
+                </SciFiButton>
+                <SciFiButton
+                  size="sm"
+                  tone="amber"
+                  onClick={() => void handleConfirmReturnToMainMenu()}
+                  className="w-full"
+                >
+                  <UiIcon name="HOME" size={14} />
+                  <span>Volver al Menú Principal</span>
+                </SciFiButton>
+              </div>
             )}
           </SciFiPanel>
         </section>
@@ -3332,23 +3493,29 @@ export default function App() {
               <span
                 className={`inline-flex items-center gap-1 font-bold ${healthTextColorClass}`}
               >
-                <UiIcon name="HEART" size={10} />
+                <GreenBadgeIcon
+                  name="HEART"
+                  tone={telemetry.healthPercent <= 30 ? 'rose' : 'emerald'}
+                  size={13}
+                />
                 {telemetry.currentHp}/{telemetry.maxHp}
               </span>
               <span className="inline-flex items-center gap-0.5 text-teal-300 font-bold">
-                <UiIcon name="XP" size={11} />
+                <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={13} />
                 Nv.{telemetry.level}
               </span>
             </div>
             <SciFiBar
               percent={telemetry.healthPercent}
-              heightClass="h-1.5"
+              heightClass="h-2"
               fillClassName={healthBarColorClass}
+              segmented
             />
             <SciFiBar
               percent={telemetry.levelProgressPercent}
-              heightClass="h-1"
+              heightClass="h-1.5"
               useMintSpriteFill
+              segmented
             />
             {(weaponHeat.temperaturePercent > 0 || weaponHeat.isOverheated) && (
               <div className="space-y-0.5 pt-0.5">
@@ -3362,8 +3529,9 @@ export default function App() {
                 </div>
                 <SciFiBar
                   percent={weaponHeat.temperaturePercent}
-                  heightClass="h-1"
+                  heightClass="h-1.5"
                   fillClassName={heatUi.barClass}
+                  segmented
                 />
               </div>
             )}
@@ -3546,14 +3714,29 @@ export default function App() {
               </div>
             </div>
 
-            {/* Vida del Jugador */}
+            {/* Vida del Jugador con corazones tácticos LiveGreen/Live_NotGreen y barra segmentada */}
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <UiIcon name="HEART" size={13} />
+                  <GreenBadgeIcon
+                    name="HEART"
+                    tone={telemetry.healthPercent <= 30 ? 'rose' : 'emerald'}
+                    size={16}
+                  />
                   <span className="text-[10px] font-bold text-teal-50 truncate">
                     VIDA
                   </span>
+                  <TacticalPips
+                    filled={
+                      telemetry.currentHp <= 0
+                        ? 0
+                        : Math.ceil((telemetry.healthPercent / 100) * 5)
+                    }
+                    total={5}
+                    variant="hearts"
+                    tone={telemetry.healthPercent <= 30 ? 'rose' : 'emerald'}
+                    size={11}
+                  />
                   {economy.activeTemporalDamageReductionPercent > 0 && (
                     <span className="px-1 py-0.2 rounded bg-teal-950/90 border border-teal-400/60 text-[9px] font-mono-tabular text-teal-200 shrink-0">
                       ⬡ -{economy.activeTemporalDamageReductionPercent}%
@@ -3563,14 +3746,14 @@ export default function App() {
                 <span
                   className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${healthTextColorClass}`}
                 >
-                  {telemetry.currentHp}/{telemetry.maxHp} HP (
-                  {telemetry.healthPercent}%)
+                  {telemetry.currentHp}/{telemetry.maxHp} HP
                 </span>
               </div>
               <SciFiBar
                 percent={telemetry.healthPercent}
-                heightClass="h-2"
+                heightClass="h-2.5"
                 fillClassName={healthBarColorClass}
+                segmented
               />
             </div>
 
@@ -3578,7 +3761,7 @@ export default function App() {
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <UiIcon name="XP" size={14} />
+                  <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
                   <span className="text-[10px] font-bold text-teal-50">
                     Nv. {telemetry.level}
                   </span>
@@ -3590,8 +3773,9 @@ export default function App() {
               </div>
               <SciFiBar
                 percent={telemetry.levelProgressPercent}
-                heightClass="h-1.5"
+                heightClass="h-2"
                 useMintSpriteFill
+                segmented
               />
             </div>
 
@@ -3614,8 +3798,9 @@ export default function App() {
               </div>
               <SciFiBar
                 percent={weaponHeat.temperaturePercent}
-                heightClass="h-1.5"
+                heightClass="h-2"
                 fillClassName={heatUi.barClass}
+                segmented
               />
             </div>
 
@@ -3623,15 +3808,15 @@ export default function App() {
             <div className="pt-1.5 border-t border-teal-500/20">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <UiIcon
+                  <GreenBadgeIcon
                     name="SHIELD"
-                    size={13}
-                    filter={
+                    tone={
                       parry.status === 'WINDOW_ACTIVE' ||
                       parry.status === 'PERFECT_TRIGGERED'
-                        ? 'hue-rotate(-128deg) saturate(1.8) brightness(1.15)'
-                        : undefined
+                        ? 'amber'
+                        : 'emerald'
                     }
+                    size={16}
                   />
                   <span className="text-[10px] font-bold text-teal-50 truncate">
                     PARRY [E]
@@ -3645,8 +3830,9 @@ export default function App() {
               </div>
               <SciFiBar
                 percent={parryBarPercent}
-                heightClass="h-1.5"
+                heightClass="h-2"
                 fillClassName={parryUi.barClass}
+                segmented
               />
             </div>
 
@@ -3677,8 +3863,9 @@ export default function App() {
                   </div>
                   <SciFiBar
                     percent={abilityBarPercent}
-                    heightClass="h-1.5"
+                    heightClass="h-2"
                     fillClassName={abilityBarColor}
+                    segmented
                   />
                   {ability.status === 'ACTIVE' &&
                     ability.kind === 'ENERGY_SHIELD' && (
@@ -3797,8 +3984,8 @@ export default function App() {
         >
           <SciFiPanel variant="hud" className="p-2 sm:p-2.5">
             <div className="flex items-center justify-between gap-2 mb-1 text-[9px] sm:text-[10px] text-teal-200/75">
-              <span className="inline-flex items-center gap-1 font-semibold text-teal-50">
-                <UiIcon name="PIN" size={12} />
+              <span className="inline-flex items-center gap-1.5 font-semibold text-teal-50">
+                <GreenBadgeIcon name="MARKER" tone="cyan" size={15} />
                 <span>{isCompactViewport ? 'Mapa' : 'Mapa [M]'}</span>
               </span>
               <span className="font-mono-tabular text-[9px] text-teal-300">
@@ -3960,13 +4147,15 @@ export default function App() {
         onTriggerAction={handleTouchAction}
         onOpenNearbyStation={handleOpenNearbyStation}
       />
+        </>
+      )}
 
-      {/* Modal de Guía de Controles y Preferencias (Card_X3 + CheckBox sprites + SciFiButton) */}
+      {/* Modal de Ajustes: Cámara, HUD, Mapa, Evoluciones y Controles */}
       {showControlsGuide && (
         <section
           aria-modal="true"
           role="dialog"
-          aria-label="Controles de Mando, Móvil y Teclado"
+          aria-label="Ajustes de cámara, HUD, evoluciones y controles"
           className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/80 backdrop-blur-sm p-3 sm:p-4"
         >
           <SciFiPanel
@@ -3974,26 +4163,29 @@ export default function App() {
             className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-5 sm:p-6 space-y-4"
           >
             <div className="flex items-start justify-between gap-3 pb-3 border-b border-teal-500/25">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-xl bg-teal-500/15 border border-teal-400/45">
-                  <UiIcon name="GAMEPAD_CHAT" size={20} />
-                </div>
+              <div className="flex items-center gap-3">
+                <GreenBadgeIcon
+                  name="OPTIONS"
+                  tone="emerald"
+                  size={38}
+                  className="shrink-0"
+                />
                 <div>
                   <h2 className="text-sm sm:text-base font-bold text-teal-50">
-                    Controles · Mando, Móvil y PC
+                    Ajustes
                   </h2>
                   <p className="text-[11px] text-teal-200/70">
-                    Compatible con mandos Xbox, PlayStation, Switch y Bluetooth/USB en PC y móvil
+                    Cámara, mapa, HUD, evoluciones y controles para PC, móvil y mando
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowControlsGuide(false)}
-                className="p-1.5 rounded-lg hover:bg-teal-900/40 cursor-pointer"
-                aria-label="Cerrar guía de controles"
+                className="p-1 rounded-lg hover:scale-105 transition-transform cursor-pointer"
+                aria-label="Cerrar ajustes"
               >
-                <UiIcon name="CLOSE" size={16} />
+                <GreenBadgeIcon name="CLOSE" tone="slate" size={22} />
               </button>
             </div>
 
@@ -4018,19 +4210,73 @@ export default function App() {
               </span>
             </div>
 
-            {/* Preferencias rápidas usando CheckBox_True / CheckBox_False */}
+            {/* Controles rápidos de Cámara (Alejar / Acercar) y Evoluciones */}
+            {!isInMainMenu && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg bg-[#051518]/90 border border-teal-500/25">
+                  <SciFiButton
+                    size="sm"
+                    onClick={handleZoomOut}
+                    title="Alejar cámara"
+                  >
+                    <UiIcon name="MINUS" size={12} />
+                    <span>Alejar</span>
+                  </SciFiButton>
+                  <span className="font-mono-tabular text-[11px] font-semibold text-teal-200">
+                    {telemetry.cameraZoom.toFixed(2)}x
+                  </span>
+                  <SciFiButton
+                    size="sm"
+                    onClick={handleZoomIn}
+                    title="Acercar cámara"
+                  >
+                    <UiIcon name="PLUS" size={12} />
+                    <span>Acercar</span>
+                  </SciFiButton>
+                </div>
+
+                <SciFiButton
+                  size="sm"
+                  tone={evolution.hasAvailableEvolution ? 'amber' : 'mint'}
+                  disabled={telemetry.isDefeated}
+                  onClick={() => {
+                    setShowControlsGuide(false);
+                    handleToggleEvolutionTree();
+                  }}
+                  className="w-full h-full"
+                  title="Abrir o cerrar el Árbol de Evoluciones (Tecla T)"
+                >
+                  <UiIcon
+                    name="TREE"
+                    size={14}
+                    filter={
+                      evolution.hasAvailableEvolution
+                        ? 'hue-rotate(-128deg) saturate(1.8) brightness(1.15)'
+                        : undefined
+                    }
+                  />
+                  <span>
+                    {evolution.hasAvailableEvolution
+                      ? 'Evolución [T]!'
+                      : 'Evoluciones [T]'}
+                  </span>
+                </SciFiButton>
+              </div>
+            )}
+
+            {/* Preferencias rápidas usando interruptores deslizantes Switch_2Green */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <SciFiCheckbox
+              <SciFiSwitch
                 checked={showCombatHud}
                 onChange={() => setShowCombatHud((prev) => !prev)}
                 label="HUD [V]"
               />
-              <SciFiCheckbox
+              <SciFiSwitch
                 checked={showMinimap}
                 onChange={() => setShowMinimap((prev) => !prev)}
                 label="Mapa [M]"
               />
-              <SciFiCheckbox
+              <SciFiSwitch
                 checked={!isAudioMuted}
                 onChange={handleToggleAudioMute}
                 label="Sonido"
@@ -5017,8 +5263,71 @@ export default function App() {
         </section>
       )}
 
+      {/* Modal explícito de confirmación para evitar volver al Menú Principal por accidente durante una partida activa */}
+      {!isInMainMenu && showReturnToMainMenuConfirm && (
+        <section
+          aria-modal="true"
+          role="dialog"
+          aria-label="Confirmar regreso al Menú Principal"
+          className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-4"
+        >
+          <SciFiPanel variant="modal" className="w-full max-w-md p-6 space-y-4">
+            <div className="flex items-center gap-3 pb-3 border-b border-teal-500/25">
+              <GreenBadgeIcon
+                name="EXIT"
+                tone="amber"
+                size={38}
+                className="shrink-0"
+              />
+              <div>
+                <h2 className="text-base font-bold text-teal-50">
+                  ¿Volver al Menú Principal?
+                </h2>
+                <p className="text-xs text-teal-200/75">
+                  {sessionMode === 'ONLINE_COOP'
+                    ? 'Saldrás de tu sesión actual en la sala cooperativa online.'
+                    : 'Se cerrará la partida actual de Supervivencia para regresar a la selección de modo.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-1">
+              <SciFiButton
+                size="sm"
+                tone="mint"
+                onClick={() => setShowReturnToMainMenuConfirm(false)}
+              >
+                <UiIcon name="CHECK" size={13} />
+                <span>Continuar Jugando</span>
+              </SciFiButton>
+
+              {sessionMode === 'ONLINE_COOP' && (
+                <SciFiButton
+                  size="sm"
+                  tone="amber"
+                  onClick={() => void handleLeaveOnlineToOffline()}
+                >
+                  <UiIcon name="PLAY_BOX" size={13} />
+                  <span>Ir a Supervivencia</span>
+                </SciFiButton>
+              )}
+
+              <SciFiButton
+                size="sm"
+                tone="rose"
+                onClick={() => void handleConfirmReturnToMainMenu()}
+              >
+                <UiIcon name="EXIT" size={13} />
+                <span>Ir al Menú Principal</span>
+              </SciFiButton>
+            </div>
+          </SciFiPanel>
+        </section>
+      )}
+
       {/* Modal de Recuperación si se pierde la conexión en partida ONLINE_COOP */}
-      {sessionMode === 'ONLINE_COOP' &&
+      {!isInMainMenu &&
+        sessionMode === 'ONLINE_COOP' &&
         onlineSession.connectionState !== 'CONNECTED' && (
           <section
             aria-modal="true"
@@ -5053,10 +5362,10 @@ export default function App() {
                 <SciFiButton
                   size="sm"
                   tone="amber"
-                  onClick={() => void handleLeaveOnlineToOffline()}
+                  onClick={() => void handleConfirmReturnToMainMenu()}
                 >
                   <UiIcon name="HOME" size={14} />
-                  <span>Ir a Modo Offline</span>
+                  <span>Ir al Menú Principal</span>
                 </SciFiButton>
               </div>
             </SciFiPanel>
@@ -5067,6 +5376,9 @@ export default function App() {
       <OnlineMultiplayerModal
         isOpen={showOnlineModal}
         session={onlineSession}
+        backButtonLabel={
+          isInMainMenu ? 'Volver al Menú Principal' : 'Volver a la Partida'
+        }
         onCloseToOffline={() => setShowOnlineModal(false)}
       />
     </div>

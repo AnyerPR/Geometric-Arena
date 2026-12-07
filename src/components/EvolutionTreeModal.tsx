@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  GreenBadgeIcon,
   SciFiButton,
   SciFiPanel,
   SkillArtIcon,
+  TacticalPips,
   UiIcon,
 } from './SciFiUiKit';
 import {
@@ -422,39 +424,46 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
       >
         {/* Encabezado sci-fi limpio y directo */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/25 shrink-0">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <UiIcon name="TREE" size={18} />
-              <h2 className="text-base sm:text-lg font-bold text-teal-50 tracking-tight truncate">
-                Árbol de Evoluciones
-              </h2>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-teal-200/70 mt-0.5 font-mono-tabular">
-              <span>Nivel {playerLevel}</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-teal-50 font-sans">
-                Actual: {evolution.currentEvolutionName}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span
-                className={
-                  evolution.selectedBranch
-                    ? getBranchStyle(evolution.selectedBranch).text
-                    : 'text-teal-200'
-                }
-              >
-                {evolution.selectedBranch
-                  ? `Rama fijada: ${EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]}`
-                  : 'Rama sin elegir (Nv. 5)'}
-              </span>
-              {evolution.hasAvailableEvolution && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-amber-300 font-semibold font-sans">
-                    Evolución disponible para confirmar
-                  </span>
-                </>
-              )}
+          <div className="flex items-center gap-3 min-w-0">
+            <GreenBadgeIcon
+              name="EXPERIENCE"
+              tone={evolution.hasAvailableEvolution ? 'amber' : 'emerald'}
+              size={34}
+              className="shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-base sm:text-lg font-bold text-teal-50 tracking-tight truncate">
+                  Árbol de Evoluciones
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-teal-200/70 mt-0.5 font-mono-tabular">
+                <span>Nivel {playerLevel}</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-teal-50 font-sans">
+                  Actual: {evolution.currentEvolutionName}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    evolution.selectedBranch
+                      ? getBranchStyle(evolution.selectedBranch).text
+                      : 'text-teal-200'
+                  }
+                >
+                  {evolution.selectedBranch
+                    ? `Rama fijada: ${EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]}`
+                    : 'Rama sin elegir (Nv. 5)'}
+                </span>
+                {evolution.hasAvailableEvolution && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-300 font-semibold font-sans">
+                      Evolución disponible para confirmar
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
@@ -464,7 +473,7 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
             title="Cerrar árbol de evoluciones (Tecla T o Escape)"
           >
             <span>Cerrar [T / Esc]</span>
-            <UiIcon name="CLOSE" size={13} />
+            <GreenBadgeIcon name="CLOSE" tone="slate" size={16} />
           </SciFiButton>
         </div>
 
@@ -744,8 +753,27 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
                   <TankPreviewSvg evolution={inspectedDef} size={112} />
                 </div>
 
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2 text-xs font-mono-tabular">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono-tabular">
+                    <GreenBadgeIcon
+                      name={
+                        inspectedDef.branch === 'ASSAULT'
+                          ? 'ATTACK_COMBAT'
+                          : inspectedDef.branch === 'ARTILLERY'
+                            ? 'ATTACK_CROSSHAIR'
+                            : inspectedDef.branch === 'DEFENSE'
+                              ? 'SHIELD'
+                              : 'STAR'
+                      }
+                      tone={
+                        inspectedDef.branch === 'ASSAULT'
+                          ? 'cyan'
+                          : inspectedDef.branch === 'ARTILLERY'
+                            ? 'violet'
+                            : 'emerald'
+                      }
+                      size={18}
+                    />
                     <span className={`font-semibold ${inspectedBranchStyle.text}`}>
                       {EVOLUTION_BRANCH_LABELS[inspectedDef.branch]}
                     </span>
@@ -753,7 +781,7 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
                       ·
                     </span>
                     <span className="text-slate-300">
-                      Nivel {inspectedDef.requiredLevel}
+                      Nv. {inspectedDef.requiredLevel}
                     </span>
                     <span className="text-slate-600" aria-hidden="true">
                       ·
@@ -771,9 +799,35 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
                     </span>
                   </div>
 
-                  <h3 className="text-base sm:text-lg font-bold text-slate-100 leading-snug">
-                    {inspectedDef.name}
-                  </h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-base sm:text-lg font-bold text-slate-100 leading-snug truncate">
+                      {inspectedDef.name}
+                    </h3>
+                    <TacticalPips
+                      filled={
+                        inspectedDef.requiredLevel >= 20
+                          ? 4
+                          : inspectedDef.requiredLevel >= 15
+                            ? 3
+                            : inspectedDef.requiredLevel >= 10
+                              ? 2
+                              : inspectedDef.requiredLevel >= 5
+                                ? 1
+                                : 0
+                      }
+                      total={4}
+                      variant="stars"
+                      tone={
+                        inspectedDef.branch === 'ASSAULT'
+                          ? 'cyan'
+                          : inspectedDef.branch === 'ARTILLERY'
+                            ? 'violet'
+                            : 'amber'
+                      }
+                      size={13}
+                      ariaLabel={`Grado de evolución`}
+                    />
+                  </div>
 
                   <p className="text-xs text-slate-300 leading-relaxed">
                     {inspectedDef.description}

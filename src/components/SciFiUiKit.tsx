@@ -2,6 +2,9 @@ import React from 'react';
 import {
   getAuxiliarySkillIconSpec,
   getSpecialAbilityIconSpec,
+  GREEN_PACK_BADGE_ICONS,
+  GREEN_PACK_CHROME_ASSETS,
+  GreenBadgeIconName,
   UI_CHROME_ASSETS,
   UI_ICON_ASSETS,
   UiIconName,
@@ -45,6 +48,221 @@ export const UiIcon: React.FC<UiIconProps> = ({
   );
 };
 
+export type GreenBadgeTone =
+  | 'emerald'
+  | 'cyan'
+  | 'amber'
+  | 'violet'
+  | 'rose'
+  | 'slate';
+
+const GREEN_BADGE_TONE_FILTERS: Readonly<Record<GreenBadgeTone, string>> = {
+  emerald: 'saturate(1.08) brightness(0.98) drop-shadow(0 2px 6px rgba(16,185,129,0.28))',
+  cyan: 'hue-rotate(48deg) saturate(1.22) brightness(1.02) drop-shadow(0 2px 6px rgba(34,211,238,0.3))',
+  amber: 'hue-rotate(-78deg) saturate(1.38) brightness(1.04) drop-shadow(0 2px 6px rgba(245,158,11,0.28))',
+  violet: 'hue-rotate(142deg) saturate(1.25) brightness(1.02) drop-shadow(0 2px 6px rgba(167,139,250,0.3))',
+  rose: 'hue-rotate(-132deg) saturate(1.32) brightness(1.0) drop-shadow(0 2px 6px rgba(244,63,94,0.28))',
+  slate: 'grayscale(0.75) brightness(0.84) contrast(1.05)',
+};
+
+interface GreenBadgeIconProps {
+  readonly name: GreenBadgeIconName;
+  readonly tone?: GreenBadgeTone;
+  readonly alt?: string;
+  readonly size?: number;
+  readonly className?: string;
+}
+
+/**
+ * Insignia vectorial enmarcada del nuevo pack Green UI (*__3_Green.png, 63×63px).
+ * Aporta iconos de alto contraste (glifo blanco sobre marco esmeralda/táctico).
+ */
+export const GreenBadgeIcon: React.FC<GreenBadgeIconProps> = ({
+  name,
+  tone = 'emerald',
+  alt = '',
+  size = 24,
+  className = '',
+}) => {
+  return (
+    <img
+      src={GREEN_PACK_BADGE_ICONS[name]}
+      alt={alt}
+      aria-hidden={alt === ''}
+      referrerPolicy="no-referrer"
+      draggable={false}
+      width={size}
+      height={size}
+      className={`inline-block shrink-0 object-contain select-none ${className}`}
+      style={{
+        width: size,
+        height: size,
+        filter: GREEN_BADGE_TONE_FILTERS[tone],
+      }}
+    />
+  );
+};
+
+interface TacticalPipsProps {
+  readonly filled: number;
+  readonly total: number;
+  readonly variant?: 'dots' | 'hearts' | 'stars';
+  readonly size?: number;
+  readonly tone?: GreenBadgeTone;
+  readonly className?: string;
+  readonly ariaLabel?: string;
+}
+
+/**
+ * Indicador táctico de puntos, corazones o estrellas usando los sprites reales
+ * POINTGreen / POINT_NOTGreen, LiveGreen / Live_NotGreen y StarGreen.
+ */
+export const TacticalPips: React.FC<TacticalPipsProps> = ({
+  filled,
+  total,
+  variant = 'dots',
+  size = 12,
+  tone = 'emerald',
+  className = '',
+  ariaLabel,
+}) => {
+  const safeTotal = Math.max(1, Math.min(12, Math.round(total)));
+  const safeFilled = Math.max(0, Math.min(safeTotal, Math.round(filled)));
+
+  const activeSrc =
+    variant === 'hearts'
+      ? GREEN_PACK_CHROME_ASSETS.HEART_ACTIVE
+      : variant === 'stars'
+        ? GREEN_PACK_CHROME_ASSETS.STAR_BADGE
+        : GREEN_PACK_CHROME_ASSETS.PIP_ACTIVE;
+
+  const inactiveSrc =
+    variant === 'hearts'
+      ? GREEN_PACK_CHROME_ASSETS.HEART_EMPTY
+      : variant === 'stars'
+        ? GREEN_PACK_CHROME_ASSETS.STAR_BADGE
+        : GREEN_PACK_CHROME_ASSETS.PIP_INACTIVE;
+
+  const activeFilter =
+    variant === 'hearts' && tone === 'rose'
+      ? 'hue-rotate(-130deg) saturate(1.45) brightness(1.02)'
+      : variant === 'stars' && tone === 'amber'
+        ? 'hue-rotate(-78deg) saturate(1.55) brightness(1.08)'
+        : tone === 'cyan'
+          ? 'hue-rotate(48deg) saturate(1.25) brightness(1.05)'
+          : tone === 'violet'
+            ? 'hue-rotate(142deg) saturate(1.25) brightness(1.05)'
+            : tone === 'amber'
+              ? 'hue-rotate(-78deg) saturate(1.45) brightness(1.05)'
+              : tone === 'rose'
+                ? 'hue-rotate(-132deg) saturate(1.4) brightness(1.0)'
+                : undefined;
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 select-none ${className}`}
+      aria-label={ariaLabel}
+      aria-hidden={!ariaLabel}
+    >
+      {Array.from({ length: safeTotal }).map((_, idx) => {
+        const isActive = idx < safeFilled;
+        return (
+          <img
+            key={idx}
+            src={isActive ? activeSrc : inactiveSrc}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            draggable={false}
+            width={size}
+            height={size}
+            className={`object-contain shrink-0 transition-opacity duration-150 ${
+              isActive
+                ? 'opacity-100'
+                : variant === 'stars'
+                  ? 'opacity-25 grayscale'
+                  : 'opacity-55'
+            }`}
+            style={{
+              width: size,
+              height: size,
+              filter: isActive ? activeFilter : undefined,
+            }}
+          />
+        );
+      })}
+    </span>
+  );
+};
+
+interface SciFiSwitchProps {
+  readonly checked: boolean;
+  readonly disabled?: boolean;
+  readonly onChange: () => void;
+  readonly label: string;
+  readonly description?: string;
+}
+
+/**
+ * Interruptor táctico deslizante con los sprites reales Switch_2Green + Switch_2_BtnGreen.
+ */
+export const SciFiSwitch: React.FC<SciFiSwitchProps> = ({
+  checked,
+  disabled = false,
+  onChange,
+  label,
+  description,
+}) => {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={onChange}
+      className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#051518]/88 border transition-colors text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+        checked
+          ? 'border-emerald-400/55 hover:border-emerald-300/85'
+          : 'border-teal-950 hover:border-teal-700/60'
+      }`}
+    >
+      <div className="min-w-0">
+        <span className="block text-xs font-semibold text-teal-50 truncate">
+          {label}
+        </span>
+        {description && (
+          <span className="block text-[10px] text-teal-200/65 truncate">
+            {description}
+          </span>
+        )}
+      </div>
+
+      <span
+        aria-hidden="true"
+        className="relative inline-flex items-center shrink-0 w-[44px] h-[23px] rounded-full transition-all duration-150"
+        style={{
+          backgroundImage: `url("${GREEN_PACK_CHROME_ASSETS.SWITCH_TRACK_ROUND}")`,
+          backgroundSize: '100% 100%',
+          filter: checked
+            ? 'saturate(1.15) brightness(0.92) drop-shadow(0 0 6px rgba(52,211,153,0.4))'
+            : 'grayscale(0.85) brightness(0.58)',
+        }}
+      >
+        <img
+          src={GREEN_PACK_CHROME_ASSETS.SWITCH_THUMB_ROUND}
+          alt=""
+          referrerPolicy="no-referrer"
+          draggable={false}
+          className="absolute top-[2px] w-[24px] h-[18px] object-contain transition-transform duration-150"
+          style={{
+            transform: checked ? 'translateX(18px)' : 'translateX(2px)',
+          }}
+        />
+      </span>
+    </button>
+  );
+};
+
 interface SkillArtIconProps {
   readonly skillId?: string | null;
   readonly abilityKind?: SpecialAbilityKind | null;
@@ -82,10 +300,11 @@ export const SkillArtIcon: React.FC<SkillArtIconProps> = ({
         className={`inline-flex items-center justify-center rounded-lg bg-[#051214]/90 border border-teal-500/25 shrink-0 ${className}`}
         style={{ width: size, height: size }}
       >
-        <UiIcon
-          name={locked ? 'LOCK' : 'BOLT'}
-          size={Math.max(12, Math.round(size * 0.46))}
-          className={locked ? 'opacity-50' : 'opacity-45'}
+        <GreenBadgeIcon
+          name={locked ? 'PADLOCK' : 'ENERGY'}
+          tone={locked ? 'slate' : 'emerald'}
+          size={Math.max(14, Math.round(size * 0.62))}
+          className={locked ? 'opacity-65' : 'opacity-60'}
         />
       </span>
     );
@@ -150,7 +369,7 @@ export const SciFiPanel: React.FC<SciFiPanelProps> = ({
     <div
       className={`relative rounded-xl ${className}`}
       style={{
-        backgroundColor: 'rgba(4, 15, 17, 0.88)',
+        backgroundColor: 'rgba(4, 15, 17, 0.9)',
         borderStyle: 'solid',
         borderWidth: isModal ? '2px' : '1.5px',
         borderColor: 'transparent',
@@ -296,45 +515,70 @@ interface SciFiBarProps {
   readonly heightClass?: string;
   readonly fillClassName?: string;
   readonly useMintSpriteFill?: boolean;
+  readonly segmented?: boolean;
   readonly thresholdMarkerPercent?: number;
 }
 
 /**
- * Barra de progreso inspirada en Bar_1 + Slider_1 con acabado sci-fi de alto contraste.
+ * Barra de progreso táctica con soporte para acabado segmentado (BqBarGreen + BarGreen)
+ * y brillo superior para máxima legibilidad en el HUD de combate y menús.
  */
 export const SciFiBar: React.FC<SciFiBarProps> = ({
   percent,
   heightClass = 'h-2',
   fillClassName = 'bg-teal-400',
   useMintSpriteFill = false,
+  segmented = false,
   thresholdMarkerPercent,
 }) => {
   const clamped = Math.min(100, Math.max(0, percent));
 
   return (
     <div
-      className={`relative w-full ${heightClass} rounded-full bg-[#041113] border border-teal-500/30 overflow-hidden shadow-inner`}
+      className={`relative w-full ${heightClass} rounded-full bg-[#041113] border border-teal-500/35 overflow-hidden shadow-inner`}
     >
       <div
-        className={`h-full rounded-full transition-all duration-100 ${
+        className={`relative h-full rounded-full transition-all duration-100 ${
           useMintSpriteFill ? '' : fillClassName
         }`}
         style={{
           width: `${clamped}%`,
           ...(useMintSpriteFill
             ? {
-                backgroundImage: `linear-gradient(90deg, #14b8a6 0%, #5eead4 65%, #a7f3d0 100%)`,
-                boxShadow: '0 0 10px rgba(94, 234, 212, 0.55)',
+                backgroundImage: `url("${GREEN_PACK_CHROME_ASSETS.BAR_FILL_GREEN}"), linear-gradient(90deg, #10b981 0%, #34d399 65%, #a7f3d0 100%)`,
+                backgroundSize: '100% 100%',
+                backgroundBlendMode: 'soft-light',
+                boxShadow: '0 0 10px rgba(52, 211, 153, 0.5)',
               }
             : {}),
         }}
-      />
+      >
+        {/* Brillo táctico superior sutil */}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[42%] bg-white/22 rounded-t-full"
+        />
+      </div>
+
+      {/* Superposición de segmentos inspirada en BqBarGreen (10 divisiones limpias) */}
+      {segmented && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 opacity-35 mix-blend-overlay"
+          style={{
+            backgroundImage: `url("${GREEN_PACK_CHROME_ASSETS.BAR_SEGMENTED_TRACK}")`,
+            backgroundSize: '100% 100%',
+          }}
+        />
+      )}
+
       {thresholdMarkerPercent !== undefined && (
         <div
-          className="absolute top-0 bottom-0 w-0.5 bg-yellow-300/85"
+          className="absolute top-0 bottom-0 w-0.5 bg-yellow-300/90 shadow-[0_0_6px_rgba(253,224,71,0.8)]"
           style={{ left: `${thresholdMarkerPercent}%` }}
         />
       )}
     </div>
   );
 };
+
