@@ -173,14 +173,25 @@ export class OnlineAudioController {
         return;
       }
 
-      case 'SAFE_ZONE_INTERCEPTED': {
+      case 'SAFE_ZONE_INTERCEPTED':
+      case 'STATION_HULL_INTERCEPTED': {
         if (nowMs - this.lastImpactSoundAtMs < IMPACT_THROTTLE_MS) {
           return;
         }
         this.lastImpactSoundAtMs = nowMs;
         this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
           volume: 0.26 * spatialGain,
-          detune: 480,
+          detune: event.kind === 'STATION_HULL_INTERCEPTED' ? 620 : 480,
+        });
+        return;
+      }
+
+      case 'PLAYER_DISEMBARKED':
+      case 'PLAYER_EMBARKED': {
+        const scale = isLocal ? 1 : 0.45 * spatialGain;
+        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.34 * scale,
+          detune: event.kind === 'PLAYER_DISEMBARKED' ? 420 : 220,
         });
         return;
       }

@@ -10,6 +10,9 @@ import {
 } from '../../shared/config/PolygonConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import {
+  STATION_PILOT_CONFIG,
+} from '../../shared/config/SpaceStationConfig';
+import {
   clamp,
   clampCircleWithinRect,
   distanceBetween,
@@ -18,6 +21,13 @@ import {
   rotateTo,
 } from '../../shared/math/GeometryMath';
 import { normalizeAngleRad } from '../../shared/math/PlayerPhysicsMath';
+import {
+  isCircleExcludedFromStationHull,
+  isPointInsideStationHull,
+  isSegmentIntersectingStationHull,
+  repelCircleFromStationHull,
+  signedDistanceToStationHull,
+} from '../../shared/math/StationCollisionMath';
 import {
   type EnemyAIState,
   type EnemyArchetypeConfigSpec,
@@ -32,6 +42,7 @@ import {
 } from '../schema/ArenaRoomState';
 import {
   getEvolutionDefinition,
+  isPlayerProtectedFromExteriorThreat,
   type ServerPlayerProgression,
 } from './ServerPlayerProgression';
 
@@ -100,14 +111,96 @@ function pointToSegmentDistanceSq(
   return dx * dx + dy * dy;
 }
 
-function isPlayerInsideSafeZone(player: PlayerSchema): boolean {
-  return isPointInsideCircle(
-    player.x,
-    player.y,
-    SAFE_ZONE_CONFIG.centerX,
-    SAFE_ZONE_CONFIG.centerY,
-    SAFE_ZONE_CONFIG.radiusPx
+function getWorldDimensions(state: ArenaRoomState): {
+  worldWidth: number;
+  worldHeight: number;
+  safeCenterX: number;
+  safeCenterY: number;
+  safeRadius: number;
+} {
+  return {
+    worldWidth: state.worldWidth || ARENA_CONFIG.worldWidth,
+    worldHeight: state.worldHeight || ARENA_CONFIG.worldHeight,
+    safeCenterX: state.safeZoneCenterX || SAFE_ZONE_CONFIG.centerX,
+    safeCenterY: state.safeZoneCenterY || SAFE_ZONE_CONFIG.centerY,
+    safeRadius: state.safeZoneRadius || SAFE_ZONE_CONFIG.radiusPx,
+  };
+}
+
+function isExteriorPointExcluded(
+  state: ArenaRoomState,
+  x: number,
+  y: number,
+  entityRadius: number,
+  minSafeDistFromCenter: number,
+  hullExtraBufferPx: number
+): boolean {
+  const { safeCenterX, safeCenterY } = getWorldDimensions(state);
+  const distCenter = distanceBetween(x, y, safeCenterX, safeCenterY);
+  if (distCenter < minSafeDistFromCenter + entityRadius) {
+    return true;
+  }
+  if (
+    state.stationLayoutActive &&
+    isCircleExcludedFromStationHull(x, y, entityRadius, hullExtraBufferPx)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function enforceExteriorEntityBoundaries(
+  state: ArenaRoomState,
+  x: number,
+  y: number,
+  entityRadius: number,
+  safeZoneMarginPx: number,
+  hullMarginPx: number
+): {
+  clamped: boolean;
+  position: { x: number; y: number };
+  outwardNormal: { x: number; y: number };
+} {
+  const { safeCenterX, safeCenterY, safeRadius } = getWorldDimensions(state);
+  let curX = x;
+  let curY = y;
+  let clamped = false;
+  let outwardNormal = { x: 1, y: 0 };
+
+  const safeRes = enforceOutsideCircularBoundary(
+    { x: curX, y: curY },
+    entityRadius,
+    safeCenterX,
+    safeCenterY,
+    safeRadius,
+    safeZoneMarginPx
   );
+  if (safeRes.clamped) {
+    curX = safeRes.position.x;
+    curY = safeRes.position.y;
+    clamped = true;
+    outwardNormal = safeRes.outwardNormal;
+  }
+
+  if (state.stationLayoutActive) {
+    const hullRes = repelCircleFromStationHull(
+      { x: curX, y: curY },
+      entityRadius,
+      hullMarginPx
+    );
+    if (hullRes.clamped) {
+      curX = hullRes.position.x;
+      curY = hullRes.position.y;
+      clamped = true;
+      outwardNormal = hullRes.outwardNormal;
+    }
+  }
+
+  return {
+    clamped,
+    position: { x: curX, y: curY },
+    outwardNormal,
+  };
 }
 
 /**
@@ -153,23 +246,23 @@ export class ServerWorldSimulation {
     this.initialized = true;
     const spec = ENEMY_ARCHETYPES[archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
     const padding = ENEMY_SPAWNER_CONFIG.mapPaddingPx;
-    const minSafeDist =
-      SAFE_ZONE_CONFIG.radiusPx + SAFE_ZONE_CONFIG.enemyRepelMarginPx;
+    const { worldWidth, worldHeight, safeRadius } = getWorldDimensions(state);
+    const minSafeDist = safeRadius + SAFE_ZONE_CONFIG.enemyRepelMarginPx;
 
     const clampedBounds = clampCircleWithinRect(
       x,
       y,
       spec.radius + 24,
-      ARENA_CONFIG.worldWidth,
-      ARENA_CONFIG.worldHeight
+      worldWidth,
+      worldHeight
     );
-    const exclusion = enforceOutsideCircularBoundary(
-      { x: clampedBounds.x, y: clampedBounds.y },
+    const exclusion = enforceExteriorEntityBoundaries(
+      state,
+      clampedBounds.x,
+      clampedBounds.y,
       spec.radius,
-      SAFE_ZONE_CONFIG.centerX,
-      SAFE_ZONE_CONFIG.centerY,
-      SAFE_ZONE_CONFIG.radiusPx,
-      SAFE_ZONE_CONFIG.enemyRepelMarginPx
+      SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+      STATION_PILOT_CONFIG.enemyHullRepelMarginPx
     );
 
     const finalX = exclusion.position.x;
@@ -197,6 +290,7 @@ export class ServerWorldSimulation {
     state.enemies.set(id, enemy);
 
     const patrolTarget = this.pickPatrolPointNear(
+      state,
       finalX,
       finalY,
       padding,
@@ -260,9 +354,10 @@ export class ServerWorldSimulation {
     const dtSec = clampedDeltaMs / 1000;
     this.elapsedMs += clampedDeltaMs;
 
+    const { worldWidth, worldHeight, safeCenterX, safeCenterY, safeRadius } =
+      getWorldDimensions(state);
     const padding = ENEMY_SPAWNER_CONFIG.mapPaddingPx;
-    const minSafeDist =
-      SAFE_ZONE_CONFIG.radiusPx + SAFE_ZONE_CONFIG.enemyRepelMarginPx;
+    const minSafeDist = safeRadius + SAFE_ZONE_CONFIG.enemyRepelMarginPx;
 
     // Recopilar jugadores válidos una sola vez por tick
     const activePlayers: PlayerSchema[] = [];
@@ -285,8 +380,14 @@ export class ServerWorldSimulation {
       const spec =
         ENEMY_ARCHETYPES[ai.archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
 
-      // 1. Selección autoritativa de objetivo fuera de Zona Segura
-      const target = this.selectTargetPlayer(enemy, ai, spec, activePlayers);
+      // 1. Selección autoritativa de objetivo fuera de Zona Segura / casco de estación
+      const target = this.selectTargetPlayer(
+        state,
+        enemy,
+        ai,
+        spec,
+        activePlayers
+      );
 
       let distToTarget = Number.POSITIVE_INFINITY;
       if (target) {
@@ -315,6 +416,7 @@ export class ServerWorldSimulation {
 
       if (ai.aiState === 'PATROL' || !target) {
         const patrolMove = this.computePatrolVelocity(
+          state,
           enemy,
           ai,
           spec,
@@ -363,12 +465,12 @@ export class ServerWorldSimulation {
       desiredVx += sepX;
       desiredVy += sepY;
 
-      // 5. Repulsión proactiva del perímetro de la Zona Segura
-      const dxZone = enemy.x - SAFE_ZONE_CONFIG.centerX;
-      const dyZone = enemy.y - SAFE_ZONE_CONFIG.centerY;
+      // 5. Repulsión proactiva del perímetro de Zona Segura y del casco rectangular STATION_HULL_RECT
+      const dxZone = enemy.x - safeCenterX;
+      const dyZone = enemy.y - safeCenterY;
       const distZone = Math.hypot(dxZone, dyZone);
       const bufferZoneDist =
-        SAFE_ZONE_CONFIG.radiusPx +
+        safeRadius +
         spec.radius +
         SAFE_ZONE_CONFIG.enemyRepelMarginPx +
         38;
@@ -384,6 +486,31 @@ export class ServerWorldSimulation {
           ((bufferZoneDist - distZone) / Math.max(1, bufferZoneDist)) * 220;
         desiredVx += nx * repelStrength;
         desiredVy += ny * repelStrength;
+      }
+
+      if (state.stationLayoutActive) {
+        const hullBuffer =
+          spec.radius + STATION_PILOT_CONFIG.enemyHullRepelMarginPx + 42;
+        const hullDist = signedDistanceToStationHull(enemy.x, enemy.y);
+        if (hullDist < hullBuffer) {
+          const hullRepel = repelCircleFromStationHull(
+            { x: enemy.x, y: enemy.y },
+            spec.radius,
+            STATION_PILOT_CONFIG.enemyHullRepelMarginPx + 42
+          );
+          const nx = hullRepel.outwardNormal.x;
+          const ny = hullRepel.outwardNormal.y;
+          const inwardDot = desiredVx * nx + desiredVy * ny;
+          if (inwardDot < 0) {
+            desiredVx -= inwardDot * nx;
+            desiredVy -= inwardDot * ny;
+          }
+          const repelStrength =
+            ((hullBuffer - Math.max(0, hullDist)) / Math.max(1, hullBuffer)) *
+            240;
+          desiredVx += nx * repelStrength;
+          desiredVy += ny * repelStrength;
+        }
       }
 
       // Limitar velocidad máxima según estado
@@ -412,8 +539,8 @@ export class ServerWorldSimulation {
         nextX,
         nextY,
         spec.radius + 24,
-        ARENA_CONFIG.worldWidth,
-        ARENA_CONFIG.worldHeight,
+        worldWidth,
+        worldHeight,
         ai.vx,
         ai.vy
       );
@@ -422,14 +549,14 @@ export class ServerWorldSimulation {
       ai.vx = bounds.vx;
       ai.vy = bounds.vy;
 
-      // Exclusión dura de la Zona Segura (ningún enemigo puede entrar jamás)
-      const exclusion = enforceOutsideCircularBoundary(
-        { x: nextX, y: nextY },
+      // Exclusión dura de Zona Segura + casco rectangular STATION_HULL_RECT (4 caras y 4 esquinas)
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        nextX,
+        nextY,
         spec.radius,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY,
-        SAFE_ZONE_CONFIG.radiusPx,
-        SAFE_ZONE_CONFIG.enemyRepelMarginPx
+        SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+        STATION_PILOT_CONFIG.enemyHullRepelMarginPx
       );
       if (exclusion.clamped) {
         nextX = exclusion.position.x;
@@ -442,6 +569,7 @@ export class ServerWorldSimulation {
         }
         if (ai.aiState === 'PATROL') {
           const diverted = this.pickPatrolPointNear(
+            state,
             nextX,
             nextY,
             padding,
@@ -541,7 +669,8 @@ export class ServerWorldSimulation {
     if (!this.initialized || deltaMs <= 0) return;
     const dtSec = Math.min(deltaMs, 120) / 1000;
 
-    // 1. Avanzar proyectiles (aliados y enemigos) y resolver impactos
+    const { worldWidth, worldHeight, safeCenterX, safeCenterY, safeRadius } =
+      getWorldDimensions(state);
     const toRemoveProjectiles: string[] = [];
 
     state.projectiles.forEach((proj, projId) => {
@@ -563,9 +692,9 @@ export class ServerWorldSimulation {
       const nextY = prevY + proj.vy * dtSec;
       if (
         nextX < 0 ||
-        nextX > ARENA_CONFIG.worldWidth ||
+        nextX > worldWidth ||
         nextY < 0 ||
-        nextY > ARENA_CONFIG.worldHeight
+        nextY > worldHeight
       ) {
         toRemoveProjectiles.push(projId);
         return;
@@ -574,13 +703,31 @@ export class ServerWorldSimulation {
       proj.x = Math.round(nextX * 10) / 10;
       proj.y = Math.round(nextY * 10) / 10;
 
-      // RAMA A: Proyectiles ENEMIGOS -> bloqueados por Zona Segura o impactan a jugadores (con Parry)
+      // RAMA A: Proyectiles ENEMIGOS exteriores -> bloqueados por casco STATION_HULL_RECT o Zona Segura, o impactan jugadores
       if (rt.faction === 'ENEMY') {
-        const safeShieldRadius = SAFE_ZONE_CONFIG.radiusPx + rt.radius;
+        if (
+          state.stationLayoutActive &&
+          isSegmentIntersectingStationHull(prevX, prevY, nextX, nextY, rt.radius)
+        ) {
+          rt.consumed = true;
+          progression.emitCombatEvent({
+            kind: 'STATION_HULL_INTERCEPTED',
+            sessionId: '',
+            enemyId: rt.ownerSessionId,
+            x: proj.x,
+            y: proj.y,
+            radiusPx: rt.radius + 6,
+            colorHex: '#38bdf8',
+          });
+          toRemoveProjectiles.push(projId);
+          return;
+        }
+
+        const safeShieldRadius = safeRadius + rt.radius;
         if (
           pointToSegmentDistanceSq(
-            SAFE_ZONE_CONFIG.centerX,
-            SAFE_ZONE_CONFIG.centerY,
+            safeCenterX,
+            safeCenterY,
             prevX,
             prevY,
             nextX,
@@ -606,7 +753,7 @@ export class ServerWorldSimulation {
         state.players.forEach((player) => {
           if (resolvedAgainstPlayer || rt.consumed) return;
           if (!player.connected || player.isDefeated) return;
-          if (isPlayerInsideSafeZone(player)) return;
+          if (isPlayerProtectedFromExteriorThreat(state, player)) return;
 
           const evo = getEvolutionDefinition(player.currentEvolutionId);
           const hitRadius = evo.hull.radius + rt.radius;
@@ -654,7 +801,24 @@ export class ServerWorldSimulation {
         return;
       }
 
-      // RAMA B: Proyectiles de JUGADORES (o reflejados con Parry) -> polígonos y enemigos (cero fuego amigo)
+      // RAMA B: Proyectiles de JUGADORES (o reflejados con Parry) -> bloqueados por casco exterior, o impactan polígonos y enemigos
+      if (
+        state.stationLayoutActive &&
+        isSegmentIntersectingStationHull(prevX, prevY, nextX, nextY, rt.radius)
+      ) {
+        rt.consumed = true;
+        progression.emitCombatEvent({
+          kind: 'STATION_HULL_INTERCEPTED',
+          sessionId: rt.ownerSessionId,
+          x: proj.x,
+          y: proj.y,
+          radiusPx: rt.radius + 4,
+          colorHex: '#38bdf8',
+        });
+        toRemoveProjectiles.push(projId);
+        return;
+      }
+
       const owner = state.players.get(rt.ownerSessionId);
       let hit = false;
       let hitTargetKind: 'POLYGON' | 'ENEMY' = 'POLYGON';
@@ -755,10 +919,10 @@ export class ServerWorldSimulation {
       progression.removeProjectile(state, id);
     }
 
-    // 2. Daño por contacto de enemigos y polígonos a jugadores fuera de Zona Segura
+    // 2. Daño por contacto de enemigos y polígonos a jugadores fuera de Zona Segura / casco estación
     state.players.forEach((player) => {
       if (!player.connected || player.isDefeated) return;
-      if (isPlayerInsideSafeZone(player)) return;
+      if (isPlayerProtectedFromExteriorThreat(state, player)) return;
       if (!progression.canTakeContactDamage(player.sessionId)) return;
 
       const evo = getEvolutionDefinition(player.currentEvolutionId);
@@ -829,22 +993,33 @@ export class ServerWorldSimulation {
     attacker: PlayerSchema,
     progression: ServerPlayerProgression
   ): void {
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
     const pushDistance = Math.min(180, Math.max(48, pushForce * 0.32));
 
     state.polygons.forEach((poly, id) => {
       const dist = distanceBetween(centerX, centerY, poly.x, poly.y);
       if (dist > radiusPx || dist <= 0.001) return;
+      const motion = this.polygonMotion.get(id);
+      const polyRadius = motion?.radius ?? 24;
       const nx = (poly.x - centerX) / dist;
       const ny = (poly.y - centerY) / dist;
       const pushed = clampCircleWithinRect(
         poly.x + nx * pushDistance,
         poly.y + ny * pushDistance,
         40,
-        ARENA_CONFIG.worldWidth,
-        ARENA_CONFIG.worldHeight
+        worldWidth,
+        worldHeight
       );
-      poly.x = Math.round(pushed.x * 10) / 10;
-      poly.y = Math.round(pushed.y * 10) / 10;
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        pushed.x,
+        pushed.y,
+        polyRadius,
+        24,
+        24
+      );
+      poly.x = Math.round(exclusion.position.x * 10) / 10;
+      poly.y = Math.round(exclusion.position.y * 10) / 10;
       if (damage > 0) {
         this.damagePolygon(state, id, poly, damage, attacker, progression);
       }
@@ -861,16 +1036,16 @@ export class ServerWorldSimulation {
         enemy.x + nx * pushDistance,
         enemy.y + ny * pushDistance,
         radius + 24,
-        ARENA_CONFIG.worldWidth,
-        ARENA_CONFIG.worldHeight
+        worldWidth,
+        worldHeight
       );
-      const exclusion = enforceOutsideCircularBoundary(
-        { x: pushed.x, y: pushed.y },
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        pushed.x,
+        pushed.y,
         radius,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY,
-        SAFE_ZONE_CONFIG.radiusPx,
-        SAFE_ZONE_CONFIG.enemyRepelMarginPx
+        SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+        STATION_PILOT_CONFIG.enemyHullRepelMarginPx
       );
       enemy.x = Math.round(exclusion.position.x * 10) / 10;
       enemy.y = Math.round(exclusion.position.y * 10) / 10;
@@ -890,6 +1065,7 @@ export class ServerWorldSimulation {
   }
 
   private selectTargetPlayer(
+    state: ArenaRoomState,
     enemy: EnemySchema,
     ai: EnemyAIStateRuntime,
     spec: EnemyArchetypeConfigSpec,
@@ -901,8 +1077,8 @@ export class ServerWorldSimulation {
     let currentTargetDist = Number.POSITIVE_INFINITY;
 
     for (const player of activePlayers) {
-      // Los jugadores protegidos dentro de la Zona Segura nunca son objetivos atacables
-      if (isPlayerInsideSafeZone(player)) {
+      // Los jugadores protegidos dentro del casco de la estación o Zona Segura nunca son objetivos exteriores
+      if (isPlayerProtectedFromExteriorThreat(state, player)) {
         continue;
       }
 
@@ -949,6 +1125,7 @@ export class ServerWorldSimulation {
   }
 
   private computePatrolVelocity(
+    state: ArenaRoomState,
     enemy: EnemySchema,
     ai: EnemyAIStateRuntime,
     spec: EnemyArchetypeConfigSpec,
@@ -981,6 +1158,7 @@ export class ServerWorldSimulation {
       isStuck
     ) {
       const nextTarget = this.pickPatrolPointNear(
+        state,
         enemy.x,
         enemy.y,
         padding,
@@ -1129,8 +1307,12 @@ export class ServerWorldSimulation {
     distToTarget: number,
     targetAimAngle: number
   ): void {
-    // Verificación redundante: jamás disparar contra jugadores dentro de Zona Segura o derrotados
-    if (target.isDefeated || !target.connected || isPlayerInsideSafeZone(target)) {
+    // Verificación redundante: jamás disparar desde el exterior contra jugadores protegidos o derrotados
+    if (
+      target.isDefeated ||
+      !target.connected ||
+      isPlayerProtectedFromExteriorThreat(state, target)
+    ) {
       this.clearEnemyTelegraphAndBurst(enemy, ai);
       return;
     }
@@ -1223,15 +1405,22 @@ export class ServerWorldSimulation {
       const spawnY = enemy.y + muzzleLocalX * sinA + muzzleLocalY * cosA;
       const shotAngle = normalizeAngleRad(enemy.aimAngle + mount.angleOffsetRad);
 
-      // Protección extra: no generar proyectiles enemigos dentro de Zona Segura
+      // Protección extra: no generar proyectiles enemigos dentro de Zona Segura ni dentro del casco STATION_HULL_RECT
+      const { safeCenterX, safeCenterY, safeRadius } = getWorldDimensions(state);
       if (
         isPointInsideCircle(
           spawnX,
           spawnY,
-          SAFE_ZONE_CONFIG.centerX,
-          SAFE_ZONE_CONFIG.centerY,
-          SAFE_ZONE_CONFIG.radiusPx + spec.weapon.projectileSpec.radius
-        )
+          safeCenterX,
+          safeCenterY,
+          safeRadius + spec.weapon.projectileSpec.radius
+        ) ||
+        (state.stationLayoutActive &&
+          isPointInsideStationHull(
+            spawnX,
+            spawnY,
+            spec.weapon.projectileSpec.radius
+          ))
       ) {
         continue;
       }
@@ -1323,10 +1512,13 @@ export class ServerWorldSimulation {
 
     const nextType = this.pickWeightedPolygonType();
     const spec = POLYGON_ARCHETYPES[nextType];
+    const { safeRadius } = getWorldDimensions(state);
     const pos = this.findSafeWorldPosition(
+      state,
       POLYGON_SPAWNER_CONFIG.mapPaddingPx,
-      SAFE_ZONE_CONFIG.radiusPx + 95,
-      spec.radius
+      safeRadius + 95,
+      spec.radius,
+      STATION_PILOT_CONFIG.polygonSpawnExclusionBufferPx
     );
     this.polygonSeqCounter += 1;
     const nextId = `poly-${this.polygonSeqCounter}`;
@@ -1369,13 +1561,13 @@ export class ServerWorldSimulation {
     const nextHp = Math.max(0, enemy.hp - reduced);
     enemy.hp = nextHp;
 
-    // Si recibe fuego desde fuera de Zona Segura, el enemigo alerta su foco hacia el atacante
+    // Si recibe fuego desde fuera de Zona Segura / casco estación, el enemigo alerta su foco hacia el atacante
     if (
       nextHp > 0 &&
       attacker &&
       attacker.connected &&
       !attacker.isDefeated &&
-      !isPlayerInsideSafeZone(attacker)
+      !isPlayerProtectedFromExteriorThreat(state, attacker)
     ) {
       const ai = this.enemyAI.get(enemyId);
       if (ai && ai.aiState === 'PATROL') {
@@ -1416,10 +1608,13 @@ export class ServerWorldSimulation {
     state.enemies.delete(enemyId);
     this.enemyAI.delete(enemyId);
 
+    const { safeRadius } = getWorldDimensions(state);
     const pos = this.findSafeWorldPosition(
+      state,
       ENEMY_SPAWNER_CONFIG.mapPaddingPx,
-      SAFE_ZONE_CONFIG.radiusPx + SAFE_ZONE_CONFIG.enemySpawnBufferPx,
-      spec.radius
+      safeRadius + SAFE_ZONE_CONFIG.enemySpawnBufferPx,
+      spec.radius,
+      STATION_PILOT_CONFIG.enemySpawnExclusionBufferPx
     );
     this.spawnEnemyForSimulation(state, spec.id, pos.x, pos.y);
   }
@@ -1427,12 +1622,19 @@ export class ServerWorldSimulation {
   private spawnInitialPolygons(state: ArenaRoomState): void {
     const count = POLYGON_SPAWNER_CONFIG.initialCount;
     const padding = POLYGON_SPAWNER_CONFIG.mapPaddingPx;
-    const minSafeDist = SAFE_ZONE_CONFIG.radiusPx + 95;
+    const { safeRadius } = getWorldDimensions(state);
+    const minSafeDist = safeRadius + 95;
 
     for (let i = 1; i <= count; i++) {
       const polygonType = this.pickWeightedPolygonType();
       const spec = POLYGON_ARCHETYPES[polygonType];
-      const pos = this.findSafeWorldPosition(padding, minSafeDist, spec.radius);
+      const pos = this.findSafeWorldPosition(
+        state,
+        padding,
+        minSafeDist,
+        spec.radius,
+        STATION_PILOT_CONFIG.polygonSpawnExclusionBufferPx
+      );
 
       this.polygonSeqCounter += 1;
       const id = `poly-${this.polygonSeqCounter}`;
@@ -1462,8 +1664,8 @@ export class ServerWorldSimulation {
   private spawnInitialEnemies(state: ArenaRoomState): void {
     const count = ENEMY_SPAWNER_CONFIG.initialCount;
     const padding = ENEMY_SPAWNER_CONFIG.mapPaddingPx;
-    const minSafeDist =
-      SAFE_ZONE_CONFIG.radiusPx + SAFE_ZONE_CONFIG.enemySpawnBufferPx;
+    const { safeRadius } = getWorldDimensions(state);
+    const minSafeDist = safeRadius + SAFE_ZONE_CONFIG.enemySpawnBufferPx;
     const totalZones =
       ENEMY_SPAWNER_CONFIG.zoneGridDivisions *
       ENEMY_SPAWNER_CONFIG.zoneGridDivisions;
@@ -1478,6 +1680,7 @@ export class ServerWorldSimulation {
       const spec = ENEMY_ARCHETYPES[archetypeId];
       const zoneIndex = (i * 2) % totalZones;
       const pos = this.findEnemySpawnPosition(
+        state,
         zoneIndex,
         padding,
         minSafeDist,
@@ -1490,6 +1693,7 @@ export class ServerWorldSimulation {
   }
 
   private stepPolygons(state: ArenaRoomState, dtSec: number): void {
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
     state.polygons.forEach((poly, id) => {
       const motion = this.polygonMotion.get(id);
       if (!motion) return;
@@ -1501,8 +1705,8 @@ export class ServerWorldSimulation {
         nextX,
         nextY,
         motion.radius + 16,
-        ARENA_CONFIG.worldWidth,
-        ARENA_CONFIG.worldHeight,
+        worldWidth,
+        worldHeight,
         motion.vx,
         motion.vy
       );
@@ -1516,12 +1720,12 @@ export class ServerWorldSimulation {
       nextX = bounds.x;
       nextY = bounds.y;
 
-      const exclusion = enforceOutsideCircularBoundary(
-        { x: nextX, y: nextY },
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        nextX,
+        nextY,
         motion.radius,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY,
-        SAFE_ZONE_CONFIG.radiusPx,
+        24,
         24
       );
       if (exclusion.clamped) {
@@ -1570,47 +1774,70 @@ export class ServerWorldSimulation {
   }
 
   private findSafeWorldPosition(
+    state: ArenaRoomState,
     padding: number,
     minSafeDistFromCenter: number,
-    entityRadius: number
+    entityRadius: number,
+    hullExtraBufferPx: number = STATION_PILOT_CONFIG.polygonSpawnExclusionBufferPx
   ): { x: number; y: number } {
+    const { worldWidth, worldHeight, safeCenterX, safeCenterY } =
+      getWorldDimensions(state);
     const minX = padding + entityRadius;
-    const maxX = ARENA_CONFIG.worldWidth - padding - entityRadius;
+    const maxX = worldWidth - padding - entityRadius;
     const minY = padding + entityRadius;
-    const maxY = ARENA_CONFIG.worldHeight - padding - entityRadius;
+    const maxY = worldHeight - padding - entityRadius;
 
-    for (let attempt = 0; attempt < 36; attempt++) {
+    for (let attempt = 0; attempt < 48; attempt++) {
       const x = minX + Math.random() * (maxX - minX);
       const y = minY + Math.random() * (maxY - minY);
-      const distCenter = distanceBetween(
-        x,
-        y,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY
-      );
-      if (distCenter >= minSafeDistFromCenter + entityRadius) {
+      if (
+        !isExteriorPointExcluded(
+          state,
+          x,
+          y,
+          entityRadius,
+          minSafeDistFromCenter,
+          hullExtraBufferPx
+        )
+      ) {
         return { x, y };
       }
     }
 
     const angle = Math.random() * Math.PI * 2;
-    const fallbackDist = minSafeDistFromCenter + entityRadius + 160;
-    return {
-      x: SAFE_ZONE_CONFIG.centerX + Math.cos(angle) * fallbackDist,
-      y: SAFE_ZONE_CONFIG.centerY + Math.sin(angle) * fallbackDist,
-    };
+    const hullFallbackMin = state.stationLayoutActive ? 1850 + hullExtraBufferPx : 0;
+    const fallbackDist =
+      Math.max(minSafeDistFromCenter, hullFallbackMin) + entityRadius + 160;
+    const clamped = clampCircleWithinRect(
+      safeCenterX + Math.cos(angle) * fallbackDist,
+      safeCenterY + Math.sin(angle) * fallbackDist,
+      padding + entityRadius,
+      worldWidth,
+      worldHeight
+    );
+    const finalRes = enforceExteriorEntityBoundaries(
+      state,
+      clamped.x,
+      clamped.y,
+      entityRadius,
+      minSafeDistFromCenter,
+      hullExtraBufferPx
+    );
+    return finalRes.position;
   }
 
   private findEnemySpawnPosition(
+    state: ArenaRoomState,
     zoneIndex: number,
     padding: number,
     minSafeDistFromCenter: number,
     entityRadius: number,
     existing: readonly { x: number; y: number }[]
   ): { x: number; y: number } {
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
     const divisions = ENEMY_SPAWNER_CONFIG.zoneGridDivisions;
-    const usableW = ARENA_CONFIG.worldWidth - padding * 2;
-    const usableH = ARENA_CONFIG.worldHeight - padding * 2;
+    const usableW = worldWidth - padding * 2;
+    const usableH = worldHeight - padding * 2;
     const cellW = usableW / divisions;
     const cellH = usableH / divisions;
     const col = zoneIndex % divisions;
@@ -1618,7 +1845,7 @@ export class ServerWorldSimulation {
 
     const minSpacing = ENEMY_SPAWNER_CONFIG.minDistanceBetweenEnemiesPx;
 
-    for (let attempt = 0; attempt < 30; attempt++) {
+    for (let attempt = 0; attempt < 36; attempt++) {
       const useCell = attempt < 18;
       const x = useCell
         ? padding + col * cellW + Math.random() * cellW
@@ -1627,13 +1854,16 @@ export class ServerWorldSimulation {
         ? padding + row * cellH + Math.random() * cellH
         : padding + Math.random() * usableH;
 
-      const distCenter = distanceBetween(
-        x,
-        y,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY
-      );
-      if (distCenter < minSafeDistFromCenter + entityRadius) {
+      if (
+        isExteriorPointExcluded(
+          state,
+          x,
+          y,
+          entityRadius,
+          minSafeDistFromCenter,
+          STATION_PILOT_CONFIG.enemySpawnExclusionBufferPx
+        )
+      ) {
         continue;
       }
 
@@ -1646,44 +1876,53 @@ export class ServerWorldSimulation {
     }
 
     return this.findSafeWorldPosition(
+      state,
       padding,
       minSafeDistFromCenter + 80,
-      entityRadius
+      entityRadius,
+      STATION_PILOT_CONFIG.enemySpawnExclusionBufferPx
     );
   }
 
   private pickPatrolPointNear(
+    state: ArenaRoomState,
     originX: number,
     originY: number,
     padding: number,
     minSafeDistFromCenter: number,
     entityRadius: number
   ): { x: number; y: number } {
-    for (let attempt = 0; attempt < 16; attempt++) {
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+    for (let attempt = 0; attempt < 20; attempt++) {
       const angle = Math.random() * Math.PI * 2;
       const dist = 240 + Math.random() * 440;
       const clamped = clampCircleWithinRect(
         originX + Math.cos(angle) * dist,
         originY + Math.sin(angle) * dist,
         padding + entityRadius,
-        ARENA_CONFIG.worldWidth,
-        ARENA_CONFIG.worldHeight
+        worldWidth,
+        worldHeight
       );
-      const distCenter = distanceBetween(
-        clamped.x,
-        clamped.y,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY
-      );
-      if (distCenter >= minSafeDistFromCenter + entityRadius) {
+      if (
+        !isExteriorPointExcluded(
+          state,
+          clamped.x,
+          clamped.y,
+          entityRadius,
+          minSafeDistFromCenter,
+          STATION_PILOT_CONFIG.enemyHullRepelMarginPx + 60
+        )
+      ) {
         return { x: clamped.x, y: clamped.y };
       }
     }
 
     return this.findSafeWorldPosition(
+      state,
       padding,
       minSafeDistFromCenter,
-      entityRadius
+      entityRadius,
+      STATION_PILOT_CONFIG.enemyHullRepelMarginPx + 60
     );
   }
 }

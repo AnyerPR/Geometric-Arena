@@ -18,16 +18,58 @@ import {
 import { PARRY_DEFAULT_CONFIG } from '../../shared/config/ParryConfig';
 import { POLYGON_ARCHETYPES } from '../../shared/config/PolygonConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
+import {
+  computeReactorCoolingRatePerSecC,
+  computeReactorHeatGenerationPerSecC,
+  computeReactorTotalConsumptionMw,
+  getHangarBayByIndex,
+  getShipCalibrationProfileById,
+  HANGAR_BAYS,
+  isValidReactorCircuitId,
+  isValidReactorCircuitLevel,
+  isValidSecurityAlarmLevel,
+  isValidSecurityCameraId,
+  isValidSecurityTurretId,
+  isValidShipCalibrationProfileId,
+  PASSIVE_BAY_REPAIR_PERCENT_PER_SEC,
+  PILOT_BASE_MAX_HP,
+  REACTOR_CIRCUITS,
+  STATION_INTERIOR_DOORS,
+  STATION_INTERIOR_TURRETS,
+  STATION_QUICK_REPAIR_OPTIONS_CONFIG,
+  STATION_REACTOR_CONFIG,
+  STATION_SECURITY_CAMERAS,
+  STATION_SECURITY_CONFIG,
+  STATION_TERMINALS,
+  type ReactorCircuitId,
+  type ReactorCircuitLevel,
+  type SecurityAlarmLevel,
+  type SecurityCameraId,
+  type SecurityDoorControlMode,
+  type SecurityEventLogEntry,
+  type SecurityTurretId,
+  type SecurityTurretState,
+  type ShipCalibrationProfileId,
+  type StationTerminalId,
+} from '../../shared/config/SpaceStationConfig';
 import { resolveThermalConfigForEvolution } from '../../shared/config/WeaponHeatConfig';
 import {
   distanceBetween,
   isPointInsideCircle,
 } from '../../shared/math/GeometryMath';
 import {
+  canLockDoorWhilePreservingEvacuation,
+  computePassiveBayRepairHp,
+  isPilotNearAssignedBay,
+  isPointInsideStationHull,
+  isShipInDisembarkRangeOfBay,
+} from '../../shared/math/StationCollisionMath';
+import {
   ONLINE_COOP_RULES,
   type EvolutionResultPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventInput,
+  type ReactorControlActionType,
 } from '../../shared/protocol/GameProtocol';
 import {
   type AuxiliarySkillSlotKey,
@@ -44,7 +86,10 @@ import {
   type PlayerSchema,
   ProjectileSchema,
 } from '../schema/ArenaRoomState';
-import { computeSafeZoneSpawnPosition } from './ServerPlayerSimulation';
+import {
+  computeHangarBaySpawnPosition,
+  computeSafeZoneSpawnPosition,
+} from './ServerPlayerSimulation';
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
   EVOLUTION_DEFINITIONS.map((def) => [def.id, def])
@@ -80,6 +125,7 @@ interface PlayerCombatRuntime {
   parryBannerRemainingMs: number;
   lastKilledEnemyArchetype: EnemyArchetypeId | null;
   sameArchetypeKillStreak: number;
+  shipHpPrecise: number;
   slot1: PlayerAuxSlotRuntime;
   slot2: PlayerAuxSlotRuntime;
 }
@@ -121,6 +167,55 @@ export function getEvolutionDefinition(
   evolutionId: string
 ): EvolutionDefinitionSpec {
   return EVOLUTION_BY_ID.get(evolutionId) ?? BASE_EVOLUTION;
+}
+
+/**
+ * Mantiene `currentHp` y `maxHp` compatibles con el HUD actual reflejando la entidad activa
+ * (`PILOT` o `SHIP`) sin mezclar las barras de salud independientes de nave y piloto.
+ */
+export function syncActiveHealthToHud(player: PlayerSchema): void {
+  if (player.controlMode === 'PILOT') {
+    const pilotMax = Math.max(1, player.pilotMaxHp || PILOT_BASE_MAX_HP);
+    player.pilotMaxHp = pilotMax;
+    player.pilotCurrentHp = Math.min(pilotMax, Math.max(0, player.pilotCurrentHp));
+    player.maxHp = player.pilotMaxHp;
+    player.currentHp = player.pilotCurrentHp;
+  } else {
+    const shipMax = Math.max(1, player.shipMaxHp || player.maxHp || BASE_EVOLUTION.maxHealth);
+    player.shipMaxHp = shipMax;
+    player.shipCurrentHp = Math.min(shipMax, Math.max(0, player.shipCurrentHp));
+    player.maxHp = player.shipMaxHp;
+    player.currentHp = player.shipCurrentHp;
+  }
+}
+
+/**
+ * Determina si un jugador está protegido frente a amenazas EXTERIORES
+ * (separando físicamente `STATION_HULL_RECT` de las reglas de `SAFE_ZONE_CONFIG`
+ * y dejando preparada la vía independiente para futuras invasiones interiores).
+ */
+export function isPlayerProtectedFromExteriorThreat(
+  state: ArenaRoomState,
+  player: PlayerSchema
+): boolean {
+  if (
+    state.stationLayoutActive &&
+    (player.controlMode === 'PILOT' ||
+      isPointInsideStationHull(player.x, player.y))
+  ) {
+    return true;
+  }
+
+  const safeCenterX = state.safeZoneCenterX || SAFE_ZONE_CONFIG.centerX;
+  const safeCenterY = state.safeZoneCenterY || SAFE_ZONE_CONFIG.centerY;
+  const safeRadius = state.safeZoneRadius || SAFE_ZONE_CONFIG.radiusPx;
+  return isPointInsideCircle(
+    player.x,
+    player.y,
+    safeCenterX,
+    safeCenterY,
+    safeRadius
+  );
 }
 
 export function getPlayerEvolutionBranch(player: PlayerSchema): EvolutionBranch {
@@ -170,14 +265,32 @@ export function computeAvailableEvolutionIdsForPlayer(
 export class ServerPlayerProgression {
   private readonly runtimeBySession = new Map<string, PlayerCombatRuntime>();
   private readonly projectileRuntime = new Map<string, ServerProjectileRuntime>();
+  private readonly doorLockRemainingMsByDoorId = new Map<string, number>();
   private readonly hooks: ServerProgressionHooks;
   private projectileCounter: number = 0;
+  private securityLogCounter: number = 0;
+  private reactorTempPrecise: number = STATION_REACTOR_CONFIG.ambientTemperatureC;
 
   constructor(hooks: ServerProgressionHooks) {
     this.hooks = hooks;
   }
 
   public registerPlayer(player: PlayerSchema): void {
+    // Compatibilidad con arneses de prueba que fijan directamente maxHp/currentHp en modo SHIP
+    if (player.controlMode !== 'PILOT') {
+      if (player.maxHp > 0 && player.shipMaxHp !== player.maxHp) {
+        player.shipMaxHp = player.maxHp;
+      }
+      if (player.shipCurrentHp !== player.currentHp) {
+        player.shipCurrentHp = Math.min(player.shipMaxHp, player.currentHp);
+      }
+    }
+    if (player.pilotMaxHp <= 0) {
+      player.pilotMaxHp = PILOT_BASE_MAX_HP;
+      player.pilotCurrentHp = PILOT_BASE_MAX_HP;
+    }
+    syncActiveHealthToHud(player);
+
     this.runtimeBySession.set(player.sessionId, {
       fireCooldownRemainingMs: 0,
       contactDamageCooldownMs: 0,
@@ -185,6 +298,7 @@ export class ServerPlayerProgression {
       parryBannerRemainingMs: 0,
       lastKilledEnemyArchetype: null,
       sameArchetypeKillStreak: 0,
+      shipHpPrecise: player.shipCurrentHp,
       slot1: {
         activeDurationMs: 0,
         cooldownDurationMs: 0,
@@ -400,15 +514,23 @@ export class ServerPlayerProgression {
       player.selectedBranch = targetDef.branch;
     }
 
-    const prevMaxHp = player.maxHp;
+    const prevShipMaxHp = player.shipMaxHp || player.maxHp;
     player.currentEvolutionId = targetDef.id;
     unlocked.add(targetDef.id);
     player.unlockedEvolutionIdsCsv = joinCsv(unlocked);
 
-    // Escalar vida máxima sumando la diferencia positiva (igual que offline)
-    const hpDelta = Math.max(0, targetDef.maxHealth - prevMaxHp);
-    player.maxHp = targetDef.maxHealth;
-    player.currentHp = Math.min(player.maxHp, player.currentHp + hpDelta);
+    // Escalar vida máxima de la nave sumando la diferencia positiva (igual que offline)
+    const hpDelta = Math.max(0, targetDef.maxHealth - prevShipMaxHp);
+    player.shipMaxHp = targetDef.maxHealth;
+    player.shipCurrentHp = Math.min(
+      player.shipMaxHp,
+      (player.shipCurrentHp || player.currentHp) + hpDelta
+    );
+    const evoRt = this.runtimeBySession.get(player.sessionId);
+    if (evoRt) {
+      evoRt.shipHpPrecise = player.shipCurrentHp;
+    }
+    syncActiveHealthToHud(player);
 
     // Actualizar perfil térmico
     const thermal = resolveThermalConfigForEvolution(
@@ -462,7 +584,11 @@ export class ServerPlayerProgression {
     const rt = this.runtimeBySession.get(player.sessionId);
     if (!rt) return;
 
-    if (player.isDefeated || player.combatBlocked) {
+    if (
+      player.isDefeated ||
+      player.combatBlocked ||
+      player.controlMode === 'PILOT'
+    ) {
       return;
     }
     if (player.parryStatus === 'WINDOW_ACTIVE') {
@@ -504,7 +630,11 @@ export class ServerPlayerProgression {
     const rt = this.runtimeBySession.get(player.sessionId);
     if (!rt) return;
 
-    if (player.isDefeated || player.combatBlocked) {
+    if (
+      player.isDefeated ||
+      player.combatBlocked ||
+      player.controlMode === 'PILOT'
+    ) {
       return;
     }
 
@@ -568,7 +698,14 @@ export class ServerPlayerProgression {
     slotKey: AuxiliarySkillSlotKey
   ): void {
     const rt = this.runtimeBySession.get(player.sessionId);
-    if (!rt || player.isDefeated || player.combatBlocked) return;
+    if (
+      !rt ||
+      player.isDefeated ||
+      player.combatBlocked ||
+      player.controlMode === 'PILOT'
+    ) {
+      return;
+    }
 
     if (slotKey === 'SLOT_2' && !player.economy.isSlot2Unlocked) {
       this.hooks.onActionFeedback(player.sessionId, {
@@ -630,7 +767,10 @@ export class ServerPlayerProgression {
     } else if (skill.kind === 'REGENERATIVE_FIELD') {
       const frac =
         skill.branchScaling.totalHealFractionByBranch?.[branch] ?? 0.3;
-      slotRt.healRemainingTotal = Math.max(10, Math.round(player.maxHp * frac));
+      slotRt.healRemainingTotal = Math.max(
+        10,
+        Math.round(player.shipMaxHp * frac)
+      );
       slotRt.healTickAccumulatorMs = 0;
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'AUX_SKILL',
@@ -725,45 +865,97 @@ export class ServerPlayerProgression {
     });
   }
 
+  public isPlayerNearStationTerminal(
+    player: PlayerSchema,
+    terminalId: StationTerminalId
+  ): boolean {
+    const terminal = STATION_TERMINALS[terminalId];
+    if (!terminal) {
+      return false;
+    }
+    const maxRadius =
+      player.controlMode === 'SHIP'
+        ? terminal.shipInteractionRadiusPx
+        : terminal.interactionRadiusPx;
+    const dist = distanceBetween(player.x, player.y, terminal.x, terminal.y);
+    return dist <= maxRadius + 28;
+  }
+
   public repairAtStation(
     player: PlayerSchema,
-    mode: 'PARTIAL' | 'FULL'
+    mode: 'PARTIAL' | 'FULL',
+    state?: ArenaRoomState
   ): void {
     if (player.isDefeated) return;
 
-    const station = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION;
-    const dist = distanceBetween(player.x, player.y, station.x, station.y);
-    const inSafeZone = isPointInsideCircle(
-      player.x,
-      player.y,
-      SAFE_ZONE_CONFIG.centerX,
-      SAFE_ZONE_CONFIG.centerY,
-      SAFE_ZONE_CONFIG.radiusPx + 24
-    );
-    if (!inSafeZone || dist > station.interactionRadiusPx + 75) {
+    let stationX = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.x;
+    let stationY = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.y;
+    let stationRadius = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.interactionRadiusPx;
+
+    if (state?.stationLayoutActive) {
+      const nearHangar = this.isPlayerNearStationTerminal(
+        player,
+        'HANGAR_CONSOLE'
+      );
+      const nearWorkshop = this.isPlayerNearStationTerminal(
+        player,
+        'WORKSHOP_CONSOLE'
+      );
+      if (!nearHangar && !nearWorkshop) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            'Acércate a la Terminal del Hangar o del Taller para reparar tu nave.',
+        });
+        return;
+      }
+      const activeTerminal = nearWorkshop
+        ? STATION_TERMINALS.WORKSHOP_CONSOLE
+        : STATION_TERMINALS.HANGAR_CONSOLE;
+      stationX = activeTerminal.x;
+      stationY = activeTerminal.y;
+      stationRadius = activeTerminal.interactionRadiusPx;
+    } else {
+      const station = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION;
+      const dist = distanceBetween(player.x, player.y, station.x, station.y);
+      const inSafeZone = isPointInsideCircle(
+        player.x,
+        player.y,
+        SAFE_ZONE_CONFIG.centerX,
+        SAFE_ZONE_CONFIG.centerY,
+        SAFE_ZONE_CONFIG.radiusPx + 24
+      );
+      if (!inSafeZone || dist > station.interactionRadiusPx + 75) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: 'Acércate a la Estación de Reparación en Zona Segura.',
+        });
+        return;
+      }
+    }
+
+    if (player.shipCurrentHp >= player.shipMaxHp) {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'STATION',
         accepted: false,
-        message: 'Acércate a la Estación de Reparación en Zona Segura.',
+        message: 'Tu nave ya tiene el 100% de integridad estructural.',
       });
       return;
     }
 
-    if (player.currentHp >= player.maxHp) {
-      this.hooks.onActionFeedback(player.sessionId, {
-        scope: 'STATION',
-        accepted: false,
-        message: 'Tu tanque ya tiene el 100% de integridad.',
-      });
-      return;
-    }
-
-    const cost =
-      mode === 'PARTIAL'
+    const optionSpec = STATION_QUICK_REPAIR_OPTIONS_CONFIG[mode];
+    const cost = optionSpec
+      ? optionSpec.cost
+      : mode === 'PARTIAL'
         ? REPAIR_STATION_OPTIONS_CONFIG.partialRepairCost
         : REPAIR_STATION_OPTIONS_CONFIG.fullRepairCost;
 
-    if (player.economy.modules < cost.modules || player.economy.parts < cost.parts) {
+    if (
+      player.economy.modules < cost.modules ||
+      player.economy.parts < cost.parts
+    ) {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'STATION',
         accepted: false,
@@ -772,18 +964,15 @@ export class ServerPlayerProgression {
       return;
     }
 
-    const missingHp = player.maxHp - player.currentHp;
+    const missingHp = player.shipMaxHp - player.shipCurrentHp;
+    const healPct = optionSpec
+      ? optionSpec.healPercentOfMaxHp
+      : REPAIR_STATION_OPTIONS_CONFIG.partialHealPercentOfMaxHp;
     const healAmount =
       mode === 'PARTIAL'
         ? Math.min(
             missingHp,
-            Math.max(
-              1,
-              Math.round(
-                player.maxHp *
-                  REPAIR_STATION_OPTIONS_CONFIG.partialHealPercentOfMaxHp
-              )
-            )
+            Math.max(1, Math.round(player.shipMaxHp * healPct))
           )
         : missingHp;
 
@@ -791,38 +980,71 @@ export class ServerPlayerProgression {
     player.economy.parts -= cost.parts;
     player.economy.totalModulesSpent += cost.modules;
     player.economy.totalPartsSpent += cost.parts;
-    player.currentHp = Math.min(player.maxHp, player.currentHp + healAmount);
+    player.shipCurrentHp = Math.min(
+      player.shipMaxHp,
+      player.shipCurrentHp + healAmount
+    );
+    const repairRt = this.runtimeBySession.get(player.sessionId);
+    if (repairRt) {
+      repairRt.shipHpPrecise = player.shipCurrentHp;
+    }
+    syncActiveHealthToHud(player);
     player.economy.repairsPerformedCount += 1;
     player.economy.totalHpRepaired += healAmount;
 
     this.hooks.onActionFeedback(player.sessionId, {
       scope: 'STATION',
       accepted: true,
-      message: `Chasis reparado (+${healAmount} HP · ${player.currentHp}/${player.maxHp} HP).`,
+      message: `Nave reparada (+${healAmount} HP · ${player.shipCurrentHp}/${player.shipMaxHp} HP).`,
     });
 
     this.hooks.onCombatEvent({
       kind: 'STATION_USED',
       sessionId: player.sessionId,
-      x: station.x,
-      y: station.y,
+      x: stationX,
+      y: stationY,
       stationKind: 'REPAIR_STATION',
       amount: healAmount,
-      radiusPx: station.interactionRadiusPx,
+      radiusPx: stationRadius,
       colorHex: '#34d399',
       label: `+${healAmount} HP REPARADO`,
     });
   }
 
-  public buyAuxiliarySkill(player: PlayerSchema, skillId: string): void {
+  public buyAuxiliarySkill(
+    player: PlayerSchema,
+    skillId: string,
+    state?: ArenaRoomState
+  ): void {
     if (player.isDefeated) return;
+
+    if (state?.stationLayoutActive) {
+      if (!this.isPlayerNearStationTerminal(player, 'WORKSHOP_CONSOLE')) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            'Acércate a la Terminal del Taller para adquirir módulos auxiliares.',
+        });
+        return;
+      }
+    }
 
     const skill = AUXILIARY_SKILL_CATALOG.find((item) => item.id === skillId);
     if (!skill) {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'STATION',
         accepted: false,
-        message: 'Habilidad no encontrada en la Máquina.',
+        message: 'Habilidad no encontrada en el catálogo del Taller.',
+      });
+      return;
+    }
+
+    if (player.level < skill.requiredLevel) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: `Requiere Nivel ${skill.requiredLevel} para adquirir ${skill.name}.`,
       });
       return;
     }
@@ -844,7 +1066,7 @@ export class ServerPlayerProgression {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'STATION',
         accepted: false,
-        message: `Recursos insuficientes para ${skill.name}.`,
+        message: `Recursos insuficientes para ${skill.name} (requiere ${skill.cost.modules} Mód. y ${skill.cost.parts} Pzs.).`,
       });
       return;
     }
@@ -871,14 +1093,23 @@ export class ServerPlayerProgression {
       message: `${skill.name} adquirida y disponible para equipar.`,
     });
 
-    const skillStation = SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE;
+    const eventX = state?.stationLayoutActive
+      ? STATION_TERMINALS.WORKSHOP_CONSOLE.x
+      : SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.x;
+    const eventY = state?.stationLayoutActive
+      ? STATION_TERMINALS.WORKSHOP_CONSOLE.y
+      : SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.y;
+    const eventRadius = state?.stationLayoutActive
+      ? STATION_TERMINALS.WORKSHOP_CONSOLE.interactionRadiusPx
+      : SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE.interactionRadiusPx;
+
     this.hooks.onCombatEvent({
       kind: 'STATION_USED',
       sessionId: player.sessionId,
-      x: skillStation.x,
-      y: skillStation.y,
+      x: eventX,
+      y: eventY,
       stationKind: 'SKILL_MACHINE',
-      radiusPx: skillStation.interactionRadiusPx,
+      radiusPx: eventRadius,
       colorHex: skill.accentColorHex,
       label: skill.name,
     });
@@ -887,9 +1118,22 @@ export class ServerPlayerProgression {
   public equipAuxiliarySkill(
     player: PlayerSchema,
     slotKey: AuxiliarySkillSlotKey,
-    skillId: string | null
+    skillId: string | null,
+    state?: ArenaRoomState
   ): void {
     if (player.isDefeated) return;
+
+    if (state?.stationLayoutActive) {
+      if (!this.isPlayerNearStationTerminal(player, 'WORKSHOP_CONSOLE')) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            'Acércate a la Terminal del Taller para configurar tus ranuras [1] y [2].',
+        });
+        return;
+      }
+    }
 
     if (slotKey === 'SLOT_2' && !player.economy.isSlot2Unlocked) {
       this.hooks.onActionFeedback(player.sessionId, {
@@ -912,6 +1156,11 @@ export class ServerPlayerProgression {
         player.economy.slot2ActiveRemainingMs = 0;
         player.economy.slot2CooldownRemainingMs = 0;
       }
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Ranura [${slotKey === 'SLOT_1' ? '1' : '2'}] liberada.`,
+      });
       return;
     }
 
@@ -948,104 +1197,1276 @@ export class ServerPlayerProgression {
       player.economy.slot2ActiveRemainingMs = 0;
       player.economy.slot2CooldownRemainingMs = 0;
     }
+
+    const skillSpec = findAuxiliarySkillById(skillId);
+    this.hooks.onActionFeedback(player.sessionId, {
+      scope: 'STATION',
+      accepted: true,
+      message: `${skillSpec?.name ?? skillId} equipada en Ranura [${slotKey === 'SLOT_1' ? '1' : '2'}].`,
+    });
   }
 
   /**
-   * Aplica daño autoritativo a un jugador respetando Zona Segura, Parry Perfecto,
-   * Blindaje Temporal y Escudo de Energía. En 0 HP inicia reaparición en 5s en Zona Segura
-   * conservando toda su progresión (ONLINE_COOP_RULES).
+   * Realinea de forma segura la nave del jugador en su propia bahía asignada (Etapa 4.1 — Hangar).
+   * Valida propiedad estricta de la bahía, proximidad a la Terminal del Hangar o a su bahía,
+   * y velocidad segura cuando la nave está en modo vuelo dentro del Hangar.
+   */
+  public realignShipInBay(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    bayOwnerByIndex: ReadonlyMap<number, string>,
+    clearPlayerInput?: (sessionId: string) => void
+  ): boolean {
+    if (!state.stationLayoutActive || state.phase !== 'IN_GAME' || player.isDefeated) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: 'No es posible realinear la nave en este momento.',
+      });
+      return false;
+    }
+
+    const bayIndex = player.assignedBayIndex;
+    if (
+      !Number.isInteger(bayIndex) ||
+      bayIndex < 0 ||
+      bayIndex >= HANGAR_BAYS.length ||
+      bayOwnerByIndex.get(bayIndex) !== player.sessionId
+    ) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: 'No tienes una bahía propia válida asignada en el Hangar.',
+      });
+      return false;
+    }
+
+    const bay = getHangarBayByIndex(bayIndex);
+    const nearHangarConsole = this.isPlayerNearStationTerminal(
+      player,
+      'HANGAR_CONSOLE'
+    );
+
+    if (player.controlMode === 'PILOT') {
+      const nearOwnBay = isPilotNearAssignedBay(player.x, player.y, bayIndex);
+      if (!nearHangarConsole && !nearOwnBay) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Acércate a la Terminal del Hangar o a tu bahía ${bay.code} para realinear la nave.`,
+        });
+        return false;
+      }
+
+      player.shipX = bay.shipX;
+      player.shipY = bay.shipY;
+      player.shipRotation = bay.shipRotationRad;
+      player.isShipDocked = true;
+    } else {
+      const nearOwnBay = isShipInDisembarkRangeOfBay(
+        player.x,
+        player.y,
+        bayIndex
+      );
+      if (!nearHangarConsole && !nearOwnBay) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Aproxima tu nave a la bahía ${bay.code} o a la Terminal del Hangar para realinearla.`,
+        });
+        return false;
+      }
+
+      const speed = Math.hypot(player.vx, player.vy);
+      if (speed > 120) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Reduce la velocidad de tu nave antes de realinearla en ${bay.code}.`,
+        });
+        return false;
+      }
+
+      player.x = bay.shipX;
+      player.y = bay.shipY;
+      player.shipX = bay.shipX;
+      player.shipY = bay.shipY;
+      player.vx = 0;
+      player.vy = 0;
+      player.hullRotation = bay.shipRotationRad;
+      player.aimAngle = bay.shipRotationRad;
+      player.shipRotation = bay.shipRotationRad;
+      clearPlayerInput?.(player.sessionId);
+    }
+
+    this.hooks.onActionFeedback(player.sessionId, {
+      scope: 'STATION',
+      accepted: true,
+      message: `Nave realineada y centrada en la bahía ${bay.code}.`,
+    });
+
+    this.hooks.onCombatEvent({
+      kind: 'STATION_USED',
+      sessionId: player.sessionId,
+      x: bay.shipX,
+      y: bay.shipY,
+      stationKind: 'REPAIR_STATION',
+      radiusPx: bay.bayRadiusPx + 18,
+      colorHex: '#38bdf8',
+      label: `BAHÍA ${bay.code} ALINEADA`,
+    });
+
+    return true;
+  }
+
+  /**
+   * Configura autoritativamente el perfil de calibración de diagnóstico de la nave en el Taller (Etapa 4.1).
+   * No otorga ventajas de combate no previstas.
+   */
+  public setCalibrationProfile(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    profileId: ShipCalibrationProfileId
+  ): boolean {
+    if (player.isDefeated) {
+      return false;
+    }
+
+    if (state.stationLayoutActive) {
+      if (!this.isPlayerNearStationTerminal(player, 'WORKSHOP_CONSOLE')) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            'Acércate a la Terminal del Taller para calibrar los sistemas de tu nave.',
+        });
+        return false;
+      }
+    }
+
+    if (!isValidShipCalibrationProfileId(profileId)) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: 'Perfil de calibración desconocido.',
+      });
+      return false;
+    }
+
+    const spec = getShipCalibrationProfileById(profileId);
+    player.calibrationProfileId = spec.id;
+
+    this.hooks.onActionFeedback(player.sessionId, {
+      scope: 'STATION',
+      accepted: true,
+      message: `Perfil de calibración activo: ${spec.name} (${spec.code}).`,
+    });
+
+    const eventX = state.stationLayoutActive
+      ? STATION_TERMINALS.WORKSHOP_CONSOLE.x
+      : player.x;
+    const eventY = state.stationLayoutActive
+      ? STATION_TERMINALS.WORKSHOP_CONSOLE.y
+      : player.y;
+
+    this.hooks.onCombatEvent({
+      kind: 'STATION_USED',
+      sessionId: player.sessionId,
+      x: eventX,
+      y: eventY,
+      stationKind: 'INVENTORY_STATION',
+      radiusPx: 95,
+      colorHex: spec.accentColorHex,
+      label: `${spec.code} · ${spec.telemetryTag}`,
+    });
+
+    return true;
+  }
+
+  // ==========================================================================
+  // ETAPA 4.2 — REACTOR Y SEGURIDAD DE AEGIS-HEX (AUTORIDAD SERVIDOR)
+  // ==========================================================================
+
+  private getClampedCircuitLevel(raw: number): ReactorCircuitLevel {
+    if (raw <= 1) return 1;
+    if (raw === 2) return 2;
+    if (raw === 3) return 3;
+    return 4;
+  }
+
+  private getReactorCircuitLevels(
+    state: ArenaRoomState
+  ): Record<ReactorCircuitId, ReactorCircuitLevel> {
+    const sys = state.stationSystems;
+    return {
+      SHIELDS: this.getClampedCircuitLevel(sys.shieldsLevel),
+      COMMUNICATIONS: this.getClampedCircuitLevel(sys.commsLevel),
+      SUPPORT: this.getClampedCircuitLevel(sys.supportLevel),
+      DEFENSE: this.getClampedCircuitLevel(sys.defenseLevel),
+    };
+  }
+
+  private parseTurretStatesMap(
+    csv: string
+  ): Map<SecurityTurretId, SecurityTurretState> {
+    const map = new Map<SecurityTurretId, SecurityTurretState>();
+    for (const turret of STATION_INTERIOR_TURRETS) {
+      map.set(turret.id, turret.defaultState);
+    }
+    for (const entry of splitCsv(csv)) {
+      const [idRaw, stateRaw] = entry.split(':');
+      if (
+        isValidSecurityTurretId(idRaw) &&
+        (stateRaw === 'STANDBY' || stateRaw === 'ARMED' || stateRaw === 'OFFLINE')
+      ) {
+        map.set(idRaw, stateRaw);
+      }
+    }
+    return map;
+  }
+
+  private serializeTurretStatesMap(
+    map: ReadonlyMap<SecurityTurretId, SecurityTurretState>
+  ): string {
+    return STATION_INTERIOR_TURRETS.map(
+      (t) => `${t.id}:${map.get(t.id) ?? t.defaultState}`
+    ).join(',');
+  }
+
+  public appendSecurityLog(
+    state: ArenaRoomState,
+    entry: Omit<SecurityEventLogEntry, 'id' | 'timestampMs'>
+  ): void {
+    const sys = state.stationSystems;
+    let existing: SecurityEventLogEntry[] = [];
+    try {
+      const parsed = JSON.parse(sys.securityLogsJson || '[]');
+      if (Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      existing = [];
+    }
+
+    this.securityLogCounter += 1;
+    const nextEntry: SecurityEventLogEntry = {
+      id: `slog-${this.securityLogCounter}`,
+      timestampMs: Date.now(),
+      ...entry,
+    };
+    const updated = [nextEntry, ...existing].slice(
+      0,
+      STATION_SECURITY_CONFIG.maxSecurityLogEntries
+    );
+    sys.securityLogsJson = JSON.stringify(updated);
+  }
+
+  /**
+   * Recalcula capacidad, consumo, reserva y estado del Reactor garantizando que:
+   * - Siempre exista una reserva mínima >= 20 MW (`minReserveMw`).
+   * - Si termina OVERDRIVE o se entra en SAFE_MODE, los circuitos excedentes se reduzcan automáticamente
+   *   para nunca dejar bloqueada la estación.
+   * - Si el circuito de Defensa cae por debajo de nivel 2, las torretas TUR-3 y TUR-4 pasen a STANDBY.
+   */
+  public recalculateReactorPowerAndStatus(state: ArenaRoomState): void {
+    const sys = state.stationSystems;
+    const isOverdrive = sys.overdriveRemainingMs > 0;
+    const isSafeMode = sys.reactorStatus === 'SAFE_MODE';
+
+    sys.reactorCapacityMw = isOverdrive
+      ? STATION_REACTOR_CONFIG.overdriveCapacityMw
+      : STATION_REACTOR_CONFIG.baseCapacityMw;
+
+    if (isSafeMode) {
+      sys.shieldsLevel = 1;
+      sys.commsLevel = 1;
+      sys.supportLevel = 1;
+      sys.defenseLevel = 1;
+    }
+
+    const levels = this.getReactorCircuitLevels(state);
+    let consumption = computeReactorTotalConsumptionMw(levels);
+    const maxAllowedConsumption =
+      sys.reactorCapacityMw - STATION_REACTOR_CONFIG.minReserveMw;
+
+    // Recorte automático seguro si termina OVERDRIVE con consumo > 140 MW
+    const trimOrder: ReactorCircuitId[] = [
+      'DEFENSE',
+      'SUPPORT',
+      'COMMUNICATIONS',
+      'SHIELDS',
+    ];
+    let guard = 0;
+    while (consumption > maxAllowedConsumption && guard < 16) {
+      guard += 1;
+      let trimmed = false;
+      for (const cid of trimOrder) {
+        if (levels[cid] > 1) {
+          levels[cid] = (levels[cid] - 1) as ReactorCircuitLevel;
+          trimmed = true;
+          break;
+        }
+      }
+      if (!trimmed) break;
+      consumption = computeReactorTotalConsumptionMw(levels);
+    }
+
+    sys.shieldsLevel = levels.SHIELDS;
+    sys.commsLevel = levels.COMMUNICATIONS;
+    sys.supportLevel = levels.SUPPORT;
+    sys.defenseLevel = levels.DEFENSE;
+    sys.reactorConsumptionMw = consumption;
+    sys.reactorReserveMw = Math.max(0, sys.reactorCapacityMw - consumption);
+
+    // Sincronizar torretas que requieren Defensa >= 2
+    if (sys.defenseLevel < 2) {
+      const turretMap = this.parseTurretStatesMap(sys.turretStatesCsv);
+      let changed = false;
+      for (const turret of STATION_INTERIOR_TURRETS) {
+        if (
+          turret.requiresReactorDefenseLevel2 &&
+          turretMap.get(turret.id) === 'ARMED'
+        ) {
+          turretMap.set(turret.id, 'STANDBY');
+          changed = true;
+        }
+      }
+      if (changed) {
+        sys.turretStatesCsv = this.serializeTurretStatesMap(turretMap);
+      }
+    }
+
+    // Estado operativo general
+    if (isSafeMode) {
+      sys.reactorStatus = 'SAFE_MODE';
+    } else if (isOverdrive) {
+      sys.reactorStatus = 'OVERDRIVE';
+    } else if (
+      sys.reactorTemperatureC >= STATION_REACTOR_CONFIG.criticalThresholdC
+    ) {
+      sys.reactorStatus = 'CRITICAL';
+    } else if (
+      sys.reactorTemperatureC >= STATION_REACTOR_CONFIG.elevatedThresholdC
+    ) {
+      sys.reactorStatus = 'ELEVATED';
+    } else {
+      sys.reactorStatus = 'NOMINAL';
+    }
+  }
+
+  private enterReactorSafeMode(
+    state: ArenaRoomState,
+    actorName: string,
+    reasonSummary: string
+  ): void {
+    const sys = state.stationSystems;
+    const hadOverdrive = sys.overdriveRemainingMs > 0;
+    sys.overdriveRemainingMs = 0;
+    if (hadOverdrive) {
+      sys.overdriveCooldownMs = STATION_REACTOR_CONFIG.overdriveCooldownMs;
+    }
+    sys.reactorStatus = 'SAFE_MODE';
+    sys.safeModeRemainingMs = STATION_REACTOR_CONFIG.safeModeLockoutMs;
+    sys.shieldsLevel = 1;
+    sys.commsLevel = 1;
+    sys.supportLevel = 1;
+    sys.defenseLevel = 1;
+
+    // Protocolo anti-encierro: en SAFE_MODE se desbloquean todas las puertas bloqueadas
+    if (sys.lockedDoorsCsv) {
+      sys.lockedDoorsCsv = '';
+      this.doorLockRemainingMsByDoorId.clear();
+    }
+
+    this.recalculateReactorPowerAndStatus(state);
+    this.appendSecurityLog(state, {
+      actorName,
+      category: 'REACTOR',
+      targetId: 'SAFE_MODE',
+      summary: reasonSummary,
+    });
+  }
+
+  /**
+   * Simulación autoritativa por tick del Reactor (temperatura, enfriamiento, OVERDRIVE, SAFE_MODE y recuperación)
+   * y de Seguridad (desbloqueo automático por expiración de puertas bloqueadas).
+   */
+  public stepStationSystems(state: ArenaRoomState, deltaTimeMs: number): void {
+    if (!state.stationLayoutActive || deltaTimeMs <= 0) {
+      return;
+    }
+
+    const sys = state.stationSystems;
+    if (
+      Math.abs(this.reactorTempPrecise - sys.reactorTemperatureC) > 1.5
+    ) {
+      this.reactorTempPrecise = sys.reactorTemperatureC;
+    }
+
+    // 1. Temporizadores del Reactor
+    if (sys.freeStabilizeCooldownMs > 0) {
+      sys.freeStabilizeCooldownMs = Math.max(
+        0,
+        sys.freeStabilizeCooldownMs - deltaTimeMs
+      );
+    }
+    if (sys.overdriveCooldownMs > 0) {
+      sys.overdriveCooldownMs = Math.max(0, sys.overdriveCooldownMs - deltaTimeMs);
+    }
+    if (sys.overdriveRemainingMs > 0) {
+      sys.overdriveRemainingMs = Math.max(
+        0,
+        sys.overdriveRemainingMs - deltaTimeMs
+      );
+      if (sys.overdriveRemainingMs === 0) {
+        sys.overdriveCooldownMs = STATION_REACTOR_CONFIG.overdriveCooldownMs;
+        this.recalculateReactorPowerAndStatus(state);
+        this.appendSecurityLog(state, {
+          actorName: 'SISTEMA REACTOR',
+          category: 'REACTOR',
+          targetId: 'OVERDRIVE',
+          summary:
+            'OVERDRIVE finalizado: capacidad restituida a 160 MW y reserva protegida.',
+        });
+      }
+    }
+    if (sys.safeModeRemainingMs > 0) {
+      sys.safeModeRemainingMs = Math.max(0, sys.safeModeRemainingMs - deltaTimeMs);
+    }
+
+    // 2. Generación térmica, enfriamiento y recuperación automática
+    const levels = this.getReactorCircuitLevels(state);
+    const isOverdrive = sys.overdriveRemainingMs > 0;
+    const isSafeMode = sys.reactorStatus === 'SAFE_MODE';
+
+    const heatGenPerSec = isSafeMode
+      ? 0
+      : computeReactorHeatGenerationPerSecC(levels, isOverdrive);
+    const coolingPerSec = computeReactorCoolingRatePerSecC(
+      levels.SUPPORT,
+      isSafeMode
+    );
+    const netRatePerSec = heatGenPerSec - coolingPerSec;
+    const dtSec = deltaTimeMs / 1000;
+
+    if (netRatePerSec > 0) {
+      this.reactorTempPrecise = Math.min(
+        STATION_REACTOR_CONFIG.maxTemperatureC,
+        this.reactorTempPrecise + netRatePerSec * dtSec
+      );
+    } else if (netRatePerSec < 0) {
+      const floorTemp =
+        this.reactorTempPrecise < STATION_REACTOR_CONFIG.ambientTemperatureC
+          ? this.reactorTempPrecise
+          : STATION_REACTOR_CONFIG.ambientTemperatureC;
+      this.reactorTempPrecise = Math.max(
+        floorTemp,
+        this.reactorTempPrecise + netRatePerSec * dtSec
+      );
+    }
+
+    sys.reactorTemperatureC = Math.round(this.reactorTempPrecise * 10) / 10;
+
+    // Si alcanza 100°C entra automáticamente en SAFE_MODE y desbloquea puertas
+    if (
+      !isSafeMode &&
+      sys.reactorTemperatureC >= STATION_REACTOR_CONFIG.maxTemperatureC
+    ) {
+      this.enterReactorSafeMode(
+        state,
+        'PROTECCIÓN TÉRMICA',
+        'Umbral de 100°C alcanzado: SAFE_MODE activado y puertas liberadas.'
+      );
+    } else if (
+      sys.reactorStatus === 'SAFE_MODE' &&
+      sys.safeModeRemainingMs <= 0 &&
+      sys.reactorTemperatureC <= STATION_REACTOR_CONFIG.safeModeAutoRecoverTempC
+    ) {
+      // Recuperación automática garantizada cuando la temperatura baja a <= 48°C
+      sys.reactorStatus = 'NOMINAL';
+      this.recalculateReactorPowerAndStatus(state);
+      this.appendSecurityLog(state, {
+        actorName: 'SISTEMA REACTOR',
+        category: 'REACTOR',
+        targetId: 'NOMINAL',
+        summary: `Recuperación térmica completada (${sys.reactorTemperatureC}°C): SAFE_MODE desactivado.`,
+      });
+    } else {
+      this.recalculateReactorPowerAndStatus(state);
+    }
+
+    // 3. Expiración automática de bloqueos de puertas (máx 45 s para evitar bloqueos permanentes)
+    const lockedList = splitCsv(sys.lockedDoorsCsv);
+    if (lockedList.length > 0) {
+      const remainingLocked: string[] = [];
+      let expiredAny = false;
+      for (const doorId of lockedList) {
+        const prevRem =
+          this.doorLockRemainingMsByDoorId.get(doorId) ??
+          STATION_SECURITY_CONFIG.maxDoorLockDurationMs;
+        const nextRem = prevRem - deltaTimeMs;
+        if (nextRem <= 0) {
+          this.doorLockRemainingMsByDoorId.delete(doorId);
+          expiredAny = true;
+          this.appendSecurityLog(state, {
+            actorName: 'PROTOCOLO EVACUACIÓN',
+            category: 'DOOR',
+            targetId: doorId,
+            summary: `Bloqueo temporal de ${doorId} expirado: puerta restituida a modo AUTO.`,
+          });
+        } else {
+          this.doorLockRemainingMsByDoorId.set(doorId, nextRem);
+          remainingLocked.push(doorId);
+        }
+      }
+      if (expiredAny) {
+        sys.lockedDoorsCsv = joinCsv(remainingLocked);
+      }
+    }
+  }
+
+  public setReactorCircuitLevel(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    circuitId: ReactorCircuitId,
+    level: ReactorCircuitLevel
+  ): boolean {
+    if (!state.stationLayoutActive || player.isDefeated) {
+      return false;
+    }
+
+    if (!this.isPlayerNearStationTerminal(player, 'REACTOR_CONSOLE')) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Acércate a la Terminal del Reactor para configurar los circuitos de energía.',
+      });
+      return false;
+    }
+
+    if (
+      !isValidReactorCircuitId(circuitId) ||
+      !isValidReactorCircuitLevel(level)
+    ) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: 'Parámetros de circuito de reactor inválidos.',
+      });
+      return false;
+    }
+
+    const sys = state.stationSystems;
+    if (sys.reactorStatus === 'SAFE_MODE') {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Reactor en SAFE_MODE: usa Estabilización Gratuita o desactiva SAFE_MODE antes de elevar circuitos.',
+      });
+      return false;
+    }
+
+    const prospectiveLevels = this.getReactorCircuitLevels(state);
+    prospectiveLevels[circuitId] = level;
+
+    const capacity =
+      sys.overdriveRemainingMs > 0
+        ? STATION_REACTOR_CONFIG.overdriveCapacityMw
+        : STATION_REACTOR_CONFIG.baseCapacityMw;
+    const prospectiveConsumption =
+      computeReactorTotalConsumptionMw(prospectiveLevels);
+    const prospectiveReserve = capacity - prospectiveConsumption;
+
+    if (prospectiveReserve < STATION_REACTOR_CONFIG.minReserveMw) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: `Reserva mínima protegida (${STATION_REACTOR_CONFIG.minReserveMw} MW): esta configuración dejaría solo ${prospectiveReserve} MW libres.`,
+      });
+      return false;
+    }
+
+    if (circuitId === 'SHIELDS') sys.shieldsLevel = level;
+    else if (circuitId === 'COMMUNICATIONS') sys.commsLevel = level;
+    else if (circuitId === 'SUPPORT') sys.supportLevel = level;
+    else if (circuitId === 'DEFENSE') sys.defenseLevel = level;
+
+    this.recalculateReactorPowerAndStatus(state);
+
+    const spec = REACTOR_CIRCUITS.find((c) => c.id === circuitId);
+    const label = spec?.name ?? circuitId;
+
+    this.appendSecurityLog(state, {
+      actorName: player.name,
+      category: 'REACTOR',
+      targetId: circuitId,
+      summary: `${label} ajustado a Nivel ${level} (${sys.reactorConsumptionMw}/${sys.reactorCapacityMw} MW · Reserva ${sys.reactorReserveMw} MW).`,
+    });
+
+    this.hooks.onActionFeedback(player.sessionId, {
+      scope: 'STATION',
+      accepted: true,
+      message: `${label} configurado en Nivel ${level} (Reserva: ${sys.reactorReserveMw} MW).`,
+    });
+
+    this.hooks.onCombatEvent({
+      kind: 'STATION_USED',
+      sessionId: player.sessionId,
+      x: STATION_TERMINALS.REACTOR_CONSOLE.x,
+      y: STATION_TERMINALS.REACTOR_CONSOLE.y,
+      stationKind: 'REPAIR_STATION',
+      radiusPx: 92,
+      colorHex: spec?.accentColorHex ?? '#f59e0b',
+      label: `${spec?.shortLabel ?? circuitId} NIVEL ${level}`,
+    });
+
+    return true;
+  }
+
+  public executeReactorAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    action: ReactorControlActionType
+  ): boolean {
+    if (!state.stationLayoutActive || player.isDefeated) {
+      return false;
+    }
+
+    if (!this.isPlayerNearStationTerminal(player, 'REACTOR_CONSOLE')) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Acércate a la Terminal del Reactor para ejecutar maniobras del núcleo.',
+      });
+      return false;
+    }
+
+    const sys = state.stationSystems;
+
+    if (action === 'STABILIZE_FREE') {
+      if (sys.freeStabilizeCooldownMs > 0) {
+        const remSec = Math.ceil(sys.freeStabilizeCooldownMs / 1000);
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Ventilación de emergencia en recarga (${remSec}s).`,
+        });
+        return false;
+      }
+
+      const prevTemp = sys.reactorTemperatureC;
+      this.reactorTempPrecise = Math.max(
+        STATION_REACTOR_CONFIG.minTemperatureC,
+        this.reactorTempPrecise - STATION_REACTOR_CONFIG.freeStabilizeTempDropC
+      );
+      sys.reactorTemperatureC = Math.round(this.reactorTempPrecise * 10) / 10;
+      sys.freeStabilizeCooldownMs =
+        STATION_REACTOR_CONFIG.freeStabilizeCooldownMs;
+
+      if (
+        sys.reactorStatus === 'SAFE_MODE' &&
+        sys.reactorTemperatureC <=
+          STATION_REACTOR_CONFIG.safeModeAutoRecoverTempC
+      ) {
+        sys.safeModeRemainingMs = 0;
+        sys.reactorStatus = 'NOMINAL';
+      }
+
+      this.recalculateReactorPowerAndStatus(state);
+      const drop = Math.max(
+        0,
+        Math.round((prevTemp - sys.reactorTemperatureC) * 10) / 10
+      );
+
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'REACTOR',
+        targetId: 'STABILIZE_FREE',
+        summary: `Estabilización de emergencia gratuita ejecutada (-${drop}°C -> ${sys.reactorTemperatureC}°C).`,
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Núcleo estabilizado gratuitamente (-${drop}°C · Temp. actual: ${sys.reactorTemperatureC}°C).`,
+      });
+
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: STATION_TERMINALS.REACTOR_CONSOLE.x,
+        y: STATION_TERMINALS.REACTOR_CONSOLE.y,
+        stationKind: 'REPAIR_STATION',
+        radiusPx: 105,
+        colorHex: '#38bdf8',
+        label: `PURGA TÉRMICA -${drop}°C`,
+      });
+      return true;
+    }
+
+    if (action === 'COOLANT_FLUSH') {
+      const cost = STATION_REACTOR_CONFIG.coolantFlushCost;
+      if (
+        player.economy.parts < cost.parts ||
+        player.economy.modules < cost.modules
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Recursos insuficientes para Inyección Criogénica (${cost.parts} Pzs. + ${cost.modules} Mód.). Usa la Estabilización Gratuita (0 coste).`,
+        });
+        return false;
+      }
+
+      player.economy.parts -= cost.parts;
+      player.economy.modules -= cost.modules;
+      player.economy.totalPartsSpent += cost.parts;
+      player.economy.totalModulesSpent += cost.modules;
+
+      const prevTemp = sys.reactorTemperatureC;
+      this.reactorTempPrecise = Math.max(
+        STATION_REACTOR_CONFIG.minTemperatureC,
+        this.reactorTempPrecise - STATION_REACTOR_CONFIG.coolantFlushTempDropC
+      );
+      sys.reactorTemperatureC = Math.round(this.reactorTempPrecise * 10) / 10;
+
+      if (
+        sys.reactorStatus === 'SAFE_MODE' &&
+        sys.reactorTemperatureC <=
+          STATION_REACTOR_CONFIG.safeModeAutoRecoverTempC
+      ) {
+        sys.safeModeRemainingMs = 0;
+        sys.reactorStatus = 'NOMINAL';
+      }
+
+      this.recalculateReactorPowerAndStatus(state);
+      const drop = Math.max(
+        0,
+        Math.round((prevTemp - sys.reactorTemperatureC) * 10) / 10
+      );
+
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'REACTOR',
+        targetId: 'COOLANT_FLUSH',
+        summary: `Inyección criogénica completada (-${drop}°C -> ${sys.reactorTemperatureC}°C).`,
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Inyección criogénica completada (-${drop}°C · Temp. actual: ${sys.reactorTemperatureC}°C).`,
+      });
+
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: STATION_TERMINALS.REACTOR_CONSOLE.x,
+        y: STATION_TERMINALS.REACTOR_CONSOLE.y,
+        stationKind: 'REPAIR_STATION',
+        radiusPx: 115,
+        colorHex: '#22d3ee',
+        label: `CRIO-PURGA -${drop}°C`,
+      });
+      return true;
+    }
+
+    if (action === 'TOGGLE_SAFE_MODE') {
+      if (sys.reactorStatus === 'SAFE_MODE') {
+        if (
+          sys.reactorTemperatureC > STATION_REACTOR_CONFIG.criticalThresholdC
+        ) {
+          this.hooks.onActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message: `Temperatura crítica (${sys.reactorTemperatureC}°C). Usa Estabilización Gratuita antes de salir de SAFE_MODE.`,
+          });
+          return false;
+        }
+
+        sys.safeModeRemainingMs = 0;
+        sys.reactorStatus = 'NOMINAL';
+        this.recalculateReactorPowerAndStatus(state);
+
+        this.appendSecurityLog(state, {
+          actorName: player.name,
+          category: 'REACTOR',
+          targetId: 'SAFE_MODE_OFF',
+          summary: `SAFE_MODE desactivado manualmente a ${sys.reactorTemperatureC}°C. Reactor en operación normal.`,
+        });
+
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: true,
+          message:
+            'SAFE_MODE desactivado: los circuitos del Reactor vuelven a estar desbloqueados.',
+        });
+        return true;
+      }
+
+      this.enterReactorSafeMode(
+        state,
+        player.name,
+        'SAFE_MODE activado manualmente: circuitos al mínimo (60 MW) y puertas desbloqueadas.'
+      );
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message:
+          'SAFE_MODE activado: consumo reducido a 60 MW, enfriamiento rápido activo y puertas liberadas.',
+      });
+      return true;
+    }
+
+    if (action === 'ACTIVATE_OVERDRIVE') {
+      if (sys.reactorStatus === 'SAFE_MODE') {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: 'Desactiva SAFE_MODE antes de iniciar OVERDRIVE.',
+        });
+        return false;
+      }
+      if (sys.overdriveRemainingMs > 0) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: 'OVERDRIVE ya se encuentra activo.',
+        });
+        return false;
+      }
+      if (sys.overdriveCooldownMs > 0) {
+        const remSec = Math.ceil(sys.overdriveCooldownMs / 1000);
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `OVERDRIVE en enfriamiento (${remSec}s).`,
+        });
+        return false;
+      }
+      if (
+        sys.reactorTemperatureC >= STATION_REACTOR_CONFIG.criticalThresholdC
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Temperatura demasiado alta (${sys.reactorTemperatureC}°C) para iniciar OVERDRIVE. Estabiliza el núcleo primero.`,
+        });
+        return false;
+      }
+
+      sys.overdriveRemainingMs = STATION_REACTOR_CONFIG.overdriveDurationMs;
+      this.recalculateReactorPowerAndStatus(state);
+
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'REACTOR',
+        targetId: 'OVERDRIVE',
+        summary: `OVERDRIVE activado por ${Math.round(STATION_REACTOR_CONFIG.overdriveDurationMs / 1000)}s: capacidad elevada a ${STATION_REACTOR_CONFIG.overdriveCapacityMw} MW (+${STATION_REACTOR_CONFIG.overdriveExtraHeatPerSecC}°C/s).`,
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `OVERDRIVE activo (${STATION_REACTOR_CONFIG.overdriveCapacityMw} MW disponibles durante ${Math.round(STATION_REACTOR_CONFIG.overdriveDurationMs / 1000)}s).`,
+      });
+
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: STATION_TERMINALS.REACTOR_CONSOLE.x,
+        y: STATION_TERMINALS.REACTOR_CONSOLE.y,
+        stationKind: 'REPAIR_STATION',
+        radiusPx: 120,
+        colorHex: '#f59e0b',
+        label: `OVERDRIVE ${STATION_REACTOR_CONFIG.overdriveCapacityMw} MW`,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  public setSecurityDoorMode(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: {
+      doorId: string;
+      mode: SecurityDoorControlMode | 'RESET_ALL_DOORS';
+    }
+  ): boolean {
+    if (!state.stationLayoutActive || player.isDefeated) {
+      return false;
+    }
+
+    if (!this.isPlayerNearStationTerminal(player, 'SECURITY_CONSOLE')) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Acércate a la Terminal de Seguridad para controlar las compuertas interiores.',
+      });
+      return false;
+    }
+
+    const sys = state.stationSystems;
+
+    if (payload.mode === 'RESET_ALL_DOORS') {
+      sys.forcedOpenDoorsCsv = '';
+      sys.lockedDoorsCsv = '';
+      this.doorLockRemainingMsByDoorId.clear();
+
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'DOOR',
+        targetId: 'ALL_DOORS',
+        summary:
+          'Protocolo de restablecimiento general: las 30 puertas interiores vuelven a modo AUTO.',
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: 'Las 30 puertas interiores han sido restablecidas a modo AUTO.',
+      });
+      return true;
+    }
+
+    const doorSpec = STATION_INTERIOR_DOORS.find((d) => d.id === payload.doorId);
+    if (!doorSpec) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message: 'Identificador de puerta interior no encontrado.',
+      });
+      return false;
+    }
+
+    const forcedOpen = new Set(splitCsv(sys.forcedOpenDoorsCsv));
+    const locked = new Set(splitCsv(sys.lockedDoorsCsv));
+
+    if (payload.mode === 'AUTO') {
+      forcedOpen.delete(doorSpec.id);
+      locked.delete(doorSpec.id);
+      this.doorLockRemainingMsByDoorId.delete(doorSpec.id);
+    } else if (payload.mode === 'OPEN') {
+      locked.delete(doorSpec.id);
+      this.doorLockRemainingMsByDoorId.delete(doorSpec.id);
+      forcedOpen.add(doorSpec.id);
+    } else if (payload.mode === 'LOCKED') {
+      if (sys.reactorStatus === 'SAFE_MODE') {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            'No se permite bloquear compuertas mientras el Reactor está en SAFE_MODE.',
+        });
+        return false;
+      }
+
+      const evacCheck = canLockDoorWhilePreservingEvacuation(
+        doorSpec.id,
+        locked
+      );
+      if (!evacCheck.allowed) {
+        this.appendSecurityLog(state, {
+          actorName: player.name,
+          category: 'DOOR',
+          targetId: doorSpec.id,
+          summary: `Bloqueo denegado en ${doorSpec.id}: ${evacCheck.reason ?? 'Ruta de evacuación protegida'}.`,
+        });
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            evacCheck.reason ??
+            'No se puede bloquear esta puerta para preservar las rutas de evacuación.',
+        });
+        return false;
+      }
+
+      forcedOpen.delete(doorSpec.id);
+      locked.add(doorSpec.id);
+      this.doorLockRemainingMsByDoorId.set(
+        doorSpec.id,
+        STATION_SECURITY_CONFIG.maxDoorLockDurationMs
+      );
+    }
+
+    sys.forcedOpenDoorsCsv = joinCsv(forcedOpen);
+    sys.lockedDoorsCsv = joinCsv(locked);
+
+    this.appendSecurityLog(state, {
+      actorName: player.name,
+      category: 'DOOR',
+      targetId: doorSpec.id,
+      summary: `Puerta ${doorSpec.id} (${doorSpec.connects[0]} ↔ ${doorSpec.connects[1]}) configurada en modo ${payload.mode}.`,
+    });
+
+    this.hooks.onActionFeedback(player.sessionId, {
+      scope: 'STATION',
+      accepted: true,
+      message: `Compuerta ${doorSpec.id} establecida en modo ${payload.mode}.`,
+    });
+
+    return true;
+  }
+
+  public setSecuritySystemState(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: {
+      systemKind: 'CAMERA' | 'TURRET' | 'ALARM';
+      targetId?: SecurityCameraId | SecurityTurretId;
+      cameraActive?: boolean;
+      turretState?: SecurityTurretState;
+      alarmLevel?: SecurityAlarmLevel;
+    }
+  ): boolean {
+    if (!state.stationLayoutActive || player.isDefeated) {
+      return false;
+    }
+
+    if (!this.isPlayerNearStationTerminal(player, 'SECURITY_CONSOLE')) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Acércate a la Terminal de Seguridad para administrar cámaras, torretas y alarmas.',
+      });
+      return false;
+    }
+
+    const sys = state.stationSystems;
+
+    if (payload.systemKind === 'CAMERA') {
+      const camSpec = STATION_SECURITY_CAMERAS.find(
+        (c) => c.id === payload.targetId
+      );
+      if (!camSpec || typeof payload.cameraActive !== 'boolean') {
+        return false;
+      }
+
+      const activeCameras = new Set(splitCsv(sys.activeCamerasCsv));
+      if (payload.cameraActive) {
+        activeCameras.add(camSpec.id);
+      } else {
+        activeCameras.delete(camSpec.id);
+      }
+      sys.activeCamerasCsv = joinCsv(activeCameras);
+
+      const statusLabel = payload.cameraActive ? 'ACTIVA' : 'EN ESPERA';
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'CAMERA',
+        targetId: camSpec.id,
+        summary: `Cámara ${camSpec.code} (${camSpec.name}) -> ${statusLabel}.`,
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Cámara ${camSpec.code} ${statusLabel.toLowerCase()}.`,
+      });
+      return true;
+    }
+
+    if (payload.systemKind === 'TURRET') {
+      const turretSpec = STATION_INTERIOR_TURRETS.find(
+        (t) => t.id === payload.targetId
+      );
+      if (!turretSpec || !payload.turretState) {
+        return false;
+      }
+
+      if (
+        payload.turretState === 'ARMED' &&
+        turretSpec.requiresReactorDefenseLevel2 &&
+        sys.defenseLevel < 2
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `La torreta ${turretSpec.code} requiere Circuito de Defensa Nivel >= 2 en el Reactor.`,
+        });
+        return false;
+      }
+
+      const turretMap = this.parseTurretStatesMap(sys.turretStatesCsv);
+      turretMap.set(turretSpec.id, payload.turretState);
+      sys.turretStatesCsv = this.serializeTurretStatesMap(turretMap);
+
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'TURRET',
+        targetId: turretSpec.id,
+        summary: `Torreta ${turretSpec.code} (${turretSpec.name}) -> ${payload.turretState}.`,
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Torreta ${turretSpec.code} configurada en ${payload.turretState}.`,
+      });
+      return true;
+    }
+
+    if (payload.systemKind === 'ALARM') {
+      if (!isValidSecurityAlarmLevel(payload.alarmLevel)) {
+        return false;
+      }
+      sys.securityAlarmLevel = payload.alarmLevel;
+
+      this.appendSecurityLog(state, {
+        actorName: player.name,
+        category: 'ALARM',
+        targetId: payload.alarmLevel,
+        summary: `Nivel de alerta general de la estación establecido en ${payload.alarmLevel}.`,
+      });
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Nivel de alarma actualizado a ${payload.alarmLevel}.`,
+      });
+
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: STATION_TERMINALS.SECURITY_CONSOLE.x,
+        y: STATION_TERMINALS.SECURITY_CONSOLE.y,
+        stationKind: 'INVENTORY_STATION',
+        radiusPx: 110,
+        colorHex:
+          payload.alarmLevel === 'RED_ALERT'
+            ? '#ef4444'
+            : payload.alarmLevel === 'ADVISORY'
+              ? '#f59e0b'
+              : '#10b981',
+        label: `ALERTA: ${payload.alarmLevel}`,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Aplica daño autoritativo a un jugador separando:
+   *  - Protección exterior (`STATION_HULL_RECT` + `SAFE_ZONE_CONFIG`) frente a futuras invasiones interiores (`INTERIOR_INVASION`).
+   *  - Salud independiente de nave (`shipCurrentHp/shipMaxHp`) y piloto (`pilotCurrentHp/pilotMaxHp`).
+   *  - Sincronización inmediata de `currentHp/maxHp` con la entidad activa para el HUD.
    */
   public applyDamageToPlayer(
     state: ArenaRoomState,
     player: PlayerSchema,
     rawDamage: number,
     sourceName: string,
-    options?: { bypassSafeZone?: boolean; bypassParry?: boolean }
+    options?: {
+      bypassSafeZone?: boolean;
+      bypassParry?: boolean;
+      damageOrigin?: 'EXTERIOR' | 'INTERIOR_INVASION' | 'SELF';
+    }
   ): boolean {
     if (player.isDefeated || rawDamage <= 0) return false;
 
-    const inSafeZone = isPointInsideCircle(
-      player.x,
-      player.y,
-      SAFE_ZONE_CONFIG.centerX,
-      SAFE_ZONE_CONFIG.centerY,
-      SAFE_ZONE_CONFIG.radiusPx
-    );
-    if (inSafeZone && !options?.bypassSafeZone) {
+    const damageOrigin = options?.damageOrigin ?? 'EXTERIOR';
+    if (
+      damageOrigin === 'EXTERIOR' &&
+      !options?.bypassSafeZone &&
+      isPlayerProtectedFromExteriorThreat(state, player)
+    ) {
       return false;
     }
 
     const rt = this.runtimeBySession.get(player.sessionId);
+    const isPilotMode = player.controlMode === 'PILOT';
 
-    // Parry Perfecto [E] anula el daño externo y lanza onda de empuje
-    if (!options?.bypassParry && player.parryStatus === 'WINDOW_ACTIVE') {
-      player.parryStatus = 'PERFECT_TRIGGERED';
-      player.parryWindowRemainingMs = 0;
-      player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
-      player.parryPerfectCount += 1;
-      if (rt) {
-        rt.parryBannerRemainingMs = PARRY_DEFAULT_CONFIG.perfectBannerDurationMs;
-      }
-      this.hooks.onPushEntitiesNear?.(
-        state,
-        player.x,
-        player.y,
-        PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
-        PARRY_DEFAULT_CONFIG.shockwavePushForce,
-        0,
-        player
-      );
-      this.hooks.onCombatEvent({
-        kind: 'PARRY_PERFECT',
-        sessionId: player.sessionId,
-        x: player.x,
-        y: player.y,
-        radiusPx: PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
-      });
-      return false;
-    }
-
-    // Reducción por Blindaje Temporal
+    // En modo NAVE: Parry Perfecto [E], Blindaje Temporal y Escudo de Energía [ESPACIO]
     let effectiveDamage = rawDamage;
-    if (player.economy.activeTemporalDamageReductionPct > 0 && !options?.bypassSafeZone) {
-      effectiveDamage = Math.max(
-        1,
-        Math.round(
-          effectiveDamage * (1 - player.economy.activeTemporalDamageReductionPct / 100)
-        )
-      );
-    }
-
-    // Absorción por Escudo de Energía [ESPACIO]
-    if (player.abilityShieldCurrent > 0 && !options?.bypassSafeZone) {
-      const absorbed = Math.min(player.abilityShieldCurrent, effectiveDamage);
-      player.abilityShieldCurrent -= absorbed;
-      effectiveDamage -= absorbed;
-      const shieldBroken = player.abilityShieldCurrent <= 0;
-      if (shieldBroken && player.abilityStatus === 'ACTIVE') {
-        const evo = getEvolutionDefinition(player.currentEvolutionId);
-        const ability = evo.specialAbilities[0];
-        if (ability?.kind === 'ENERGY_SHIELD') {
-          player.abilityStatus = 'COOLDOWN';
-          player.abilityActiveRemainingMs = 0;
-          player.abilityCooldownRemainingMs = ability.cooldownMs;
+    if (!isPilotMode) {
+      if (!options?.bypassParry && player.parryStatus === 'WINDOW_ACTIVE') {
+        player.parryStatus = 'PERFECT_TRIGGERED';
+        player.parryWindowRemainingMs = 0;
+        player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
+        player.parryPerfectCount += 1;
+        if (rt) {
+          rt.parryBannerRemainingMs =
+            PARRY_DEFAULT_CONFIG.perfectBannerDurationMs;
         }
-      }
-      this.hooks.onCombatEvent({
-        kind: 'SHIELD_ABSORB',
-        sessionId: player.sessionId,
-        x: player.x,
-        y: player.y,
-        amount: Math.round(absorbed),
-        shieldBroken,
-      });
-      if (effectiveDamage <= 0) {
+        this.hooks.onPushEntitiesNear?.(
+          state,
+          player.x,
+          player.y,
+          PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+          PARRY_DEFAULT_CONFIG.shockwavePushForce,
+          0,
+          player
+        );
+        this.hooks.onCombatEvent({
+          kind: 'PARRY_PERFECT',
+          sessionId: player.sessionId,
+          x: player.x,
+          y: player.y,
+          radiusPx: PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+        });
         return false;
+      }
+
+      if (
+        player.economy.activeTemporalDamageReductionPct > 0 &&
+        !options?.bypassSafeZone
+      ) {
+        effectiveDamage = Math.max(
+          1,
+          Math.round(
+            effectiveDamage *
+              (1 - player.economy.activeTemporalDamageReductionPct / 100)
+          )
+        );
+      }
+
+      if (player.abilityShieldCurrent > 0 && !options?.bypassSafeZone) {
+        const absorbed = Math.min(player.abilityShieldCurrent, effectiveDamage);
+        player.abilityShieldCurrent -= absorbed;
+        effectiveDamage -= absorbed;
+        const shieldBroken = player.abilityShieldCurrent <= 0;
+        if (shieldBroken && player.abilityStatus === 'ACTIVE') {
+          const evo = getEvolutionDefinition(player.currentEvolutionId);
+          const ability = evo.specialAbilities[0];
+          if (ability?.kind === 'ENERGY_SHIELD') {
+            player.abilityStatus = 'COOLDOWN';
+            player.abilityActiveRemainingMs = 0;
+            player.abilityCooldownRemainingMs = ability.cooldownMs;
+          }
+        }
+        this.hooks.onCombatEvent({
+          kind: 'SHIELD_ABSORB',
+          sessionId: player.sessionId,
+          x: player.x,
+          y: player.y,
+          amount: Math.round(absorbed),
+          shieldBroken,
+        });
+        if (effectiveDamage <= 0) {
+          return false;
+        }
       }
     }
 
     const appliedDamage = Math.max(1, Math.round(effectiveDamage));
-    player.currentHp = Math.max(0, player.currentHp - appliedDamage);
+    if (isPilotMode) {
+      player.pilotCurrentHp = Math.max(0, player.pilotCurrentHp - appliedDamage);
+    } else {
+      player.shipCurrentHp = Math.max(0, player.shipCurrentHp - appliedDamage);
+      if (rt) {
+        rt.shipHpPrecise = player.shipCurrentHp;
+      }
+    }
+    syncActiveHealthToHud(player);
     player.lastDamageTaken = appliedDamage;
     player.lastDamageSourceName = sourceName;
     player.damageSeq += 1;
@@ -1059,7 +2480,10 @@ export class ServerPlayerProgression {
       label: sourceName,
     });
 
-    if (player.currentHp <= 0) {
+    const activeHpRemaining = isPilotMode
+      ? player.pilotCurrentHp
+      : player.shipCurrentHp;
+    if (activeHpRemaining <= 0) {
       player.isDefeated = true;
       player.respawnRemainingMs = ONLINE_COOP_RULES.respawnDelayMs;
       player.vx = 0;
@@ -1149,8 +2573,61 @@ export class ServerPlayerProgression {
   }
 
   /**
-   * Procesa todos los temporizadores por tick (20 Hz): reaparición, disparo primario,
-   * enfriamiento térmico, Parry, Habilidad Especial y Ranuras Auxiliares [1]/[2].
+   * Aplica reparación pasiva gradual (+1.5 %/s de `shipMaxHp`) a una nave acoplada en bahía
+   * usando el delta real del servidor y un acumulador de punto flotante sin pérdidas de redondeo.
+   * Funciona incluso si el piloto camina por cualquier otra instalación de la estación.
+   */
+  public stepPassiveBayRepair(player: PlayerSchema, deltaMs: number): void {
+    if (
+      !player.isShipDocked ||
+      player.isDefeated ||
+      deltaMs <= 0 ||
+      player.shipMaxHp <= 0
+    ) {
+      return;
+    }
+
+    const rt = this.runtimeBySession.get(player.sessionId);
+    if (player.shipCurrentHp >= player.shipMaxHp) {
+      if (rt) {
+        rt.shipHpPrecise = player.shipMaxHp;
+      }
+      return;
+    }
+
+    let baseHp = player.shipCurrentHp;
+    if (rt) {
+      if (Math.abs(rt.shipHpPrecise - player.shipCurrentHp) >= 1) {
+        rt.shipHpPrecise = player.shipCurrentHp;
+      }
+      baseHp = rt.shipHpPrecise;
+    }
+
+    const nextPreciseHp = computePassiveBayRepairHp(
+      baseHp,
+      player.shipMaxHp,
+      deltaMs,
+      PASSIVE_BAY_REPAIR_PERCENT_PER_SEC
+    );
+
+    if (rt) {
+      rt.shipHpPrecise = nextPreciseHp;
+    }
+
+    const nextIntHp =
+      nextPreciseHp >= player.shipMaxHp - 1e-6
+        ? player.shipMaxHp
+        : Math.min(player.shipMaxHp, Math.floor(nextPreciseHp + 1e-6));
+
+    if (nextIntHp !== player.shipCurrentHp) {
+      player.shipCurrentHp = nextIntHp;
+      syncActiveHealthToHud(player);
+    }
+  }
+
+  /**
+   * Procesa todos los temporizadores por tick (20 Hz): reaparición, reparación pasiva en bahía,
+   * disparo primario, enfriamiento térmico, Parry, Habilidad Especial y Ranuras Auxiliares [1]/[2].
    */
   public stepPlayerProgression(
     state: ArenaRoomState,
@@ -1163,7 +2640,7 @@ export class ServerPlayerProgression {
 
     const dtSec = deltaMs / 1000;
 
-    // 1. Reaparición cooperativa automática en Zona Segura (5s conservando nivel, XP, evolución y recursos)
+    // 1. Reaparición cooperativa automática (5s conservando nivel, XP, evolución y recursos)
     if (player.isDefeated) {
       if (player.respawnRemainingMs > deltaMs) {
         player.respawnRemainingMs = Math.max(
@@ -1173,14 +2650,26 @@ export class ServerPlayerProgression {
       } else {
         player.isDefeated = false;
         player.respawnRemainingMs = 0;
-        player.currentHp = player.maxHp;
-        const spawn = computeSafeZoneSpawnPosition(
-          player.joinedAtOrder,
-          Math.max(1, state.players.size),
-          72
-        );
+        player.controlMode = 'SHIP';
+        player.isShipDocked = false;
+        player.shipCurrentHp = player.shipMaxHp;
+        player.pilotCurrentHp = player.pilotMaxHp;
+        rt.shipHpPrecise = player.shipCurrentHp;
+        syncActiveHealthToHud(player);
+        const spawn = state.stationLayoutActive
+          ? computeHangarBaySpawnPosition(player.assignedBayIndex)
+          : computeSafeZoneSpawnPosition(
+              player.joinedAtOrder,
+              Math.max(1, state.players.size),
+              72
+            );
         player.x = spawn.x;
         player.y = spawn.y;
+        player.shipX = spawn.x;
+        player.shipY = spawn.y;
+        player.hullRotation = spawn.initialAngle;
+        player.aimAngle = spawn.initialAngle;
+        player.shipRotation = spawn.initialAngle;
         player.vx = 0;
         player.vy = 0;
         this.hooks.onCombatEvent({
@@ -1192,6 +2681,9 @@ export class ServerPlayerProgression {
       }
       return;
     }
+
+    // 1b. Reparación pasiva de la nave mientras está acoplada en bahía (+1.5 %/s)
+    this.stepPassiveBayRepair(player, deltaMs);
 
     if (rt.fireCooldownRemainingMs > 0) {
       rt.fireCooldownRemainingMs = Math.max(
@@ -1212,23 +2704,17 @@ export class ServerPlayerProgression {
       evo.requiredLevel
     );
 
-    // 2. Disparo primario autoritativo (bloqueado en Zona Segura, con Árbol abierto o sobrecalentado)
+    // 2. Disparo primario autoritativo (solo en modo SHIP, bloqueado en Zona Segura / casco estación / Árbol / sobrecalentado)
     let firedThisTick = false;
     if (
+      player.controlMode === 'SHIP' &&
       isPrimaryFirePressed &&
       player.connected &&
       !player.combatBlocked &&
       !player.weaponHeatOverheated &&
       rt.fireCooldownRemainingMs <= 0
     ) {
-      const inSafeZone = isPointInsideCircle(
-        player.x,
-        player.y,
-        SAFE_ZONE_CONFIG.centerX,
-        SAFE_ZONE_CONFIG.centerY,
-        SAFE_ZONE_CONFIG.radiusPx
-      );
-      if (!inSafeZone) {
+      if (!isPlayerProtectedFromExteriorThreat(state, player)) {
         firedThisTick = true;
         this.executePrimaryFire(state, player, evo, thermal, rt);
       }
@@ -1379,7 +2865,15 @@ export class ServerPlayerProgression {
             0,
             slotRt.healRemainingTotal - pulseHeal
           );
-          player.currentHp = Math.min(player.maxHp, player.currentHp + pulseHeal);
+          player.shipCurrentHp = Math.min(
+            player.shipMaxHp,
+            player.shipCurrentHp + pulseHeal
+          );
+          const healRt = this.runtimeBySession.get(player.sessionId);
+          if (healRt) {
+            healRt.shipHpPrecise = player.shipCurrentHp;
+          }
+          syncActiveHealthToHud(player);
         }
       }
 
@@ -1389,10 +2883,15 @@ export class ServerPlayerProgression {
         else player.economy.slot2ActiveRemainingMs = nextRem;
       } else {
         if (slotRt.healRemainingTotal > 0) {
-          player.currentHp = Math.min(
-            player.maxHp,
-            player.currentHp + slotRt.healRemainingTotal
+          player.shipCurrentHp = Math.min(
+            player.shipMaxHp,
+            player.shipCurrentHp + slotRt.healRemainingTotal
           );
+          const healRt = this.runtimeBySession.get(player.sessionId);
+          if (healRt) {
+            healRt.shipHpPrecise = player.shipCurrentHp;
+          }
+          syncActiveHealthToHud(player);
           slotRt.healRemainingTotal = 0;
         }
         const skill = skillId ? findAuxiliarySkillById(skillId) : undefined;
@@ -1536,7 +3035,7 @@ export class ServerPlayerProgression {
         player,
         thermal.overheatSelfDamage,
         'Sobrecarga Térmica',
-        { bypassSafeZone: true, bypassParry: true }
+        { bypassSafeZone: true, bypassParry: true, damageOrigin: 'SELF' }
       );
       this.hooks.onCombatEvent({
         kind: 'OVERHEAT_EXPLOSION',

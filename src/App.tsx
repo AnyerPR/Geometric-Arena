@@ -40,10 +40,17 @@ import {
   Users,
   LogOut,
 } from 'lucide-react';
+import { AegisStationTerminalsModal } from './components/AegisStationTerminalsModal';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
 import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
+import {
+  type ReactorCircuitId,
+  type ReactorCircuitLevel,
+  type SecurityDoorControlMode,
+  type ShipCalibrationProfileId,
+} from '../shared/config/SpaceStationConfig';
 import {
   GreenBadgeIcon,
   SciFiBar,
@@ -104,11 +111,17 @@ import {
   OnlineArenaScene,
   type OnlineArenaExtraState,
 } from './game/scenes/OnlineArenaScene';
+import { computeStationMinimapRectPercents } from './game/world/SpaceStationRenderer';
 import {
+  createInitialStationSystemsSnapshot,
   onlineRoomService,
   type OnlineSessionSnapshot,
 } from './network/ColyseusClient';
-import { type GameSessionMode } from '../shared/protocol/GameProtocol';
+import {
+  type GameSessionMode,
+  type ReactorControlActionType,
+  type SecuritySetSystemPayload,
+} from '../shared/protocol/GameProtocol';
 import {
   AbilityActivationResult,
   AbilityCleanupVerification,
@@ -741,6 +754,27 @@ export default function App() {
       maxPlayers: 8,
       respawnRemainingMs: 0,
       players: [],
+      stationLayoutActive: false,
+      controlMode: 'SHIP',
+      assignedBayIndex: 0,
+      assignedBayCode: 'B-1',
+      isShipDocked: false,
+      shipCurrentHp: 120,
+      shipMaxHp: 120,
+      pilotCurrentHp: 100,
+      pilotMaxHp: 100,
+      isShipPassivelyRepairing: false,
+      currentSpaceId: 'EXTERIOR',
+      currentSpaceLabel: 'Espacio Exterior',
+      canToggleEmbark: false,
+      embarkPromptText: null,
+      embarkFeedbackMessage: null,
+      embarkFeedbackAccepted: true,
+      nearbyStationTerminal: null,
+      nearbyStationTerminalName: null,
+      activeStationTerminal: null,
+      calibrationProfileId: 'STANDARD',
+      stationSystems: createInitialStationSystemsSnapshot(),
     })
   );
   const [showOnlineSquadPanel, setShowOnlineSquadPanel] =
@@ -985,7 +1019,8 @@ export default function App() {
       showControlsGuide ||
       showMobileMenu ||
       showOnlineSquadPanel ||
-      telemetry.economy.activeStationModal !== null;
+      telemetry.economy.activeStationModal !== null ||
+      onlineExtras.activeStationTerminal !== null;
     sceneRef.current?.setEvolutionTreeOpen(shouldLockCombat);
     onlineSceneRef.current?.setCombatBlocked(shouldLockCombat);
   }, [
@@ -998,6 +1033,7 @@ export default function App() {
     showMobileMenu,
     showOnlineSquadPanel,
     telemetry.economy.activeStationModal,
+    onlineExtras.activeStationTerminal,
     sessionMode,
   ]);
 
@@ -1463,6 +1499,74 @@ export default function App() {
     );
   };
 
+  const handleToggleEmbark = useCallback(() => {
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.requestToggleEmbark('TOGGLE');
+    }
+  }, [sessionMode]);
+
+  const handleRealignShipInBay = useCallback(() => {
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineRoomService.requestHangarRealignShip();
+    }
+  }, [sessionMode]);
+
+  const handleSelectCalibrationProfile = useCallback(
+    (profileId: ShipCalibrationProfileId) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestSetCalibrationProfile(profileId);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleSetReactorCircuit = useCallback(
+    (circuitId: ReactorCircuitId, level: ReactorCircuitLevel) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestSetReactorCircuit(circuitId, level);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteReactorAction = useCallback(
+    (action: ReactorControlActionType) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestReactorAction(action);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleSetSecurityDoor = useCallback(
+    (doorId: string, mode: SecurityDoorControlMode | 'RESET_ALL_DOORS') => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestSetSecurityDoor(doorId, mode);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleSetSecuritySystem = useCallback(
+    (payload: SecuritySetSystemPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestSetSecuritySystem(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const isOnlineStationActive =
+    sessionMode === 'ONLINE_COOP' && onlineExtras.stationLayoutActive;
+  const isOnlinePilotMode =
+    isOnlineStationActive && onlineExtras.controlMode === 'PILOT';
+  const stationMinimap = isOnlineStationActive
+    ? computeStationMinimapRectPercents(
+        telemetry.worldWidth,
+        telemetry.worldHeight
+      )
+    : null;
+
   // Posición normalizada para el radar espacial (0% a 100%)
   const radarPercentX = Math.min(
     100,
@@ -1576,6 +1680,7 @@ export default function App() {
     telemetry.isDefeated ||
     isEvolutionModalVisible ||
     economy.activeStationModal !== null ||
+    onlineExtras.activeStationTerminal !== null ||
     showArchitecturePanel ||
     showMobileMenu ||
     showControlsGuide ||
@@ -1674,7 +1779,26 @@ export default function App() {
               </button>
             </>
           )}
-          {telemetry.safeZone.playerInside && (
+          {isOnlineStationActive && (
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-cyan-950/85 border border-cyan-400/50 text-[10px] font-mono-tabular text-cyan-100 whitespace-nowrap shrink-0">
+              <span
+                className={`px-1 rounded text-[9px] font-bold ${
+                  isOnlinePilotMode
+                    ? 'bg-emerald-500/25 text-emerald-200'
+                    : 'bg-sky-500/25 text-sky-200'
+                }`}
+              >
+                {isOnlinePilotMode ? 'PILOTO' : 'NAVE'}
+              </span>
+              <span className="text-amber-300 font-bold">
+                {onlineExtras.assignedBayCode}
+              </span>
+              <span className="text-cyan-200/85">
+                {onlineExtras.currentSpaceLabel}
+              </span>
+            </span>
+          )}
+          {!isOnlineStationActive && telemetry.safeZone.playerInside && (
             <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-950/85 border border-teal-400/45 text-[10px] font-mono-tabular text-teal-200 whitespace-nowrap shrink-0">
               <UiIcon name="SHIELD" size={12} />
               <span>Zona Segura</span>
@@ -2329,8 +2453,78 @@ export default function App() {
             </div>
           )}
 
+          {/* Indicación contextual de Embarque / Desembarque en Aegis-Hex */}
+          {isOnlineStationActive &&
+            onlineExtras.embarkPromptText &&
+            !isTouchControlsVisible && (
+              <SciFiButton
+                size="sm"
+                tone={isOnlinePilotMode ? 'mint' : 'amber'}
+                disabled={!onlineExtras.canToggleEmbark}
+                onClick={handleToggleEmbark}
+                className="pointer-events-auto shadow-xl"
+              >
+                <UiIcon
+                  name={isOnlinePilotMode ? 'STAR' : 'SHIELD'}
+                  size={14}
+                />
+                <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
+                  {onlineExtras.embarkPromptText}
+                  {onlineExtras.canToggleEmbark &&
+                    inputDevice.activeInputMode === 'GAMEPAD' &&
+                    ' · [LB]'}
+                </span>
+              </SciFiButton>
+            )}
+
+          {/* Feedback efímero del servidor sobre embarque / desembarque */}
+          {isOnlineStationActive && onlineExtras.embarkFeedbackMessage && (
+            <div
+              className={`px-3 py-1 rounded-lg border text-[11px] font-mono-tabular font-semibold shadow-lg backdrop-blur-md ${
+                onlineExtras.embarkFeedbackAccepted
+                  ? 'bg-emerald-950/85 border-emerald-400/60 text-emerald-100'
+                  : 'bg-amber-950/90 border-amber-400/60 text-amber-100'
+              }`}
+            >
+              {onlineExtras.embarkFeedbackMessage}
+            </div>
+          )}
+
+          {/* Indicación contextual de Terminal Interactiva de Aegis-Hex (Hangar / Taller) */}
+          {isOnlineStationActive &&
+            onlineExtras.nearbyStationTerminal &&
+            !onlineExtras.activeStationTerminal &&
+            !isTouchControlsVisible && (
+              <SciFiButton
+                size="sm"
+                tone={
+                  onlineExtras.nearbyStationTerminal === 'HANGAR_CONSOLE'
+                    ? 'mint'
+                    : 'amber'
+                }
+                onClick={handleOpenNearbyStation}
+                className="pointer-events-auto shadow-xl"
+              >
+                <UiIcon
+                  name={
+                    onlineExtras.nearbyStationTerminal === 'HANGAR_CONSOLE'
+                      ? 'SHIELD'
+                      : 'SHOP'
+                  }
+                  size={14}
+                />
+                <span className="text-[11px] font-mono-tabular font-bold tracking-wide">
+                  {onlineExtras.nearbyStationTerminalName} ·{' '}
+                  {inputDevice.activeInputMode === 'GAMEPAD'
+                    ? 'Pulsa [LB] para abrir'
+                    : 'Pulsa [F] o Haz Clic'}
+                </span>
+              </SciFiButton>
+            )}
+
           {/* Indicación discreta de proximidad cuando el jugador se acerca a una Estación en la Zona Segura */}
-          {economy.nearbyStation &&
+          {!isOnlineStationActive &&
+            economy.nearbyStation &&
             !economy.activeStationModal &&
             !isTouchControlsVisible && (
               <SciFiButton
@@ -2603,6 +2797,41 @@ export default function App() {
           </SciFiPanel>
         </section>
       )}
+
+      {/* Terminales Funcionales de Aegis-Hex (Etapa 4.1: Hangar y Taller · Etapa 4.2: Reactor y Seguridad) */}
+      {isOnlineStationActive &&
+        !telemetry.isDefeated &&
+        !isEvolutionModalVisible &&
+        onlineExtras.activeStationTerminal !== null && (
+          <AegisStationTerminalsModal
+            activeTerminal={onlineExtras.activeStationTerminal}
+            localSessionId={onlineSession.localSessionId}
+            players={onlineSession.players}
+            telemetry={telemetry}
+            shipCurrentHp={onlineExtras.shipCurrentHp}
+            shipMaxHp={onlineExtras.shipMaxHp}
+            pilotCurrentHp={onlineExtras.pilotCurrentHp}
+            pilotMaxHp={onlineExtras.pilotMaxHp}
+            assignedBayIndex={onlineExtras.assignedBayIndex}
+            isShipDocked={onlineExtras.isShipDocked}
+            controlMode={onlineExtras.controlMode}
+            calibrationProfileId={onlineExtras.calibrationProfileId}
+            stationSystems={onlineExtras.stationSystems}
+            evolutionFeedback={evolutionTreeFeedback}
+            onClose={handleCloseStationModal}
+            onRepairShip={handleRepairAtStation}
+            onRealignShipInBay={handleRealignShipInBay}
+            onBuyAuxiliarySkill={handlePurchaseAuxiliarySkill}
+            onEquipAuxiliarySkill={handleEquipAuxiliarySkill}
+            onSelectEvolution={handleSelectEvolution}
+            onOpenFullEvolutionTree={handleToggleEvolutionTree}
+            onSelectCalibrationProfile={handleSelectCalibrationProfile}
+            onSetReactorCircuit={handleSetReactorCircuit}
+            onExecuteReactorAction={handleExecuteReactorAction}
+            onSetSecurityDoor={handleSetSecurityDoor}
+            onSetSecuritySystem={handleSetSecuritySystem}
+          />
+        )}
 
       {/* Modal de Interacción con Estación de Reparación */}
       {!telemetry.isDefeated &&
@@ -3724,7 +3953,7 @@ export default function App() {
                     size={16}
                   />
                   <span className="text-[10px] font-bold text-teal-50 truncate">
-                    VIDA
+                    {isOnlinePilotMode ? 'PILOTO' : 'VIDA'}
                   </span>
                   <TacticalPips
                     filled={
@@ -3755,6 +3984,26 @@ export default function App() {
                 fillClassName={healthBarColorClass}
                 segmented
               />
+              {isOnlinePilotMode && (
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[9px] font-mono-tabular text-cyan-200/85 bg-[#041418]/90 border border-cyan-500/30 rounded px-2 py-1">
+                  <span>
+                    Nave {onlineExtras.assignedBayCode}:{' '}
+                    {Math.round(onlineExtras.shipCurrentHp)}/
+                    {Math.round(onlineExtras.shipMaxHp)} HP
+                  </span>
+                  <span
+                    className={
+                      onlineExtras.isShipPassivelyRepairing
+                        ? 'text-emerald-300 font-bold'
+                        : 'text-cyan-300/75'
+                    }
+                  >
+                    {onlineExtras.isShipPassivelyRepairing
+                      ? 'REP +1.5%/s'
+                      : 'ATRACADA'}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Nivel y Experiencia */}
@@ -4011,16 +4260,53 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Perímetro circular permanente de la Zona Segura en el radar */}
-              <div
-                className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-teal-300/85 bg-teal-400/15"
-                style={{
-                  left: `${safeZoneRadarLeftPercent}%`,
-                  top: `${safeZoneRadarTopPercent}%`,
-                  width: `${safeZoneRadarWidthPercent}%`,
-                  height: `${safeZoneRadarHeightPercent}%`,
-                }}
-              />
+              {/* Perímetro de Aegis-Hex (modo estación) o Zona Segura circular (clásico/offline) */}
+              {stationMinimap ? (
+                <>
+                  <div
+                    className="absolute border border-sky-400/85 bg-slate-900/75"
+                    style={{
+                      left: `${stationMinimap.hull.leftPct}%`,
+                      top: `${stationMinimap.hull.topPct}%`,
+                      width: `${stationMinimap.hull.widthPct}%`,
+                      height: `${stationMinimap.hull.heightPct}%`,
+                    }}
+                  />
+                  {stationMinimap.rooms.map((room) => (
+                    <div
+                      key={room.id}
+                      className="absolute border-[0.5px]"
+                      style={{
+                        left: `${room.leftPct}%`,
+                        top: `${room.topPct}%`,
+                        width: `${room.widthPct}%`,
+                        height: `${room.heightPct}%`,
+                        borderColor: `${room.accentColorHex}99`,
+                        backgroundColor: `${room.accentColorHex}22`,
+                      }}
+                    />
+                  ))}
+                  <div
+                    className="absolute bg-sky-300/90"
+                    style={{
+                      left: `${stationMinimap.shield.leftPct}%`,
+                      top: `${stationMinimap.shield.topPct}%`,
+                      width: `${stationMinimap.shield.widthPct}%`,
+                      height: `${Math.max(1.2, stationMinimap.shield.heightPct)}%`,
+                    }}
+                  />
+                </>
+              ) : (
+                <div
+                  className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-teal-300/85 bg-teal-400/15"
+                  style={{
+                    left: `${safeZoneRadarLeftPercent}%`,
+                    top: `${safeZoneRadarTopPercent}%`,
+                    width: `${safeZoneRadarWidthPercent}%`,
+                    height: `${safeZoneRadarHeightPercent}%`,
+                  }}
+                />
+              )}
 
               {/* Marcadores diferenciados de las 5 clases de tanques enemigos activos */}
               {telemetry.enemyRadarPoints.map((enemyPt) => {
@@ -4084,6 +4370,33 @@ export default function App() {
                 />
               )}
 
+              {/* Naves estacionadas en el Hangar de Aegis-Hex (cuando su dueño está a pie) */}
+              {isOnlineStationActive &&
+                onlineExtras.players
+                  .filter((p) => p.isShipDocked && p.controlMode === 'PILOT')
+                  .map((docked) => {
+                    const sx = Math.min(
+                      100,
+                      Math.max(0, (docked.shipX / telemetry.worldWidth) * 100)
+                    );
+                    const sy = Math.min(
+                      100,
+                      Math.max(0, (docked.shipY / telemetry.worldHeight) * 100)
+                    );
+                    return (
+                      <div
+                        key={`docked-${docked.sessionId}`}
+                        title={`Nave de ${docked.name} (Atracada)`}
+                        className="absolute w-1.5 h-1.5 -translate-x-1/2 -translate-y-1/2 rounded-[1px] border border-amber-300/90"
+                        style={{
+                          left: `${sx}%`,
+                          top: `${sy}%`,
+                          backgroundColor: `${docked.colorHex}88`,
+                        }}
+                      />
+                    );
+                  })}
+
               {/* Jugadores aliados en modo ONLINE_COOP */}
               {sessionMode === 'ONLINE_COOP' &&
                 onlineExtras.players
@@ -4100,8 +4413,10 @@ export default function App() {
                     return (
                       <div
                         key={ally.sessionId}
-                        title={`${ally.name} (Nv.${ally.level})`}
-                        className="absolute w-2 h-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white/75"
+                        title={`${ally.name} (${ally.controlMode === 'PILOT' ? 'Piloto' : `Nv.${ally.level}`})`}
+                        className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white/75 ${
+                          ally.controlMode === 'PILOT' ? 'w-1.5 h-1.5' : 'w-2 h-2'
+                        }`}
                         style={{
                           left: `${ax}%`,
                           top: `${ay}%`,
@@ -4114,7 +4429,11 @@ export default function App() {
 
               {/* Posición actual del jugador en tiempo real */}
               <div
-                className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-teal-300 ring-2 ring-teal-200/70"
+                className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full ${
+                  isOnlinePilotMode
+                    ? 'w-2 h-2 bg-emerald-300 ring-2 ring-cyan-200/80'
+                    : 'w-2.5 h-2.5 bg-teal-300 ring-2 ring-teal-200/70'
+                }`}
                 style={{
                   left: `${radarPercentX}%`,
                   top: `${radarPercentY}%`,
@@ -4142,6 +4461,17 @@ export default function App() {
         isSlot2Unlocked={economy.isSlot2Unlocked}
         nearbyStation={economy.nearbyStation}
         nearbyStationName={economy.nearbyStationName}
+        nearbyStationTerminalName={
+          isOnlineStationActive ? onlineExtras.nearbyStationTerminalName : null
+        }
+        controlMode={isOnlineStationActive ? onlineExtras.controlMode : 'SHIP'}
+        embarkPromptLabel={
+          isOnlineStationActive ? onlineExtras.embarkPromptText : null
+        }
+        canToggleEmbark={
+          isOnlineStationActive ? onlineExtras.canToggleEmbark : false
+        }
+        onToggleEmbark={handleToggleEmbark}
         onMoveChange={handleTouchMove}
         onAimChange={handleTouchAim}
         onTriggerAction={handleTouchAction}

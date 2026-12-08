@@ -1,17 +1,42 @@
 import { CloseCode, Room, type Client } from 'colyseus';
+import { ARENA_CONFIG } from '../../shared/config/ArenaConfig';
+import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
+import {
+  getHangarBayByIndex,
+  HANGAR_BAYS,
+  PILOT_BASE_MAX_HP,
+  STATION_CENTER_X,
+  STATION_CENTER_Y,
+  STATION_TARGET_WORLD_HEIGHT,
+  STATION_TARGET_WORLD_WIDTH,
+} from '../../shared/config/SpaceStationConfig';
+import {
+  getAutoOpenedDoorIdsForPilots,
+  isPilotNearAssignedBay,
+  isShipInDisembarkRangeOfBay,
+} from '../../shared/math/StationCollisionMath';
 import {
   ONLINE_PLAYER_COLOR_PRESETS,
   PHASE1_MESSAGE_TYPES,
+  type EmbarkRejectionReason,
+  type EmbarkResultPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventInput,
   type OnlineCombatEventPayload,
   type OnlineErrorCode,
+  type PlayerControlMode,
+  type PlayerToggleEmbarkPayload,
   type RoomErrorPayload,
 } from '../../shared/protocol/GameProtocol';
 import { loadServerConfig, type ServerConfigSpec } from '../config/ServerConfig';
-import { ServerPlayerProgression } from '../entities/ServerPlayerProgression';
 import {
+  ServerPlayerProgression,
+  syncActiveHealthToHud,
+} from '../entities/ServerPlayerProgression';
+import {
+  computeHangarBaySpawnPosition,
   computeSafeZoneSpawnPosition,
+  MAX_DISEMBARK_SPEED_PX_PER_SEC,
   ServerPlayerSimulation,
 } from '../entities/ServerPlayerSimulation';
 import { ServerWorldSimulation } from '../entities/ServerWorldSimulation';
@@ -24,12 +49,18 @@ import {
   SlidingWindowRateLimiter,
   validateActivateAuxSkillPayload,
   validateEquipAuxSkillPayload,
+  validateHangarRealignShipPayload,
   validateJoinOptions,
   validatePlayerInputPayload,
+  validateReactorActionPayload,
+  validateReactorSetCircuitPayload,
+  validateSecuritySetDoorPayload,
+  validateSecuritySetSystemPayload,
   validateSelectEvolutionPayload,
   validateSetCombatBlockedPayload,
   validateStationBuySkillPayload,
   validateStationRepairPayload,
+  validateWorkshopSetCalibrationPayload,
 } from '../validation/MessageValidator';
 import { RoomCodeRegistry } from './RoomCodeRegistry';
 
@@ -40,12 +71,57 @@ export interface ArenaRoomMetadata {
   maxPlayers: number;
 }
 
+export interface ArenaRoomCreateOptions {
+  readonly stationMode?: boolean;
+}
+
+const ALLOWED_EMBARK_ACTIONS = new Set(['TOGGLE', 'DISEMBARK', 'EMBARK']);
+
+/**
+ * Valida estrictamente el payload de `PLAYER_TOGGLE_EMBARK` rechazando cualquier intento
+ * del cliente de inyectar bahías, coordenadas, salud o modo de control manipulados.
+ */
+export function validateToggleEmbarkPayload(
+  rawMessage: unknown
+): { ok: true; action: 'TOGGLE' | 'DISEMBARK' | 'EMBARK' } | { ok: false } {
+  if (rawMessage === undefined || rawMessage === null) {
+    return { ok: true, action: 'TOGGLE' };
+  }
+  if (typeof rawMessage !== 'object' || Array.isArray(rawMessage)) {
+    return { ok: false };
+  }
+
+  const record = rawMessage as Record<string, unknown>;
+  const keys = Object.keys(record);
+  for (const key of keys) {
+    if (key !== 'action') {
+      return { ok: false };
+    }
+  }
+
+  if (record.action === undefined) {
+    return { ok: true, action: 'TOGGLE' };
+  }
+
+  if (
+    typeof record.action !== 'string' ||
+    !ALLOWED_EMBARK_ACTIONS.has(record.action)
+  ) {
+    return { ok: false };
+  }
+
+  return {
+    ok: true,
+    action: record.action as 'TOGGLE' | 'DISEMBARK' | 'EMBARK',
+  };
+}
+
 /**
  * Sala cooperativa autoritativa (Colyseus).
  * Gestiona ciclo de vida de la sala privada por código, sala de espera,
- * autoridad del anfitrión, simulación física 2D libre de Phaser, progresión
- * autoritativa (HP, XP, nivel, árbol de evoluciones, calor, Parry, habilidades,
- * recursos y estaciones) y bloqueo individual sin pausar la partida global.
+ * autoridad del anfitrión, simulación física 2D libre de Phaser, Estación Orbital Aegis-Hex
+ * (8 bahías del Hangar, transiciones Nave <-> Piloto, salud independiente y reparación pasiva),
+ * progresión autoritativa y bloqueo individual sin pausar la partida global.
  */
 export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   private readonly serverConfig: ServerConfigSpec = loadServerConfig();
@@ -60,6 +136,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     string,
     { clear: () => void }
   >();
+  private readonly bayOwnerByIndex = new Map<number, string>();
 
   private nextPlayerOrder: number = 0;
   private worldStepAccumulatorMs: number = 0;
@@ -97,8 +174,11 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     });
   }
 
-  public async onCreate(): Promise<void> {
-    this.maxClients = this.serverConfig.maxPlayersPerRoom;
+  public async onCreate(options?: ArenaRoomCreateOptions): Promise<void> {
+    this.maxClients = Math.min(
+      this.serverConfig.maxPlayersPerRoom,
+      HANGAR_BAYS.length
+    );
     this.autoDispose = true;
     this.patchRate = this.serverConfig.patchRateMs;
 
@@ -106,9 +186,22 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     await this.setPrivate(true);
 
     const state = new ArenaRoomState();
-    state.maxPlayers = this.serverConfig.maxPlayersPerRoom;
+    state.maxPlayers = this.maxClients;
     state.roomCode = RoomCodeRegistry.allocateCodeForRoom(this.roomId);
     state.phase = 'WAITING';
+
+    const shouldActivateStation =
+      options?.stationMode === true ||
+      (ARENA_CONFIG.worldWidth >= STATION_TARGET_WORLD_WIDTH &&
+        ARENA_CONFIG.worldHeight >= STATION_TARGET_WORLD_HEIGHT);
+    if (shouldActivateStation) {
+      state.worldWidth = STATION_TARGET_WORLD_WIDTH;
+      state.worldHeight = STATION_TARGET_WORLD_HEIGHT;
+      state.safeZoneCenterX = STATION_CENTER_X;
+      state.safeZoneCenterY = STATION_CENTER_Y;
+      state.stationLayoutActive = true;
+    }
+
     this.worldSimulation.initializeWorldOnce(state);
     this.setState(state);
 
@@ -123,7 +216,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   public onAuth(_client: Client, _options: unknown): boolean {
     if (
       this.state.players.size >= this.state.maxPlayers ||
-      this.clients.length >= this.maxClients
+      this.clients.length >= this.maxClients ||
+      this.bayOwnerByIndex.size >= HANGAR_BAYS.length
     ) {
       throw new Error('ROOM_FULL');
     }
@@ -131,7 +225,19 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   }
 
   public async onJoin(client: Client, rawOptions?: unknown): Promise<void> {
-    if (this.state.players.size >= this.state.maxPlayers) {
+    if (
+      this.state.players.size >= this.state.maxPlayers ||
+      this.bayOwnerByIndex.size >= HANGAR_BAYS.length
+    ) {
+      throw new Error('ROOM_FULL');
+    }
+
+    const assignedBayIndex = this.allocateFreeBayIndex(client.sessionId);
+    if (
+      assignedBayIndex === null ||
+      assignedBayIndex < 0 ||
+      assignedBayIndex >= HANGAR_BAYS.length
+    ) {
       throw new Error('ROOM_FULL');
     }
 
@@ -153,21 +259,25 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
     const colorPreset = ONLINE_PLAYER_COLOR_PRESETS[colorIndex];
 
-    // Si la partida ya está en curso (IN_GAME), asignar posición en el anillo de la Zona Segura
-    // exclusivamente al nuevo jugador, sin alterar posiciones ni velocidades de quienes ya están jugando.
-    const isJoiningMidMatch = this.state.phase === 'IN_GAME';
-    const spawnSlotIndex = isJoiningMidMatch
-      ? (this.nextPlayerOrder - 1) % this.state.maxPlayers
-      : this.state.players.size;
-    const spawnSlotTotal = isJoiningMidMatch
-      ? this.state.maxPlayers
-      : Math.max(1, this.state.players.size + 1);
-
-    const spawn = computeSafeZoneSpawnPosition(
-      spawnSlotIndex,
-      spawnSlotTotal,
-      this.serverConfig.spawnRingRadiusPx
-    );
+    // En modo estación Aegis-Hex cada jugador aparece en su bahía asignada del Hangar (0..7).
+    // En modo arena legado (4200x4200) se conserva el anillo en Zona Segura sin regresiones.
+    let spawn: { x: number; y: number; initialAngle: number };
+    if (this.state.stationLayoutActive) {
+      spawn = computeHangarBaySpawnPosition(assignedBayIndex);
+    } else {
+      const isJoiningMidMatch = this.state.phase === 'IN_GAME';
+      const spawnSlotIndex = isJoiningMidMatch
+        ? (this.nextPlayerOrder - 1) % this.state.maxPlayers
+        : this.state.players.size;
+      const spawnSlotTotal = isJoiningMidMatch
+        ? this.state.maxPlayers
+        : Math.max(1, this.state.players.size + 1);
+      spawn = computeSafeZoneSpawnPosition(
+        spawnSlotIndex,
+        spawnSlotTotal,
+        this.serverConfig.spawnRingRadiusPx
+      );
+    }
 
     const player = new PlayerSchema();
     player.economy = new PlayerEconomySchema();
@@ -180,6 +290,17 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     player.vy = 0;
     player.hullRotation = spawn.initialAngle;
     player.aimAngle = spawn.initialAngle;
+    player.shipX = spawn.x;
+    player.shipY = spawn.y;
+    player.shipRotation = spawn.initialAngle;
+    player.controlMode = 'SHIP';
+    player.assignedBayIndex = assignedBayIndex;
+    player.isShipDocked = false;
+    player.shipMaxHp = PLAYER_BASE_CONFIG.maxHealth;
+    player.shipCurrentHp = PLAYER_BASE_CONFIG.maxHealth;
+    player.pilotMaxHp = PILOT_BASE_MAX_HP;
+    player.pilotCurrentHp = PILOT_BASE_MAX_HP;
+    syncActiveHealthToHud(player);
     player.colorHex = colorPreset.hex;
     player.colorIndex = colorIndex;
     player.connected = true;
@@ -260,6 +381,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   public onDispose(): void {
     this.pendingDisconnectCleanup.forEach((timer) => timer.clear());
     this.pendingDisconnectCleanup.clear();
+    this.bayOwnerByIndex.clear();
     this.inputRateLimiter.clear();
     this.simulation.clear();
     this.progression.clear();
@@ -385,9 +507,20 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         if (!player || !player.connected) return;
 
         const validated = validateStationRepairPayload(rawMessage);
-        if (!validated.ok || !validated.data) return;
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message: validated.reason ?? 'Solicitud de reparación inválida.',
+          });
+          return;
+        }
 
-        this.progression.repairAtStation(player, validated.data.mode);
+        this.progression.repairAtStation(
+          player,
+          validated.data.mode,
+          this.state
+        );
       }
     );
 
@@ -399,9 +532,20 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         if (!player || !player.connected) return;
 
         const validated = validateStationBuySkillPayload(rawMessage);
-        if (!validated.ok || !validated.data) return;
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message: validated.reason ?? 'Solicitud de compra inválida.',
+          });
+          return;
+        }
 
-        this.progression.buyAuxiliarySkill(player, validated.data.skillId);
+        this.progression.buyAuxiliarySkill(
+          player,
+          validated.data.skillId,
+          this.state
+        );
       }
     );
 
@@ -413,12 +557,20 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         if (!player || !player.connected) return;
 
         const validated = validateEquipAuxSkillPayload(rawMessage);
-        if (!validated.ok || !validated.data) return;
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message: validated.reason ?? 'Solicitud de equipamiento inválida.',
+          });
+          return;
+        }
 
         this.progression.equipAuxiliarySkill(
           player,
           validated.data.slotKey,
-          validated.data.skillId
+          validated.data.skillId,
+          this.state
         );
       }
     );
@@ -439,6 +591,353 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         }
       }
     );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.PLAYER_TOGGLE_EMBARK,
+      (client: Client, rawMessage: unknown) => {
+        this.handlePlayerToggleEmbark(client, rawMessage);
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.HANGAR_REALIGN_SHIP,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateHangarRealignShipPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de realineación de bahía inválida.',
+          });
+          return;
+        }
+
+        this.progression.realignShipInBay(
+          this.state,
+          player,
+          this.bayOwnerByIndex,
+          (sessionId) => this.simulation.clearInput(sessionId)
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.WORKSHOP_SET_CALIBRATION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateWorkshopSetCalibrationPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de calibración de nave inválida.',
+          });
+          return;
+        }
+
+        this.progression.setCalibrationProfile(
+          this.state,
+          player,
+          validated.data.profileId
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.REACTOR_SET_CIRCUIT,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateReactorSetCircuitPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de circuito del reactor inválida.',
+          });
+          return;
+        }
+
+        this.progression.setReactorCircuitLevel(
+          this.state,
+          player,
+          validated.data.circuitId,
+          validated.data.level
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.REACTOR_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateReactorActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de acción del reactor inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeReactorAction(
+          this.state,
+          player,
+          validated.data.action
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.SECURITY_SET_DOOR,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateSecuritySetDoorPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de control de puerta inválida.',
+          });
+          return;
+        }
+
+        this.progression.setSecurityDoorMode(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.SECURITY_SET_SYSTEM,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateSecuritySetSystemPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de sistema de seguridad inválida.',
+          });
+          return;
+        }
+
+        this.progression.setSecuritySystemState(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+  }
+
+  private handlePlayerToggleEmbark(client: Client, rawMessage: unknown): void {
+    const player = this.state.players.get(client.sessionId);
+    if (!player || !player.connected) {
+      return;
+    }
+
+    const sendReject = (reason: EmbarkRejectionReason, message: string): void => {
+      const payload: EmbarkResultPayload = {
+        accepted: false,
+        controlMode: (player.controlMode === 'PILOT'
+          ? 'PILOT'
+          : 'SHIP') as PlayerControlMode,
+        isShipDocked: player.isShipDocked,
+        assignedBayIndex: player.assignedBayIndex,
+        reason,
+        message,
+      };
+      client.send(PHASE1_MESSAGE_TYPES.EMBARK_RESULT, payload);
+      this.sendActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message,
+      });
+    };
+
+    const validated = validateToggleEmbarkPayload(rawMessage as PlayerToggleEmbarkPayload);
+    if (!validated.ok) {
+      sendReject(
+        'INVALID_PAYLOAD',
+        'Solicitud de embarque/desembarque inválida.'
+      );
+      return;
+    }
+
+    if (this.state.phase !== 'IN_GAME') {
+      sendReject(
+        'NOT_IN_GAME',
+        'Solo puedes embarcar o desembarcar con la partida iniciada.'
+      );
+      return;
+    }
+
+    if (player.isDefeated) {
+      sendReject('PLAYER_DEFEATED', 'No puedes cambiar de modo mientras reapareces.');
+      return;
+    }
+
+    if (player.combatBlocked) {
+      sendReject(
+        'COMBAT_BLOCKED',
+        'Cierra el menú activo antes de embarcar o desembarcar.'
+      );
+      return;
+    }
+
+    const bayIndex = player.assignedBayIndex;
+    if (
+      !Number.isInteger(bayIndex) ||
+      bayIndex < 0 ||
+      bayIndex >= HANGAR_BAYS.length ||
+      this.bayOwnerByIndex.get(bayIndex) !== player.sessionId
+    ) {
+      sendReject('INVALID_BAY', 'No tienes una bahía válida asignada.');
+      return;
+    }
+
+    const currentMode: PlayerControlMode =
+      player.controlMode === 'PILOT' ? 'PILOT' : 'SHIP';
+
+    if (validated.action === 'DISEMBARK' && currentMode === 'PILOT') {
+      sendReject('ALREADY_IN_TARGET_MODE', 'Ya estás caminando como piloto.');
+      return;
+    }
+    if (validated.action === 'EMBARK' && currentMode === 'SHIP') {
+      sendReject('ALREADY_IN_TARGET_MODE', 'Ya estás pilotando tu nave.');
+      return;
+    }
+
+    const bay = getHangarBayByIndex(bayIndex);
+
+    if (currentMode === 'SHIP') {
+      const speedPxPerSec = Math.hypot(player.vx, player.vy);
+      if (speedPxPerSec > MAX_DISEMBARK_SPEED_PX_PER_SEC) {
+        sendReject(
+          'SHIP_TOO_FAST',
+          'Reduce la velocidad de la nave antes de desembarcar en tu bahía.'
+        );
+        return;
+      }
+
+      if (!isShipInDisembarkRangeOfBay(player.x, player.y, bayIndex)) {
+        sendReject(
+          'SHIP_OUT_OF_BAY_RANGE',
+          `Aproxima tu nave a tu bahía asignada (${bay.code}) en el Hangar para desembarcar.`
+        );
+        return;
+      }
+
+      // Estacionar nave en coordenadas exactas de su bahía y desplegar piloto a pie
+      player.shipX = bay.shipX;
+      player.shipY = bay.shipY;
+      player.shipRotation = bay.shipRotationRad;
+      player.isShipDocked = true;
+      player.controlMode = 'PILOT';
+      player.x = bay.pilotSpawnX;
+      player.y = bay.pilotSpawnY;
+      player.vx = 0;
+      player.vy = 0;
+      player.hullRotation = -Math.PI / 2;
+      player.aimAngle = -Math.PI / 2;
+      this.simulation.clearInput(player.sessionId);
+      syncActiveHealthToHud(player);
+
+      const acceptedPayload: EmbarkResultPayload = {
+        accepted: true,
+        controlMode: 'PILOT',
+        isShipDocked: true,
+        assignedBayIndex: bayIndex,
+        message: `Desembarcado en bahía ${bay.code}. Nave en reparación pasiva.`,
+      };
+      client.send(PHASE1_MESSAGE_TYPES.EMBARK_RESULT, acceptedPayload);
+      this.sendActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: acceptedPayload.message!,
+      });
+      this.broadcastCombatEvent({
+        kind: 'PLAYER_DISEMBARKED',
+        sessionId: player.sessionId,
+        x: player.x,
+        y: player.y,
+        label: bay.code,
+      });
+      return;
+    }
+
+    // Transición PILOT -> SHIP
+    if (!isPilotNearAssignedBay(player.x, player.y, bayIndex)) {
+      sendReject(
+        'PILOT_OUT_OF_BAY_RANGE',
+        `Acércate a tu nave en la bahía ${bay.code} para volver a abordar.`
+      );
+      return;
+    }
+
+    player.controlMode = 'SHIP';
+    player.isShipDocked = false;
+    player.x = bay.shipX;
+    player.y = bay.shipY;
+    player.shipX = bay.shipX;
+    player.shipY = bay.shipY;
+    player.hullRotation = bay.shipRotationRad;
+    player.aimAngle = bay.shipRotationRad;
+    player.shipRotation = bay.shipRotationRad;
+    player.vx = 0;
+    player.vy = 0;
+    this.simulation.clearInput(player.sessionId);
+    syncActiveHealthToHud(player);
+
+    const acceptedPayload: EmbarkResultPayload = {
+      accepted: true,
+      controlMode: 'SHIP',
+      isShipDocked: false,
+      assignedBayIndex: bayIndex,
+      message: `A bordo de la nave en bahía ${bay.code}.`,
+    };
+    client.send(PHASE1_MESSAGE_TYPES.EMBARK_RESULT, acceptedPayload);
+    this.sendActionFeedback(player.sessionId, {
+      scope: 'STATION',
+      accepted: true,
+      message: acceptedPayload.message!,
+    });
+    this.broadcastCombatEvent({
+      kind: 'PLAYER_EMBARKED',
+      sessionId: player.sessionId,
+      x: player.x,
+      y: player.y,
+      label: bay.code,
+    });
   }
 
   private stepSimulation(deltaTimeMs: number): void {
@@ -446,8 +945,43 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       return;
     }
 
+    // Simular Reactor (generación térmica, enfriamiento, SAFE_MODE, OVERDRIVE) y Seguridad (expiración de bloqueos)
+    this.progression.stepStationSystems(this.state, deltaTimeMs);
+
+    // Calcular puertas interiores abiertas automáticamente por proximidad de pilotos activos y overrides de Seguridad
+    const pilotPositions: Array<{ x: number; y: number }> = [];
     this.state.players.forEach((player) => {
-      this.simulation.stepPlayer(player, deltaTimeMs);
+      if (player.connected && !player.isDefeated && player.controlMode === 'PILOT') {
+        pilotPositions.push({ x: player.x, y: player.y });
+      }
+    });
+    const forcedOpenDoorIds = this.state.stationSystems.forcedOpenDoorsCsv
+      ? this.state.stationSystems.forcedOpenDoorsCsv
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    const lockedDoorIds = this.state.stationSystems.lockedDoorsCsv
+      ? this.state.stationSystems.lockedDoorsCsv
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    const openDoorIds = getAutoOpenedDoorIdsForPilots(
+      pilotPositions,
+      undefined,
+      forcedOpenDoorIds,
+      lockedDoorIds
+    );
+    const stepContext = {
+      worldWidth: this.state.worldWidth,
+      worldHeight: this.state.worldHeight,
+      stationLayoutActive: this.state.stationLayoutActive,
+      openDoorIds,
+    };
+
+    this.state.players.forEach((player) => {
+      this.simulation.stepPlayer(player, deltaTimeMs, stepContext);
       this.progression.stepPlayerProgression(
         this.state,
         player,
@@ -489,6 +1023,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.simulation.removePlayer(sessionId);
     this.progression.removePlayer(sessionId, this.state);
     this.inputRateLimiter.remove(sessionId);
+    this.releaseBayForSession(sessionId);
 
     const wasHost = this.state.hostSessionId === sessionId;
     this.state.players.delete(sessionId);
@@ -507,6 +1042,37 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
     if (this.state.phase === 'WAITING') {
       this.rebalanceWaitingSpawnPositions();
+    }
+  }
+
+  private allocateFreeBayIndex(sessionId: string): number | null {
+    for (let i = 0; i < HANGAR_BAYS.length; i++) {
+      if (this.bayOwnerByIndex.has(i)) {
+        continue;
+      }
+      let occupiedInState = false;
+      this.state.players.forEach((existing) => {
+        if (existing.assignedBayIndex === i) {
+          occupiedInState = true;
+        }
+      });
+      if (!occupiedInState) {
+        this.bayOwnerByIndex.set(i, sessionId);
+        return i;
+      }
+    }
+    return null;
+  }
+
+  private releaseBayForSession(sessionId: string): void {
+    const toRelease: number[] = [];
+    this.bayOwnerByIndex.forEach((ownerSessionId, bayIndex) => {
+      if (ownerSessionId === sessionId) {
+        toRelease.push(bayIndex);
+      }
+    });
+    for (const bayIndex of toRelease) {
+      this.bayOwnerByIndex.delete(bayIndex);
     }
   }
 
@@ -532,6 +1098,22 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   }
 
   private rebalanceWaitingSpawnPositions(): void {
+    if (this.state.stationLayoutActive) {
+      this.state.players.forEach((player) => {
+        const spawn = computeHangarBaySpawnPosition(player.assignedBayIndex);
+        player.x = spawn.x;
+        player.y = spawn.y;
+        player.shipX = spawn.x;
+        player.shipY = spawn.y;
+        player.vx = 0;
+        player.vy = 0;
+        player.hullRotation = spawn.initialAngle;
+        player.aimAngle = spawn.initialAngle;
+        player.shipRotation = spawn.initialAngle;
+      });
+      return;
+    }
+
     const ordered: PlayerSchema[] = [];
     this.state.players.forEach((player) => {
       ordered.push(player);
@@ -547,10 +1129,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       );
       player.x = spawn.x;
       player.y = spawn.y;
+      player.shipX = spawn.x;
+      player.shipY = spawn.y;
       player.vx = 0;
       player.vy = 0;
       player.hullRotation = spawn.initialAngle;
       player.aimAngle = spawn.initialAngle;
+      player.shipRotation = spawn.initialAngle;
     });
   }
 

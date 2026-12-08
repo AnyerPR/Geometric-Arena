@@ -11,7 +11,7 @@ import { PlayerInputSnapshot } from '../types/GameTypes';
 export class CameraSystem {
   private readonly scene: Phaser.Scene;
   private readonly camera: Phaser.Cameras.Scene2D.Camera;
-  private readonly config: ArenaConfigSpec;
+  private config: ArenaConfigSpec;
   private readonly cameraFocusTarget: Phaser.GameObjects.Zone;
   private desiredZoom: number;
   private readonly handleScaleResize: () => void;
@@ -24,7 +24,7 @@ export class CameraSystem {
   ) {
     this.scene = scene;
     this.camera = scene.cameras.main;
-    this.config = config;
+    this.config = { ...config };
     this.desiredZoom = this.config.cameraDefaultZoom;
 
     // Zona invisible de enfoque que combina la posición del jugador + look-ahead del ratón
@@ -60,16 +60,47 @@ export class CameraSystem {
     this.scene.scale.on(Phaser.Scale.Events.RESIZE, this.handleScaleResize);
   }
 
-  public update(player: PlayerEntity, input: PlayerInputSnapshot): void {
-    const playerPos = player.getPosition();
+  public setWorldBounds(worldWidth: number, worldHeight: number): void {
+    if (
+      !Number.isFinite(worldWidth) ||
+      !Number.isFinite(worldHeight) ||
+      worldWidth <= 0 ||
+      worldHeight <= 0
+    ) {
+      return;
+    }
+    if (
+      this.config.worldWidth === worldWidth &&
+      this.config.worldHeight === worldHeight
+    ) {
+      return;
+    }
+    this.config = {
+      ...this.config,
+      worldWidth,
+      worldHeight,
+    };
+    this.camera.setBounds(0, 0, worldWidth, worldHeight);
+    this.applyResponsiveZoom(this.desiredZoom);
+  }
 
-    const offsetX =
-      (input.aimWorldX - playerPos.x) * this.config.cameraLookAheadFactor;
-    const offsetY =
-      (input.aimWorldY - playerPos.y) * this.config.cameraLookAheadFactor;
+  public update(player: PlayerEntity, input: PlayerInputSnapshot): void {
+    this.updateForTargetPosition(player.getPosition(), input, 1);
+  }
+
+  public updateForTargetPosition(
+    targetPos: { readonly x: number; readonly y: number },
+    input: PlayerInputSnapshot,
+    lookAheadScale: number = 1
+  ): void {
+    const effectiveFactor =
+      this.config.cameraLookAheadFactor * Math.max(0, lookAheadScale);
+    const offsetX = (input.aimWorldX - targetPos.x) * effectiveFactor;
+    const offsetY = (input.aimWorldY - targetPos.y) * effectiveFactor;
 
     const distance = Math.hypot(offsetX, offsetY);
-    const maxOffset = this.config.cameraMaxLookAheadPx;
+    const maxOffset =
+      this.config.cameraMaxLookAheadPx * Math.max(0, lookAheadScale);
 
     let clampedOffsetX = offsetX;
     let clampedOffsetY = offsetY;
@@ -81,8 +112,8 @@ export class CameraSystem {
     }
 
     this.cameraFocusTarget.setPosition(
-      playerPos.x + clampedOffsetX,
-      playerPos.y + clampedOffsetY
+      targetPos.x + clampedOffsetX,
+      targetPos.y + clampedOffsetY
     );
   }
 
@@ -93,6 +124,10 @@ export class CameraSystem {
       this.config.cameraMaxZoom
     );
     this.applyResponsiveZoom(this.desiredZoom);
+  }
+
+  public getDesiredZoom(): number {
+    return this.desiredZoom;
   }
 
   public resetZoomToDefault(): void {
@@ -122,7 +157,10 @@ export class CameraSystem {
   }
 
   public centerOnPlayerImmediately(player: PlayerEntity): void {
-    const pos = player.getPosition();
+    this.centerOnPositionImmediately(player.getPosition());
+  }
+
+  public centerOnPositionImmediately(pos: { readonly x: number; readonly y: number }): void {
     this.cameraFocusTarget.setPosition(pos.x, pos.y);
     this.camera.centerOn(pos.x, pos.y);
   }

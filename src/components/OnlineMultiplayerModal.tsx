@@ -59,6 +59,7 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
   );
   const [joinCodeInput, setJoinCodeInput] = useState<string>('');
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
+  const [stationMode, setStationMode] = useState<boolean>(true);
 
   useEffect(() => {
     if (!copiedCode) return;
@@ -89,7 +90,7 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
 
   const handleCreateRoom = async () => {
     persistName(playerName);
-    await onlineRoomService.createPrivateRoom(playerName);
+    await onlineRoomService.createPrivateRoom(playerName, { stationMode });
   };
 
   const handleJoinRoom = async (event?: React.FormEvent) => {
@@ -228,16 +229,51 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               {/* Crear partida */}
               <div className="flex flex-col justify-between rounded-xl border border-teal-500/35 bg-[#05191f]/85 p-4 space-y-3">
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <div className="inline-flex items-center gap-2 text-xs font-semibold text-teal-100">
                     <GreenBadgeIcon name="STAR" tone="amber" size={24} />
                     <span>Crear Partida Privada</span>
                   </div>
                   <p className="text-xs text-teal-100/70 leading-relaxed">
                     Genera un código corto de {ROOM_CODE_LENGTH} caracteres para
-                    invitar hasta {session.maxPlayers} aliados. Tendrás el
-                    control para iniciar la partida.
+                    invitar hasta {session.maxPlayers} aliados.
                   </p>
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setStationMode(true)}
+                      className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                        stationMode
+                          ? 'border-cyan-400/80 bg-cyan-950/60 text-cyan-100'
+                          : 'border-teal-500/25 bg-[#030e12] text-teal-200/65 hover:border-teal-400/45'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold leading-tight">
+                        Aegis-Hex
+                      </div>
+                      <div className="text-[9px] font-mono-tabular opacity-80">
+                        6400×6400 · Piloto
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setStationMode(false)}
+                      className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                        !stationMode
+                          ? 'border-emerald-400/80 bg-emerald-950/55 text-emerald-100'
+                          : 'border-teal-500/25 bg-[#030e12] text-teal-200/65 hover:border-teal-400/45'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold leading-tight">
+                        Arena Clásica
+                      </div>
+                      <div className="text-[9px] font-mono-tabular opacity-80">
+                        4200×4200 · Naves
+                      </div>
+                    </button>
+                  </div>
                 </div>
 
                 <SciFiButton
@@ -333,8 +369,13 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
             {/* Código de invitación destacado */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-cyan-400/45 bg-[#041820]/95 p-4">
               <div>
-                <div className="text-[11px] font-mono-tabular uppercase tracking-wider text-cyan-300/85">
-                  Código de Sala Privada
+                <div className="flex items-center gap-2 text-[11px] font-mono-tabular uppercase tracking-wider text-cyan-300/85">
+                  <span>Código de Sala Privada</span>
+                  <span className="px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/40 text-[10px] text-cyan-200">
+                    {session.stationLayoutActive
+                      ? `Aegis-Hex ${session.worldWidth}×${session.worldHeight}`
+                      : `Clásica ${session.worldWidth}×${session.worldHeight}`}
+                  </span>
                 </div>
                 <div className="mt-1 font-mono-tabular text-2xl sm:text-3xl font-extrabold tracking-[0.28em] text-cyan-100 select-all">
                   {session.roomCode || '------'}

@@ -4,6 +4,7 @@ import { INITIAL_EVOLUTION_ID } from '../../shared/config/EvolutionConfig';
 import { calculateRequiredXpForLevel } from '../../shared/config/ExperienceConfig';
 import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
+import { PILOT_BASE_MAX_HP } from '../../shared/config/SpaceStationConfig';
 import { BASE_WEAPON_HEAT_CONFIG } from '../../shared/config/WeaponHeatConfig';
 import { MAX_ROOM_PLAYERS } from '../../shared/protocol/GameProtocol';
 
@@ -113,6 +114,19 @@ export const PlayerSchema = schema(
     effectiveSpeedMultiplier: t.number().default(1),
     effectiveFireRateMultiplier: t.number().default(1),
 
+    // Estación Orbital Aegis-Hex: modo de control, bahía asignada y salud independiente nave/piloto
+    controlMode: t.string().default('SHIP'),
+    assignedBayIndex: t.uint8().default(0),
+    isShipDocked: t.boolean().default(false),
+    shipCurrentHp: t.uint16().default(PLAYER_BASE_CONFIG.maxHealth),
+    shipMaxHp: t.uint16().default(PLAYER_BASE_CONFIG.maxHealth),
+    pilotCurrentHp: t.uint16().default(PILOT_BASE_MAX_HP),
+    pilotMaxHp: t.uint16().default(PILOT_BASE_MAX_HP),
+    shipX: t.number().default(SAFE_ZONE_CONFIG.centerX),
+    shipY: t.number().default(SAFE_ZONE_CONFIG.centerY),
+    shipRotation: t.number().default(0),
+    calibrationProfileId: t.string().default('STANDARD'),
+
     // Sub-esquema de Recursos, Estaciones y Habilidades Auxiliares [1] y [2]
     economy: PlayerEconomySchema,
   },
@@ -186,6 +200,42 @@ export const ProjectileSchema = schema(
 export type ProjectileSchema = SchemaType<typeof ProjectileSchema>;
 
 /**
+ * Sub-esquema autoritativo de los sistemas de la Estación Orbital Aegis-Hex (Etapa 4.2: Reactor y Seguridad).
+ * Separado de ArenaRoomState para mantener modularidad y respetar el límite de campos por Schema en Colyseus.
+ */
+export const StationSystemsSchema = schema(
+  {
+    // Reactor: 4 circuitos configurables (niveles 1..4), energía, temperatura y modos
+    shieldsLevel: t.uint8().default(2),
+    commsLevel: t.uint8().default(2),
+    supportLevel: t.uint8().default(2),
+    defenseLevel: t.uint8().default(2),
+    reactorCapacityMw: t.uint16().default(160),
+    reactorConsumptionMw: t.uint16().default(100),
+    reactorReserveMw: t.uint16().default(60),
+    reactorTemperatureC: t.number().default(32),
+    reactorStatus: t.string().default('NOMINAL'),
+    overdriveRemainingMs: t.uint16().default(0),
+    overdriveCooldownMs: t.uint16().default(0),
+    safeModeRemainingMs: t.uint16().default(0),
+    freeStabilizeCooldownMs: t.uint16().default(0),
+
+    // Seguridad: puertas interiores, 6 cámaras, 4 torretas interiores, nivel de alarma y registro de eventos
+    forcedOpenDoorsCsv: t.string().default(''),
+    lockedDoorsCsv: t.string().default(''),
+    activeCamerasCsv: t.string().default('CAM-1,CAM-2,CAM-3,CAM-4,CAM-5,CAM-6'),
+    turretStatesCsv: t
+      .string()
+      .default('TUR-1:STANDBY,TUR-2:STANDBY,TUR-3:STANDBY,TUR-4:STANDBY'),
+    securityAlarmLevel: t.string().default('NORMAL'),
+    securityLogsJson: t.string().default('[]'),
+  },
+  'StationSystemsSchema'
+);
+
+export type StationSystemsSchema = SchemaType<typeof StationSystemsSchema>;
+
+/**
  * Estado autoritativo compartido de una sala cooperativa privada.
  */
 export const ArenaRoomState = schema(
@@ -199,6 +249,8 @@ export const ArenaRoomState = schema(
     safeZoneCenterX: t.uint16().default(SAFE_ZONE_CONFIG.centerX),
     safeZoneCenterY: t.uint16().default(SAFE_ZONE_CONFIG.centerY),
     safeZoneRadius: t.uint16().default(SAFE_ZONE_CONFIG.radiusPx),
+    stationLayoutActive: t.boolean().default(false),
+    stationSystems: StationSystemsSchema,
     players: t.map(PlayerSchema),
     polygons: t.map(PolygonSchema),
     enemies: t.map(EnemySchema),
@@ -208,3 +260,4 @@ export const ArenaRoomState = schema(
 );
 
 export type ArenaRoomState = SchemaType<typeof ArenaRoomState>;
+

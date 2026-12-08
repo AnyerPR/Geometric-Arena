@@ -1,7 +1,27 @@
 import { Client, CloseCode, type Room } from '@colyseus/sdk';
+import { ARENA_CONFIG } from '../../shared/config/ArenaConfig';
 import { INITIAL_EVOLUTION_ID } from '../../shared/config/EvolutionConfig';
 import { calculateRequiredXpForLevel } from '../../shared/config/ExperienceConfig';
 import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
+import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
+import {
+  getShipCalibrationProfileById,
+  isValidSecurityTurretId,
+  PILOT_BASE_MAX_HP,
+  STATION_INTERIOR_TURRETS,
+  STATION_REACTOR_CONFIG,
+  STATION_SECURITY_CAMERAS,
+  type ReactorCircuitId,
+  type ReactorCircuitLevel,
+  type ReactorOperationalMode,
+  type SecurityAlarmLevel,
+  type SecurityCameraId,
+  type SecurityDoorControlMode,
+  type SecurityEventLogEntry,
+  type SecurityTurretId,
+  type SecurityTurretState,
+  type ShipCalibrationProfileId,
+} from '../../shared/config/SpaceStationConfig';
 import { BASE_WEAPON_HEAT_CONFIG } from '../../shared/config/WeaponHeatConfig';
 import {
   ARENA_ROOM_NAME,
@@ -12,13 +32,19 @@ import {
   normalizeRoomCode,
   PHASE1_MESSAGE_TYPES,
   sanitizePlayerName,
+  type EmbarkResultPayload,
   type EvolutionResultPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventPayload,
   type OnlineRoomPhase,
   type Phase1PlayerInputPayload,
+  type PlayerControlMode,
+  type PlayerToggleEmbarkPayload,
+  type ReactorControlActionType,
   type RoomErrorPayload,
   type RoomResolveResponse,
+  type SecuritySetDoorPayload,
+  type SecuritySetSystemPayload,
 } from '../../shared/protocol/GameProtocol';
 import {
   type AuxiliarySkillSlotKey,
@@ -127,6 +153,19 @@ export interface OnlinePlayerSnapshot {
   readonly slot2CooldownRemainingMs: number;
   readonly activeAuxSpeedMultiplier: number;
   readonly activeTemporalDamageReductionPct: number;
+
+  // Estación Orbital Aegis-Hex: modo nave/piloto, bahía asignada y salud independiente
+  readonly controlMode: PlayerControlMode;
+  readonly assignedBayIndex: number;
+  readonly isShipDocked: boolean;
+  readonly shipCurrentHp: number;
+  readonly shipMaxHp: number;
+  readonly pilotCurrentHp: number;
+  readonly pilotMaxHp: number;
+  readonly shipX: number;
+  readonly shipY: number;
+  readonly shipRotation: number;
+  readonly calibrationProfileId: ShipCalibrationProfileId;
 }
 
 export interface OnlinePolygonSnapshot {
@@ -169,6 +208,28 @@ export interface OnlineProjectileSnapshot {
   readonly isDevastator: boolean;
 }
 
+export interface OnlineStationSystemsSnapshot {
+  readonly shieldsLevel: ReactorCircuitLevel;
+  readonly commsLevel: ReactorCircuitLevel;
+  readonly supportLevel: ReactorCircuitLevel;
+  readonly defenseLevel: ReactorCircuitLevel;
+  readonly reactorCapacityMw: number;
+  readonly reactorConsumptionMw: number;
+  readonly reactorReserveMw: number;
+  readonly reactorTemperatureC: number;
+  readonly reactorStatus: ReactorOperationalMode;
+  readonly overdriveRemainingMs: number;
+  readonly overdriveCooldownMs: number;
+  readonly safeModeRemainingMs: number;
+  readonly freeStabilizeCooldownMs: number;
+  readonly forcedOpenDoorIds: readonly string[];
+  readonly lockedDoorIds: readonly string[];
+  readonly activeCameraIds: readonly SecurityCameraId[];
+  readonly turretStatesById: Readonly<Record<SecurityTurretId, SecurityTurretState>>;
+  readonly securityAlarmLevel: SecurityAlarmLevel;
+  readonly securityLogs: readonly SecurityEventLogEntry[];
+}
+
 export interface OnlineSessionSnapshot {
   readonly connectionState: OnlineConnectionState;
   readonly roomCode: string;
@@ -178,6 +239,13 @@ export interface OnlineSessionSnapshot {
   readonly hostSessionId: string;
   readonly isLocalHost: boolean;
   readonly maxPlayers: number;
+  readonly worldWidth: number;
+  readonly worldHeight: number;
+  readonly safeZoneCenterX: number;
+  readonly safeZoneCenterY: number;
+  readonly safeZoneRadius: number;
+  readonly stationLayoutActive: boolean;
+  readonly stationSystems: OnlineStationSystemsSnapshot;
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
   readonly enemies: readonly OnlineEnemySnapshot[];
@@ -270,6 +338,18 @@ interface RawColyseusPlayerState {
   effectiveSpeedMultiplier?: number;
   effectiveFireRateMultiplier?: number;
 
+  controlMode?: string;
+  assignedBayIndex?: number;
+  isShipDocked?: boolean;
+  shipCurrentHp?: number;
+  shipMaxHp?: number;
+  pilotCurrentHp?: number;
+  pilotMaxHp?: number;
+  shipX?: number;
+  shipY?: number;
+  shipRotation?: number;
+  calibrationProfileId?: string;
+
   economy?: RawColyseusPlayerEconomyState;
 }
 
@@ -313,11 +393,40 @@ interface RawColyseusProjectileState {
   isDevastator?: boolean;
 }
 
+interface RawColyseusStationSystemsState {
+  shieldsLevel?: number;
+  commsLevel?: number;
+  supportLevel?: number;
+  defenseLevel?: number;
+  reactorCapacityMw?: number;
+  reactorConsumptionMw?: number;
+  reactorReserveMw?: number;
+  reactorTemperatureC?: number;
+  reactorStatus?: string;
+  overdriveRemainingMs?: number;
+  overdriveCooldownMs?: number;
+  safeModeRemainingMs?: number;
+  freeStabilizeCooldownMs?: number;
+  forcedOpenDoorsCsv?: string;
+  lockedDoorsCsv?: string;
+  activeCamerasCsv?: string;
+  turretStatesCsv?: string;
+  securityAlarmLevel?: string;
+  securityLogsJson?: string;
+}
+
 interface RawColyseusArenaState {
   roomCode?: string;
   phase?: string;
   hostSessionId?: string;
   maxPlayers?: number;
+  worldWidth?: number;
+  worldHeight?: number;
+  safeZoneCenterX?: number;
+  safeZoneCenterY?: number;
+  safeZoneRadius?: number;
+  stationLayoutActive?: boolean;
+  stationSystems?: RawColyseusStationSystemsState;
   players?: {
     forEach: (cb: (value: RawColyseusPlayerState, key: string) => void) => void;
     size?: number;
@@ -421,31 +530,184 @@ export {
  * sin VITE_COLYSEUS_URL inyectado, utiliza automáticamente el servidor de producción en Render.
  */
 export function resolveColyseusEndpoints(): ResolvedColyseusEndpoints {
+  const metaEnv =
+    typeof import.meta !== 'undefined'
+      ? (import.meta as unknown as { env?: Record<string, unknown> }).env
+      : undefined;
   const configuredRaw =
-    typeof import.meta !== 'undefined' &&
-    import.meta.env &&
-    typeof import.meta.env.VITE_COLYSEUS_URL === 'string'
-      ? import.meta.env.VITE_COLYSEUS_URL.trim()
+    metaEnv && typeof metaEnv.VITE_COLYSEUS_URL === 'string'
+      ? metaEnv.VITE_COLYSEUS_URL.trim()
       : '';
 
   if (configuredRaw.length > 0) {
     return buildColyseusEndpointsFromUrl(configuredRaw);
   }
 
-  if (typeof window !== 'undefined' && window.location) {
-    const hostname = window.location.hostname || '';
+  const browserWindow = (
+    globalThis as unknown as {
+      window?: { location?: { hostname?: string; origin?: string } };
+    }
+  ).window;
+
+  if (browserWindow?.location) {
+    const hostname = browserWindow.location.hostname || '';
     if (
       hostname === 'anyerpr.github.io' ||
       hostname.endsWith('.github.io')
     ) {
       return buildColyseusEndpointsFromUrl(DEFAULT_PRODUCTION_COLYSEUS_URL);
     }
-    if (window.location.origin) {
-      return buildColyseusEndpointsFromUrl(window.location.origin);
+    if (browserWindow.location.origin) {
+      return buildColyseusEndpointsFromUrl(browserWindow.location.origin);
     }
   }
 
   return buildColyseusEndpointsFromUrl('http://localhost:3000');
+}
+
+function parseCircuitLevel(raw: number | undefined, fallback: ReactorCircuitLevel = 2): ReactorCircuitLevel {
+  if (typeof raw !== 'number') return fallback;
+  if (raw <= 1) return 1;
+  if (raw === 2) return 2;
+  if (raw === 3) return 3;
+  return 4;
+}
+
+function parseReactorStatus(raw: string | undefined): ReactorOperationalMode {
+  if (
+    raw === 'NOMINAL' ||
+    raw === 'ELEVATED' ||
+    raw === 'CRITICAL' ||
+    raw === 'SAFE_MODE' ||
+    raw === 'OVERDRIVE'
+  ) {
+    return raw;
+  }
+  return 'NOMINAL';
+}
+
+function parseAlarmLevel(raw: string | undefined): SecurityAlarmLevel {
+  if (raw === 'NORMAL' || raw === 'ADVISORY' || raw === 'RED_ALERT') {
+    return raw;
+  }
+  return 'NORMAL';
+}
+
+export function createInitialStationSystemsSnapshot(): OnlineStationSystemsSnapshot {
+  const defaultTurrets: Record<SecurityTurretId, SecurityTurretState> = {
+    'TUR-1': 'STANDBY',
+    'TUR-2': 'STANDBY',
+    'TUR-3': 'STANDBY',
+    'TUR-4': 'STANDBY',
+  };
+  return {
+    shieldsLevel: 2,
+    commsLevel: 2,
+    supportLevel: 2,
+    defenseLevel: 2,
+    reactorCapacityMw: STATION_REACTOR_CONFIG.baseCapacityMw,
+    reactorConsumptionMw: 100,
+    reactorReserveMw: 60,
+    reactorTemperatureC: STATION_REACTOR_CONFIG.ambientTemperatureC,
+    reactorStatus: 'NOMINAL',
+    overdriveRemainingMs: 0,
+    overdriveCooldownMs: 0,
+    safeModeRemainingMs: 0,
+    freeStabilizeCooldownMs: 0,
+    forcedOpenDoorIds: [],
+    lockedDoorIds: [],
+    activeCameraIds: STATION_SECURITY_CAMERAS.map((c) => c.id),
+    turretStatesById: defaultTurrets,
+    securityAlarmLevel: 'NORMAL',
+    securityLogs: [],
+  };
+}
+
+function extractStationSystemsSnapshot(
+  rawState: RawColyseusArenaState | undefined
+): OnlineStationSystemsSnapshot {
+  const raw = rawState?.stationSystems;
+  if (!raw) {
+    return createInitialStationSystemsSnapshot();
+  }
+
+  const turretStatesById: Record<SecurityTurretId, SecurityTurretState> = {
+    'TUR-1': 'STANDBY',
+    'TUR-2': 'STANDBY',
+    'TUR-3': 'STANDBY',
+    'TUR-4': 'STANDBY',
+  };
+  for (const turret of STATION_INTERIOR_TURRETS) {
+    turretStatesById[turret.id] = turret.defaultState;
+  }
+  for (const entry of parseCsvIds(raw.turretStatesCsv)) {
+    const [idRaw, stateRaw] = entry.split(':');
+    if (
+      isValidSecurityTurretId(idRaw) &&
+      (stateRaw === 'STANDBY' || stateRaw === 'ARMED' || stateRaw === 'OFFLINE')
+    ) {
+      turretStatesById[idRaw] = stateRaw;
+    }
+  }
+
+  let securityLogs: SecurityEventLogEntry[] = [];
+  if (typeof raw.securityLogsJson === 'string' && raw.securityLogsJson.length > 0) {
+    try {
+      const parsed = JSON.parse(raw.securityLogsJson);
+      if (Array.isArray(parsed)) {
+        securityLogs = parsed;
+      }
+    } catch {
+      securityLogs = [];
+    }
+  }
+
+  const defaultCameraIds = STATION_SECURITY_CAMERAS.map((c) => c.id);
+  const rawCameras =
+    typeof raw.activeCamerasCsv === 'string'
+      ? parseCsvIds(raw.activeCamerasCsv)
+      : defaultCameraIds;
+  const activeCameraIds = rawCameras.filter((id): id is SecurityCameraId =>
+    STATION_SECURITY_CAMERAS.some((c) => c.id === id)
+  );
+
+  return {
+    shieldsLevel: parseCircuitLevel(raw.shieldsLevel, 2),
+    commsLevel: parseCircuitLevel(raw.commsLevel, 2),
+    supportLevel: parseCircuitLevel(raw.supportLevel, 2),
+    defenseLevel: parseCircuitLevel(raw.defenseLevel, 2),
+    reactorCapacityMw:
+      typeof raw.reactorCapacityMw === 'number'
+        ? raw.reactorCapacityMw
+        : STATION_REACTOR_CONFIG.baseCapacityMw,
+    reactorConsumptionMw:
+      typeof raw.reactorConsumptionMw === 'number'
+        ? raw.reactorConsumptionMw
+        : 100,
+    reactorReserveMw:
+      typeof raw.reactorReserveMw === 'number' ? raw.reactorReserveMw : 60,
+    reactorTemperatureC:
+      typeof raw.reactorTemperatureC === 'number'
+        ? raw.reactorTemperatureC
+        : STATION_REACTOR_CONFIG.ambientTemperatureC,
+    reactorStatus: parseReactorStatus(raw.reactorStatus),
+    overdriveRemainingMs:
+      typeof raw.overdriveRemainingMs === 'number' ? raw.overdriveRemainingMs : 0,
+    overdriveCooldownMs:
+      typeof raw.overdriveCooldownMs === 'number' ? raw.overdriveCooldownMs : 0,
+    safeModeRemainingMs:
+      typeof raw.safeModeRemainingMs === 'number' ? raw.safeModeRemainingMs : 0,
+    freeStabilizeCooldownMs:
+      typeof raw.freeStabilizeCooldownMs === 'number'
+        ? raw.freeStabilizeCooldownMs
+        : 0,
+    forcedOpenDoorIds: parseCsvIds(raw.forcedOpenDoorsCsv),
+    lockedDoorIds: parseCsvIds(raw.lockedDoorsCsv),
+    activeCameraIds,
+    turretStatesById,
+    securityAlarmLevel: parseAlarmLevel(raw.securityAlarmLevel),
+    securityLogs,
+  };
 }
 
 function createInitialSnapshot(): OnlineSessionSnapshot {
@@ -459,6 +721,13 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     hostSessionId: '',
     isLocalHost: false,
     maxPlayers: MAX_ROOM_PLAYERS,
+    worldWidth: ARENA_CONFIG.worldWidth,
+    worldHeight: ARENA_CONFIG.worldHeight,
+    safeZoneCenterX: SAFE_ZONE_CONFIG.centerX,
+    safeZoneCenterY: SAFE_ZONE_CONFIG.centerY,
+    safeZoneRadius: SAFE_ZONE_CONFIG.radiusPx,
+    stationLayoutActive: false,
+    stationSystems: createInitialStationSystemsSnapshot(),
     players: [],
     polygons: [],
     enemies: [],
@@ -689,6 +958,51 @@ function extractPlayersList(
         typeof player.economy?.activeTemporalDamageReductionPct === 'number'
           ? player.economy.activeTemporalDamageReductionPct
           : 0,
+
+      controlMode: player.controlMode === 'PILOT' ? 'PILOT' : 'SHIP',
+      assignedBayIndex:
+        typeof player.assignedBayIndex === 'number' &&
+        Number.isInteger(player.assignedBayIndex)
+          ? player.assignedBayIndex
+          : 0,
+      isShipDocked: Boolean(player.isShipDocked),
+      shipMaxHp:
+        typeof player.shipMaxHp === 'number' && player.shipMaxHp > 0
+          ? player.shipMaxHp
+          : maxHp,
+      shipCurrentHp:
+        typeof player.shipCurrentHp === 'number'
+          ? player.shipCurrentHp
+          : currentHp,
+      pilotMaxHp:
+        typeof player.pilotMaxHp === 'number' && player.pilotMaxHp > 0
+          ? player.pilotMaxHp
+          : PILOT_BASE_MAX_HP,
+      pilotCurrentHp:
+        typeof player.pilotCurrentHp === 'number'
+          ? player.pilotCurrentHp
+          : PILOT_BASE_MAX_HP,
+      shipX:
+        typeof player.shipX === 'number'
+          ? player.shipX
+          : typeof player.x === 'number'
+            ? player.x
+            : SAFE_ZONE_CONFIG.centerX,
+      shipY:
+        typeof player.shipY === 'number'
+          ? player.shipY
+          : typeof player.y === 'number'
+            ? player.y
+            : SAFE_ZONE_CONFIG.centerY,
+      shipRotation:
+        typeof player.shipRotation === 'number'
+          ? player.shipRotation
+          : typeof player.hullRotation === 'number'
+            ? player.hullRotation
+            : 0,
+      calibrationProfileId: getShipCalibrationProfileById(
+        player.calibrationProfileId
+      ).id,
     });
   });
 
@@ -873,11 +1187,21 @@ type SessionListener = (snapshot: OnlineSessionSnapshot) => void;
 type EvolutionResultListener = (payload: EvolutionResultPayload) => void;
 type ActionFeedbackListener = (payload: OnlineActionFeedbackPayload) => void;
 type CombatEventListener = (payload: OnlineCombatEventPayload) => void;
+type EmbarkResultListener = (payload: EmbarkResultPayload) => void;
+
+export interface CreatePrivateRoomOptions {
+  readonly stationMode?: boolean;
+  readonly endpointOverride?: string;
+}
+
+export interface JoinRoomOptions {
+  readonly endpointOverride?: string;
+}
 
 /**
  * Servicio cliente de Colyseus para el modo Multijugador Online Cooperativo.
- * Encapsula la creación/unión por código, sincronización de lobby/arena, progresión
- * autoritativa, evoluciones, habilidades, estaciones y combate.
+ * Encapsula la creación/unión por código, sincronización de lobby/arena, Estación Orbital Aegis-Hex,
+ * progresión autoritativa, evoluciones, habilidades, estaciones y combate.
  */
 export class OnlineRoomService {
   private room: Room | null = null;
@@ -886,6 +1210,7 @@ export class OnlineRoomService {
   private readonly evolutionResultListeners = new Set<EvolutionResultListener>();
   private readonly actionFeedbackListeners = new Set<ActionFeedbackListener>();
   private readonly combatEventListeners = new Set<CombatEventListener>();
+  private readonly embarkResultListeners = new Set<EmbarkResultListener>();
   private isIntentionalLeave = false;
 
   public getSnapshot(): OnlineSessionSnapshot {
@@ -927,17 +1252,30 @@ export class OnlineRoomService {
     };
   }
 
+  public subscribeEmbarkResult(listener: EmbarkResultListener): () => void {
+    this.embarkResultListeners.add(listener);
+    return () => {
+      this.embarkResultListeners.delete(listener);
+    };
+  }
+
   public clearFeedback(): void {
     if (this.snapshot.errorMessage || this.snapshot.noticeMessage) {
       this.updateSnapshot({ errorMessage: null, noticeMessage: null });
     }
   }
 
-  public async createPrivateRoom(playerName: string): Promise<boolean> {
+  public async createPrivateRoom(
+    playerName: string,
+    options?: CreatePrivateRoomOptions
+  ): Promise<boolean> {
     await this.leaveRoomInternal(true);
 
-    const endpoints = resolveColyseusEndpoints();
+    const endpoints = options?.endpointOverride
+      ? buildColyseusEndpointsFromUrl(options.endpointOverride)
+      : resolveColyseusEndpoints();
     const safeName = sanitizePlayerName(playerName, 1);
+    const stationMode = options?.stationMode ?? true;
 
     this.updateSnapshot({
       connectionState: 'CONNECTING',
@@ -948,7 +1286,10 @@ export class OnlineRoomService {
 
     try {
       const client = new Client(endpoints.wsEndpoint);
-      const room = await client.create(ARENA_ROOM_NAME, { name: safeName });
+      const room = await client.create(ARENA_ROOM_NAME, {
+        name: safeName,
+        stationMode,
+      });
       this.attachRoom(room, endpoints.label);
       return true;
     } catch (error) {
@@ -962,7 +1303,8 @@ export class OnlineRoomService {
 
   public async joinRoomByCode(
     rawRoomCode: string,
-    playerName: string
+    playerName: string,
+    options?: JoinRoomOptions
   ): Promise<boolean> {
     const normalizedCode = normalizeRoomCode(rawRoomCode);
     if (!isValidRoomCode(normalizedCode)) {
@@ -976,7 +1318,9 @@ export class OnlineRoomService {
 
     await this.leaveRoomInternal(true);
 
-    let activeEndpoints = resolveColyseusEndpoints();
+    let activeEndpoints = options?.endpointOverride
+      ? buildColyseusEndpointsFromUrl(options.endpointOverride)
+      : resolveColyseusEndpoints();
     const safeName = sanitizePlayerName(playerName, 2);
 
     this.updateSnapshot({
@@ -993,8 +1337,7 @@ export class OnlineRoomService {
         `${targetEndpoints.httpBaseUrl}/api/rooms/resolve/${encodeURIComponent(normalizedCode)}`,
         {
           method: 'GET',
-          headers: { Accept: 'application/json' },
-          cache: 'no-store',
+          headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
         }
       );
     };
@@ -1166,6 +1509,56 @@ export class OnlineRoomService {
     });
   }
 
+  public requestToggleEmbark(
+    action: PlayerToggleEmbarkPayload['action'] = 'TOGGLE'
+  ): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.PLAYER_TOGGLE_EMBARK, {
+      action,
+    });
+  }
+
+  public requestHangarRealignShip(): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.HANGAR_REALIGN_SHIP, {
+      confirm: true,
+    });
+  }
+
+  public requestSetCalibrationProfile(
+    profileId: ShipCalibrationProfileId
+  ): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.WORKSHOP_SET_CALIBRATION, {
+      profileId,
+    });
+  }
+
+  public requestSetReactorCircuit(
+    circuitId: ReactorCircuitId,
+    level: ReactorCircuitLevel
+  ): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.REACTOR_SET_CIRCUIT, {
+      circuitId,
+      level,
+    });
+  }
+
+  public requestReactorAction(action: ReactorControlActionType): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.REACTOR_ACTION, {
+      action,
+    });
+  }
+
+  public requestSetSecurityDoor(
+    doorId: string,
+    mode: SecurityDoorControlMode | 'RESET_ALL_DOORS'
+  ): void {
+    const payload: SecuritySetDoorPayload = { doorId, mode };
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.SECURITY_SET_DOOR, payload);
+  }
+
+  public requestSetSecuritySystem(payload: SecuritySetSystemPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.SECURITY_SET_SYSTEM, payload);
+  }
+
   public async leaveRoom(): Promise<void> {
     await this.leaveRoomInternal(true);
     this.updateSnapshot({
@@ -1216,6 +1609,7 @@ export class OnlineRoomService {
       const polygons = extractPolygonsList(rawState);
       const enemies = extractEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
+      const stationSystems = extractStationSystemsSnapshot(rawState);
       const hostSessionId = rawState?.hostSessionId || '';
       const phase: OnlineRoomPhase =
         rawState?.phase === 'IN_GAME' ||
@@ -1237,6 +1631,29 @@ export class OnlineRoomService {
           typeof rawState?.maxPlayers === 'number'
             ? rawState.maxPlayers
             : MAX_ROOM_PLAYERS,
+        worldWidth:
+          typeof rawState?.worldWidth === 'number' && rawState.worldWidth > 0
+            ? rawState.worldWidth
+            : ARENA_CONFIG.worldWidth,
+        worldHeight:
+          typeof rawState?.worldHeight === 'number' && rawState.worldHeight > 0
+            ? rawState.worldHeight
+            : ARENA_CONFIG.worldHeight,
+        safeZoneCenterX:
+          typeof rawState?.safeZoneCenterX === 'number'
+            ? rawState.safeZoneCenterX
+            : SAFE_ZONE_CONFIG.centerX,
+        safeZoneCenterY:
+          typeof rawState?.safeZoneCenterY === 'number'
+            ? rawState.safeZoneCenterY
+            : SAFE_ZONE_CONFIG.centerY,
+        safeZoneRadius:
+          typeof rawState?.safeZoneRadius === 'number' &&
+          rawState.safeZoneRadius > 0
+            ? rawState.safeZoneRadius
+            : SAFE_ZONE_CONFIG.radiusPx,
+        stationLayoutActive: Boolean(rawState?.stationLayoutActive),
+        stationSystems,
         players,
         polygons,
         enemies,
@@ -1290,6 +1707,14 @@ export class OnlineRoomService {
       (payload: OnlineCombatEventPayload) => {
         if (this.room !== room || !payload) return;
         this.combatEventListeners.forEach((listener) => listener(payload));
+      }
+    );
+
+    room.onMessage(
+      PHASE1_MESSAGE_TYPES.EMBARK_RESULT,
+      (payload: EmbarkResultPayload) => {
+        if (this.room !== room || !payload) return;
+        this.embarkResultListeners.forEach((listener) => listener(payload));
       }
     );
 

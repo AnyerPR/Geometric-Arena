@@ -10,3 +10,4 @@ export * from './EvolutionConfig';
 export * from './EnemyConfig';
 export * from './BossConfig';
 export * from './EconomyConfig';
+export * from './SpaceStationConfig';

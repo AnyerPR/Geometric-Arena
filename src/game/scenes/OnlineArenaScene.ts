@@ -8,10 +8,36 @@ import {
 } from '../../../shared/math/PlayerPhysicsMath';
 import { isPointInsideCircle } from '../../../shared/math/GeometryMath';
 import {
+  getHangarBayByIndex,
+  getShipCalibrationProfileById,
+  isEntityInStationTerminalRange,
+  PILOT_BASE_MAX_HP,
+  PILOT_RADIUS_PX,
+  PILOT_WALK_SPEED_PX_PER_SEC,
+  STATION_CENTER_X,
+  STATION_CENTER_Y,
+  STATION_TERMINAL_LIST,
+  type ShipCalibrationProfileId,
+  type StationSpaceId,
+  type StationTerminalId,
+  type StationTerminalSpec,
+} from '../../../shared/config/SpaceStationConfig';
+import {
+  getAutoOpenedDoorIdsForPilots,
+  isPilotNearAssignedBay,
+  isPointInsideStationHull,
+  isShipInDisembarkRangeOfBay,
+  resolvePilotStationCollisions,
+  resolveShipStationCollisions,
+  resolveStationSpaceAtPosition,
+} from '../../../shared/math/StationCollisionMath';
+import {
   ONLINE_PLAYER_COLOR_PRESETS,
+  type EmbarkResultPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventPayload,
   type Phase1PlayerInputPayload,
+  type PlayerControlMode,
 } from '../../../shared/protocol/GameProtocol';
 import {
   EVOLUTION_DEFINITIONS,
@@ -34,6 +60,7 @@ import {
   SAFE_ZONE_PAVER_TEXTURES,
 } from '../config/SafeZoneConfig';
 import { EnemyTankEntity } from '../entities/EnemyTankEntity';
+import { PilotEntity } from '../entities/PilotEntity';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import { PolygonEntity } from '../entities/PolygonEntity';
 import { AimSystem } from '../systems/AimSystem';
@@ -69,12 +96,18 @@ import {
 } from '../types/GameTypes';
 import { ArenaMapBuilder } from '../world/ArenaMapBuilder';
 import {
+  getStationSpaceDisplayName,
+  SpaceStationRenderer,
+  type StationBayVisualStatus,
+} from '../world/SpaceStationRenderer';
+import {
   onlineRoomService,
   type OnlineEnemySnapshot,
   type OnlinePlayerSnapshot,
   type OnlinePolygonSnapshot,
   type OnlineProjectileSnapshot,
   type OnlineSessionSnapshot,
+  type OnlineStationSystemsSnapshot,
 } from '../../network/ColyseusClient';
 
 export interface OnlineArenaPlayerMinimapDot {
@@ -90,6 +123,11 @@ export interface OnlineArenaPlayerMinimapDot {
   readonly maxHp: number;
   readonly x: number;
   readonly y: number;
+  readonly controlMode: PlayerControlMode;
+  readonly assignedBayIndex: number;
+  readonly isShipDocked: boolean;
+  readonly shipX: number;
+  readonly shipY: number;
 }
 
 export interface OnlineArenaExtraState {
@@ -101,6 +139,27 @@ export interface OnlineArenaExtraState {
   readonly maxPlayers: number;
   readonly respawnRemainingMs: number;
   readonly players: readonly OnlineArenaPlayerMinimapDot[];
+  readonly stationLayoutActive: boolean;
+  readonly controlMode: PlayerControlMode;
+  readonly assignedBayIndex: number;
+  readonly assignedBayCode: string;
+  readonly isShipDocked: boolean;
+  readonly shipCurrentHp: number;
+  readonly shipMaxHp: number;
+  readonly pilotCurrentHp: number;
+  readonly pilotMaxHp: number;
+  readonly isShipPassivelyRepairing: boolean;
+  readonly currentSpaceId: StationSpaceId;
+  readonly currentSpaceLabel: string;
+  readonly canToggleEmbark: boolean;
+  readonly embarkPromptText: string | null;
+  readonly embarkFeedbackMessage: string | null;
+  readonly embarkFeedbackAccepted: boolean;
+  readonly nearbyStationTerminal: StationTerminalId | null;
+  readonly nearbyStationTerminalName: string | null;
+  readonly activeStationTerminal: StationTerminalId | null;
+  readonly calibrationProfileId: ShipCalibrationProfileId;
+  readonly stationSystems: OnlineStationSystemsSnapshot;
 }
 
 export type OnlineArenaTelemetryListener = (
@@ -110,6 +169,7 @@ export type OnlineArenaTelemetryListener = (
 
 interface PendingPredictedInput {
   readonly seq: number;
+  readonly mode: PlayerControlMode;
   readonly moveX: number;
   readonly moveY: number;
   readonly aimAngle: number;
@@ -120,6 +180,7 @@ interface SyncedTankActor {
   readonly sessionId: string;
   readonly isLocal: boolean;
   readonly entity: PlayerEntity;
+  readonly pilotEntity: PilotEntity;
   readonly labelText: Phaser.GameObjects.Text;
   readonly statusRing: Phaser.GameObjects.Graphics;
   colorIndex: number;
@@ -130,6 +191,16 @@ interface SyncedTankActor {
   currentHp: number;
   maxHp: number;
   isDefeated: boolean;
+  controlMode: PlayerControlMode;
+  assignedBayIndex: number;
+  isShipDocked: boolean;
+  shipCurrentHp: number;
+  shipMaxHp: number;
+  pilotCurrentHp: number;
+  pilotMaxHp: number;
+  shipX: number;
+  shipY: number;
+  shipRotation: number;
   appliedEvolutionId: string;
   lastDamageSeq: number;
   parryStatus: string;
@@ -203,6 +274,7 @@ interface TimedResourceNotice {
 const INPUT_SEND_INTERVAL_MS = 33; // ~30 Hz hacia el servidor autoritativo
 const TELEMETRY_INTERVAL_MS = 80;
 const RESOURCE_NOTICE_DURATION_MS = 3200;
+const MAX_DISEMBARK_SPEED_PX_PER_SEC = 120;
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
   EVOLUTION_DEFINITIONS.map((def) => [def.id, def])
@@ -266,7 +338,11 @@ export class OnlineArenaScene extends Phaser.Scene {
   private readonly onTelemetryUpdate?: OnlineArenaTelemetryListener;
 
   private mapBuilder!: ArenaMapBuilder;
-  private safeZoneSystem!: SafeZoneSystem;
+  private safeZoneSystem?: SafeZoneSystem;
+  private spaceStationRenderer?: SpaceStationRenderer;
+  private worldWidth: number = ARENA_CONFIG.worldWidth;
+  private worldHeight: number = ARENA_CONFIG.worldHeight;
+  private stationLayoutActive: boolean = false;
   private stationsGraphics!: Phaser.GameObjects.Graphics;
   private projectilesGraphics!: Phaser.GameObjects.Graphics;
   private worldEffectsGraphics!: Phaser.GameObjects.Graphics;
@@ -290,6 +366,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   private unsubscribeSession: (() => void) | null = null;
   private unsubscribeActionFeedback: (() => void) | null = null;
   private unsubscribeCombatEvent: (() => void) | null = null;
+  private unsubscribeEmbarkResult: (() => void) | null = null;
   private latestSessionSnapshot: OnlineSessionSnapshot =
     onlineRoomService.getSnapshot();
 
@@ -315,12 +392,24 @@ export class OnlineArenaScene extends Phaser.Scene {
   private lastSentFirePressed: boolean = false;
   private lastTelemetryEmitMs: number = 0;
   private hasCenteredCameraOnce: boolean = false;
+  private lastEmbarkRequestMs: number = -Infinity;
+  private lastAppliedControlModeZoom: PlayerControlMode = 'SHIP';
+  private localCanToggleEmbark: boolean = false;
+  private localEmbarkPromptText: string | null = null;
+  private lastEmbarkFeedback: {
+    readonly accepted: boolean;
+    readonly message: string;
+    readonly expiresAtMs: number;
+  } | null = null;
 
   // Bloqueo selectivo por modales (solo bloquea a este jugador sin pausar la sala)
   private externalModalBlocked: boolean = false;
   private activeStationModal: SafeZoneStationKind | null = null;
   private nearbyStation: SafeZoneStationKind | null = null;
   private nearbyStationName: string | null = null;
+  private activeStationTerminal: StationTerminalId | null = null;
+  private nearbyStationTerminal: StationTerminalId | null = null;
+  private nearbyStationTerminalName: string | null = null;
   private lastSentCombatBlocked: boolean | null = null;
 
   // Feedback local efímero derivado de mensajes autoritativos del servidor
@@ -382,22 +471,45 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.sceneReady = false;
     this.hasCenteredCameraOnce = false;
     this.lastSentCombatBlocked = null;
+    this.lastEmbarkRequestMs = -Infinity;
+    this.lastEmbarkFeedback = null;
+    this.localCanToggleEmbark = false;
+    this.localEmbarkPromptText = null;
+    this.activeStationTerminal = null;
+    this.nearbyStationTerminal = null;
+    this.nearbyStationTerminalName = null;
     this.processedEventIds.clear();
     this.processedEventOrder.length = 0;
 
     this.input.setDefaultCursor('crosshair');
 
-    // 1. Mapa 4200×4200 y Zona Segura permanente
-    this.mapBuilder = new ArenaMapBuilder(this, ARENA_CONFIG);
+    const initialSnap = onlineRoomService.getSnapshot();
+    this.latestSessionSnapshot = initialSnap;
+    this.worldWidth = initialSnap.worldWidth || ARENA_CONFIG.worldWidth;
+    this.worldHeight = initialSnap.worldHeight || ARENA_CONFIG.worldHeight;
+    this.stationLayoutActive = Boolean(initialSnap.stationLayoutActive);
+
+    const activeArenaConfig = {
+      ...ARENA_CONFIG,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+    };
+
+    // 1. Mapa dinámico (6400×6400 Aegis-Hex o 4200×4200 Arena Clásica)
+    this.mapBuilder = new ArenaMapBuilder(this, activeArenaConfig);
     this.mapBuilder.build();
 
-    this.safeZoneSystem = new SafeZoneSystem(this, SAFE_ZONE_CONFIG);
-
-    // 2. Estaciones permanentes + capas de proyectiles, efectos y audio autoritativos
+    // 2. Renderizador de Estación Aegis-Hex o Zona Segura circular clásica
     this.stationsGraphics = this.add.graphics();
     this.stationsGraphics.setDepth(8);
-    this.createSafeZoneStationLabels();
-    this.renderSafeZoneStations(0);
+
+    if (this.stationLayoutActive) {
+      this.spaceStationRenderer = new SpaceStationRenderer(this);
+    } else {
+      this.safeZoneSystem = new SafeZoneSystem(this, SAFE_ZONE_CONFIG);
+      this.createSafeZoneStationLabels();
+      this.renderSafeZoneStations(0);
+    }
 
     this.projectilesGraphics = this.add.graphics();
     this.projectilesGraphics.setDepth(26);
@@ -416,9 +528,9 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.aimSystem = new AimSystem(this, PLAYER_BASE_CONFIG.aimTurnLerp);
     this.cameraSystem = new CameraSystem(
       this,
-      ARENA_CONFIG,
-      SAFE_ZONE_CONFIG.centerX,
-      SAFE_ZONE_CONFIG.centerY
+      activeArenaConfig,
+      this.stationLayoutActive ? STATION_CENTER_X : SAFE_ZONE_CONFIG.centerX,
+      this.stationLayoutActive ? STATION_CENTER_Y : SAFE_ZONE_CONFIG.centerY
     );
 
     // 4. Suscribirse al estado y eventos autoritativos del servidor
@@ -438,6 +550,12 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.unsubscribeCombatEvent = onlineRoomService.subscribeCombatEvent(
       (event) => {
         this.handleServerCombatEvent(event);
+      }
+    );
+
+    this.unsubscribeEmbarkResult = onlineRoomService.subscribeEmbarkResult(
+      (result) => {
+        this.handleServerEmbarkResult(result);
       }
     );
 
@@ -474,7 +592,9 @@ export class OnlineArenaScene extends Phaser.Scene {
       ? this.actors.get(localSessionId)
       : undefined;
 
-    this.renderSafeZoneStations(timeMs);
+    if (!this.stationLayoutActive) {
+      this.renderSafeZoneStations(timeMs);
+    }
     this.vfxSystem?.beginFrame();
 
     const shouldEmitOverdriveSparks =
@@ -488,9 +608,20 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.lastThrusterWakeEmitMs = timeMs;
     }
 
+    // Calcular puertas interiores abiertas por proximidad de todos los pilotos activos
+    const openDoorIds = this.stationLayoutActive
+      ? this.collectOpenStationDoorIds()
+      : new Set<string>();
+
     if (localActor && this.localPredicted && localPlayerSnap) {
+      const localMode: PlayerControlMode = localActor.controlMode;
+      const isPilotMode = this.stationLayoutActive && localMode === 'PILOT';
+
       if (!this.hasCenteredCameraOnce) {
-        this.cameraSystem.centerOnPlayerImmediately(localActor.entity);
+        this.cameraSystem.centerOnPositionImmediately({
+          x: this.localPredicted.x,
+          y: this.localPredicted.y,
+        });
         this.hasCenteredCameraOnce = true;
       }
 
@@ -514,37 +645,74 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.onToggleEvolutionTreeFromGamepad?.();
       }
       if (rawInput.isGamepadCancelJustPressed) {
-        if (this.activeStationModal !== null) {
+        if (
+          this.activeStationModal !== null ||
+          this.activeStationTerminal !== null
+        ) {
           this.closeStationModal();
         } else {
           this.onCloseEvolutionTreeFromGamepad?.();
         }
       }
 
-      // Detectar cercanía a las 3 estaciones permanentes de Zona Segura
-      this.updateNearbyStationState(this.localPredicted, localPlayerSnap.isDefeated);
+      // Detectar cercanía a terminales/bahía (Aegis-Hex) o estaciones clásicas (Zona Segura 4200)
+      if (this.stationLayoutActive) {
+        this.nearbyStation = null;
+        this.nearbyStationName = null;
+        this.updateNearbyAegisTerminalState(
+          this.localPredicted,
+          localMode,
+          localPlayerSnap.isDefeated
+        );
+        this.updateLocalEmbarkPrompt(
+          this.localPredicted,
+          localActor,
+          localPlayerSnap.isDefeated
+        );
 
-      // Interacción con estación cercana [F] / botón táctil / mando Y
-      if (
-        rawInput.isStationInteractJustPressed &&
-        !this.externalModalBlocked &&
-        !localPlayerSnap.isDefeated
-      ) {
-        if (this.activeStationModal !== null) {
-          this.closeStationModal();
-        } else if (this.nearbyStation !== null) {
-          this.openNearbyStationModal();
+        if (
+          rawInput.isStationInteractJustPressed &&
+          !this.externalModalBlocked &&
+          !localPlayerSnap.isDefeated
+        ) {
+          if (this.activeStationTerminal !== null) {
+            this.closeStationModal();
+          } else if (this.nearbyStationTerminal !== null) {
+            this.openNearbyStationModal();
+          } else {
+            this.requestToggleEmbark('TOGGLE');
+          }
+        }
+      } else {
+        this.localCanToggleEmbark = false;
+        this.localEmbarkPromptText = null;
+        this.nearbyStationTerminal = null;
+        this.nearbyStationTerminalName = null;
+        this.updateNearbyStationState(this.localPredicted, localPlayerSnap.isDefeated);
+
+        // Interacción con estación cercana [F] / botón táctil / mando Y
+        if (
+          rawInput.isStationInteractJustPressed &&
+          !this.externalModalBlocked &&
+          !localPlayerSnap.isDefeated
+        ) {
+          if (this.activeStationModal !== null) {
+            this.closeStationModal();
+          } else if (this.nearbyStation !== null) {
+            this.openNearbyStationModal();
+          }
         }
       }
 
       const isActionBlocked =
         this.externalModalBlocked ||
         this.activeStationModal !== null ||
+        this.activeStationTerminal !== null ||
         this.inputController.isGameplayInputBlocked() ||
         localPlayerSnap.isDefeated;
 
-      // Acciones de combate one-shot hacia el servidor autoritativo
-      if (!isActionBlocked) {
+      // Acciones de combate one-shot hacia el servidor autoritativo (solo en modo SHIP)
+      if (!isActionBlocked && !isPilotMode) {
         if (rawInput.isParryJustPressed) {
           onlineRoomService.activateParry();
         }
@@ -561,9 +729,8 @@ export class OnlineArenaScene extends Phaser.Scene {
 
       const moveX = isActionBlocked ? 0 : rawInput.moveX;
       const moveY = isActionBlocked ? 0 : rawInput.moveY;
-      const isPrimaryFirePressed = isActionBlocked
-        ? false
-        : rawInput.isPrimaryFirePressed;
+      const isPrimaryFirePressed =
+        isActionBlocked || isPilotMode ? false : rawInput.isPrimaryFirePressed;
 
       const desiredAimAngle = normalizeAngleRad(
         Math.atan2(
@@ -574,8 +741,8 @@ export class OnlineArenaScene extends Phaser.Scene {
 
       const localPhysicsParams = this.buildLocalPhysicsParams(localPlayerSnap);
 
-      // 1. Predicción local usando la evolución y multiplicadores activos del servidor
-      this.localPredicted = stepTankMovement(
+      // 1. Predicción visual local coherente con la física autoritativa (SHIP o PILOT)
+      this.localPredicted = this.stepLocalPrediction(
         this.localPredicted,
         {
           moveX,
@@ -583,7 +750,9 @@ export class OnlineArenaScene extends Phaser.Scene {
           aimAngle: desiredAimAngle,
         },
         safeDeltaMs,
-        localPhysicsParams
+        localPhysicsParams,
+        localMode,
+        openDoorIds
       );
 
       // 2. Enviar entrada al servidor (~30 Hz o al cambiar de movimiento/apuntado/disparo)
@@ -612,6 +781,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         onlineRoomService.sendPlayerInput(payload);
         this.pendingInputs.push({
           seq: payload.seq,
+          mode: localMode,
           moveX: payload.moveX,
           moveY: payload.moveY,
           aimAngle: payload.aimAngle,
@@ -628,38 +798,72 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
 
       // 3. Reconciliación suave con el estado autoritativo del servidor
-      this.reconcileLocalPrediction(localActor, localPhysicsParams, dtSec);
-
-      // 4. Aplicar transformada al PlayerEntity local, retícula y cámara
-      localActor.entity.setPosition(
-        this.localPredicted.x,
-        this.localPredicted.y
-      );
-      localActor.entity.setHullRotation(this.localPredicted.hullRotation);
-      localActor.entity.setAimAngle(this.localPredicted.aimAngle);
-      localActor.entity.updateVisualEffects(safeDeltaMs, timeMs);
-
-      this.aimSystem.update(localActor.entity, {
-        ...rawInput,
-        isPrimaryFirePressed,
-      });
-      this.cameraSystem.update(localActor.entity, rawInput);
-      this.updateActorDecorations(localActor, timeMs);
-      this.renderActorCombatEffects(
+      this.reconcileLocalPrediction(
         localActor,
-        { x: this.localPredicted.vx, y: this.localPredicted.vy },
-        timeMs,
-        shouldEmitOverdriveSparks,
-        shouldEmitThrusterWake
+        localPhysicsParams,
+        dtSec,
+        openDoorIds
       );
 
-      this.safeZoneSystem.update(
+      // 4. Aplicar transformada al avatar activo (SHIP o PILOT) + nave estacionada + cámara
+      if (isPilotMode) {
+        // Nave estacionada permanece visible en su bahía asignada
+        localActor.entity.setPosition(localActor.shipX, localActor.shipY);
+        localActor.entity.setHullRotation(localActor.shipRotation);
+        localActor.entity.setAimAngle(localActor.shipRotation);
+        localActor.entity.getContainer().setAlpha(localActor.connected ? 0.88 : 0.4);
+        localActor.entity.updateVisualEffects(safeDeltaMs, timeMs);
+
+        // Piloto a pie activo
+        localActor.pilotEntity.setVisible(true);
+        localActor.pilotEntity.setPosition(
+          this.localPredicted.x,
+          this.localPredicted.y
+        );
+        localActor.pilotEntity.setAimAngle(this.localPredicted.aimAngle);
+        localActor.pilotEntity.setWalkVelocity(
+          this.localPredicted.vx,
+          this.localPredicted.vy,
+          safeDeltaMs
+        );
+
+        const pilotPos = localActor.pilotEntity.getPosition();
+        this.aimSystem.updateForPilotExploration(pilotPos, rawInput);
+        this.cameraSystem.updateForTargetPosition(pilotPos, rawInput, 0.32);
+        this.updateActorDecorations(localActor, timeMs);
+      } else {
+        localActor.pilotEntity.setVisible(false);
+        localActor.entity.setPosition(
+          this.localPredicted.x,
+          this.localPredicted.y
+        );
+        localActor.entity.setHullRotation(this.localPredicted.hullRotation);
+        localActor.entity.setAimAngle(this.localPredicted.aimAngle);
+        localActor.entity.getContainer().setAlpha(localActor.connected ? 1 : 0.4);
+        localActor.entity.updateVisualEffects(safeDeltaMs, timeMs);
+
+        this.aimSystem.update(localActor.entity, {
+          ...rawInput,
+          isPrimaryFirePressed,
+        });
+        this.cameraSystem.update(localActor.entity, rawInput);
+        this.updateActorDecorations(localActor, timeMs);
+        this.renderActorCombatEffects(
+          localActor,
+          { x: this.localPredicted.vx, y: this.localPredicted.vy },
+          timeMs,
+          shouldEmitOverdriveSparks,
+          shouldEmitThrusterWake
+        );
+      }
+
+      this.safeZoneSystem?.update(
         localActor.entity.getPosition(),
         timeMs,
         safeDeltaMs
       );
     } else {
-      this.safeZoneSystem.update(
+      this.safeZoneSystem?.update(
         {
           x: SAFE_ZONE_CONFIG.centerX,
           y: SAFE_ZONE_CONFIG.centerY,
@@ -669,50 +873,139 @@ export class OnlineArenaScene extends Phaser.Scene {
       );
     }
 
-    // 5. Interpolación suave para aliados remotos
+    // 5. Interpolación suave para aliados remotos (nave y/o piloto a pie)
     const remotePosAlpha = 1 - Math.exp(-14 * dtSec);
     const remoteRotAlpha = 1 - Math.exp(-16 * dtSec);
 
     this.actors.forEach((actor) => {
       if (actor.isLocal) return;
 
-      const curPos = actor.entity.getPosition();
-      const distSq =
-        (actor.serverX - curPos.x) * (actor.serverX - curPos.x) +
-        (actor.serverY - curPos.y) * (actor.serverY - curPos.y);
+      const isRemotePilot =
+        this.stationLayoutActive && actor.controlMode === 'PILOT';
 
-      if (distSq > 260 * 260) {
-        actor.entity.setPosition(actor.serverX, actor.serverY);
+      if (isRemotePilot) {
+        // Mostrar nave estacionada en la bahía del aliado
+        actor.entity.setPosition(actor.shipX, actor.shipY);
+        actor.entity.setHullRotation(actor.shipRotation);
+        actor.entity.setAimAngle(actor.shipRotation);
+        actor.entity.getContainer().setAlpha(actor.connected ? 0.85 : 0.35);
+        actor.entity.updateVisualEffects(safeDeltaMs, timeMs);
+
+        // Interpolar piloto caminando dentro de la estación
+        actor.pilotEntity.setVisible(true);
+        const curPilotPos = actor.pilotEntity.getPosition();
+        const distSq =
+          (actor.serverX - curPilotPos.x) * (actor.serverX - curPilotPos.x) +
+          (actor.serverY - curPilotPos.y) * (actor.serverY - curPilotPos.y);
+        if (distSq > 260 * 260) {
+          actor.pilotEntity.setPosition(actor.serverX, actor.serverY);
+        } else {
+          actor.pilotEntity.setPosition(
+            curPilotPos.x + (actor.serverX - curPilotPos.x) * remotePosAlpha,
+            curPilotPos.y + (actor.serverY - curPilotPos.y) * remotePosAlpha
+          );
+        }
+        actor.pilotEntity.setAimAngle(actor.serverAimAngle);
+        actor.pilotEntity.setWalkVelocity(
+          actor.serverVx,
+          actor.serverVy,
+          safeDeltaMs
+        );
+        this.updateActorDecorations(actor, timeMs);
       } else {
-        const nextX = curPos.x + (actor.serverX - curPos.x) * remotePosAlpha;
-        const nextY = curPos.y + (actor.serverY - curPos.y) * remotePosAlpha;
-        actor.entity.setPosition(nextX, nextY);
-      }
+        actor.pilotEntity.setVisible(false);
+        const curPos = actor.entity.getPosition();
+        const distSq =
+          (actor.serverX - curPos.x) * (actor.serverX - curPos.x) +
+          (actor.serverY - curPos.y) * (actor.serverY - curPos.y);
 
-      actor.entity.setHullRotation(
-        lerpAngleRad(
-          actor.entity.getHullRotation(),
-          actor.serverHullRotation,
-          remoteRotAlpha
-        )
-      );
-      actor.entity.setAimAngle(
-        lerpAngleRad(
-          actor.entity.getAimAngle(),
-          actor.serverAimAngle,
-          remoteRotAlpha
-        )
-      );
-      actor.entity.updateVisualEffects(safeDeltaMs, timeMs);
-      this.updateActorDecorations(actor, timeMs);
-      this.renderActorCombatEffects(
-        actor,
-        { x: actor.serverVx, y: actor.serverVy },
-        timeMs,
-        shouldEmitOverdriveSparks,
-        shouldEmitThrusterWake
-      );
+        if (distSq > 260 * 260) {
+          actor.entity.setPosition(actor.serverX, actor.serverY);
+        } else {
+          const nextX = curPos.x + (actor.serverX - curPos.x) * remotePosAlpha;
+          const nextY = curPos.y + (actor.serverY - curPos.y) * remotePosAlpha;
+          actor.entity.setPosition(nextX, nextY);
+        }
+
+        actor.entity.setHullRotation(
+          lerpAngleRad(
+            actor.entity.getHullRotation(),
+            actor.serverHullRotation,
+            remoteRotAlpha
+          )
+        );
+        actor.entity.setAimAngle(
+          lerpAngleRad(
+            actor.entity.getAimAngle(),
+            actor.serverAimAngle,
+            remoteRotAlpha
+          )
+        );
+        actor.entity.getContainer().setAlpha(actor.connected ? 1 : 0.4);
+        actor.entity.updateVisualEffects(safeDeltaMs, timeMs);
+        this.updateActorDecorations(actor, timeMs);
+        this.renderActorCombatEffects(
+          actor,
+          { x: actor.serverVx, y: actor.serverVy },
+          timeMs,
+          shouldEmitOverdriveSparks,
+          shouldEmitThrusterWake
+        );
+      }
     });
+
+    // 5b. Actualizar visuales dinámicos de la Estación Aegis-Hex (puertas, bahías, escudo sur)
+    if (this.stationLayoutActive && this.spaceStationRenderer) {
+      const bayStatuses: StationBayVisualStatus[] = [];
+      this.actors.forEach((actor) => {
+        const preset =
+          ONLINE_PLAYER_COLOR_PRESETS[
+            actor.colorIndex % ONLINE_PLAYER_COLOR_PRESETS.length
+          ] ?? ONLINE_PLAYER_COLOR_PRESETS[0];
+        const isRepairing =
+          actor.isShipDocked &&
+          actor.shipMaxHp > 0 &&
+          actor.shipCurrentHp < actor.shipMaxHp;
+        bayStatuses.push({
+          bayIndex: actor.assignedBayIndex,
+          occupiedByPlayerId: actor.sessionId,
+          ownerName: actor.name,
+          ownerColorHex: preset.hex,
+          isLocalBay: actor.isLocal,
+          isShipDocked: actor.isShipDocked,
+          isRepairing,
+          repairRatio:
+            actor.shipMaxHp > 0 ? actor.shipCurrentHp / actor.shipMaxHp : 1,
+        });
+      });
+
+      const localSpaceId = this.localPredicted
+        ? resolveStationSpaceAtPosition(
+            this.localPredicted.x,
+            this.localPredicted.y
+          )
+        : undefined;
+
+      const sys = this.latestSessionSnapshot.stationSystems;
+      this.spaceStationRenderer.update({
+        timeMs,
+        deltaMs: safeDeltaMs,
+        openDoorIds,
+        lockedDoorIds: new Set(sys.lockedDoorIds),
+        forcedOpenDoorIds: new Set(sys.forcedOpenDoorIds),
+        activeCameraIds: new Set(sys.activeCameraIds),
+        turretStatesById: sys.turretStatesById,
+        reactorStatus: sys.reactorStatus,
+        reactorTemperatureC: sys.reactorTemperatureC,
+        securityAlarmLevel: sys.securityAlarmLevel,
+        bayStatuses,
+        localControlMode: localActor?.controlMode,
+        localCanToggleEmbark: this.localCanToggleEmbark,
+        localSpaceId,
+        nearbyTerminalId: this.nearbyStationTerminal,
+        activeTerminalId: this.activeStationTerminal,
+      });
+    }
 
     // 6. Interpolación suave y animación de impacto para polígonos y enemigos autoritativos
     const worldPosAlpha = 1 - Math.exp(-10 * dtSec);
@@ -779,7 +1072,9 @@ export class OnlineArenaScene extends Phaser.Scene {
   public setCombatBlocked(blocked: boolean): void {
     this.externalModalBlocked = blocked;
     const effectiveBlocked =
-      this.externalModalBlocked || this.activeStationModal !== null;
+      this.externalModalBlocked ||
+      this.activeStationModal !== null ||
+      this.activeStationTerminal !== null;
     this.inputController?.setGameplayInputBlocked(effectiveBlocked);
     if (effectiveBlocked) {
       this.inputController?.resetTouchControls();
@@ -792,11 +1087,24 @@ export class OnlineArenaScene extends Phaser.Scene {
   }
 
   public openNearbyStationModal(): boolean {
-    if (!this.nearbyStation) {
-      return false;
-    }
     const localPlayer = this.getLocalPlayerSnapshot();
     if (localPlayer?.isDefeated) {
+      return false;
+    }
+
+    if (this.stationLayoutActive) {
+      if (!this.nearbyStationTerminal) {
+        return false;
+      }
+      this.activeStationTerminal = this.nearbyStationTerminal;
+      this.inputController?.setGameplayInputBlocked(true);
+      this.inputController?.resetTouchControls();
+      this.syncCombatBlockedToServer();
+      this.emitTelemetry(this.currentFrameTimeMs);
+      return true;
+    }
+
+    if (!this.nearbyStation) {
       return false;
     }
     this.activeStationModal = this.nearbyStation;
@@ -807,9 +1115,28 @@ export class OnlineArenaScene extends Phaser.Scene {
     return true;
   }
 
+  public openStationTerminalModal(terminalId: StationTerminalId): boolean {
+    if (!this.stationLayoutActive) {
+      return false;
+    }
+    const localPlayer = this.getLocalPlayerSnapshot();
+    if (localPlayer?.isDefeated) {
+      return false;
+    }
+    this.activeStationTerminal = terminalId;
+    this.inputController?.setGameplayInputBlocked(true);
+    this.inputController?.resetTouchControls();
+    this.syncCombatBlockedToServer();
+    this.emitTelemetry(this.currentFrameTimeMs);
+    return true;
+  }
+
   public closeStationModal(): void {
-    if (this.activeStationModal === null) return;
+    if (this.activeStationModal === null && this.activeStationTerminal === null) {
+      return;
+    }
     this.activeStationModal = null;
+    this.activeStationTerminal = null;
     this.inputController?.setGameplayInputBlocked(this.externalModalBlocked);
     this.syncCombatBlockedToServer();
     this.emitTelemetry(this.currentFrameTimeMs);
@@ -853,19 +1180,43 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.cameraSystem.setZoom(this.cameraSystem.getDefaultZoom());
   }
 
+  public requestToggleEmbark(
+    action: 'TOGGLE' | 'DISEMBARK' | 'EMBARK' = 'TOGGLE'
+  ): boolean {
+    if (!this.stationLayoutActive || this.externalModalBlocked) {
+      return false;
+    }
+    const localPlayer = this.getLocalPlayerSnapshot();
+    if (!localPlayer || localPlayer.isDefeated) {
+      return false;
+    }
+    if (this.currentFrameTimeMs - this.lastEmbarkRequestMs < 320) {
+      return false;
+    }
+    this.lastEmbarkRequestMs = this.currentFrameTimeMs;
+    onlineRoomService.requestToggleEmbark(action);
+    return true;
+  }
+
   public recenterCamera(): void {
     const localSessionId = this.latestSessionSnapshot.localSessionId;
     const localActor = localSessionId
       ? this.actors.get(localSessionId)
       : undefined;
     if (localActor && this.cameraSystem) {
-      this.cameraSystem.centerOnPlayerImmediately(localActor.entity);
+      const targetPos =
+        this.stationLayoutActive && localActor.controlMode === 'PILOT'
+          ? localActor.pilotEntity.getPosition()
+          : localActor.entity.getPosition();
+      this.cameraSystem.centerOnPositionImmediately(targetPos);
     }
   }
 
   private syncCombatBlockedToServer(): void {
     const effectiveBlocked =
-      this.externalModalBlocked || this.activeStationModal !== null;
+      this.externalModalBlocked ||
+      this.activeStationModal !== null ||
+      this.activeStationTerminal !== null;
     if (this.lastSentCombatBlocked === effectiveBlocked) {
       return;
     }
@@ -897,9 +1248,236 @@ export class OnlineArenaScene extends Phaser.Scene {
       },
       aimTurnLerp: PLAYER_BASE_CONFIG.aimTurnLerp,
       hullRadius: evo.hull.radius,
-      worldWidth: ARENA_CONFIG.worldWidth,
-      worldHeight: ARENA_CONFIG.worldHeight,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
     };
+  }
+
+  private collectOpenStationDoorIds(): Set<string> {
+    const pilotPositions: Vector2D[] = [];
+    this.actors.forEach((actor) => {
+      if (!actor.connected || actor.isDefeated || actor.controlMode !== 'PILOT') {
+        return;
+      }
+      if (actor.isLocal && this.localPredicted) {
+        pilotPositions.push({
+          x: this.localPredicted.x,
+          y: this.localPredicted.y,
+        });
+      } else {
+        pilotPositions.push(actor.pilotEntity.getPosition());
+      }
+    });
+    const sys = this.latestSessionSnapshot.stationSystems;
+    return getAutoOpenedDoorIdsForPilots(
+      pilotPositions,
+      undefined,
+      sys.forcedOpenDoorIds,
+      sys.lockedDoorIds
+    );
+  }
+
+  private updateLocalEmbarkPrompt(
+    predicted: TankKinematicsState,
+    actor: SyncedTankActor,
+    isDefeated: boolean
+  ): void {
+    if (isDefeated) {
+      this.localCanToggleEmbark = false;
+      this.localEmbarkPromptText = null;
+      return;
+    }
+
+    const bay = getHangarBayByIndex(actor.assignedBayIndex);
+    if (actor.controlMode === 'SHIP') {
+      const inRange = isShipInDisembarkRangeOfBay(
+        predicted.x,
+        predicted.y,
+        actor.assignedBayIndex
+      );
+      if (!inRange) {
+        this.localCanToggleEmbark = false;
+        this.localEmbarkPromptText = null;
+        return;
+      }
+      const speed = Math.hypot(predicted.vx, predicted.vy);
+      if (speed <= MAX_DISEMBARK_SPEED_PX_PER_SEC) {
+        this.localCanToggleEmbark = true;
+        this.localEmbarkPromptText = `Desembarcar en ${bay.code} [F]`;
+      } else {
+        this.localCanToggleEmbark = false;
+        this.localEmbarkPromptText = `Frena para desembarcar en ${bay.code}`;
+      }
+      return;
+    }
+
+    const nearBay = isPilotNearAssignedBay(
+      predicted.x,
+      predicted.y,
+      actor.assignedBayIndex
+    );
+    this.localCanToggleEmbark = nearBay;
+    this.localEmbarkPromptText = nearBay
+      ? `Abordar nave en ${bay.code} [F]`
+      : null;
+  }
+
+  private stepLocalPrediction(
+    state: TankKinematicsState,
+    input: { readonly moveX: number; readonly moveY: number; readonly aimAngle: number },
+    dtMs: number,
+    physicsParams: TankPhysicsWorldParams,
+    mode: PlayerControlMode,
+    openDoorIds: ReadonlySet<string>
+  ): TankKinematicsState {
+    if (this.stationLayoutActive && mode === 'PILOT') {
+      const dtSec = Math.max(0, dtMs / 1000);
+      const rawMag = Math.hypot(input.moveX, input.moveY);
+      const dirX = rawMag > 1 ? input.moveX / rawMag : input.moveX;
+      const dirY = rawMag > 1 ? input.moveY / rawMag : input.moveY;
+      const desiredVx = dirX * PILOT_WALK_SPEED_PX_PER_SEC;
+      const desiredVy = dirY * PILOT_WALK_SPEED_PX_PER_SEC;
+      const targetX = state.x + desiredVx * dtSec;
+      const targetY = state.y + desiredVy * dtSec;
+
+      const resolved = resolvePilotStationCollisions(
+        state.x,
+        state.y,
+        targetX,
+        targetY,
+        PILOT_RADIUS_PX,
+        openDoorIds,
+        desiredVx,
+        desiredVy
+      );
+      const clampedX = Phaser.Math.Clamp(
+        resolved.x,
+        PILOT_RADIUS_PX,
+        this.worldWidth - PILOT_RADIUS_PX
+      );
+      const clampedY = Phaser.Math.Clamp(
+        resolved.y,
+        PILOT_RADIUS_PX,
+        this.worldHeight - PILOT_RADIUS_PX
+      );
+      const nextAim = lerpAngleRad(
+        state.aimAngle,
+        input.aimAngle,
+        Math.min(1, 0.35 * (dtMs / 16.67))
+      );
+      return {
+        x: clampedX,
+        y: clampedY,
+        vx: resolved.vx,
+        vy: resolved.vy,
+        hullRotation: nextAim,
+        aimAngle: nextAim,
+      };
+    }
+
+    const stepped = stepTankMovement(state, input, dtMs, physicsParams);
+    if (!this.stationLayoutActive) {
+      return stepped;
+    }
+
+    const col = resolveShipStationCollisions(
+      state.x,
+      state.y,
+      stepped.x,
+      stepped.y,
+      physicsParams.hullRadius,
+      stepped.vx,
+      stepped.vy
+    );
+    return {
+      ...stepped,
+      x: Phaser.Math.Clamp(
+        col.x,
+        physicsParams.hullRadius,
+        this.worldWidth - physicsParams.hullRadius
+      ),
+      y: Phaser.Math.Clamp(
+        col.y,
+        physicsParams.hullRadius,
+        this.worldHeight - physicsParams.hullRadius
+      ),
+      vx: col.vx,
+      vy: col.vy,
+    };
+  }
+
+  private handleServerEmbarkResult(result: EmbarkResultPayload): void {
+    const now = this.currentFrameTimeMs;
+    const bay = getHangarBayByIndex(result.assignedBayIndex);
+    const defaultMessage = result.accepted
+      ? result.controlMode === 'PILOT'
+        ? `Desembarcaste en ${bay.code}`
+        : `Nave operativa desde ${bay.code}`
+      : 'No es posible cambiar de modo aquí.';
+    this.lastEmbarkFeedback = {
+      accepted: result.accepted,
+      message: result.message ?? defaultMessage,
+      expiresAtMs: now + 2800,
+    };
+    if (result.accepted) {
+      const fxX =
+        result.controlMode === 'PILOT' ? bay.pilotSpawnX : bay.shipX;
+      const fxY =
+        result.controlMode === 'PILOT' ? bay.pilotSpawnY : bay.shipY;
+      this.vfxSystem?.spawnShockwave(
+        fxX,
+        fxY,
+        result.controlMode === 'PILOT' ? 54 : 84,
+        result.controlMode === 'PILOT' ? 0x22d3ee : 0x34d399,
+        360,
+        now
+      );
+      this.vfxSystem?.spawnFloatingLabel(
+        fxX,
+        fxY - 34,
+        result.controlMode === 'PILOT' ? 'PILOTO A PIE' : 'NAVE OPERATIVA',
+        result.controlMode === 'PILOT' ? '#67e8f9' : '#6ee7b7',
+        '12px',
+        26,
+        900,
+        now
+      );
+    }
+    this.emitTelemetry(now);
+  }
+
+  private updateNearbyAegisTerminalState(
+    pos: Vector2D,
+    controlMode: PlayerControlMode,
+    isDefeated: boolean
+  ): void {
+    let closest: StationTerminalSpec | null = null;
+    let closestDist = Infinity;
+
+    if (!isDefeated) {
+      for (const spec of STATION_TERMINAL_LIST) {
+        if (
+          isEntityInStationTerminalRange(pos.x, pos.y, spec.id, controlMode)
+        ) {
+          const dist = Math.hypot(pos.x - spec.x, pos.y - spec.y);
+          if (dist < closestDist) {
+            closest = spec;
+            closestDist = dist;
+          }
+        }
+      }
+    }
+
+    this.nearbyStationTerminal = closest ? closest.id : null;
+    this.nearbyStationTerminalName = closest ? closest.displayName : null;
+
+    if (
+      this.activeStationTerminal !== null &&
+      (isDefeated || this.nearbyStationTerminal !== this.activeStationTerminal)
+    ) {
+      this.activeStationTerminal = null;
+      this.syncCombatBlockedToServer();
+    }
   }
 
   private updateNearbyStationState(pos: Vector2D, isDefeated: boolean): void {
@@ -1088,22 +1666,35 @@ export class OnlineArenaScene extends Phaser.Scene {
         return;
       }
 
-      case 'SAFE_ZONE_INTERCEPTED': {
+      case 'SAFE_ZONE_INTERCEPTED':
+      case 'STATION_HULL_INTERCEPTED': {
+        const interceptColor =
+          event.kind === 'STATION_HULL_INTERCEPTED' ? 0x38bdf8 : 0x34d399;
         this.vfxSystem?.spawnProjectileImpact(
           event.x,
           event.y,
           event.radiusPx ?? 10,
-          0x34d399,
+          interceptColor,
           now
         );
         this.vfxSystem?.spawnShockwave(
           event.x,
           event.y,
           36,
-          0x34d399,
+          interceptColor,
           240,
           now
         );
+        return;
+      }
+
+      case 'PLAYER_DISEMBARKED': {
+        this.vfxSystem?.spawnShockwave(event.x, event.y, 48, 0x22d3ee, 320, now);
+        return;
+      }
+
+      case 'PLAYER_EMBARKED': {
+        this.vfxSystem?.spawnShockwave(event.x, event.y, 76, 0x34d399, 360, now);
         return;
       }
 
@@ -1387,7 +1978,8 @@ export class OnlineArenaScene extends Phaser.Scene {
   private reconcileLocalPrediction(
     localActor: SyncedTankActor,
     physicsParams: TankPhysicsWorldParams,
-    dtSec: number
+    dtSec: number,
+    openDoorIds: ReadonlySet<string>
   ): void {
     if (!this.localPredicted) return;
 
@@ -1408,7 +2000,10 @@ export class OnlineArenaScene extends Phaser.Scene {
     };
 
     for (const pending of this.pendingInputs) {
-      authoritativeTarget = stepTankMovement(
+      if (pending.mode !== localActor.controlMode) {
+        continue;
+      }
+      authoritativeTarget = this.stepLocalPrediction(
         authoritativeTarget,
         {
           moveX: pending.moveX,
@@ -1416,15 +2011,18 @@ export class OnlineArenaScene extends Phaser.Scene {
           aimAngle: pending.aimAngle,
         },
         pending.dtMs,
-        physicsParams
+        physicsParams,
+        localActor.controlMode,
+        openDoorIds
       );
     }
 
     const dx = authoritativeTarget.x - this.localPredicted.x;
     const dy = authoritativeTarget.y - this.localPredicted.y;
     const errorDist = Math.hypot(dx, dy);
+    const snapThreshold = localActor.controlMode === 'PILOT' ? 96 : 180;
 
-    if (errorDist > 180) {
+    if (errorDist > snapThreshold) {
       this.localPredicted = {
         ...this.localPredicted,
         x: authoritativeTarget.x,
@@ -1448,11 +2046,53 @@ export class OnlineArenaScene extends Phaser.Scene {
     }
   }
 
+  private applyWorldModeFromSnapshot(snapshot: OnlineSessionSnapshot): void {
+    const nextW = snapshot.worldWidth || ARENA_CONFIG.worldWidth;
+    const nextH = snapshot.worldHeight || ARENA_CONFIG.worldHeight;
+    const nextStationActive = Boolean(snapshot.stationLayoutActive);
+
+    if (nextW !== this.worldWidth || nextH !== this.worldHeight) {
+      this.worldWidth = nextW;
+      this.worldHeight = nextH;
+      this.mapBuilder?.resizeWorld(nextW, nextH);
+      this.cameraSystem?.setWorldBounds(nextW, nextH);
+    }
+
+    if (nextStationActive !== this.stationLayoutActive) {
+      this.stationLayoutActive = nextStationActive;
+      if (nextStationActive) {
+        this.safeZoneSystem?.destroy();
+        this.safeZoneSystem = undefined;
+        this.stationsGraphics?.clear();
+        for (const label of this.stationLabels) {
+          label.setVisible(false);
+        }
+        if (!this.spaceStationRenderer) {
+          this.spaceStationRenderer = new SpaceStationRenderer(this);
+        }
+      } else {
+        this.spaceStationRenderer?.destroy();
+        this.spaceStationRenderer = undefined;
+        if (!this.safeZoneSystem) {
+          this.safeZoneSystem = new SafeZoneSystem(this, SAFE_ZONE_CONFIG);
+        }
+        if (this.stationLabels.length === 0) {
+          this.createSafeZoneStationLabels();
+        } else {
+          for (const label of this.stationLabels) {
+            label.setVisible(true);
+          }
+        }
+      }
+    }
+  }
+
   private syncWorldFromSnapshot(snapshot: OnlineSessionSnapshot): void {
     if (!this.sceneReady || this.isCleanedUp) {
       return;
     }
 
+    this.applyWorldModeFromSnapshot(snapshot);
     this.syncPlayersFromSnapshot(snapshot);
     this.syncPolygonsFromSnapshot(snapshot.polygons);
     this.syncEnemiesFromSnapshot(snapshot.enemies);
@@ -1481,12 +2121,17 @@ export class OnlineArenaScene extends Phaser.Scene {
             aimAngle: player.aimAngle,
           };
           this.pendingInputs.length = 0;
+          this.lastAppliedControlModeZoom = player.controlMode;
           if (!this.hasCenteredCameraOnce && this.cameraSystem) {
-            this.cameraSystem.centerOnPlayerImmediately(created.entity);
+            this.cameraSystem.centerOnPositionImmediately({
+              x: player.x,
+              y: player.y,
+            });
             this.hasCenteredCameraOnce = true;
           }
         }
       } else {
+        const prevMode = existing.controlMode;
         existing.serverX = player.x;
         existing.serverY = player.y;
         existing.serverVx = player.vx;
@@ -1496,6 +2141,16 @@ export class OnlineArenaScene extends Phaser.Scene {
         existing.serverLastProcessedSeq = player.lastProcessedSeq;
         existing.currentHp = player.currentHp;
         existing.maxHp = player.maxHp;
+        existing.controlMode = player.controlMode;
+        existing.assignedBayIndex = player.assignedBayIndex;
+        existing.isShipDocked = player.isShipDocked;
+        existing.shipCurrentHp = player.shipCurrentHp;
+        existing.shipMaxHp = player.shipMaxHp;
+        existing.pilotCurrentHp = player.pilotCurrentHp;
+        existing.pilotMaxHp = player.pilotMaxHp;
+        existing.shipX = player.shipX;
+        existing.shipY = player.shipY;
+        existing.shipRotation = player.shipRotation;
         existing.parryStatus = player.parryStatus;
         existing.abilityStatus = player.abilityStatus;
         existing.abilityActiveRemainingMs = player.abilityActiveRemainingMs;
@@ -1512,6 +2167,45 @@ export class OnlineArenaScene extends Phaser.Scene {
         existing.weaponHeatMax = player.weaponHeatMax;
         existing.weaponHeatOverheated = player.weaponHeatOverheated;
 
+        // Transición autoritativa SHIP <-> PILOT
+        if (prevMode !== player.controlMode) {
+          if (player.controlMode === 'PILOT') {
+            existing.pilotEntity.setPosition(player.x, player.y);
+            existing.pilotEntity.setAimAngle(player.aimAngle);
+            existing.pilotEntity.setVisible(true);
+            existing.entity.setPosition(player.shipX, player.shipY);
+            existing.entity.setHullRotation(player.shipRotation);
+            existing.entity.setAimAngle(player.shipRotation);
+          } else {
+            existing.pilotEntity.setVisible(false);
+            existing.entity.setPosition(player.x, player.y);
+            existing.entity.setHullRotation(player.hullRotation);
+            existing.entity.setAimAngle(player.aimAngle);
+          }
+
+          if (isLocal) {
+            this.localPredicted = {
+              x: player.x,
+              y: player.y,
+              vx: player.vx,
+              vy: player.vy,
+              hullRotation: player.hullRotation,
+              aimAngle: player.aimAngle,
+            };
+            this.pendingInputs.length = 0;
+            this.aimSystem?.clearVisuals();
+            if (this.lastAppliedControlModeZoom !== player.controlMode) {
+              this.lastAppliedControlModeZoom = player.controlMode;
+              this.cameraSystem?.setZoom(
+                player.controlMode === 'PILOT'
+                  ? 1.06
+                  : this.cameraSystem.getDefaultZoom()
+              );
+            }
+          }
+          this.refreshActorLabel(existing);
+        }
+
         if (player.currentEvolutionId !== existing.appliedEvolutionId) {
           existing.appliedEvolutionId = player.currentEvolutionId;
           const evoDef = getEvolutionDefOrBase(player.currentEvolutionId);
@@ -1520,14 +2214,19 @@ export class OnlineArenaScene extends Phaser.Scene {
 
         if (player.damageSeq !== existing.lastDamageSeq) {
           existing.lastDamageSeq = player.damageSeq;
-          existing.entity.triggerDamageImpactVisual(now);
+          if (player.controlMode === 'PILOT') {
+            existing.pilotEntity.triggerDamageFlash();
+          } else {
+            existing.entity.triggerDamageImpactVisual(now);
+          }
         }
 
         if (player.isDefeated !== existing.isDefeated) {
           existing.isDefeated = player.isDefeated;
           existing.entity.setDefeatedVisualState(player.isDefeated);
+          existing.pilotEntity.setDefeated(player.isDefeated);
           if (isLocal && !player.isDefeated) {
-            // Reaparición cooperativa en Zona Segura: resincronizar posición inmediata
+            // Reaparición cooperativa: resincronizar posición inmediata
             this.localPredicted = {
               x: player.x,
               y: player.y,
@@ -2021,20 +2720,38 @@ export class OnlineArenaScene extends Phaser.Scene {
         }
       : { ...evoDef.hull };
 
+    const shipInitialX = player.isShipDocked ? player.shipX : player.x;
+    const shipInitialY = player.isShipDocked ? player.shipY : player.y;
+    const shipInitialRot = player.isShipDocked
+      ? player.shipRotation
+      : player.hullRotation;
+
     const entity = new PlayerEntity(
       this,
       player.sessionId,
-      { x: player.x, y: player.y },
+      { x: shipInitialX, y: shipInitialY },
       hullSpec,
       evoDef.weaponLoadout.mounts
     );
-    entity.setHullRotation(player.hullRotation);
-    entity.setAimAngle(player.aimAngle);
+    entity.setHullRotation(shipInitialRot);
+    entity.setAimAngle(player.isShipDocked ? shipInitialRot : player.aimAngle);
     entity.setDefeatedVisualState(player.isDefeated);
     entity.getContainer().setDepth(isLocal ? 22 : 20);
 
     const body = entity.getPhysicsBody();
     body.setEnable(false);
+
+    const pilotEntity = new PilotEntity(this, {
+      x: player.x,
+      y: player.y,
+      colorHex: preset.hex,
+      isLocalPlayer: isLocal,
+    });
+    pilotEntity.setAimAngle(player.aimAngle);
+    pilotEntity.setDefeated(player.isDefeated);
+    pilotEntity.setVisible(
+      this.stationLayoutActive && player.controlMode === 'PILOT'
+    );
 
     const statusRing = this.add.graphics();
     statusRing.setDepth(isLocal ? 21 : 19);
@@ -2055,6 +2772,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       sessionId: player.sessionId,
       isLocal,
       entity,
+      pilotEntity,
       labelText,
       statusRing,
       colorIndex: player.colorIndex,
@@ -2065,6 +2783,16 @@ export class OnlineArenaScene extends Phaser.Scene {
       currentHp: player.currentHp,
       maxHp: player.maxHp,
       isDefeated: player.isDefeated,
+      controlMode: player.controlMode,
+      assignedBayIndex: player.assignedBayIndex,
+      isShipDocked: player.isShipDocked,
+      shipCurrentHp: player.shipCurrentHp,
+      shipMaxHp: player.shipMaxHp,
+      pilotCurrentHp: player.pilotCurrentHp,
+      pilotMaxHp: player.pilotMaxHp,
+      shipX: player.shipX,
+      shipY: player.shipY,
+      shipRotation: player.shipRotation,
       appliedEvolutionId: player.currentEvolutionId,
       lastDamageSeq: player.damageSeq,
       parryStatus: player.parryStatus,
@@ -2098,19 +2826,25 @@ export class OnlineArenaScene extends Phaser.Scene {
   private refreshActorLabel(actor: SyncedTankActor): void {
     const hostPrefix = actor.isHost ? '★ ' : '';
     const selfSuffix = actor.isLocal ? ' (Tú)' : '';
-    const levelTag = ` · Nv.${actor.level}`;
+    const modeTag =
+      this.stationLayoutActive && actor.controlMode === 'PILOT'
+        ? ' · EVA'
+        : ` · Nv.${actor.level}`;
     const offlineSuffix = actor.connected ? '' : ' [Desconectado]';
     actor.labelText.setText(
-      `${hostPrefix}${actor.name}${selfSuffix}${levelTag}${offlineSuffix}`
+      `${hostPrefix}${actor.name}${selfSuffix}${modeTag}${offlineSuffix}`
     );
     actor.labelText.setAlpha(actor.connected ? 0.96 : 0.45);
     actor.entity.getContainer().setAlpha(actor.connected ? 1 : 0.4);
   }
 
   private updateActorDecorations(actor: SyncedTankActor, timeMs: number): void {
-    const pos = actor.entity.getPosition();
-    const hullR = actor.entity.getHullRadius();
-    actor.labelText.setPosition(pos.x, pos.y - hullR - 16);
+    const isPilot = this.stationLayoutActive && actor.controlMode === 'PILOT';
+    const pos = isPilot
+      ? actor.pilotEntity.getPosition()
+      : actor.entity.getPosition();
+    const hullR = isPilot ? PILOT_RADIUS_PX : actor.entity.getHullRadius();
+    actor.labelText.setPosition(pos.x, pos.y - hullR - 14);
 
     const preset =
       ONLINE_PLAYER_COLOR_PRESETS[
@@ -2118,6 +2852,14 @@ export class OnlineArenaScene extends Phaser.Scene {
       ] ?? ONLINE_PLAYER_COLOR_PRESETS[0];
 
     actor.statusRing.clear();
+
+    if (isPilot) {
+      if (!actor.connected) {
+        actor.statusRing.lineStyle(1.5, 0xf43f5e, 0.5);
+        actor.statusRing.strokeCircle(pos.x, pos.y, PILOT_RADIUS_PX + 7);
+      }
+      return;
+    }
 
     // Anillo identificador de jugador aliado / desconectado
     if (actor.isLocal) {
@@ -2625,8 +3367,17 @@ export class OnlineArenaScene extends Phaser.Scene {
       : undefined;
 
     const localPos = localActor
-      ? localActor.entity.getPosition()
-      : { x: SAFE_ZONE_CONFIG.centerX, y: SAFE_ZONE_CONFIG.centerY };
+      ? this.stationLayoutActive && localActor.controlMode === 'PILOT'
+        ? localActor.pilotEntity.getPosition()
+        : localActor.entity.getPosition()
+      : {
+          x: this.stationLayoutActive
+            ? STATION_CENTER_X
+            : SAFE_ZONE_CONFIG.centerX,
+          y: this.stationLayoutActive
+            ? STATION_CENTER_Y
+            : SAFE_ZONE_CONFIG.centerY,
+        };
     const vx = this.localPredicted?.vx ?? localPlayer?.vx ?? 0;
     const vy = this.localPredicted?.vy ?? localPlayer?.vy ?? 0;
     const aimAngle =
@@ -2651,6 +3402,16 @@ export class OnlineArenaScene extends Phaser.Scene {
       combatBlocked: false,
       currentHp: PLAYER_BASE_CONFIG.maxHealth,
       maxHp: PLAYER_BASE_CONFIG.maxHealth,
+      controlMode: 'SHIP',
+      assignedBayIndex: 0,
+      isShipDocked: false,
+      shipCurrentHp: PLAYER_BASE_CONFIG.maxHealth,
+      shipMaxHp: PLAYER_BASE_CONFIG.maxHealth,
+      pilotCurrentHp: PILOT_BASE_MAX_HP,
+      pilotMaxHp: PILOT_BASE_MAX_HP,
+      shipX: localPos.x,
+      shipY: localPos.y,
+      shipRotation: 0,
       isDefeated: false,
       respawnRemainingMs: 0,
       lastDamageTaken: 0,
@@ -2705,6 +3466,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       slot2CooldownRemainingMs: 0,
       activeAuxSpeedMultiplier: 1,
       activeTemporalDamageReductionPct: 0,
+      calibrationProfileId: 'STANDARD',
     };
 
     const currentEvo = getEvolutionDefOrBase(fallbackPlayer.currentEvolutionId);
@@ -2747,7 +3509,11 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     const playersDots: OnlineArenaPlayerMinimapDot[] = [];
     this.actors.forEach((actor) => {
-      const pos = actor.entity.getPosition();
+      const isPilot =
+        this.stationLayoutActive && actor.controlMode === 'PILOT';
+      const pos = isPilot
+        ? actor.pilotEntity.getPosition()
+        : actor.entity.getPosition();
       const preset =
         ONLINE_PLAYER_COLOR_PRESETS[
           actor.colorIndex % ONLINE_PLAYER_COLOR_PRESETS.length
@@ -2765,23 +3531,30 @@ export class OnlineArenaScene extends Phaser.Scene {
         maxHp: actor.maxHp,
         x: Math.round(pos.x),
         y: Math.round(pos.y),
+        controlMode: actor.controlMode,
+        assignedBayIndex: actor.assignedBayIndex,
+        isShipDocked: actor.isShipDocked,
+        shipX: Math.round(actor.shipX),
+        shipY: Math.round(actor.shipY),
       });
     });
 
-    const isInsideSafeZone = isPointInsideCircle(
-      localPos.x,
-      localPos.y,
-      SAFE_ZONE_CONFIG.centerX,
-      SAFE_ZONE_CONFIG.centerY,
-      SAFE_ZONE_CONFIG.radiusPx
-    );
+    const isInsideSafeZone = this.stationLayoutActive
+      ? isPointInsideStationHull(localPos.x, localPos.y)
+      : isPointInsideCircle(
+          localPos.x,
+          localPos.y,
+          SAFE_ZONE_CONFIG.centerX,
+          SAFE_ZONE_CONFIG.centerY,
+          SAFE_ZONE_CONFIG.radiusPx
+        );
 
     const safeZoneTelemetry = this.safeZoneSystem
       ? { ...this.safeZoneSystem.getState(), playerInside: isInsideSafeZone }
       : {
-          centerX: SAFE_ZONE_CONFIG.centerX,
-          centerY: SAFE_ZONE_CONFIG.centerY,
-          radiusPx: SAFE_ZONE_CONFIG.radiusPx,
+          centerX: snap.safeZoneCenterX || STATION_CENTER_X,
+          centerY: snap.safeZoneCenterY || STATION_CENTER_Y,
+          radiusPx: snap.safeZoneRadius || SAFE_ZONE_CONFIG.radiusPx,
           playerInside: isInsideSafeZone,
           lastTransition: null,
           transitionBannerRemainingMs: 0,
@@ -2810,11 +3583,14 @@ export class OnlineArenaScene extends Phaser.Scene {
           Math.max(0.25, fallbackPlayer.effectiveFireRateMultiplier)
       )
     );
-    const effectiveMaxSpeed = Math.round(
-      currentEvo.movement.maxSpeed *
-        fallbackPlayer.effectiveSpeedMultiplier *
-        fallbackPlayer.activeAuxSpeedMultiplier
-    );
+    const effectiveMaxSpeed =
+      this.stationLayoutActive && fallbackPlayer.controlMode === 'PILOT'
+        ? PILOT_WALK_SPEED_PX_PER_SEC
+        : Math.round(
+            currentEvo.movement.maxSpeed *
+              fallbackPlayer.effectiveSpeedMultiplier *
+              fallbackPlayer.activeAuxSpeedMultiplier
+          );
 
     const telemetry: ArenaTelemetryState = {
       positionX: Math.round(localPos.x),
@@ -2823,10 +3599,16 @@ export class OnlineArenaScene extends Phaser.Scene {
       velocityY: Math.round(vy),
       speed: Math.round(Math.hypot(vx, vy)),
       aimAngleDeg: Math.round(Phaser.Math.RadToDeg(aimAngle)),
-      worldWidth: ARENA_CONFIG.worldWidth,
-      worldHeight: ARENA_CONFIG.worldHeight,
-      activeWeaponName: currentEvo.weaponLoadout.weaponName,
-      weaponReady: weaponHeatState.canFirePrimary && !isInsideSafeZone,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      activeWeaponName:
+        this.stationLayoutActive && fallbackPlayer.controlMode === 'PILOT'
+          ? 'Traje EVA (Sin Arma)'
+          : currentEvo.weaponLoadout.weaponName,
+      weaponReady:
+        fallbackPlayer.controlMode === 'SHIP' &&
+        weaponHeatState.canFirePrimary &&
+        !isInsideSafeZone,
       shotsTriggered: fallbackPlayer.shotsFiredCount,
       activeProjectiles: this.projectileActors.size,
       enemyProjectilesActive: enemyProjectilesActiveCount,
@@ -2859,7 +3641,10 @@ export class OnlineArenaScene extends Phaser.Scene {
       weaponHeat: weaponHeatState,
       runtimeSpecs: {
         hullShape: currentEvo.hull.shape,
-        hullRadius: currentEvo.hull.radius,
+        hullRadius:
+          this.stationLayoutActive && fallbackPlayer.controlMode === 'PILOT'
+            ? PILOT_RADIUS_PX
+            : currentEvo.hull.radius,
         armorLayers: currentEvo.hull.armorLayers ?? 0,
         baseMaxSpeed: currentEvo.movement.maxSpeed,
         maxSpeed: effectiveMaxSpeed,
@@ -2887,6 +3672,15 @@ export class OnlineArenaScene extends Phaser.Scene {
       },
     };
 
+    const assignedBay = getHangarBayByIndex(fallbackPlayer.assignedBayIndex);
+    const currentSpaceId: StationSpaceId = this.stationLayoutActive
+      ? resolveStationSpaceAtPosition(localPos.x, localPos.y)
+      : 'EXTERIOR';
+    const activeEmbarkFeedback =
+      this.lastEmbarkFeedback && this.lastEmbarkFeedback.expiresAtMs > nowMs
+        ? this.lastEmbarkFeedback
+        : null;
+
     const extras: OnlineArenaExtraState = {
       roomCode: snap.roomCode,
       localSessionId: snap.localSessionId,
@@ -2896,6 +3690,34 @@ export class OnlineArenaScene extends Phaser.Scene {
       maxPlayers: snap.maxPlayers,
       respawnRemainingMs: fallbackPlayer.respawnRemainingMs,
       players: playersDots,
+      stationLayoutActive: this.stationLayoutActive,
+      controlMode: fallbackPlayer.controlMode,
+      assignedBayIndex: fallbackPlayer.assignedBayIndex,
+      assignedBayCode: assignedBay.code,
+      isShipDocked: fallbackPlayer.isShipDocked,
+      shipCurrentHp: fallbackPlayer.shipCurrentHp,
+      shipMaxHp: fallbackPlayer.shipMaxHp,
+      pilotCurrentHp: fallbackPlayer.pilotCurrentHp,
+      pilotMaxHp: fallbackPlayer.pilotMaxHp,
+      isShipPassivelyRepairing:
+        fallbackPlayer.isShipDocked &&
+        fallbackPlayer.shipMaxHp > 0 &&
+        fallbackPlayer.shipCurrentHp < fallbackPlayer.shipMaxHp,
+      currentSpaceId,
+      currentSpaceLabel: this.stationLayoutActive
+        ? getStationSpaceDisplayName(currentSpaceId)
+        : 'Arena Clásica',
+      canToggleEmbark: this.localCanToggleEmbark,
+      embarkPromptText: this.localEmbarkPromptText,
+      embarkFeedbackMessage: activeEmbarkFeedback?.message ?? null,
+      embarkFeedbackAccepted: activeEmbarkFeedback?.accepted ?? true,
+      nearbyStationTerminal: this.nearbyStationTerminal,
+      nearbyStationTerminalName: this.nearbyStationTerminalName,
+      activeStationTerminal: this.activeStationTerminal,
+      calibrationProfileId: getShipCalibrationProfileById(
+        fallbackPlayer.calibrationProfileId
+      ).id,
+      stationSystems: snap.stationSystems,
     };
 
     this.onTelemetryUpdate(telemetry, extras);
@@ -2903,6 +3725,7 @@ export class OnlineArenaScene extends Phaser.Scene {
 
   private destroyActor(actor: SyncedTankActor): void {
     actor.entity.destroy();
+    actor.pilotEntity.destroy();
     actor.labelText.destroy();
     actor.statusRing.destroy();
   }
@@ -2925,6 +3748,10 @@ export class OnlineArenaScene extends Phaser.Scene {
     if (this.unsubscribeCombatEvent) {
       this.unsubscribeCombatEvent();
       this.unsubscribeCombatEvent = null;
+    }
+    if (this.unsubscribeEmbarkResult) {
+      this.unsubscribeEmbarkResult();
+      this.unsubscribeEmbarkResult = null;
     }
 
     this.actors.forEach((actor) => {
@@ -2964,7 +3791,10 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.inputController?.destroy();
     this.aimSystem?.destroy();
     this.cameraSystem?.destroy();
+    this.spaceStationRenderer?.destroy();
+    this.spaceStationRenderer = undefined;
     this.safeZoneSystem?.destroy();
+    this.safeZoneSystem = undefined;
     this.mapBuilder?.destroy();
   }
 }

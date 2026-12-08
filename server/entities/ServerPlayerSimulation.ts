@@ -2,13 +2,26 @@ import { ARENA_CONFIG } from '../../shared/config/ArenaConfig';
 import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import {
+  getHangarBayByIndex,
+  PILOT_RADIUS_PX,
+  PILOT_WALK_SPEED_PX_PER_SEC,
+} from '../../shared/config/SpaceStationConfig';
+import {
+  normalizeAngleRad,
   stepTankMovement,
   TankMotionInput,
   TankPhysicsWorldParams,
 } from '../../shared/math/PlayerPhysicsMath';
+import {
+  resolvePilotStationCollisions,
+  resolveShipStationCollisions,
+} from '../../shared/math/StationCollisionMath';
 import { Phase1PlayerInputPayload } from '../../shared/protocol/GameProtocol';
 import { PlayerSchema } from '../schema/ArenaRoomState';
 import { getEvolutionDefinition } from './ServerPlayerProgression';
+
+/** Velocidad máxima permitida de la nave (px/s) para acoplarse y desembarcar en bahía. */
+export const MAX_DISEMBARK_SPEED_PX_PER_SEC = 120;
 
 export interface ServerPlayerInputState {
   moveX: number;
@@ -17,6 +30,13 @@ export interface ServerPlayerInputState {
   isPrimaryFirePressed: boolean;
   lastSeq: number;
   lastUpdatedAtMs: number;
+}
+
+export interface ServerPlayerStepContext {
+  readonly worldWidth?: number;
+  readonly worldHeight?: number;
+  readonly stationLayoutActive?: boolean;
+  readonly openDoorIds?: ReadonlySet<string>;
 }
 
 /**
@@ -46,9 +66,25 @@ export function computeSafeZoneSpawnPosition(
 }
 
 /**
+ * Devuelve la posición y orientación exactas de aparición de una nave en su bahía asignada del Hangar.
+ */
+export function computeHangarBaySpawnPosition(bayIndex: number): {
+  x: number;
+  y: number;
+  initialAngle: number;
+} {
+  const bay = getHangarBayByIndex(bayIndex);
+  return {
+    x: bay.shipX,
+    y: bay.shipY,
+    initialAngle: bay.shipRotationRad,
+  };
+}
+
+/**
  * Gestor autoritativo de entradas y simulación física 2D de los jugadores de una sala.
- * 100% libre de Phaser: reutiliza shared/math/PlayerPhysicsMath y las estadísticas
- * reales de la evolución y multiplicadores activos de cada jugador.
+ * 100% libre de Phaser: reutiliza shared/math/PlayerPhysicsMath, shared/math/StationCollisionMath
+ * y las estadísticas reales de evolución y modo de control (SHIP | PILOT) de cada jugador.
  */
 export class ServerPlayerSimulation {
   private readonly inputsBySessionId = new Map<string, ServerPlayerInputState>();
@@ -102,7 +138,11 @@ export class ServerPlayerSimulation {
     existing.lastUpdatedAtMs = nowMs;
   }
 
-  public stepPlayer(player: PlayerSchema, deltaMs: number): void {
+  public stepPlayer(
+    player: PlayerSchema,
+    deltaMs: number,
+    context?: ServerPlayerStepContext
+  ): void {
     const input = this.inputsBySessionId.get(player.sessionId);
 
     const canAct = player.connected && !player.isDefeated && !player.combatBlocked;
@@ -127,12 +167,61 @@ export class ServerPlayerSimulation {
           aimAngle: player.aimAngle,
         };
 
+    // Modo PILOTO a pie dentro de la Estación Orbital Aegis-Hex (210 px/s, radio 16 px)
+    if (player.controlMode === 'PILOT') {
+      const dtSec = Math.max(0, Math.min(deltaMs, 150)) / 1000;
+      let dirX = motionInput.moveX;
+      let dirY = motionInput.moveY;
+      const mag = Math.hypot(dirX, dirY);
+      if (mag > 1) {
+        dirX /= mag;
+        dirY /= mag;
+      }
+
+      const desiredVx = dirX * PILOT_WALK_SPEED_PX_PER_SEC;
+      const desiredVy = dirY * PILOT_WALK_SPEED_PX_PER_SEC;
+      const targetX = player.x + desiredVx * dtSec;
+      const targetY = player.y + desiredVy * dtSec;
+
+      const resolved = resolvePilotStationCollisions(
+        player.x,
+        player.y,
+        targetX,
+        targetY,
+        PILOT_RADIUS_PX,
+        context?.openDoorIds ?? new Set<string>(),
+        desiredVx,
+        desiredVy
+      );
+
+      player.x = Math.round(resolved.x * 100) / 100;
+      player.y = Math.round(resolved.y * 100) / 100;
+      player.vx = Math.round(resolved.vx * 100) / 100;
+      player.vy = Math.round(resolved.vy * 100) / 100;
+      const nextAim = normalizeAngleRad(motionInput.aimAngle);
+      player.aimAngle = Math.round(nextAim * 10000) / 10000;
+      if (Math.hypot(resolved.vx, resolved.vy) > 5) {
+        player.hullRotation =
+          Math.round(
+            normalizeAngleRad(Math.atan2(resolved.vy, resolved.vx)) * 10000
+          ) / 10000;
+      }
+
+      if (input) {
+        player.lastProcessedSeq = input.lastSeq;
+      }
+      return;
+    }
+
+    // Modo NAVE (SHIP)
     const evo = getEvolutionDefinition(player.currentEvolutionId);
     const speedMultiplier = Math.max(
       0.5,
       (player.effectiveSpeedMultiplier || 1) *
         (player.economy?.activeAuxSpeedMultiplier || 1)
     );
+    const worldWidth = context?.worldWidth || ARENA_CONFIG.worldWidth;
+    const worldHeight = context?.worldHeight || ARENA_CONFIG.worldHeight;
     const physicsParams: TankPhysicsWorldParams = {
       movement: {
         maxSpeed: Math.round(evo.movement.maxSpeed * speedMultiplier),
@@ -142,8 +231,8 @@ export class ServerPlayerSimulation {
       },
       aimTurnLerp: PLAYER_BASE_CONFIG.aimTurnLerp,
       hullRadius: evo.hull.radius,
-      worldWidth: ARENA_CONFIG.worldWidth,
-      worldHeight: ARENA_CONFIG.worldHeight,
+      worldWidth,
+      worldHeight,
     };
 
     const next = stepTankMovement(
@@ -160,13 +249,41 @@ export class ServerPlayerSimulation {
       physicsParams
     );
 
+    let finalX = next.x;
+    let finalY = next.y;
+    let finalVx = next.vx;
+    let finalVy = next.vy;
+
+    // En modo estación Aegis-Hex, la nave atraviesa el Escudo Magnético Sur hacia el Hangar
+    // y colisiona limpiamente contra paredes sólidas del casco y los bolardos Y=3890.
+    if (context?.stationLayoutActive) {
+      const shipCollision = resolveShipStationCollisions(
+        player.x,
+        player.y,
+        next.x,
+        next.y,
+        evo.hull.radius,
+        next.vx,
+        next.vy
+      );
+      finalX = shipCollision.x;
+      finalY = shipCollision.y;
+      finalVx = shipCollision.vx;
+      finalVy = shipCollision.vy;
+    }
+
     // Cuantizar ligeramente para ahorrar ancho de banda de parches binarios sin perder suavidad
-    player.x = Math.round(next.x * 100) / 100;
-    player.y = Math.round(next.y * 100) / 100;
-    player.vx = Math.round(next.vx * 100) / 100;
-    player.vy = Math.round(next.vy * 100) / 100;
+    player.x = Math.round(finalX * 100) / 100;
+    player.y = Math.round(finalY * 100) / 100;
+    player.vx = Math.round(finalVx * 100) / 100;
+    player.vy = Math.round(finalVy * 100) / 100;
     player.hullRotation = Math.round(next.hullRotation * 10000) / 10000;
     player.aimAngle = Math.round(next.aimAngle * 10000) / 10000;
+
+    // Mantener la transformada de la nave sincronizada mientras se pilota
+    player.shipX = player.x;
+    player.shipY = player.y;
+    player.shipRotation = player.hullRotation;
 
     if (input) {
       player.lastProcessedSeq = input.lastSeq;

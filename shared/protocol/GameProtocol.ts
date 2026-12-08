@@ -49,6 +49,8 @@ export type OnlineErrorCode =
   | 'SERVER_UNAVAILABLE'
   | 'CONNECTION_LOST';
 
+export type PlayerControlMode = 'SHIP' | 'PILOT';
+
 export const PHASE1_MESSAGE_TYPES = {
   PLAYER_INPUT: 'player_input',
   START_MATCH: 'start_match',
@@ -63,6 +65,14 @@ export const PHASE1_MESSAGE_TYPES = {
   STATION_BUY_SKILL: 'station_buy_skill',
   EQUIP_AUX_SKILL: 'equip_aux_skill',
   SET_COMBAT_BLOCKED: 'set_combat_blocked',
+  PLAYER_TOGGLE_EMBARK: 'player_toggle_embark',
+  EMBARK_RESULT: 'embark_result',
+  HANGAR_REALIGN_SHIP: 'hangar_realign_ship',
+  WORKSHOP_SET_CALIBRATION: 'workshop_set_calibration',
+  REACTOR_SET_CIRCUIT: 'reactor_set_circuit',
+  REACTOR_ACTION: 'reactor_action',
+  SECURITY_SET_DOOR: 'security_set_door',
+  SECURITY_SET_SYSTEM: 'security_set_system',
   ACTION_FEEDBACK: 'action_feedback',
   COMBAT_EVENT: 'combat_event',
 } as const;
@@ -114,6 +124,66 @@ export interface SetCombatBlockedPayload {
   readonly blocked: boolean;
 }
 
+export interface PlayerToggleEmbarkPayload {
+  readonly action?: 'TOGGLE' | 'DISEMBARK' | 'EMBARK';
+}
+
+export interface HangarRealignShipPayload {
+  readonly confirm?: boolean;
+}
+
+export interface WorkshopSetCalibrationPayload {
+  readonly profileId: string;
+}
+
+export interface ReactorSetCircuitPayload {
+  readonly circuitId: 'SHIELDS' | 'COMMUNICATIONS' | 'SUPPORT' | 'DEFENSE';
+  readonly level: 1 | 2 | 3 | 4;
+}
+
+export type ReactorControlActionType =
+  | 'STABILIZE_FREE'
+  | 'COOLANT_FLUSH'
+  | 'TOGGLE_SAFE_MODE'
+  | 'ACTIVATE_OVERDRIVE';
+
+export interface ReactorActionPayload {
+  readonly action: ReactorControlActionType;
+}
+
+export interface SecuritySetDoorPayload {
+  readonly doorId: string;
+  readonly mode: 'AUTO' | 'OPEN' | 'LOCKED' | 'RESET_ALL_DOORS';
+}
+
+export interface SecuritySetSystemPayload {
+  readonly systemKind: 'CAMERA' | 'TURRET' | 'ALARM';
+  readonly targetId?: string;
+  readonly cameraActive?: boolean;
+  readonly turretState?: 'STANDBY' | 'ARMED' | 'OFFLINE';
+  readonly alarmLevel?: 'NORMAL' | 'ADVISORY' | 'RED_ALERT';
+}
+
+export type EmbarkRejectionReason =
+  | 'INVALID_PAYLOAD'
+  | 'NOT_IN_GAME'
+  | 'PLAYER_DEFEATED'
+  | 'COMBAT_BLOCKED'
+  | 'INVALID_BAY'
+  | 'SHIP_TOO_FAST'
+  | 'SHIP_OUT_OF_BAY_RANGE'
+  | 'PILOT_OUT_OF_BAY_RANGE'
+  | 'ALREADY_IN_TARGET_MODE';
+
+export interface EmbarkResultPayload {
+  readonly accepted: boolean;
+  readonly controlMode: PlayerControlMode;
+  readonly isShipDocked: boolean;
+  readonly assignedBayIndex: number;
+  readonly reason?: EmbarkRejectionReason;
+  readonly message?: string;
+}
+
 export interface OnlineActionFeedbackPayload {
   readonly scope: 'STATION' | 'AUX_SKILL' | 'ABILITY' | 'PARRY' | 'RESOURCE';
   readonly accepted: boolean;
@@ -127,6 +197,7 @@ export type OnlineCombatEventKind =
   | 'SHOT_FIRED'
   | 'ENEMY_SHOT_FIRED'
   | 'SAFE_ZONE_INTERCEPTED'
+  | 'STATION_HULL_INTERCEPTED'
   | 'PROJECTILE_IMPACT'
   | 'POLYGON_DESTROYED'
   | 'ENEMY_DESTROYED'
@@ -142,6 +213,8 @@ export type OnlineCombatEventKind =
   | 'EMP_PULSE'
   | 'DEVASTATOR_BLAST'
   | 'STATION_USED'
+  | 'PLAYER_DISEMBARKED'
+  | 'PLAYER_EMBARKED'
   | 'PLAYER_DAMAGED'
   | 'PLAYER_DEFEATED'
   | 'PLAYER_RESPAWNED';

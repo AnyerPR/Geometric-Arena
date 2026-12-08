@@ -56,6 +56,38 @@ export class AimSystem {
     );
   }
 
+  /**
+   * Indicador discreto de orientación para el piloto a pie dentro de la estación
+   * (sin línea de disparo ni retícula agresiva de combate).
+   */
+  public updateForPilotExploration(
+    pilotPos: { readonly x: number; readonly y: number },
+    input: PlayerInputSnapshot
+  ): void {
+    this.aimLineGraphics.clear();
+    this.reticleGraphics.clear();
+
+    const dist = Phaser.Math.Distance.Between(
+      pilotPos.x,
+      pilotPos.y,
+      input.aimWorldX,
+      input.aimWorldY
+    );
+    if (dist < 18) {
+      return;
+    }
+
+    this.reticleGraphics.lineStyle(1.25, 0x2dd4bf, 0.52);
+    this.reticleGraphics.strokeCircle(input.aimWorldX, input.aimWorldY, 7);
+    this.reticleGraphics.fillStyle(0x99f6e4, 0.78);
+    this.reticleGraphics.fillCircle(input.aimWorldX, input.aimWorldY, 1.8);
+  }
+
+  public clearVisuals(): void {
+    this.aimLineGraphics.clear();
+    this.reticleGraphics.clear();
+  }
+
   private renderAimGuideAndReticle(
     originX: number,
     originY: number,

@@ -1,0 +1,914 @@
+import {
+  AxisAlignedRect,
+  getHangarBayByIndex,
+  HANGAR_BAYS,
+  HANGAR_SHIP_MANEUVER_RECT,
+  HangarBaySpec,
+  PASSIVE_BAY_REPAIR_PERCENT_PER_SEC,
+  PILOT_RADIUS_PX,
+  SecurityCameraSpec,
+  STATION_CORRIDORS,
+  STATION_HULL_RECT,
+  STATION_INTERIOR_DOORS,
+  STATION_PILOT_CONFIG,
+  STATION_ROOMS,
+  STATION_SECURITY_CONFIG,
+  STATION_SHIP_SOLID_BLOCKS,
+  STATION_SOUTH_MAGNETIC_SHIELD,
+  STATION_WALLS,
+  StationDoorSpec,
+  StationRoomId,
+  StationSpaceId,
+} from '../config/SpaceStationConfig';
+import { Vector2D } from '../types/SimulationTypes';
+import { clamp, distanceBetween } from './GeometryMath';
+
+/**
+ * Funciones matemáticas puras de colisión y geometría para la Estación Orbital «Aegis-Hex».
+ * 100% independiente de Phaser: consumible directamente por cliente (Phaser 4) y servidor (Colyseus).
+ */
+
+export interface CircleRectResolutionResult {
+  readonly x: number;
+  readonly y: number;
+  readonly collided: boolean;
+  readonly normalX: number;
+  readonly normalY: number;
+}
+
+export interface StationCollisionResolutionResult {
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly collided: boolean;
+  readonly hitShieldBarrier: boolean;
+  readonly hitWallCount: number;
+}
+
+export interface StationHullRepelResult {
+  readonly clamped: boolean;
+  readonly position: Vector2D;
+  readonly outwardNormal: Vector2D;
+}
+
+export interface NearestHangarBayResult {
+  readonly bay: HangarBaySpec;
+  readonly distancePx: number;
+}
+
+// ============================================================================
+// UTILIDADES AABB Y PERÍMETRO EXTERIOR (STATION_HULL_RECT)
+// ============================================================================
+
+export function isPointInsideRect(
+  x: number,
+  y: number,
+  rect: AxisAlignedRect,
+  marginPx: number = 0
+): boolean {
+  return (
+    x >= rect.minX - marginPx &&
+    x <= rect.maxX + marginPx &&
+    y >= rect.minY - marginPx &&
+    y <= rect.maxY + marginPx
+  );
+}
+
+/**
+ * Comprueba si dos rectángulos AABB se superponen con área estrictamente positiva
+ * (compartir una arista/límite exacto NO se considera superposición).
+ */
+export function doRectsOverlapStrictly(
+  a: AxisAlignedRect,
+  b: AxisAlignedRect
+): boolean {
+  return (
+    a.minX < b.maxX &&
+    a.maxX > b.minX &&
+    a.minY < b.maxY &&
+    a.maxY > b.minY
+  );
+}
+
+export function isPointInsideStationHull(
+  x: number,
+  y: number,
+  marginPx: number = 0
+): boolean {
+  return isPointInsideRect(x, y, STATION_HULL_RECT, marginPx);
+}
+
+/**
+ * Distancia firmada desde un punto (x, y) al perímetro exacto de `STATION_HULL_RECT`
+ * (incluyendo sus 4 paredes y 4 esquinas):
+ *  - > 0: distancia euclidiana fuera del rectángulo.
+ *  - = 0: exactamente sobre el borde.
+ *  - < 0: profundidad dentro del rectángulo.
+ */
+export function signedDistanceToRect(
+  x: number,
+  y: number,
+  rect: AxisAlignedRect
+): number {
+  const closestX = clamp(x, rect.minX, rect.maxX);
+  const closestY = clamp(y, rect.minY, rect.maxY);
+  const outsideDx = x - closestX;
+  const outsideDy = y - closestY;
+  const outsideDist = Math.hypot(outsideDx, outsideDy);
+
+  if (outsideDist > 0) {
+    return outsideDist;
+  }
+
+  const distLeft = x - rect.minX;
+  const distRight = rect.maxX - x;
+  const distTop = y - rect.minY;
+  const distBottom = rect.maxY - y;
+  const insideDepth = Math.min(distLeft, distRight, distTop, distBottom);
+  return insideDepth === 0 ? 0 : -insideDepth;
+}
+
+export function signedDistanceToStationHull(x: number, y: number): number {
+  return signedDistanceToRect(x, y, STATION_HULL_RECT);
+}
+
+/**
+ * Determina si una entidad circular exterior (enemigo, jefe, polígono o proyectil)
+ * invade la zona de exclusión rectangular exacta de `STATION_HULL_RECT` + `bufferPx`.
+ */
+export function isCircleExcludedFromStationHull(
+  x: number,
+  y: number,
+  entityRadius: number,
+  extraBufferPx: number = 0
+): boolean {
+  return signedDistanceToStationHull(x, y) < entityRadius + extraBufferPx;
+}
+
+/**
+ * Resuelve la colisión de un círculo contra un rectángulo AABB sólido, devolviendo
+ * la posición proyectada hacia fuera y la normal de empuje (soporta penetración profunda y esquinas).
+ */
+export function resolveCircleAgainstRect(
+  cx: number,
+  cy: number,
+  radius: number,
+  rect: AxisAlignedRect
+): CircleRectResolutionResult {
+  const closestX = clamp(cx, rect.minX, rect.maxX);
+  const closestY = clamp(cy, rect.minY, rect.maxY);
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  const distSq = dx * dx + dy * dy;
+
+  if (distSq >= radius * radius) {
+    return { x: cx, y: cy, collided: false, normalX: 0, normalY: 0 };
+  }
+
+  // Caso 1: El centro del círculo está fuera del rectángulo (colisión en cara o esquina)
+  if (distSq > 1e-8) {
+    const dist = Math.sqrt(distSq);
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const push = radius - dist;
+    return {
+      x: cx + nx * push,
+      y: cy + ny * push,
+      collided: true,
+      normalX: nx,
+      normalY: ny,
+    };
+  }
+
+  // Caso 2: El centro del círculo penetró dentro del rectángulo -> expulsar por la cara más cercana
+  const distLeft = cx - rect.minX;
+  const distRight = rect.maxX - cx;
+  const distTop = cy - rect.minY;
+  const distBottom = rect.maxY - cy;
+  const minEdge = Math.min(distLeft, distRight, distTop, distBottom);
+
+  if (minEdge === distLeft) {
+    return {
+      x: rect.minX - radius,
+      y: cy,
+      collided: true,
+      normalX: -1,
+      normalY: 0,
+    };
+  }
+  if (minEdge === distRight) {
+    return {
+      x: rect.maxX + radius,
+      y: cy,
+      collided: true,
+      normalX: 1,
+      normalY: 0,
+    };
+  }
+  if (minEdge === distTop) {
+    return {
+      x: cx,
+      y: rect.minY - radius,
+      collided: true,
+      normalX: 0,
+      normalY: -1,
+    };
+  }
+  return {
+    x: cx,
+    y: rect.maxY + radius,
+    collided: true,
+    normalX: 0,
+    normalY: 1,
+  };
+}
+
+/**
+ * Repele físicamente cualquier entidad circular exterior (enemigo, jefe o proyectil hostil)
+ * fuera del perímetro rectangular exacto `STATION_HULL_RECT` (4 caras + 4 esquinas).
+ */
+export function repelCircleFromStationHull(
+  entityPos: Vector2D,
+  entityRadius: number,
+  extraMarginPx: number = 0
+): StationHullRepelResult {
+  const effectiveRadius = Math.max(0, entityRadius + extraMarginPx);
+  const res = resolveCircleAgainstRect(
+    entityPos.x,
+    entityPos.y,
+    effectiveRadius,
+    STATION_HULL_RECT
+  );
+
+  if (!res.collided) {
+    const cx = clamp(entityPos.x, STATION_HULL_RECT.minX, STATION_HULL_RECT.maxX);
+    const cy = clamp(entityPos.y, STATION_HULL_RECT.minY, STATION_HULL_RECT.maxY);
+    const dx = entityPos.x - cx;
+    const dy = entityPos.y - cy;
+    const d = Math.hypot(dx, dy);
+    return {
+      clamped: false,
+      position: entityPos,
+      outwardNormal: d > 1e-4 ? { x: dx / d, y: dy / d } : { x: 0, y: 1 },
+    };
+  }
+
+  return {
+    clamped: true,
+    position: { x: res.x, y: res.y },
+    outwardNormal: { x: res.normalX, y: res.normalY },
+  };
+}
+
+/**
+ * Comprueba si un segmento de línea (ej. rayo o paso de proyectil exterior) intersecta
+ * el perímetro rectangular de la estación (`STATION_HULL_RECT` expandido opcionalmente).
+ */
+export function isSegmentIntersectingStationHull(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  marginPx: number = 0
+): boolean {
+  const minX = STATION_HULL_RECT.minX - marginPx;
+  const maxX = STATION_HULL_RECT.maxX + marginPx;
+  const minY = STATION_HULL_RECT.minY - marginPx;
+  const maxY = STATION_HULL_RECT.maxY + marginPx;
+
+  let tMin = 0;
+  let tMax = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+
+  if (Math.abs(dx) < 1e-8) {
+    if (ax < minX || ax > maxX) return false;
+  } else {
+    const invD = 1 / dx;
+    let t1 = (minX - ax) * invD;
+    let t2 = (maxX - ax) * invD;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  if (Math.abs(dy) < 1e-8) {
+    if (ay < minY || ay > maxY) return false;
+  } else {
+    const invD = 1 / dy;
+    let t1 = (minY - ay) * invD;
+    let t2 = (maxY - ay) * invD;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  return tMax >= tMin && tMax >= 0 && tMin <= 1;
+}
+
+// ============================================================================
+// COLISIÓN DE PILOTOS A PIE CON DESLIZAMIENTO POR PAREDES Y ABERTURAS DE PUERTAS
+// ============================================================================
+
+/**
+ * Calcula qué puertas interiores deben estar físicamente abiertas combinando:
+ *  - Proximidad automática de pilotos a pie (`triggerRadiusPx`)
+ *  - Puertas forzadas abiertas desde Seguridad (`forcedOpenDoorIds`)
+ *  - Puertas temporalmente selladas desde Seguridad (`lockedDoorIds`, que no se abren por proximidad)
+ */
+export function getAutoOpenedDoorIdsForPilots(
+  pilotPositions: readonly Vector2D[],
+  triggerRadiusPx: number = STATION_PILOT_CONFIG.doorProximityOpenRadiusPx,
+  forcedOpenDoorIdsInput?: Iterable<string>,
+  lockedDoorIdsInput?: Iterable<string>
+): Set<string> {
+  const openIds = new Set<string>();
+  const forcedOpenDoorIds =
+    forcedOpenDoorIdsInput == null
+      ? undefined
+      : forcedOpenDoorIdsInput instanceof Set
+        ? forcedOpenDoorIdsInput
+        : new Set<string>(forcedOpenDoorIdsInput);
+  const lockedDoorIds =
+    lockedDoorIdsInput == null
+      ? undefined
+      : lockedDoorIdsInput instanceof Set
+        ? lockedDoorIdsInput
+        : new Set<string>(lockedDoorIdsInput);
+
+  if (forcedOpenDoorIds) {
+    forcedOpenDoorIds.forEach((id) => {
+      if (!lockedDoorIds || !lockedDoorIds.has(id)) {
+        openIds.add(id);
+      }
+    });
+  }
+
+  if (pilotPositions.length === 0) {
+    return openIds;
+  }
+
+  const thresholdSq = triggerRadiusPx * triggerRadiusPx;
+  for (const door of STATION_INTERIOR_DOORS) {
+    if (lockedDoorIds && lockedDoorIds.has(door.id)) {
+      continue;
+    }
+    for (const pos of pilotPositions) {
+      const dx = pos.x - door.centerX;
+      const dy = pos.y - door.centerY;
+      if (dx * dx + dy * dy <= thresholdSq) {
+        openIds.add(door.id);
+        break;
+      }
+    }
+  }
+  return openIds;
+}
+
+/**
+ * Resuelve el movimiento de un piloto a pie (radio por defecto 16 px) contra:
+ *  - Todos los segmentos sólidos de pared (`STATION_WALLS`)
+ *  - Las puertas interiores que estén cerradas (no incluidas en `openDoorIds`)
+ *  - La barrera atmosférica del Escudo Magnético Sur (`D-SHIELD-SUR`, infranqueable a pie)
+ *
+ * Incluye deslizamiento suave por paredes (*wall sliding*) eliminando solo la componente
+ * de velocidad que penetra la normal del muro, y sub-stepping si el desplazamiento supera
+ * la mitad del radio para evitar tunelización.
+ */
+export function resolvePilotStationCollisions(
+  prevX: number,
+  prevY: number,
+  targetX: number,
+  targetY: number,
+  pilotRadius: number = PILOT_RADIUS_PX,
+  openDoorIds: ReadonlySet<string> = new Set(),
+  vx: number = 0,
+  vy: number = 0
+): StationCollisionResolutionResult {
+  const totalDx = targetX - prevX;
+  const totalDy = targetY - prevY;
+  const totalDist = Math.hypot(totalDx, totalDy);
+  const maxStepPx = Math.max(4, pilotRadius * 0.5);
+  const steps = Math.max(1, Math.ceil(totalDist / maxStepPx));
+
+  // Recolectar rectángulos de puertas actualmente cerradas + Escudo Magnético Sur
+  const blockingDoorRects: AxisAlignedRect[] = [];
+  for (const door of STATION_INTERIOR_DOORS) {
+    if (!openDoorIds.has(door.id)) {
+      blockingDoorRects.push(door.leafRect);
+    }
+  }
+
+  let curX = prevX;
+  let curY = prevY;
+  let curVx = vx;
+  let curVy = vy;
+  let anyCollision = false;
+  let hitShieldBarrier = false;
+  let hitWallCount = 0;
+
+  const stepDx = totalDx / steps;
+  const stepDy = totalDy / steps;
+
+  for (let s = 0; s < steps; s++) {
+    curX += stepDx;
+    curY += stepDy;
+
+    // 3 iteraciones por sub-paso resuelven limpiamente esquinas cóncavas y cruces en T
+    for (let iter = 0; iter < 3; iter++) {
+      let resolvedThisIter = false;
+
+      // 1. Segmentos físicos de pared (casco exterior, mamparos y tabiques interiores)
+      for (const wall of STATION_WALLS) {
+        const res = resolveCircleAgainstRect(curX, curY, pilotRadius, wall.rect);
+        if (res.collided) {
+          curX = res.x;
+          curY = res.y;
+          anyCollision = true;
+          hitWallCount += 1;
+          resolvedThisIter = true;
+          const vn = curVx * res.normalX + curVy * res.normalY;
+          if (vn < 0) {
+            curVx -= vn * res.normalX;
+            curVy -= vn * res.normalY;
+          }
+        }
+      }
+
+      // 2. Puertas interiores cerradas
+      for (const doorRect of blockingDoorRects) {
+        const res = resolveCircleAgainstRect(curX, curY, pilotRadius, doorRect);
+        if (res.collided) {
+          curX = res.x;
+          curY = res.y;
+          anyCollision = true;
+          hitWallCount += 1;
+          resolvedThisIter = true;
+          const vn = curVx * res.normalX + curVy * res.normalY;
+          if (vn < 0) {
+            curVx -= vn * res.normalX;
+            curVy -= vn * res.normalY;
+          }
+        }
+      }
+
+      // 3. Escudo Magnético Sur (siempre sólido para pilotos a pie)
+      const shieldRes = resolveCircleAgainstRect(
+        curX,
+        curY,
+        pilotRadius,
+        STATION_SOUTH_MAGNETIC_SHIELD.leafRect
+      );
+      if (shieldRes.collided) {
+        curX = shieldRes.x;
+        curY = shieldRes.y;
+        anyCollision = true;
+        hitShieldBarrier = true;
+        resolvedThisIter = true;
+        const vn = curVx * shieldRes.normalX + curVy * shieldRes.normalY;
+        if (vn < 0) {
+          curVx -= vn * shieldRes.normalX;
+          curVy -= vn * shieldRes.normalY;
+        }
+      }
+
+      if (!resolvedThisIter) {
+        break;
+      }
+    }
+  }
+
+  return {
+    x: curX,
+    y: curY,
+    vx: curVx,
+    vy: curVy,
+    collided: anyCollision,
+    hitShieldBarrier,
+    hitWallCount,
+  };
+}
+
+// ============================================================================
+// COLISIÓN DE NAVES (PERMITIENDO PASO POR EL ESCUDO MAGNÉTICO SUR AL HANGAR)
+// ============================================================================
+
+/**
+ * Resuelve la colisión de una nave del jugador (`SHIP`) contra la estación:
+ *  - Permite cruzar libremente el Escudo Magnético Sur (`X: 2850..3550, Y: 4276..4300`)
+ *    para entrar y salir del Hangar Principal.
+ *  - Impide atravesar las paredes exteriores del casco o invadir las habitaciones peatonales
+ *    al norte de los bolardos del Hangar (`Y = 3890`).
+ */
+export function resolveShipStationCollisions(
+  prevX: number,
+  prevY: number,
+  targetX: number,
+  targetY: number,
+  shipRadius: number,
+  vx: number = 0,
+  vy: number = 0
+): StationCollisionResolutionResult {
+  const totalDx = targetX - prevX;
+  const totalDy = targetY - prevY;
+  const totalDist = Math.hypot(totalDx, totalDy);
+  const maxStepPx = Math.max(8, shipRadius * 0.5);
+  const steps = Math.max(1, Math.ceil(totalDist / maxStepPx));
+
+  let curX = prevX;
+  let curY = prevY;
+  let curVx = vx;
+  let curVy = vy;
+  let anyCollision = false;
+  let hitWallCount = 0;
+
+  const stepDx = totalDx / steps;
+  const stepDy = totalDy / steps;
+
+  for (let s = 0; s < steps; s++) {
+    curX += stepDx;
+    curY += stepDy;
+
+    for (let iter = 0; iter < 3; iter++) {
+      let resolvedThisIter = false;
+      for (const block of STATION_SHIP_SOLID_BLOCKS) {
+        const res = resolveCircleAgainstRect(curX, curY, shipRadius, block);
+        if (res.collided) {
+          curX = res.x;
+          curY = res.y;
+          anyCollision = true;
+          hitWallCount += 1;
+          resolvedThisIter = true;
+          const vn = curVx * res.normalX + curVy * res.normalY;
+          if (vn < 0) {
+            curVx -= vn * res.normalX;
+            curVy -= vn * res.normalY;
+          }
+        }
+      }
+      if (!resolvedThisIter) {
+        break;
+      }
+    }
+  }
+
+  return {
+    x: curX,
+    y: curY,
+    vx: curVx,
+    vy: curVy,
+    collided: anyCollision,
+    hitShieldBarrier: false,
+    hitWallCount,
+  };
+}
+
+/**
+ * Comprueba si una nave se encuentra dentro de la zona de maniobra del Hangar Principal.
+ */
+export function isShipInsideHangar(x: number, y: number): boolean {
+  return isPointInsideRect(x, y, HANGAR_SHIP_MANEUVER_RECT, 24);
+}
+
+// ============================================================================
+// DETECCIÓN DE SALA ACTUAL, PROXIMIDAD A BAHÍAS Y REPARACIÓN PASIVA (+1.5%/s)
+// ============================================================================
+
+/**
+ * Devuelve el espacio exacto en el que se encuentra una coordenada `(x, y)`:
+ * una de las 9 salas (`StationRoomId`), un corredor (`StationCorridorId`) o `'EXTERIOR'`.
+ */
+export function resolveStationSpaceAtPosition(
+  x: number,
+  y: number
+): StationSpaceId {
+  if (!isPointInsideStationHull(x, y)) {
+    return 'EXTERIOR';
+  }
+
+  for (const room of STATION_ROOMS) {
+    if (isPointInsideRect(x, y, room.bounds)) {
+      return room.id;
+    }
+  }
+
+  for (const corridor of STATION_CORRIDORS) {
+    if (isPointInsideRect(x, y, corridor.bounds)) {
+      return corridor.id;
+    }
+  }
+
+  return 'EXTERIOR';
+}
+
+export function resolveStationRoomAtPosition(
+  x: number,
+  y: number
+): StationRoomId | 'CORRIDOR' | 'EXTERIOR' {
+  const space = resolveStationSpaceAtPosition(x, y);
+  if (space === 'EXTERIOR') {
+    return 'EXTERIOR';
+  }
+  for (const room of STATION_ROOMS) {
+    if (room.id === space) {
+      return room.id;
+    }
+  }
+  return 'CORRIDOR';
+}
+
+/**
+ * Encuentra la bahía del Hangar más cercana a `(x, y)` y su distancia en píxeles.
+ */
+export function findNearestHangarBay(
+  x: number,
+  y: number
+): NearestHangarBayResult {
+  let nearestBay = HANGAR_BAYS[0];
+  let nearestDist = Infinity;
+
+  for (const bay of HANGAR_BAYS) {
+    const d = distanceBetween(x, y, bay.shipX, bay.shipY);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearestBay = bay;
+    }
+  }
+
+  return {
+    bay: nearestBay,
+    distancePx: nearestDist,
+  };
+}
+
+/**
+ * Comprueba si un piloto a pie está suficientemente cerca de su bahía asignada
+ * para volver a abordar su nave (`<= 85 px` desde el centro de la bahía o punto de embarque).
+ */
+export function isPilotNearAssignedBay(
+  pilotX: number,
+  pilotY: number,
+  assignedBayIndex: number,
+  interactionRadiusPx: number = STATION_PILOT_CONFIG.bayEmbarkInteractionRadiusPx
+): boolean {
+  const bay = getHangarBayByIndex(assignedBayIndex);
+  const distToShip = distanceBetween(pilotX, pilotY, bay.shipX, bay.shipY);
+  const distToSpawn = distanceBetween(
+    pilotX,
+    pilotY,
+    bay.pilotSpawnX,
+    bay.pilotSpawnY
+  );
+  return (
+    distToShip <= interactionRadiusPx + bay.bayRadiusPx * 0.65 ||
+    distToSpawn <= interactionRadiusPx
+  );
+}
+
+/**
+ * Comprueba si una nave pilotada está en posición válida dentro del Hangar para
+ * acoplarse y desembarcar en su bahía asignada (`<= 110 px` del centro de su bahía).
+ */
+export function isShipInDisembarkRangeOfBay(
+  shipX: number,
+  shipY: number,
+  assignedBayIndex: number,
+  interactionRadiusPx: number = STATION_PILOT_CONFIG.bayDisembarkInteractionRadiusPx
+): boolean {
+  if (!isShipInsideHangar(shipX, shipY)) {
+    return false;
+  }
+  const bay = getHangarBayByIndex(assignedBayIndex);
+  return (
+    distanceBetween(shipX, shipY, bay.shipX, bay.shipY) <= interactionRadiusPx
+  );
+}
+
+/**
+ * Calcula la nueva salud de la nave tras un intervalo `deltaMs` de reparación pasiva
+ * en bahía (+1.5% del HP máximo por segundo), sin superar `shipMaxHp`.
+ */
+export function computePassiveBayRepairHp(
+  shipCurrentHp: number,
+  shipMaxHp: number,
+  deltaMs: number,
+  repairPercentPerSec: number = PASSIVE_BAY_REPAIR_PERCENT_PER_SEC
+): number {
+  if (shipMaxHp <= 0 || shipCurrentHp >= shipMaxHp || deltaMs <= 0) {
+    return Math.min(shipMaxHp, Math.max(0, shipCurrentHp));
+  }
+  const deltaSeconds = deltaMs / 1000;
+  const repairAmount = (shipMaxHp * (repairPercentPerSec / 100)) * deltaSeconds;
+  return Math.min(shipMaxHp, shipCurrentHp + repairAmount);
+}
+
+/**
+ * Helper para localizar una puerta interior por su ID único.
+ */
+export function findInteriorDoorById(doorId: string): StationDoorSpec | undefined {
+  return STATION_INTERIOR_DOORS.find((d) => d.id === doorId);
+}
+
+// ============================================================================
+// ETAPA 4.2 — VERIFICACIÓN DE RUTAS DE EVACUACIÓN (BFS) Y SECTORES DE CÁMARAS
+// ============================================================================
+
+export interface EvacuationRouteCheckResult {
+  readonly valid: boolean;
+  readonly allowed: boolean;
+  readonly allRoomsCanEvacuateToHangar: boolean;
+  readonly reachableCount: number;
+  readonly totalSpacesCount: number;
+  readonly isolatedSpaceIds: readonly StationSpaceId[];
+  readonly isolatedRoomIds: readonly StationSpaceId[];
+  readonly unlockedHangarExitDoorsCount: number;
+  readonly reason?: string;
+}
+
+/**
+ * Intersecciones abiertas entre tramos de corredores contiguos (sin pared ni puerta intermedia).
+ */
+export const STATION_OPEN_CORRIDOR_JUNCTIONS: readonly (readonly [
+  StationSpaceId,
+  StationSpaceId,
+])[] = [
+  ['PERIMETER_NW', 'PERIMETER_WEST'],
+  ['PERIMETER_NW', 'CENTRAL_WEST_GALLERY'],
+  ['PERIMETER_NE', 'PERIMETER_EAST'],
+  ['PERIMETER_NE', 'CENTRAL_EAST_GALLERY'],
+  ['PERIMETER_WEST', 'CROSS_CORRIDOR_WEST'],
+  ['PERIMETER_EAST', 'CROSS_CORRIDOR_EAST'],
+  ['CENTRAL_ROTUNDA', 'CENTRAL_WEST_GALLERY'],
+  ['CENTRAL_ROTUNDA', 'CENTRAL_EAST_GALLERY'],
+  ['CENTRAL_ROTUNDA', 'CROSS_CORRIDOR_WEST'],
+  ['CENTRAL_ROTUNDA', 'CROSS_CORRIDOR_EAST'],
+  ['CENTRAL_ROTUNDA', 'CENTRAL_SOUTH_AVENUE'],
+  ['NORTH_VESTIBULE', 'CENTRAL_WEST_GALLERY'],
+  ['NORTH_VESTIBULE', 'CENTRAL_EAST_GALLERY'],
+];
+
+/**
+ * Comprueba mediante búsqueda en anchura (BFS) desde `HANGAR_MAIN` que las 9 salas
+ * y los 11 corredores interiores (20 espacios totales) mantienen al menos una ruta
+ * abierta y accesible de evacuación hacia el Hangar Principal y sus 8 bahías,
+ * y que el Hangar conserva al menos `minUnlockedHangarExitDoors` salidas interiores abiertas.
+ */
+export function verifyStationEvacuationConnectivity(
+  lockedDoorIdsInput: Iterable<string> = []
+): EvacuationRouteCheckResult {
+  const lockedDoorIds =
+    lockedDoorIdsInput instanceof Set
+      ? lockedDoorIdsInput
+      : new Set<string>(lockedDoorIdsInput);
+
+  const allInteriorSpaces: StationSpaceId[] = [
+    ...STATION_ROOMS.map((r) => r.id),
+    ...STATION_CORRIDORS.map((c) => c.id),
+  ];
+
+  let unlockedHangarExitDoorsCount = 0;
+  for (const door of STATION_INTERIOR_DOORS) {
+    const connectsHangar =
+      door.connects[0] === 'HANGAR_MAIN' || door.connects[1] === 'HANGAR_MAIN';
+    if (connectsHangar && !lockedDoorIds.has(door.id)) {
+      unlockedHangarExitDoorsCount += 1;
+    }
+  }
+
+  if (
+    unlockedHangarExitDoorsCount <
+    STATION_SECURITY_CONFIG.minUnlockedHangarExitDoors
+  ) {
+    const isolated = allInteriorSpaces.filter((s) => s !== 'HANGAR_MAIN');
+    return {
+      valid: false,
+      allowed: false,
+      allRoomsCanEvacuateToHangar: false,
+      reachableCount: 1,
+      totalSpacesCount: allInteriorSpaces.length,
+      isolatedSpaceIds: isolated,
+      isolatedRoomIds: isolated,
+      unlockedHangarExitDoorsCount,
+      reason: `El Hangar Principal requiere al menos ${STATION_SECURITY_CONFIG.minUnlockedHangarExitDoors} accesos interiores libres para evacuación`,
+    };
+  }
+
+  const visited = new Set<StationSpaceId>(['HANGAR_MAIN']);
+  const queue: StationSpaceId[] = ['HANGAR_MAIN'];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const door of STATION_INTERIOR_DOORS) {
+      if (lockedDoorIds.has(door.id)) {
+        continue;
+      }
+      const [a, b] = door.connects;
+      if (a === current && !visited.has(b)) {
+        visited.add(b);
+        queue.push(b);
+      } else if (b === current && !visited.has(a)) {
+        visited.add(a);
+        queue.push(a);
+      }
+    }
+    for (const [a, b] of STATION_OPEN_CORRIDOR_JUNCTIONS) {
+      if (a === current && !visited.has(b)) {
+        visited.add(b);
+        queue.push(b);
+      } else if (b === current && !visited.has(a)) {
+        visited.add(a);
+        queue.push(a);
+      }
+    }
+  }
+
+  const isolatedSpaceIds = allInteriorSpaces.filter((id) => !visited.has(id));
+  const valid = isolatedSpaceIds.length === 0;
+
+  return {
+    valid,
+    allowed: valid,
+    allRoomsCanEvacuateToHangar: valid,
+    reachableCount: visited.size,
+    totalSpacesCount: allInteriorSpaces.length,
+    isolatedSpaceIds,
+    isolatedRoomIds: isolatedSpaceIds,
+    unlockedHangarExitDoorsCount,
+    reason: valid
+      ? undefined
+      : `Bloquear esta puerta aislaría rutas de evacuación (${isolatedSpaceIds.join(', ')}) hacia HANGAR_MAIN`,
+  };
+}
+
+/**
+ * Valida si una puerta `candidateDoorId` puede sellarse (`LOCKED`) sin superar
+ * el límite de puertas selladas simultáneamente ni aislar ningún espacio respecto al Hangar.
+ */
+export function canLockDoorWhilePreservingEvacuation(
+  candidateDoorId: string,
+  currentLockedDoorIds: Iterable<string> = []
+): EvacuationRouteCheckResult {
+  const door = findInteriorDoorById(candidateDoorId);
+  const totalSpacesCount = STATION_ROOMS.length + STATION_CORRIDORS.length;
+  if (!door) {
+    return {
+      valid: false,
+      allowed: false,
+      allRoomsCanEvacuateToHangar: false,
+      reachableCount: 0,
+      totalSpacesCount,
+      isolatedSpaceIds: [],
+      isolatedRoomIds: [],
+      unlockedHangarExitDoorsCount: 0,
+      reason: 'Puerta interior no encontrada',
+    };
+  }
+
+  const nextLocked = new Set<string>(currentLockedDoorIds);
+  nextLocked.add(candidateDoorId);
+
+  if (nextLocked.size > STATION_SECURITY_CONFIG.maxSimultaneousLockedDoors) {
+    return {
+      valid: false,
+      allowed: false,
+      allRoomsCanEvacuateToHangar: false,
+      reachableCount: 0,
+      totalSpacesCount,
+      isolatedSpaceIds: [],
+      isolatedRoomIds: [],
+      unlockedHangarExitDoorsCount: 0,
+      reason: `Límite máximo alcanzado (${STATION_SECURITY_CONFIG.maxSimultaneousLockedDoors} puertas bloqueadas simultáneamente)`,
+    };
+  }
+
+  return verifyStationEvacuationConnectivity(nextLocked);
+}
+
+/**
+ * Comprueba geométricamente si un punto `(px, py)` se encuentra dentro del cono/sector
+ * de visión de una cámara de seguridad (`rangePx` y `fovRad` centrados en `directionRad`).
+ */
+export function isPointInsideCameraSector(
+  px: number,
+  py: number,
+  camera: Pick<SecurityCameraSpec, 'x' | 'y' | 'directionRad' | 'fovRad' | 'rangePx'>
+): boolean {
+  const dx = px - camera.x;
+  const dy = py - camera.y;
+  const distSq = dx * dx + dy * dy;
+  if (distSq > camera.rangePx * camera.rangePx) {
+    return false;
+  }
+  if (distSq < 1e-4) {
+    return true;
+  }
+  const angleToPoint = Math.atan2(dy, dx);
+  let diff = angleToPoint - camera.directionRad;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return Math.abs(diff) <= camera.fovRad * 0.5;
+}
+

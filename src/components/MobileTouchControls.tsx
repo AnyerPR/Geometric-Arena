@@ -17,6 +17,11 @@ interface MobileTouchControlsProps {
   readonly isSlot2Unlocked: boolean;
   readonly nearbyStation: SafeZoneStationKind | null;
   readonly nearbyStationName: string | null;
+  readonly nearbyStationTerminalName?: string | null;
+  readonly controlMode?: 'SHIP' | 'PILOT';
+  readonly embarkPromptLabel?: string | null;
+  readonly canToggleEmbark?: boolean;
+  readonly onToggleEmbark?: () => void;
   readonly onMoveChange: (x: number, y: number) => void;
   readonly onAimChange: (x: number, y: number, isFiring: boolean) => void;
   readonly onTriggerAction: (action: TouchOneShotAction) => void;
@@ -40,6 +45,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   isSlot2Unlocked,
   nearbyStation,
   nearbyStationName,
+  nearbyStationTerminalName = null,
+  controlMode = 'SHIP',
+  embarkPromptLabel = null,
+  canToggleEmbark = false,
+  onToggleEmbark,
   onMoveChange,
   onAimChange,
   onTriggerAction,
@@ -134,8 +144,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     const normX = kx / STICK_MAX_OFFSET_PX;
     const normY = ky / STICK_MAX_OFFSET_PX;
     const normMag = Math.hypot(normX, normY);
-    // Tocar/mantener el stick derecho dispara al empujarlo >36% o al mantener pulsado el centro
-    const firing = normMag >= AIM_AUTOFIRE_THRESHOLD || normMag < 0.22;
+    // En modo PILOTO (a pie) el stick derecho solo orienta al piloto sin disparar
+    const firing =
+      controlMode === 'PILOT'
+        ? false
+        : normMag >= AIM_AUTOFIRE_THRESHOLD || normMag < 0.22;
 
     setAimKnob({ x: kx, y: ky, active: true, firing });
     onAimChange(normX, normY, firing);
@@ -187,8 +200,45 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       aria-label="Controles táctiles de movimiento, apuntado y habilidades"
       className="pointer-events-none fixed inset-0 z-15 select-none"
     >
+      {/* Botón contextual de Terminal cercana en Aegis-Hex (Hangar o Taller) */}
+      {nearbyStationTerminalName && (
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onOpenNearbyStation();
+          }}
+          className="pointer-events-auto fixed bottom-[max(12.4rem,calc(env(safe-area-inset-bottom)+11.4rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+        >
+          <UiIcon name="SHOP" size={15} />
+          <span className="whitespace-nowrap">{nearbyStationTerminalName}</span>
+        </button>
+      )}
+
+      {/* Botón contextual de Embarque / Desembarque en Aegis-Hex */}
+      {embarkPromptLabel && onToggleEmbark && (
+        <button
+          type="button"
+          disabled={!canToggleEmbark}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (canToggleEmbark) {
+              onToggleEmbark();
+            }
+          }}
+          className={`pointer-events-auto fixed bottom-[max(9.25rem,calc(env(safe-area-inset-bottom)+8.25rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
+            controlMode === 'PILOT'
+              ? 'bg-emerald-950/92 border-emerald-400/80 text-emerald-100'
+              : 'bg-cyan-950/92 border-cyan-400/80 text-cyan-100'
+          }`}
+        >
+          <UiIcon name={controlMode === 'PILOT' ? 'STAR' : 'SHIELD'} size={15} />
+          <span className="whitespace-nowrap">{embarkPromptLabel}</span>
+        </button>
+      )}
+
       {/* Botón contextual de Estación cercana */}
-      {nearbyStation && (
+      {!embarkPromptLabel && nearbyStation && (
         <button
           type="button"
           onPointerDown={(e) => {
@@ -255,8 +305,10 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         </div>
       </div>
 
-      {/* Grupo Derecho: Botones de Habilidades en Arco + Joystick de Apuntado y Disparo */}
+      {/* Grupo Derecho: Botones de Habilidades en Arco (solo en modo SHIP) + Joystick Derecho */}
       <div className="pointer-events-none fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-[max(1rem,env(safe-area-inset-right))] w-[198px] h-[186px]">
+        {controlMode === 'SHIP' && (
+          <>
         {/* Botón Parry [E] (arriba-izquierda del stick derecho) */}
         <button
           type="button"
@@ -388,8 +440,10 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             </span>
           </button>
         )}
+          </>
+        )}
 
-        {/* Joystick Derecho: Apuntar 360° + Disparar */}
+        {/* Joystick Derecho: Apuntar 360° + Disparar (o solo orientar en modo PILOTO) */}
         <div
           onPointerDown={handleAimPointerDown}
           onPointerMove={handleAimPointerMove}

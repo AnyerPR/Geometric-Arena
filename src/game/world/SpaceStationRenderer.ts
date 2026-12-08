@@ -1,0 +1,977 @@
+import Phaser from 'phaser';
+import {
+  HANGAR_BAYS,
+  HANGAR_CENTRAL_LAUNCH_LANE_RECT,
+  HANGAR_SHIP_BOLLARD_Y,
+  HANGAR_UPPER_WALKWAY_RECT,
+  STATION_CORRIDORS,
+  STATION_EXPANSION_PORTS,
+  STATION_HULL_RECT,
+  STATION_INTERIOR_DOORS,
+  STATION_INTERIOR_TURRETS,
+  STATION_ROOMS,
+  STATION_SECURITY_CAMERAS,
+  STATION_SOUTH_MAGNETIC_SHIELD,
+  STATION_TERMINAL_LIST,
+  STATION_WALLS,
+  StationDoorKind,
+  StationRoomId,
+  StationSpaceId,
+  StationTerminalId,
+} from '../../../shared/config/SpaceStationConfig';
+
+export interface StationBayVisualStatus {
+  readonly bayIndex: number;
+  readonly occupiedByPlayerId?: string;
+  readonly ownerName?: string;
+  readonly ownerColorHex?: string;
+  readonly isLocalBay: boolean;
+  readonly isShipDocked: boolean;
+  readonly isRepairing: boolean;
+  readonly repairRatio: number;
+}
+
+export interface StationRenderUpdateState {
+  readonly timeMs: number;
+  readonly deltaMs: number;
+  readonly openDoorIds: ReadonlySet<string>;
+  readonly lockedDoorIds?: ReadonlySet<string>;
+  readonly forcedOpenDoorIds?: ReadonlySet<string>;
+  readonly activeCameraIds?: ReadonlySet<string>;
+  readonly turretStatesById?: Readonly<Record<string, string>>;
+  readonly reactorStatus?: string;
+  readonly reactorTemperatureC?: number;
+  readonly securityAlarmLevel?: string;
+  readonly bayStatuses: readonly StationBayVisualStatus[];
+  readonly localControlMode?: 'SHIP' | 'PILOT';
+  readonly localCanToggleEmbark?: boolean;
+  readonly localSpaceId?: StationSpaceId;
+  readonly nearbyTerminalId?: StationTerminalId | null;
+  readonly activeTerminalId?: StationTerminalId | null;
+}
+
+export interface MinimapRectPercent {
+  readonly leftPct: number;
+  readonly topPct: number;
+  readonly widthPct: number;
+  readonly heightPct: number;
+}
+
+export interface StationMinimapRoomPercent extends MinimapRectPercent {
+  readonly id: StationRoomId;
+  readonly shortLabel: string;
+  readonly accentColorHex: string;
+}
+
+export interface StationMinimapProjection {
+  readonly hull: MinimapRectPercent;
+  readonly rooms: readonly StationMinimapRoomPercent[];
+  readonly shield: MinimapRectPercent;
+}
+
+function numberColorToCssHex(color: number): string {
+  return `#${color.toString(16).padStart(6, '0')}`;
+}
+
+function cssHexToNumberColor(hex: string | undefined, fallback: number): number {
+  if (!hex) return fallback;
+  const cleaned = hex.replace('#', '');
+  const parsed = Number.parseInt(cleaned, 16);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Proyecta la geometría real de Aegis-Hex (`STATION_HULL_RECT`, las 9 instalaciones
+ * y el Escudo Magnético Sur) a porcentajes `[0..100]` del minimapa del mundo actual.
+ */
+export function computeStationMinimapRectPercents(
+  worldWidth: number,
+  worldHeight: number
+): StationMinimapProjection {
+  const safeW = Math.max(1, worldWidth);
+  const safeH = Math.max(1, worldHeight);
+
+  const projectRect = (minX: number, maxX: number, minY: number, maxY: number): MinimapRectPercent => ({
+    leftPct: (minX / safeW) * 100,
+    topPct: (minY / safeH) * 100,
+    widthPct: ((maxX - minX) / safeW) * 100,
+    heightPct: ((maxY - minY) / safeH) * 100,
+  });
+
+  const hull = projectRect(
+    STATION_HULL_RECT.minX,
+    STATION_HULL_RECT.maxX,
+    STATION_HULL_RECT.minY,
+    STATION_HULL_RECT.maxY
+  );
+
+  const rooms: StationMinimapRoomPercent[] = STATION_ROOMS.map((room) => ({
+    id: room.id,
+    shortLabel: room.shortLabel,
+    accentColorHex: numberColorToCssHex(room.accentColor),
+    ...projectRect(
+      room.bounds.minX,
+      room.bounds.maxX,
+      room.bounds.minY,
+      room.bounds.maxY
+    ),
+  }));
+
+  const shield = projectRect(
+    STATION_SOUTH_MAGNETIC_SHIELD.leafRect.minX,
+    STATION_SOUTH_MAGNETIC_SHIELD.leafRect.maxX,
+    STATION_SOUTH_MAGNETIC_SHIELD.leafRect.minY,
+    STATION_SOUTH_MAGNETIC_SHIELD.leafRect.maxY
+  );
+
+  return { hull, rooms, shield };
+}
+
+/**
+ * Traduce cualquier `StationSpaceId` a un nombre legible para el HUD.
+ */
+export function getStationSpaceDisplayName(spaceId: StationSpaceId): string {
+  if (spaceId === 'EXTERIOR') {
+    return 'Espacio Exterior';
+  }
+  const room = STATION_ROOMS.find((r) => r.id === spaceId);
+  if (room) {
+    return room.name;
+  }
+  const corridor = STATION_CORRIDORS.find((c) => c.id === spaceId);
+  if (corridor) {
+    return corridor.name;
+  }
+  return 'Estación Aegis-Hex';
+}
+
+function getDoorAccentColor(kind: StationDoorKind): number {
+  switch (kind) {
+    case 'AIRLOCK_RESTRICTED':
+      return 0xf97316;
+    case 'QUARANTINE':
+      return 0x34d399;
+    case 'HANGAR_GATE':
+      return 0xf59e0b;
+    case 'MAGNETIC_SHIELD':
+      return 0x38bdf8;
+    case 'STANDARD':
+    default:
+      return 0x22d3ee;
+  }
+}
+
+/**
+ * Renderizador geométrico de la Estación Orbital «Aegis-Hex» (2400 × 2200 px)
+ * dentro del mundo online de 6400 × 6400 px.
+ *
+ * Consume exclusivamente la configuración compartida de `SpaceStationConfig.ts`
+ * para garantizar coincidencia exacta entre colisiones, puertas y visualización.
+ */
+export class SpaceStationRenderer {
+  private readonly scene: Phaser.Scene;
+  private readonly staticFloorGraphics: Phaser.GameObjects.Graphics;
+  private readonly dynamicBayGraphics: Phaser.GameObjects.Graphics;
+  private readonly staticWallGraphics: Phaser.GameObjects.Graphics;
+  private readonly dynamicDoorShieldGraphics: Phaser.GameObjects.Graphics;
+  private readonly labels: Phaser.GameObjects.Text[] = [];
+  private readonly bayOwnerLabels = new Map<number, Phaser.GameObjects.Text>();
+  private readonly doorOpenProgress = new Map<string, number>();
+  private destroyed = false;
+
+  constructor(scene: Phaser.Scene) {
+    this.scene = scene;
+
+    // Capas de profundidad ordenadas bajo/sobre naves y pilotos sin interferir con el HUD
+    this.staticFloorGraphics = scene.add.graphics().setDepth(-4);
+    this.dynamicBayGraphics = scene.add.graphics().setDepth(-2);
+    this.staticWallGraphics = scene.add.graphics().setDepth(4);
+    this.dynamicDoorShieldGraphics = scene.add.graphics().setDepth(6);
+
+    for (const door of STATION_INTERIOR_DOORS) {
+      this.doorOpenProgress.set(door.id, 0);
+    }
+
+    this.drawStaticFloorAndMarkings();
+    this.drawStaticWalls();
+    this.createStaticLabels();
+  }
+
+  private drawStaticFloorAndMarkings(): void {
+    const g = this.staticFloorGraphics;
+    g.clear();
+
+    const hullX = STATION_HULL_RECT.minX;
+    const hullY = STATION_HULL_RECT.minY;
+    const hullW = STATION_HULL_RECT.maxX - STATION_HULL_RECT.minX;
+    const hullH = STATION_HULL_RECT.maxY - STATION_HULL_RECT.minY;
+
+    // 1. Halo exterior estructural alrededor del casco (visualización clara del límite físico)
+    g.fillStyle(0x050b12, 0.72);
+    g.fillRect(hullX - 18, hullY - 18, hullW + 36, hullH + 36);
+    g.lineStyle(2, 0x1e3a5f, 0.55);
+    g.strokeRect(hullX - 18, hullY - 18, hullW + 36, hullH + 36);
+
+    // Base general interior de la estación
+    g.fillStyle(0x071119, 0.96);
+    g.fillRect(hullX, hullY, hullW, hullH);
+
+    // 2. Corredores de circulación
+    for (const corridor of STATION_CORRIDORS) {
+      const { minX, minY } = corridor.bounds;
+      g.fillStyle(corridor.floorColor, 0.96);
+      g.fillRect(minX, minY, corridor.width, corridor.height);
+
+      // Guías centrales sutiles de tránsito en pasillos
+      g.lineStyle(1, 0x1e3a4c, 0.32);
+      if (corridor.width >= corridor.height) {
+        const midY = minY + corridor.height / 2;
+        g.beginPath();
+        g.moveTo(minX + 18, midY);
+        g.lineTo(minX + corridor.width - 18, midY);
+        g.strokePath();
+      } else {
+        const midX = minX + corridor.width / 2;
+        g.beginPath();
+        g.moveTo(midX, minY + 18);
+        g.lineTo(midX, minY + corridor.height - 18);
+        g.strokePath();
+      }
+    }
+
+    // 3. Las 9 instalaciones principales
+    for (const room of STATION_ROOMS) {
+      const { minX, maxX, minY, maxY } = room.bounds;
+      g.fillStyle(room.floorColor, 0.98);
+      g.fillRect(minX, minY, room.width, room.height);
+
+      // Cuadrícula arquitectónica fina interior (80 px)
+      g.lineStyle(1, room.accentColor, 0.08);
+      for (let gx = minX + 80; gx < maxX; gx += 80) {
+        g.beginPath();
+        g.moveTo(gx, minY + 12);
+        g.lineTo(gx, maxY - 12);
+        g.strokePath();
+      }
+      for (let gy = minY + 80; gy < maxY; gy += 80) {
+        g.beginPath();
+        g.moveTo(minX + 12, gy);
+        g.lineTo(maxX - 12, gy);
+        g.strokePath();
+      }
+
+      // Marco interior de acento + escuadras en las 4 esquinas
+      g.lineStyle(1.5, room.accentColor, 0.28);
+      g.strokeRect(minX + 12, minY + 12, room.width - 24, room.height - 24);
+
+      const bracket = 26;
+      g.lineStyle(2.5, room.accentColor, 0.7);
+      // NW
+      g.beginPath();
+      g.moveTo(minX + 12, minY + 12 + bracket);
+      g.lineTo(minX + 12, minY + 12);
+      g.lineTo(minX + 12 + bracket, minY + 12);
+      // NE
+      g.moveTo(maxX - 12 - bracket, minY + 12);
+      g.lineTo(maxX - 12, minY + 12);
+      g.lineTo(maxX - 12, minY + 12 + bracket);
+      // SW
+      g.moveTo(minX + 12, maxY - 12 - bracket);
+      g.lineTo(minX + 12, maxY - 12);
+      g.lineTo(minX + 12 + bracket, maxY - 12);
+      // SE
+      g.moveTo(maxX - 12 - bracket, maxY - 12);
+      g.lineTo(maxX - 12, maxY - 12);
+      g.lineTo(maxX - 12, maxY - 12 - bracket);
+      g.strokePath();
+
+      // Señalización diagonal en zonas restringidas (Reactor y Seguridad)
+      if (room.isRestricted) {
+        g.lineStyle(2, room.accentColor, 0.22);
+        for (let sx = minX + 24; sx < maxX - 24; sx += 44) {
+          g.beginPath();
+          g.moveTo(sx, minY + 14);
+          g.lineTo(sx + 16, minY + 30);
+          g.strokePath();
+        }
+      }
+
+      // Emblema geométrico central sutil de cada sala (excepto Hangar que tiene bahías)
+      if (room.id !== 'HANGAR_MAIN') {
+        g.lineStyle(1.5, room.accentColor, 0.22);
+        g.strokeCircle(room.centerX, room.centerY, 46);
+        g.lineStyle(1, room.accentColor, 0.14);
+        g.strokeCircle(room.centerX, room.centerY, 68);
+      }
+    }
+
+    // 4. Detalles específicos del Hangar Principal
+    // Pasarela peatonal superior segura (Y: 3758..3890)
+    const walkW = HANGAR_UPPER_WALKWAY_RECT.maxX - HANGAR_UPPER_WALKWAY_RECT.minX;
+    const walkH = HANGAR_UPPER_WALKWAY_RECT.maxY - HANGAR_UPPER_WALKWAY_RECT.minY;
+    g.fillStyle(0x132634, 0.85);
+    g.fillRect(
+      HANGAR_UPPER_WALKWAY_RECT.minX,
+      HANGAR_UPPER_WALKWAY_RECT.minY,
+      walkW,
+      walkH
+    );
+
+    // Carril central de despegue y aterrizaje (X: 3020..3380, Y: 3890..4300)
+    const laneX = HANGAR_CENTRAL_LAUNCH_LANE_RECT.minX;
+    const laneY = HANGAR_CENTRAL_LAUNCH_LANE_RECT.minY;
+    const laneW = HANGAR_CENTRAL_LAUNCH_LANE_RECT.maxX - laneX;
+    const laneH = HANGAR_CENTRAL_LAUNCH_LANE_RECT.maxY - laneY;
+    g.fillStyle(0x0b1822, 0.9);
+    g.fillRect(laneX, laneY, laneW, laneH);
+    g.lineStyle(2, 0x38bdf8, 0.26);
+    g.strokeRect(laneX, laneY, laneW, laneH - 24);
+
+    // Galones direccionales del carril de lanzamiento hacia el Escudo Sur
+    const laneCenterX = (laneX + HANGAR_CENTRAL_LAUNCH_LANE_RECT.maxX) / 2;
+    g.lineStyle(2.5, 0x38bdf8, 0.32);
+    for (let cy = laneY + 46; cy <= 4230; cy += 68) {
+      g.beginPath();
+      g.moveTo(laneCenterX - 54, cy - 16);
+      g.lineTo(laneCenterX, cy + 12);
+      g.lineTo(laneCenterX + 54, cy - 16);
+      g.strokePath();
+    }
+
+    // Línea física de bolardos peatonales del Hangar (Y = 3890)
+    g.lineStyle(3, 0xf59e0b, 0.72);
+    g.beginPath();
+    g.moveTo(HANGAR_UPPER_WALKWAY_RECT.minX, HANGAR_SHIP_BOLLARD_Y);
+    g.lineTo(HANGAR_UPPER_WALKWAY_RECT.maxX, HANGAR_SHIP_BOLLARD_Y);
+    g.strokePath();
+
+    for (let bx = HANGAR_UPPER_WALKWAY_RECT.minX + 26; bx < HANGAR_UPPER_WALKWAY_RECT.maxX; bx += 64) {
+      g.fillStyle(0xf59e0b, 0.85);
+      g.fillRect(bx - 5, HANGAR_SHIP_BOLLARD_Y - 5, 10, 10);
+      g.lineStyle(1, 0x111827, 0.9);
+      g.strokeRect(bx - 5, HANGAR_SHIP_BOLLARD_Y - 5, 10, 10);
+    }
+
+    // 5. Plataformas base de las 8 bahías (B-1..B-8)
+    for (const bay of HANGAR_BAYS) {
+      // Base de atraque
+      g.fillStyle(0x10202b, 0.95);
+      g.fillCircle(bay.shipX, bay.shipY, bay.bayRadiusPx + 6);
+      g.lineStyle(2, 0x334155, 0.85);
+      g.strokeCircle(bay.shipX, bay.shipY, bay.bayRadiusPx + 6);
+      g.lineStyle(1.5, 0xf59e0b, 0.42);
+      g.strokeCircle(bay.shipX, bay.shipY, bay.bayRadiusPx - 6);
+
+      // Punto de embarque/desembarque del piloto
+      g.fillStyle(0x0f2a33, 0.9);
+      g.fillCircle(bay.pilotSpawnX, bay.pilotSpawnY, 16);
+      g.lineStyle(1.5, 0x22d3ee, 0.55);
+      g.strokeCircle(bay.pilotSpawnX, bay.pilotSpawnY, 16);
+
+      // Línea conectora entre la plataforma de nave y el acceso peatonal
+      g.lineStyle(1.5, 0x22d3ee, 0.25);
+      g.beginPath();
+      g.moveTo(bay.shipX, bay.shipY - bay.bayRadiusPx - 6);
+      g.lineTo(bay.pilotSpawnX, bay.pilotSpawnY + 16);
+      g.strokePath();
+    }
+
+    // 6. Marcadores de los 4 puertos de expansión sellados
+    for (const port of STATION_EXPANSION_PORTS) {
+      g.fillStyle(0x1e293b, 0.9);
+      g.fillRect(port.x - 18, port.y - 12, 36, 24);
+      g.lineStyle(1.5, 0x94a3b8, 0.65);
+      g.strokeRect(port.x - 18, port.y - 12, 36, 24);
+    }
+
+    // 7. Terminales interactivas funcionales (Etapa 4.1: Hangar y Taller)
+    for (const term of STATION_TERMINAL_LIST) {
+      // Anillo de alcance de interacción peatonal en suelo
+      g.lineStyle(1.5, term.accentColor, 0.22);
+      g.strokeCircle(term.x, term.y, term.interactionRadiusPx);
+
+      // Plataforma octogonal de la terminal
+      const r = term.structureRadiusPx;
+      g.fillStyle(0x0b1d28, 0.96);
+      g.fillCircle(term.x, term.y, r + 6);
+      g.lineStyle(2.5, term.accentColor, 0.85);
+      g.strokeCircle(term.x, term.y, r + 6);
+
+      // Núcleo geométrico holográfico
+      g.fillStyle(term.accentColor, 0.24);
+      g.fillCircle(term.x, term.y, r - 6);
+      g.lineStyle(2, 0xe0f2fe, 0.78);
+      g.strokeRect(term.x - 12, term.y - 8, 24, 16);
+    }
+  }
+
+  private drawStaticWalls(): void {
+    const g = this.staticWallGraphics;
+    g.clear();
+
+    for (const wall of STATION_WALLS) {
+      const { minX, maxX, minY, maxY } = wall.rect;
+      const w = maxX - minX;
+      const h = maxY - minY;
+
+      switch (wall.kind) {
+        case 'OUTER_HULL': {
+          g.fillStyle(0x1e293b, 1);
+          g.fillRect(minX, minY, w, h);
+          g.lineStyle(2, 0x38bdf8, 0.72);
+          g.strokeRect(minX, minY, w, h);
+          break;
+        }
+        case 'OUTER_VIEWPORT': {
+          g.fillStyle(0x0c4a6e, 0.78);
+          g.fillRect(minX, minY, w, h);
+          g.lineStyle(2, 0x7dd3fc, 0.92);
+          g.strokeRect(minX, minY, w, h);
+          // Divisiones de cristal blindado
+          g.lineStyle(1.5, 0xbae6fd, 0.48);
+          for (let vx = minX + 62; vx < maxX; vx += 62) {
+            g.beginPath();
+            g.moveTo(vx, minY + 2);
+            g.lineTo(vx, maxY - 2);
+            g.strokePath();
+          }
+          break;
+        }
+        case 'EXPANSION_BULKHEAD': {
+          g.fillStyle(0x27272a, 1);
+          g.fillRect(minX, minY, w, h);
+          g.lineStyle(2, 0xf59e0b, 0.78);
+          g.strokeRect(minX, minY, w, h);
+          break;
+        }
+        case 'INTERIOR_PARTITION':
+        default: {
+          g.fillStyle(0x162431, 1);
+          g.fillRect(minX, minY, w, h);
+          g.lineStyle(1.5, 0x475569, 0.85);
+          g.strokeRect(minX, minY, w, h);
+          break;
+        }
+      }
+    }
+
+    // Marcos fijos en los extremos de cada abertura de las 30 puertas interiores
+    for (const door of STATION_INTERIOR_DOORS) {
+      const accent = getDoorAccentColor(door.kind);
+      const { minX, maxX, minY, maxY } = door.leafRect;
+      g.fillStyle(accent, 0.85);
+      if (door.orientation === 'HORIZONTAL') {
+        g.fillRect(minX - 4, minY - 2, 6, maxY - minY + 4);
+        g.fillRect(maxX - 2, minY - 2, 6, maxY - minY + 4);
+      } else {
+        g.fillRect(minX - 2, minY - 4, maxX - minX + 4, 6);
+        g.fillRect(minX - 2, maxY - 2, maxX - minX + 4, 6);
+      }
+    }
+
+    // Emisores del Escudo Magnético Sur
+    const shieldRect = STATION_SOUTH_MAGNETIC_SHIELD.leafRect;
+    g.fillStyle(0x0ea5e9, 1);
+    g.fillRect(shieldRect.minX - 10, shieldRect.minY - 4, 14, 32);
+    g.fillRect(shieldRect.maxX - 4, shieldRect.minY - 4, 14, 32);
+    g.lineStyle(2, 0xe0f2fe, 0.9);
+    g.strokeRect(shieldRect.minX - 10, shieldRect.minY - 4, 14, 32);
+    g.strokeRect(shieldRect.maxX - 4, shieldRect.minY - 4, 14, 32);
+  }
+
+  private createStaticLabels(): void {
+    // Títulos de las 9 instalaciones
+    for (const room of STATION_ROOMS) {
+      const accentCss = numberColorToCssHex(room.accentColor);
+      const labelY =
+        room.id === 'HANGAR_MAIN'
+          ? HANGAR_UPPER_WALKWAY_RECT.minY + 24
+          : room.id === 'WORKSHOP' ||
+              room.id === 'REACTOR' ||
+              room.id === 'SECURITY'
+            ? room.bounds.minY + 38
+            : room.centerY;
+
+      const title = this.scene.add
+        .text(room.centerX, labelY, room.name.toUpperCase(), {
+          fontFamily: 'monospace',
+          fontSize: room.id === 'HANGAR_MAIN' ? '20px' : '16px',
+          fontStyle: 'bold',
+          color: accentCss,
+          stroke: '#020617',
+          strokeThickness: 4,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.76)
+        .setDepth(-1);
+      this.labels.push(title);
+
+      if (room.isRestricted) {
+        const sub = this.scene.add
+          .text(room.centerX, labelY + 22, 'ZONA RESTRINGIDA', {
+            fontFamily: 'monospace',
+            fontSize: '10px',
+            color: '#fca5a5',
+            stroke: '#020617',
+            strokeThickness: 3,
+          })
+          .setOrigin(0.5)
+          .setAlpha(0.72)
+          .setDepth(-1);
+        this.labels.push(sub);
+      }
+    }
+
+    // Etiquetas de las 8 bahías (B-1..B-8) + espacio para nombre del dueño
+    for (const bay of HANGAR_BAYS) {
+      const bayCode = this.scene.add
+        .text(bay.shipX, bay.shipY + bay.bayRadiusPx + 18, bay.code, {
+          fontFamily: 'monospace',
+          fontSize: '13px',
+          fontStyle: 'bold',
+          color: '#fbbf24',
+          stroke: '#020617',
+          strokeThickness: 3,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.88)
+        .setDepth(-1);
+      this.labels.push(bayCode);
+
+      const ownerLabel = this.scene.add
+        .text(bay.pilotSpawnX, bay.pilotSpawnY - 24, '', {
+          fontFamily: 'monospace',
+          fontSize: '10px',
+          color: '#94a3b8',
+          stroke: '#020617',
+          strokeThickness: 3,
+        })
+        .setOrigin(0.5)
+        .setDepth(-1)
+        .setVisible(false);
+      this.labels.push(ownerLabel);
+      this.bayOwnerLabels.set(bay.index, ownerLabel);
+    }
+
+    // Etiqueta del Escudo Magnético Sur
+    const shieldLabel = this.scene.add
+      .text(
+        STATION_SOUTH_MAGNETIC_SHIELD.centerX,
+        STATION_SOUTH_MAGNETIC_SHIELD.leafRect.maxY + 20,
+        'ESCUDO MAGNÉTICO SUR · SOLO NAVES',
+        {
+          fontFamily: 'monospace',
+          fontSize: '12px',
+          fontStyle: 'bold',
+          color: '#7dd3fc',
+          stroke: '#020617',
+          strokeThickness: 3,
+        }
+      )
+      .setOrigin(0.5)
+      .setAlpha(0.85)
+      .setDepth(7);
+    this.labels.push(shieldLabel);
+
+    // Etiquetas de los 4 puertos de expansión sellados
+    for (const port of STATION_EXPANSION_PORTS) {
+      const portText = this.scene.add
+        .text(port.x, port.y, port.id, {
+          fontFamily: 'monospace',
+          fontSize: '9px',
+          fontStyle: 'bold',
+          color: '#cbd5e1',
+          stroke: '#020617',
+          strokeThickness: 2,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.72)
+        .setDepth(5);
+      this.labels.push(portText);
+    }
+
+    // Etiquetas de las Terminales Interactivas de Hangar y Taller (Etapa 4.1)
+    for (const term of STATION_TERMINAL_LIST) {
+      const termColor = numberColorToCssHex(term.accentColor);
+      const termLabel = this.scene.add
+        .text(
+          term.x,
+          term.y + term.structureRadiusPx + 18,
+          `${term.shortLabel} [F]`,
+          {
+            fontFamily: 'monospace',
+            fontSize: '11px',
+            fontStyle: 'bold',
+            color: termColor,
+            stroke: '#020617',
+            strokeThickness: 3,
+          }
+        )
+        .setOrigin(0.5)
+        .setAlpha(0.92)
+        .setDepth(5);
+      this.labels.push(termLabel);
+    }
+
+    // Etiquetas de las 6 Cámaras de Vigilancia y 4 Torretas Interiores (Etapa 4.2)
+    for (const cam of STATION_SECURITY_CAMERAS) {
+      const camLabel = this.scene.add
+        .text(cam.x, cam.y - 16, cam.code, {
+          fontFamily: 'monospace',
+          fontSize: '9px',
+          fontStyle: 'bold',
+          color: '#38bdf8',
+          stroke: '#020617',
+          strokeThickness: 2,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.8)
+        .setDepth(5);
+      this.labels.push(camLabel);
+    }
+
+    for (const turret of STATION_INTERIOR_TURRETS) {
+      const turLabel = this.scene.add
+        .text(turret.x, turret.y + 22, turret.code, {
+          fontFamily: 'monospace',
+          fontSize: '9px',
+          fontStyle: 'bold',
+          color: '#fbbf24',
+          stroke: '#020617',
+          strokeThickness: 2,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.85)
+        .setDepth(5);
+      this.labels.push(turLabel);
+    }
+  }
+
+  public update(state: StationRenderUpdateState): void {
+    if (this.destroyed) return;
+
+    const dtSec = Math.max(0.001, Math.min(0.1, state.deltaMs / 1000));
+    const pulse = 0.5 + 0.5 * Math.sin(state.timeMs * 0.006);
+
+    // 1. Bahías dinámicas (dueños, resaltado local, arco de reparación pasiva)
+    const bayG = this.dynamicBayGraphics;
+    bayG.clear();
+
+    const statusByBay = new Map<number, StationBayVisualStatus>();
+    for (const status of state.bayStatuses) {
+      statusByBay.set(status.bayIndex, status);
+    }
+
+    for (const bay of HANGAR_BAYS) {
+      const status = statusByBay.get(bay.index);
+      const ownerLabel = this.bayOwnerLabels.get(bay.index);
+
+      if (!status) {
+        if (ownerLabel) ownerLabel.setVisible(false);
+        continue;
+      }
+
+      const ownerColor = cssHexToNumberColor(status.ownerColorHex, 0x38bdf8);
+
+      // Anillo de asignación de bahía
+      bayG.lineStyle(
+        status.isLocalBay ? 3 : 2,
+        ownerColor,
+        status.isLocalBay ? 0.65 + pulse * 0.3 : 0.45
+      );
+      bayG.strokeCircle(bay.shipX, bay.shipY, bay.bayRadiusPx + 6);
+
+      // Baliza de embarque/desembarque en la bahía del jugador local
+      if (status.isLocalBay) {
+        const beaconAlpha = state.localCanToggleEmbark ? 0.42 + pulse * 0.45 : 0.22;
+        const beaconRadius =
+          state.localControlMode === 'PILOT'
+            ? 20 + pulse * 5
+            : bay.bayRadiusPx + 14 + pulse * 4;
+        const beaconX =
+          state.localControlMode === 'PILOT' ? bay.pilotSpawnX : bay.shipX;
+        const beaconY =
+          state.localControlMode === 'PILOT' ? bay.pilotSpawnY : bay.shipY;
+
+        bayG.lineStyle(2.5, state.localCanToggleEmbark ? 0x34d399 : 0x38bdf8, beaconAlpha);
+        bayG.strokeCircle(beaconX, beaconY, beaconRadius);
+      }
+
+      // Anillo de reparación pasiva (+1.5%/s) cuando la nave está estacionada y reparándose
+      if (status.isShipDocked && status.isRepairing) {
+        const ratio = Math.max(0.02, Math.min(1, status.repairRatio));
+        const startAngle = -Math.PI / 2;
+        const endAngle = startAngle + Math.PI * 2 * ratio;
+
+        bayG.lineStyle(4, 0x10b981, 0.28 + pulse * 0.22);
+        bayG.strokeCircle(bay.shipX, bay.shipY, bay.bayRadiusPx + 12);
+
+        bayG.lineStyle(4, 0x34d399, 0.92);
+        bayG.beginPath();
+        bayG.arc(
+          bay.shipX,
+          bay.shipY,
+          bay.bayRadiusPx + 12,
+          startAngle,
+          endAngle,
+          false
+        );
+        bayG.strokePath();
+      }
+
+      if (ownerLabel) {
+        const suffix = status.isShipDocked
+          ? status.isRepairing
+            ? ' · REP'
+            : ' · ATRACADA'
+          : '';
+        ownerLabel
+          .setText(`${status.ownerName ?? bay.code}${suffix}`)
+          .setColor(status.isLocalBay ? '#34d399' : '#cbd5e1')
+          .setVisible(true);
+      }
+    }
+
+    // 1b. Resaltado dinámico de las terminales funcionales de Hangar y Taller
+    for (const term of STATION_TERMINAL_LIST) {
+      const isNearby = state.nearbyTerminalId === term.id;
+      const isActive = state.activeTerminalId === term.id;
+      const ringRadius =
+        term.structureRadiusPx + 12 + (isNearby ? pulse * 5 : pulse * 2);
+      const ringColor = isActive
+        ? 0x34d399
+        : isNearby
+          ? 0x22d3ee
+          : term.accentColor;
+      const ringAlpha = isActive
+        ? 0.92
+        : isNearby
+          ? 0.55 + pulse * 0.4
+          : 0.25 + pulse * 0.15;
+
+      bayG.lineStyle(isNearby || isActive ? 3 : 1.5, ringColor, ringAlpha);
+      bayG.strokeCircle(term.x, term.y, ringRadius);
+
+      if (isNearby || isActive) {
+        const activeInteractRadius =
+          state.localControlMode === 'SHIP'
+            ? term.shipInteractionRadiusPx
+            : term.interactionRadiusPx;
+        bayG.lineStyle(2, ringColor, 0.28 + pulse * 0.2);
+        bayG.strokeCircle(term.x, term.y, activeInteractRadius);
+      }
+    }
+
+    // 1c. Anillo térmico del Reactor Central (2480, 2500) y sistemas de Seguridad (Cámaras y Torretas)
+    const reactorColor =
+      state.reactorStatus === 'CRITICAL'
+        ? 0xef4444
+        : state.reactorStatus === 'OVERDRIVE'
+          ? 0xf59e0b
+          : state.reactorStatus === 'SAFE_MODE'
+            ? 0x38bdf8
+            : state.reactorStatus === 'ELEVATED'
+              ? 0xfbbf24
+              : 0x10b981;
+    bayG.lineStyle(2.5, reactorColor, 0.35 + pulse * 0.35);
+    bayG.strokeCircle(2480, 2500, 74 + pulse * 6);
+    bayG.lineStyle(1.5, reactorColor, 0.2 + pulse * 0.18);
+    bayG.strokeCircle(2480, 2500, 108);
+
+    // Conos de visión geométricos de las 6 Cámaras de Vigilancia
+    for (const cam of STATION_SECURITY_CAMERAS) {
+      const isCamActive = state.activeCameraIds
+        ? state.activeCameraIds.has(cam.id)
+        : true;
+      if (isCamActive) {
+        const startA = cam.facingAngleRad - cam.fovAngleRad / 2;
+        const endA = cam.facingAngleRad + cam.fovAngleRad / 2;
+        const coneColor =
+          state.securityAlarmLevel === 'RED_ALERT'
+            ? 0xef4444
+            : state.securityAlarmLevel === 'ADVISORY'
+              ? 0xf59e0b
+              : 0x38bdf8;
+
+        bayG.fillStyle(coneColor, 0.06 + pulse * 0.03);
+        bayG.beginPath();
+        bayG.moveTo(cam.x, cam.y);
+        bayG.arc(cam.x, cam.y, cam.rangePx * 0.65, startA, endA, false);
+        bayG.closePath();
+        bayG.fillPath();
+
+        bayG.lineStyle(1.2, coneColor, 0.28);
+        bayG.beginPath();
+        bayG.moveTo(cam.x, cam.y);
+        bayG.arc(cam.x, cam.y, cam.rangePx * 0.65, startA, endA, false);
+        bayG.closePath();
+        bayG.strokePath();
+      }
+
+      bayG.fillStyle(isCamActive ? 0x0ea5e9 : 0x475569, 0.95);
+      bayG.fillCircle(cam.x, cam.y, 7);
+      bayG.lineStyle(1.5, isCamActive ? 0xe0f2fe : 0x64748b, 0.9);
+      bayG.strokeCircle(cam.x, cam.y, 7);
+    }
+
+    // 4 Torretas Interiores de Defensa (TUR-1..TUR-4)
+    for (const turret of STATION_INTERIOR_TURRETS) {
+      const tState =
+        state.turretStatesById?.[turret.id] ?? turret.defaultState;
+      const tColor =
+        tState === 'ARMED'
+          ? 0xef4444
+          : tState === 'STANDBY'
+            ? 0xf59e0b
+            : 0x475569;
+
+      bayG.fillStyle(0x0f172a, 0.95);
+      bayG.fillCircle(turret.x, turret.y, 15);
+      bayG.lineStyle(2, tColor, tState === 'ARMED' ? 0.95 : 0.72);
+      bayG.strokeCircle(turret.x, turret.y, 15);
+
+      if (tState === 'ARMED') {
+        bayG.lineStyle(1, 0xef4444, 0.18 + pulse * 0.14);
+        bayG.strokeCircle(turret.x, turret.y, 52);
+      }
+
+      const sweepAngle =
+        tState === 'ARMED'
+          ? turret.defaultFacingAngleRad +
+            Math.sin(state.timeMs * 0.0025 + turret.x) * 0.45
+          : turret.defaultFacingAngleRad;
+      bayG.lineStyle(3, tColor, 0.95);
+      bayG.beginPath();
+      bayG.moveTo(turret.x, turret.y);
+      bayG.lineTo(
+        turret.x + Math.cos(sweepAngle) * 19,
+        turret.y + Math.sin(sweepAngle) * 19
+      );
+      bayG.strokePath();
+    }
+
+    // 2. Animación de las 30 puertas interiores + Escudo Magnético Sur
+    const dsG = this.dynamicDoorShieldGraphics;
+    dsG.clear();
+
+    const doorAnimRate = 6.5;
+    for (const door of STATION_INTERIOR_DOORS) {
+      const isLocked = state.lockedDoorIds?.has(door.id) ?? false;
+      const isForcedOpen = state.forcedOpenDoorIds?.has(door.id) ?? false;
+      const targetOpen =
+        !isLocked && (isForcedOpen || state.openDoorIds.has(door.id)) ? 1 : 0;
+      const prevOpen = this.doorOpenProgress.get(door.id) ?? 0;
+      const nextOpen =
+        prevOpen + (targetOpen - prevOpen) * Math.min(1, dtSec * doorAnimRate);
+      const clampedOpen = Math.abs(targetOpen - nextOpen) < 0.01 ? targetOpen : nextOpen;
+      this.doorOpenProgress.set(door.id, clampedOpen);
+
+      const accent = isLocked
+        ? 0xef4444
+        : isForcedOpen
+          ? 0x10b981
+          : getDoorAccentColor(door.kind);
+      const { minX, maxX, minY, maxY } = door.leafRect;
+
+      // Indicador luminoso de umbral cuando la puerta está abierta
+      if (clampedOpen > 0.15) {
+        dsG.lineStyle(1.5, accent, 0.25 * clampedOpen);
+        if (door.orientation === 'HORIZONTAL') {
+          dsG.beginPath();
+          dsG.moveTo(minX, door.centerY);
+          dsG.lineTo(maxX, door.centerY);
+          dsG.strokePath();
+        } else {
+          dsG.beginPath();
+          dsG.moveTo(door.centerX, minY);
+          dsG.lineTo(door.centerX, maxY);
+          dsG.strokePath();
+        }
+      }
+
+      // Hojas correderas dobles que se retraen hacia los marcos laterales
+      const closedFraction = 1 - clampedOpen;
+      if (closedFraction > 0.04) {
+        const halfSpan = (door.widthPx / 2) * closedFraction;
+        dsG.fillStyle(isLocked ? 0x450a0a : 0x0f172a, 0.94);
+        dsG.lineStyle(isLocked ? 2.2 : 1.5, accent, 0.9);
+
+        if (door.orientation === 'HORIZONTAL') {
+          const leafH = maxY - minY - 4;
+          const leafY = minY + 2;
+          // Hoja izquierda
+          dsG.fillRect(minX, leafY, halfSpan, leafH);
+          dsG.strokeRect(minX, leafY, halfSpan, leafH);
+          // Hoja derecha
+          dsG.fillRect(maxX - halfSpan, leafY, halfSpan, leafH);
+          dsG.strokeRect(maxX - halfSpan, leafY, halfSpan, leafH);
+        } else {
+          const leafW = maxX - minX - 4;
+          const leafX = minX + 2;
+          // Hoja superior
+          dsG.fillRect(leafX, minY, leafW, halfSpan);
+          dsG.strokeRect(leafX, minY, leafW, halfSpan);
+          // Hoja inferior
+          dsG.fillRect(leafX, maxY - halfSpan, leafW, halfSpan);
+          dsG.strokeRect(leafX, maxY - halfSpan, leafW, halfSpan);
+        }
+      }
+    }
+
+    // 3. Campo energético animado del Escudo Magnético Sur (`D-SHIELD-SUR`)
+    const sr = STATION_SOUTH_MAGNETIC_SHIELD.leafRect;
+    const sw = sr.maxX - sr.minX;
+    const sh = sr.maxY - sr.minY;
+
+    dsG.fillStyle(0x0ea5e9, 0.16 + pulse * 0.14);
+    dsG.fillRect(sr.minX, sr.minY, sw, sh);
+
+    dsG.lineStyle(2.5, 0x38bdf8, 0.65 + pulse * 0.3);
+    dsG.beginPath();
+    dsG.moveTo(sr.minX, sr.minY + 4);
+    dsG.lineTo(sr.maxX, sr.minY + 4);
+    dsG.moveTo(sr.minX, sr.maxY - 4);
+    dsG.lineTo(sr.maxX, sr.maxY - 4);
+    dsG.strokePath();
+
+    // Onda sinusoidal de plasma recorriendo la barrera
+    dsG.lineStyle(2, 0xbae6fd, 0.72);
+    dsG.beginPath();
+    const waveMidY = (sr.minY + sr.maxY) / 2;
+    const phase = state.timeMs * 0.008;
+    for (let x = sr.minX; x <= sr.maxX; x += 20) {
+      const y = waveMidY + Math.sin((x - sr.minX) * 0.035 + phase) * 5;
+      if (x === sr.minX) {
+        dsG.moveTo(x, y);
+      } else {
+        dsG.lineTo(x, y);
+      }
+    }
+    dsG.strokePath();
+  }
+
+  public setVisible(visible: boolean): void {
+    if (this.destroyed) return;
+    this.staticFloorGraphics.setVisible(visible);
+    this.dynamicBayGraphics.setVisible(visible);
+    this.staticWallGraphics.setVisible(visible);
+    this.dynamicDoorShieldGraphics.setVisible(visible);
+    for (const label of this.labels) {
+      label.setVisible(visible);
+    }
+  }
+
+  public destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.staticFloorGraphics.destroy();
+    this.dynamicBayGraphics.destroy();
+    this.staticWallGraphics.destroy();
+    this.dynamicDoorShieldGraphics.destroy();
+    for (const label of this.labels) {
+      label.destroy();
+    }
+    this.labels.length = 0;
+    this.bayOwnerLabels.clear();
+  }
+}

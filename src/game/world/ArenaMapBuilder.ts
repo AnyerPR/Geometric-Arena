@@ -7,13 +7,13 @@ import { ArenaConfigSpec } from '../config/ArenaConfig';
  */
 export class ArenaMapBuilder {
   private readonly scene: Phaser.Scene;
-  private readonly config: ArenaConfigSpec;
+  private config: ArenaConfigSpec;
   private floorGraphics!: Phaser.GameObjects.Graphics;
   private borderGraphics!: Phaser.GameObjects.Graphics;
 
   constructor(scene: Phaser.Scene, config: ArenaConfigSpec) {
     this.scene = scene;
-    this.config = config;
+    this.config = { ...config };
   }
 
   public build(): void {
@@ -30,6 +30,33 @@ export class ArenaMapBuilder {
 
     this.drawGeometricGrid();
     this.drawArenaBoundaries();
+  }
+
+  public resizeWorld(worldWidth: number, worldHeight: number): void {
+    if (
+      !Number.isFinite(worldWidth) ||
+      !Number.isFinite(worldHeight) ||
+      worldWidth <= 0 ||
+      worldHeight <= 0
+    ) {
+      return;
+    }
+    if (
+      this.config.worldWidth === worldWidth &&
+      this.config.worldHeight === worldHeight
+    ) {
+      return;
+    }
+    this.config = {
+      ...this.config,
+      worldWidth,
+      worldHeight,
+    };
+    this.scene.physics.world.setBounds(0, 0, worldWidth, worldHeight, true, true, true, true);
+    if (this.floorGraphics && this.borderGraphics) {
+      this.drawGeometricGrid();
+      this.drawArenaBoundaries();
+    }
   }
 
   private drawGeometricGrid(): void {
