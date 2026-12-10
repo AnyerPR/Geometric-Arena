@@ -674,6 +674,9 @@ export class ServerWorldSimulation {
     const toRemoveProjectiles: string[] = [];
 
     state.projectiles.forEach((proj, projId) => {
+      if (proj.faction === 'PILOT') {
+        return;
+      }
       const rt = progression.getProjectileRuntime(projId);
       if (!rt || rt.consumed) {
         toRemoveProjectiles.push(projId);

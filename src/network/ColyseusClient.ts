@@ -5,15 +5,59 @@ import { calculateRequiredXpForLevel } from '../../shared/config/ExperienceConfi
 import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import {
+  DEFAULT_AVAILABLE_LAB_SAMPLE_IDS,
+  DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS,
   getShipCalibrationProfileById,
+  isValidCoopResearchProjectId,
+  isValidHostOperationDirectiveId,
+  isValidLabSampleId,
+  isValidMedicalEmergencyProtocolId,
+  isValidMedicalPodId,
+  isValidPilotActiveWeaponSlot,
+  isValidPilotAmmoTypeId,
+  isValidPilotAnimState,
+  isValidPilotLoadoutProfileSlotId,
+  isValidPilotMeleeId,
+  isValidPilotShieldId,
+  isValidPilotUtilityId,
+  isValidPilotWeaponId,
+  isValidResearchNodeId,
   isValidSecurityTurretId,
+  isValidStationAnomalySignalId,
+  isValidStationMissionId,
+  isValidStationScanSectorId,
+  parseTrainingTargetsStateCsv,
   PILOT_BASE_MAX_HP,
+  PILOT_MOVEMENT_COMBAT_CONFIG,
+  STATION_COOP_PROJECTS_CATALOG,
   STATION_INTERIOR_TURRETS,
+  STATION_MEDICAL_PODS,
+  STATION_MISSIONS_CATALOG,
   STATION_REACTOR_CONFIG,
   STATION_SECURITY_CAMERAS,
+  type CommsHistoryEventEntry,
+  type CoopResearchProjectId,
+  type HostOperationDirectiveId,
+  type LabDiscoveryLogEntry,
+  type LabSampleId,
+  type MedicalEmergencyProtocolId,
+  type MedicalPodId,
+  type MedicalPodStatus,
+  type OperationsHistoryEntry,
+  type PilotActiveWeaponSlot,
+  type PilotAmmoTypeId,
+  type PilotAnimState,
+  type PilotEquipmentItemId,
+  type PilotLoadoutProfileSlotId,
+  type PilotMeleeId,
+  type PilotSavedLoadoutProfile,
+  type PilotShieldId,
+  type PilotUtilityId,
+  type PilotWeaponId,
   type ReactorCircuitId,
   type ReactorCircuitLevel,
   type ReactorOperationalMode,
+  type ResearchNodeId,
   type SecurityAlarmLevel,
   type SecurityCameraId,
   type SecurityDoorControlMode,
@@ -21,7 +65,21 @@ import {
   type SecurityTurretId,
   type SecurityTurretState,
   type ShipCalibrationProfileId,
+  type StationAlertEntry,
+  type StationAnomalySignalId,
+  type StationMissionId,
+  type StationMissionStatus,
+  type StationScanSectorId,
+  type TrainingTargetRuntimeSnapshot,
 } from '../../shared/config/SpaceStationConfig';
+import {
+  parseGroundBarriersStateCsv,
+  type GroundBarrierRuntimeSnapshot,
+  type GroundEnemyAIState,
+  type GroundEnemyAnimState,
+  type GroundEnemyClassId,
+  type GroundEnemyTelegraphKind,
+} from '../../shared/config/GroundEnemyConfig';
 import { BASE_WEAPON_HEAT_CONFIG } from '../../shared/config/WeaponHeatConfig';
 import {
   ARENA_ROOM_NAME,
@@ -32,12 +90,18 @@ import {
   normalizeRoomCode,
   PHASE1_MESSAGE_TYPES,
   sanitizePlayerName,
+  type ArsenalActionPayload,
+  type CommunicationsActionPayload,
   type EmbarkResultPayload,
   type EvolutionResultPayload,
+  type InfirmaryActionPayload,
+  type LaboratoryActionPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventPayload,
   type OnlineRoomPhase,
+  type OperationsActionPayload,
   type Phase1PlayerInputPayload,
+  type PilotCombatActionPayload,
   type PlayerControlMode,
   type PlayerToggleEmbarkPayload,
   type ReactorControlActionType,
@@ -166,6 +230,55 @@ export interface OnlinePlayerSnapshot {
   readonly shipY: number;
   readonly shipRotation: number;
   readonly calibrationProfileId: ShipCalibrationProfileId;
+
+  // Etapa 4.3 — Enfermería y Arsenal (inventario médico y perfil personal del piloto)
+  readonly medkitsCount: number;
+  readonly activeMedicalPodId: MedicalPodId | null;
+  readonly emergencyProtocolId: MedicalEmergencyProtocolId;
+  readonly unlockedPilotEquipmentIds: readonly PilotEquipmentItemId[];
+  readonly equippedWeaponId: PilotWeaponId | '';
+  readonly equippedShieldId: PilotShieldId;
+  readonly equippedUtilityId: PilotUtilityId;
+  readonly configuredAmmoType: PilotAmmoTypeId;
+  readonly configuredAmmoReserve: number;
+  readonly activeLoadoutSlotId: PilotLoadoutProfileSlotId;
+  readonly savedLoadoutProfiles: Partial<
+    Record<PilotLoadoutProfileSlotId, PilotSavedLoadoutProfile>
+  >;
+
+  // Etapa 4.4 — Laboratorio y Misiones Individuales del Centro de Operaciones
+  readonly availableLabSampleIds: readonly LabSampleId[];
+  readonly analyzedLabSampleIds: readonly LabSampleId[];
+  readonly activeResearchId: ResearchNodeId | null;
+  readonly activeResearchProgressPct: number;
+  readonly completedResearchIds: readonly ResearchNodeId[];
+  readonly activeIndividualMissionIds: readonly StationMissionId[];
+  readonly individualMissionProgressById: Readonly<Record<string, number>>;
+  readonly claimedMissionRewardIds: readonly StationMissionId[];
+
+  // Etapa 5.1 — Combate Terrestre de Pilotos
+  readonly equippedMeleeId: PilotMeleeId | '';
+  readonly activePilotWeaponSlot: PilotActiveWeaponSlot;
+  readonly pilotMagAmmo: number;
+  readonly pilotReloadRemainingMs: number;
+  readonly pilotStamina: number;
+  readonly pilotMaxStamina: number;
+  readonly pilotAnimState: PilotAnimState;
+  readonly pilotActiveAttackId: string;
+  readonly pilotComboStep: number;
+  readonly pilotComboWindowRemainingMs: number;
+  readonly pilotAttackCooldownRemainingMs: number;
+  readonly pilotDodgeRemainingMs: number;
+  readonly pilotDodgeCooldownRemainingMs: number;
+  readonly pilotIsBlocking: boolean;
+  readonly pilotIncapacitated: boolean;
+  readonly pilotRecoveryRemainingMs: number;
+}
+
+export interface OnlineMedicalPodSnapshot {
+  readonly id: MedicalPodId;
+  readonly status: MedicalPodStatus;
+  readonly occupantSessionId: string | null;
 }
 
 export interface OnlinePolygonSnapshot {
@@ -193,10 +306,36 @@ export interface OnlineEnemySnapshot {
   readonly telegraphRangePx: number;
 }
 
+export interface OnlineGroundEnemySnapshot {
+  readonly id: string;
+  readonly classId: GroundEnemyClassId;
+  readonly name: string;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly facingAngle: number;
+  readonly aimAngle: number;
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly shieldHp: number;
+  readonly aiState: GroundEnemyAIState;
+  readonly animState: GroundEnemyAnimState;
+  readonly weaponId: string;
+  readonly magAmmo: number;
+  readonly maxMagAmmo: number;
+  readonly telegraphActive: boolean;
+  readonly telegraphKind: GroundEnemyTelegraphKind;
+  readonly telegraphProgress: number;
+  readonly telegraphAngle: number;
+  readonly telegraphRangePx: number;
+  readonly hasDefensiveBuff: boolean;
+}
+
 export interface OnlineProjectileSnapshot {
   readonly id: string;
   readonly ownerSessionId: string;
-  readonly faction: 'PLAYER' | 'ENEMY';
+  readonly faction: 'PLAYER' | 'ENEMY' | 'PILOT' | 'GROUND_ENEMY';
   readonly x: number;
   readonly y: number;
   readonly vx: number;
@@ -206,6 +345,11 @@ export interface OnlineProjectileSnapshot {
   readonly shape: ProjectileShapeType;
   readonly trailLength: number;
   readonly isDevastator: boolean;
+}
+
+export interface OnlineCoopMissionSnapshot {
+  readonly status: StationMissionStatus;
+  readonly progress: number;
 }
 
 export interface OnlineStationSystemsSnapshot {
@@ -228,6 +372,35 @@ export interface OnlineStationSystemsSnapshot {
   readonly turretStatesById: Readonly<Record<SecurityTurretId, SecurityTurretState>>;
   readonly securityAlarmLevel: SecurityAlarmLevel;
   readonly securityLogs: readonly SecurityEventLogEntry[];
+  readonly medicalPodsById: Readonly<
+    Record<MedicalPodId, OnlineMedicalPodSnapshot>
+  >;
+
+  // Etapa 4.4 — Laboratorio, Comunicaciones y Centro de Operaciones (estado compartido de sala)
+  readonly coopProjectsProgressById: Readonly<
+    Record<CoopResearchProjectId, number>
+  >;
+  readonly labDiscoveryHistory: readonly LabDiscoveryLogEntry[];
+  readonly commsScanBoostRemainingMs: number;
+  readonly commsSectorScanCooldownMs: number;
+  readonly commsAnomalyScanCooldownMs: number;
+  readonly lastScannedSectorId: StationScanSectorId | null;
+  readonly decodedAnomalyIds: readonly StationAnomalySignalId[];
+  readonly commsHistory: readonly CommsHistoryEventEntry[];
+  readonly stationAlerts: readonly StationAlertEntry[];
+  readonly coopMissionsById: Readonly<
+    Record<StationMissionId, OnlineCoopMissionSnapshot>
+  >;
+  readonly activeHostDirectiveId: HostOperationDirectiveId;
+  readonly operationsHistory: readonly OperationsHistoryEntry[];
+
+  // Etapa 5.1 — Objetivos Holográficos de Entrenamiento en el Arsenal
+  readonly trainingTargetsStateCsv: string;
+  readonly trainingTargets: readonly TrainingTargetRuntimeSnapshot[];
+
+  // Etapa 5.2 — Barreras Energéticas Temporales de Ingenieros de Apoyo
+  readonly groundBarriersStateCsv: string;
+  readonly groundBarriers: readonly GroundBarrierRuntimeSnapshot[];
 }
 
 export interface OnlineSessionSnapshot {
@@ -249,6 +422,7 @@ export interface OnlineSessionSnapshot {
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
   readonly enemies: readonly OnlineEnemySnapshot[];
+  readonly groundEnemies: readonly OnlineGroundEnemySnapshot[];
   readonly projectiles: readonly OnlineProjectileSnapshot[];
   readonly errorMessage: string | null;
   readonly noticeMessage: string | null;
@@ -277,6 +451,40 @@ interface RawColyseusPlayerEconomyState {
   slot2CooldownRemainingMs?: number;
   activeAuxSpeedMultiplier?: number;
   activeTemporalDamageReductionPct?: number;
+  medkitsCount?: number;
+  activeMedicalPodId?: string;
+  emergencyProtocolId?: string;
+  unlockedPilotEquipmentCsv?: string;
+  equippedWeaponId?: string;
+  equippedShieldId?: string;
+  equippedUtilityId?: string;
+  configuredAmmoType?: string;
+  configuredAmmoReserve?: number;
+  activeLoadoutSlotId?: string;
+  savedLoadoutProfilesJson?: string;
+  availableLabSamplesCsv?: string;
+  analyzedLabSamplesCsv?: string;
+  activeResearchId?: string;
+  activeResearchProgressPct?: number;
+  completedResearchIdsCsv?: string;
+  activeIndividualMissionIdsCsv?: string;
+  individualMissionProgressJson?: string;
+  claimedMissionRewardIdsCsv?: string;
+  equippedMeleeId?: string;
+  activePilotWeaponSlot?: string;
+  pilotMagAmmo?: number;
+  pilotReloadRemainingMs?: number;
+  pilotStamina?: number;
+  pilotAnimState?: string;
+  pilotActiveAttackId?: string;
+  pilotComboStep?: number;
+  pilotComboWindowRemainingMs?: number;
+  pilotAttackCooldownRemainingMs?: number;
+  pilotDodgeRemainingMs?: number;
+  pilotDodgeCooldownRemainingMs?: number;
+  pilotIsBlocking?: boolean;
+  pilotIncapacitated?: boolean;
+  pilotRecoveryRemainingMs?: number;
 }
 
 interface RawColyseusPlayerState {
@@ -378,6 +586,32 @@ interface RawColyseusEnemyState {
   telegraphRangePx?: number;
 }
 
+interface RawColyseusGroundEnemyState {
+  id?: string;
+  classId?: string;
+  name?: string;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  facingAngle?: number;
+  aimAngle?: number;
+  hp?: number;
+  maxHp?: number;
+  shieldHp?: number;
+  aiState?: string;
+  animState?: string;
+  weaponId?: string;
+  magAmmo?: number;
+  maxMagAmmo?: number;
+  telegraphActive?: boolean;
+  telegraphKind?: string;
+  telegraphProgress?: number;
+  telegraphAngle?: number;
+  telegraphRangePx?: number;
+  hasDefensiveBuff?: boolean;
+}
+
 interface RawColyseusProjectileState {
   id?: string;
   ownerSessionId?: string;
@@ -413,6 +647,21 @@ interface RawColyseusStationSystemsState {
   turretStatesCsv?: string;
   securityAlarmLevel?: string;
   securityLogsJson?: string;
+  medicalPodsCsv?: string;
+  coopProjectsProgressCsv?: string;
+  labDiscoveryHistoryJson?: string;
+  commsScanBoostRemainingMs?: number;
+  commsSectorScanCooldownMs?: number;
+  commsAnomalyScanCooldownMs?: number;
+  lastScannedSectorId?: string;
+  decodedAnomalyIdsCsv?: string;
+  commsHistoryJson?: string;
+  stationAlertsJson?: string;
+  coopMissionsStateCsv?: string;
+  activeHostDirectiveId?: string;
+  operationsHistoryJson?: string;
+  trainingTargetsStateCsv?: string;
+  groundBarriersStateCsv?: string;
 }
 
 interface RawColyseusArenaState {
@@ -437,6 +686,12 @@ interface RawColyseusArenaState {
   };
   enemies?: {
     forEach: (cb: (value: RawColyseusEnemyState, key: string) => void) => void;
+    size?: number;
+  };
+  groundEnemies?: {
+    forEach: (
+      cb: (value: RawColyseusGroundEnemyState, key: string) => void
+    ) => void;
     size?: number;
   };
   projectiles?: {
@@ -593,12 +848,39 @@ function parseAlarmLevel(raw: string | undefined): SecurityAlarmLevel {
   return 'NORMAL';
 }
 
+function createDefaultCoopProjectsProgress(): Record<CoopResearchProjectId, number> {
+  const map = {} as Record<CoopResearchProjectId, number>;
+  for (const proj of STATION_COOP_PROJECTS_CATALOG) {
+    map[proj.id] = 0;
+  }
+  return map;
+}
+
+function createDefaultCoopMissionsById(): Record<
+  StationMissionId,
+  OnlineCoopMissionSnapshot
+> {
+  const map = {} as Record<StationMissionId, OnlineCoopMissionSnapshot>;
+  for (const mission of STATION_MISSIONS_CATALOG) {
+    if (mission.scope === 'COOPERATIVE') {
+      map[mission.id] = { status: 'AVAILABLE', progress: 0 };
+    }
+  }
+  return map;
+}
+
 export function createInitialStationSystemsSnapshot(): OnlineStationSystemsSnapshot {
   const defaultTurrets: Record<SecurityTurretId, SecurityTurretState> = {
     'TUR-1': 'STANDBY',
     'TUR-2': 'STANDBY',
     'TUR-3': 'STANDBY',
     'TUR-4': 'STANDBY',
+  };
+  const defaultPods: Record<MedicalPodId, OnlineMedicalPodSnapshot> = {
+    'MED-1': { id: 'MED-1', status: 'AVAILABLE', occupantSessionId: null },
+    'MED-2': { id: 'MED-2', status: 'AVAILABLE', occupantSessionId: null },
+    'MED-3': { id: 'MED-3', status: 'AVAILABLE', occupantSessionId: null },
+    'MED-4': { id: 'MED-4', status: 'AVAILABLE', occupantSessionId: null },
   };
   return {
     shieldsLevel: 2,
@@ -620,7 +902,34 @@ export function createInitialStationSystemsSnapshot(): OnlineStationSystemsSnaps
     turretStatesById: defaultTurrets,
     securityAlarmLevel: 'NORMAL',
     securityLogs: [],
+    medicalPodsById: defaultPods,
+    coopProjectsProgressById: createDefaultCoopProjectsProgress(),
+    labDiscoveryHistory: [],
+    commsScanBoostRemainingMs: 0,
+    commsSectorScanCooldownMs: 0,
+    commsAnomalyScanCooldownMs: 0,
+    lastScannedSectorId: null,
+    decodedAnomalyIds: [],
+    commsHistory: [],
+    stationAlerts: [],
+    coopMissionsById: createDefaultCoopMissionsById(),
+    activeHostDirectiveId: 'DIR_STANDARD_READINESS',
+    operationsHistory: [],
+    trainingTargetsStateCsv: '',
+    trainingTargets: parseTrainingTargetsStateCsv(''),
+    groundBarriersStateCsv: '',
+    groundBarriers: [],
   };
+}
+
+function parseJsonArraySafe<T>(raw: string | undefined): T[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 function extractStationSystemsSnapshot(
@@ -650,17 +959,42 @@ function extractStationSystemsSnapshot(
     }
   }
 
-  let securityLogs: SecurityEventLogEntry[] = [];
-  if (typeof raw.securityLogsJson === 'string' && raw.securityLogsJson.length > 0) {
-    try {
-      const parsed = JSON.parse(raw.securityLogsJson);
-      if (Array.isArray(parsed)) {
-        securityLogs = parsed;
-      }
-    } catch {
-      securityLogs = [];
+  const medicalPodsById: Record<MedicalPodId, OnlineMedicalPodSnapshot> = {
+    'MED-1': { id: 'MED-1', status: 'AVAILABLE', occupantSessionId: null },
+    'MED-2': { id: 'MED-2', status: 'AVAILABLE', occupantSessionId: null },
+    'MED-3': { id: 'MED-3', status: 'AVAILABLE', occupantSessionId: null },
+    'MED-4': { id: 'MED-4', status: 'AVAILABLE', occupantSessionId: null },
+  };
+  for (const pod of STATION_MEDICAL_PODS) {
+    medicalPodsById[pod.id] = {
+      id: pod.id,
+      status: 'AVAILABLE',
+      occupantSessionId: null,
+    };
+  }
+  for (const entry of parseCsvIds(raw.medicalPodsCsv)) {
+    const parts = entry.split(':');
+    const idRaw = parts[0];
+    const statusRaw = parts[1];
+    const occRaw = parts[2] ?? '';
+    if (
+      isValidMedicalPodId(idRaw) &&
+      (statusRaw === 'AVAILABLE' ||
+        statusRaw === 'OCCUPIED' ||
+        statusRaw === 'OUT_OF_SERVICE')
+    ) {
+      medicalPodsById[idRaw] = {
+        id: idRaw,
+        status: statusRaw,
+        occupantSessionId:
+          statusRaw === 'OCCUPIED' && occRaw.length > 0 ? occRaw : null,
+      };
     }
   }
+
+  const securityLogs = parseJsonArraySafe<SecurityEventLogEntry>(
+    raw.securityLogsJson
+  );
 
   const defaultCameraIds = STATION_SECURITY_CAMERAS.map((c) => c.id);
   const rawCameras =
@@ -669,6 +1003,40 @@ function extractStationSystemsSnapshot(
       : defaultCameraIds;
   const activeCameraIds = rawCameras.filter((id): id is SecurityCameraId =>
     STATION_SECURITY_CAMERAS.some((c) => c.id === id)
+  );
+
+  const coopProjectsProgressById = createDefaultCoopProjectsProgress();
+  for (const entry of parseCsvIds(raw.coopProjectsProgressCsv)) {
+    const [idRaw, valRaw] = entry.split(':');
+    const num = Number(valRaw);
+    if (
+      isValidCoopResearchProjectId(idRaw) &&
+      Number.isFinite(num) &&
+      num >= 0
+    ) {
+      coopProjectsProgressById[idRaw] = Math.round(num);
+    }
+  }
+
+  const coopMissionsById = createDefaultCoopMissionsById();
+  for (const entry of parseCsvIds(raw.coopMissionsStateCsv)) {
+    const [idRaw, statusRaw, progRaw] = entry.split(':');
+    const prog = Number(progRaw);
+    if (
+      isValidStationMissionId(idRaw) &&
+      (statusRaw === 'AVAILABLE' ||
+        statusRaw === 'ACTIVE' ||
+        statusRaw === 'COMPLETED')
+    ) {
+      coopMissionsById[idRaw] = {
+        status: statusRaw,
+        progress: Number.isFinite(prog) && prog >= 0 ? Math.round(prog) : 0,
+      };
+    }
+  }
+
+  const decodedAnomalyIds = parseCsvIds(raw.decodedAnomalyIdsCsv).filter(
+    (id): id is StationAnomalySignalId => isValidStationAnomalySignalId(id)
   );
 
   return {
@@ -707,6 +1075,60 @@ function extractStationSystemsSnapshot(
     turretStatesById,
     securityAlarmLevel: parseAlarmLevel(raw.securityAlarmLevel),
     securityLogs,
+    medicalPodsById,
+    coopProjectsProgressById,
+    labDiscoveryHistory: parseJsonArraySafe<LabDiscoveryLogEntry>(
+      raw.labDiscoveryHistoryJson
+    ),
+    commsScanBoostRemainingMs:
+      typeof raw.commsScanBoostRemainingMs === 'number'
+        ? raw.commsScanBoostRemainingMs
+        : 0,
+    commsSectorScanCooldownMs:
+      typeof raw.commsSectorScanCooldownMs === 'number'
+        ? raw.commsSectorScanCooldownMs
+        : 0,
+    commsAnomalyScanCooldownMs:
+      typeof raw.commsAnomalyScanCooldownMs === 'number'
+        ? raw.commsAnomalyScanCooldownMs
+        : 0,
+    lastScannedSectorId: isValidStationScanSectorId(raw.lastScannedSectorId)
+      ? raw.lastScannedSectorId
+      : null,
+    decodedAnomalyIds,
+    commsHistory: parseJsonArraySafe<CommsHistoryEventEntry>(
+      raw.commsHistoryJson
+    ),
+    stationAlerts: parseJsonArraySafe<StationAlertEntry>(
+      raw.stationAlertsJson
+    ),
+    coopMissionsById,
+    activeHostDirectiveId: isValidHostOperationDirectiveId(
+      raw.activeHostDirectiveId
+    )
+      ? raw.activeHostDirectiveId
+      : 'DIR_STANDARD_READINESS',
+    operationsHistory: parseJsonArraySafe<OperationsHistoryEntry>(
+      raw.operationsHistoryJson
+    ),
+    trainingTargetsStateCsv:
+      typeof raw.trainingTargetsStateCsv === 'string'
+        ? raw.trainingTargetsStateCsv
+        : '',
+    trainingTargets: parseTrainingTargetsStateCsv(
+      typeof raw.trainingTargetsStateCsv === 'string'
+        ? raw.trainingTargetsStateCsv
+        : ''
+    ),
+    groundBarriersStateCsv:
+      typeof raw.groundBarriersStateCsv === 'string'
+        ? raw.groundBarriersStateCsv
+        : '',
+    groundBarriers: parseGroundBarriersStateCsv(
+      typeof raw.groundBarriersStateCsv === 'string'
+        ? raw.groundBarriersStateCsv
+        : ''
+    ),
   };
 }
 
@@ -731,6 +1153,7 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     players: [],
     polygons: [],
     enemies: [],
+    groundEnemies: [],
     projectiles: [],
     errorMessage: null,
     noticeMessage: null,
@@ -1003,6 +1426,167 @@ function extractPlayersList(
       calibrationProfileId: getShipCalibrationProfileById(
         player.calibrationProfileId
       ).id,
+      medkitsCount:
+        typeof player.economy?.medkitsCount === 'number'
+          ? player.economy.medkitsCount
+          : 1,
+      activeMedicalPodId: isValidMedicalPodId(
+        player.economy?.activeMedicalPodId
+      )
+        ? player.economy.activeMedicalPodId
+        : null,
+      emergencyProtocolId: isValidMedicalEmergencyProtocolId(
+        player.economy?.emergencyProtocolId
+      )
+        ? player.economy.emergencyProtocolId
+        : 'STANDARD_TRIAGE',
+      unlockedPilotEquipmentIds: parseCsvIds(
+        player.economy?.unlockedPilotEquipmentCsv,
+        DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS
+      ) as PilotEquipmentItemId[],
+      equippedWeaponId: isValidPilotWeaponId(player.economy?.equippedWeaponId)
+        ? player.economy.equippedWeaponId
+        : player.economy?.equippedWeaponId === ''
+          ? ''
+          : 'PULSE_CARBINE',
+      equippedShieldId: isValidPilotShieldId(player.economy?.equippedShieldId)
+        ? player.economy.equippedShieldId
+        : 'AEGIS_KINETIC_VEST',
+      equippedUtilityId: isValidPilotUtilityId(
+        player.economy?.equippedUtilityId
+      )
+        ? player.economy.equippedUtilityId
+        : 'TACTICAL_SCANNER',
+      configuredAmmoType: isValidPilotAmmoTypeId(
+        player.economy?.configuredAmmoType
+      )
+        ? player.economy.configuredAmmoType
+        : 'STANDARD_CELL',
+      configuredAmmoReserve:
+        typeof player.economy?.configuredAmmoReserve === 'number' &&
+        player.economy.configuredAmmoReserve > 0
+          ? player.economy.configuredAmmoReserve
+          : 120,
+      activeLoadoutSlotId: isValidPilotLoadoutProfileSlotId(
+        player.economy?.activeLoadoutSlotId
+      )
+        ? player.economy.activeLoadoutSlotId
+        : 'ALPHA',
+      savedLoadoutProfiles: (() => {
+        const rawJson = player.economy?.savedLoadoutProfilesJson;
+        if (!rawJson) return {};
+        try {
+          const parsed = JSON.parse(rawJson);
+          if (
+            typeof parsed === 'object' &&
+            parsed !== null &&
+            !Array.isArray(parsed)
+          ) {
+            return parsed as Partial<
+              Record<PilotLoadoutProfileSlotId, PilotSavedLoadoutProfile>
+            >;
+          }
+        } catch {
+          // ignore
+        }
+        return {};
+      })(),
+      availableLabSampleIds: parseCsvIds(
+        player.economy?.availableLabSamplesCsv,
+        DEFAULT_AVAILABLE_LAB_SAMPLE_IDS
+      ).filter((id): id is LabSampleId => isValidLabSampleId(id)),
+      analyzedLabSampleIds: parseCsvIds(
+        player.economy?.analyzedLabSamplesCsv
+      ).filter((id): id is LabSampleId => isValidLabSampleId(id)),
+      activeResearchId: isValidResearchNodeId(player.economy?.activeResearchId)
+        ? player.economy.activeResearchId
+        : null,
+      activeResearchProgressPct:
+        typeof player.economy?.activeResearchProgressPct === 'number'
+          ? Math.max(0, Math.min(100, player.economy.activeResearchProgressPct))
+          : 0,
+      completedResearchIds: parseCsvIds(
+        player.economy?.completedResearchIdsCsv
+      ).filter((id): id is ResearchNodeId => isValidResearchNodeId(id)),
+      activeIndividualMissionIds: parseCsvIds(
+        player.economy?.activeIndividualMissionIdsCsv
+      ).filter((id): id is StationMissionId => isValidStationMissionId(id)),
+      individualMissionProgressById: (() => {
+        const rawJson = player.economy?.individualMissionProgressJson;
+        if (!rawJson) return {};
+        try {
+          const parsed = JSON.parse(rawJson);
+          if (
+            typeof parsed === 'object' &&
+            parsed !== null &&
+            !Array.isArray(parsed)
+          ) {
+            return parsed as Record<string, number>;
+          }
+        } catch {
+          // ignore
+        }
+        return {};
+      })(),
+      claimedMissionRewardIds: parseCsvIds(
+        player.economy?.claimedMissionRewardIdsCsv
+      ).filter((id): id is StationMissionId => isValidStationMissionId(id)),
+      equippedMeleeId: isValidPilotMeleeId(player.economy?.equippedMeleeId)
+        ? player.economy.equippedMeleeId
+        : player.economy?.equippedMeleeId === ''
+          ? ''
+          : 'ENERGY_SWORD',
+      activePilotWeaponSlot: isValidPilotActiveWeaponSlot(
+        player.economy?.activePilotWeaponSlot
+      )
+        ? player.economy!.activePilotWeaponSlot
+        : 'SLOT_1',
+      pilotMagAmmo:
+        typeof player.economy?.pilotMagAmmo === 'number'
+          ? Math.max(0, Math.round(player.economy.pilotMagAmmo))
+          : 24,
+      pilotReloadRemainingMs:
+        typeof player.economy?.pilotReloadRemainingMs === 'number'
+          ? Math.max(0, player.economy.pilotReloadRemainingMs)
+          : 0,
+      pilotStamina:
+        typeof player.economy?.pilotStamina === 'number'
+          ? Math.max(0, player.economy.pilotStamina)
+          : PILOT_MOVEMENT_COMBAT_CONFIG.maxStamina,
+      pilotMaxStamina: PILOT_MOVEMENT_COMBAT_CONFIG.maxStamina,
+      pilotAnimState: isValidPilotAnimState(player.economy?.pilotAnimState)
+        ? player.economy!.pilotAnimState
+        : 'IDLE',
+      pilotActiveAttackId:
+        typeof player.economy?.pilotActiveAttackId === 'string'
+          ? player.economy.pilotActiveAttackId
+          : '',
+      pilotComboStep:
+        typeof player.economy?.pilotComboStep === 'number'
+          ? Math.max(0, Math.min(3, player.economy.pilotComboStep))
+          : 0,
+      pilotComboWindowRemainingMs:
+        typeof player.economy?.pilotComboWindowRemainingMs === 'number'
+          ? Math.max(0, player.economy.pilotComboWindowRemainingMs)
+          : 0,
+      pilotAttackCooldownRemainingMs:
+        typeof player.economy?.pilotAttackCooldownRemainingMs === 'number'
+          ? Math.max(0, player.economy.pilotAttackCooldownRemainingMs)
+          : 0,
+      pilotDodgeRemainingMs:
+        typeof player.economy?.pilotDodgeRemainingMs === 'number'
+          ? Math.max(0, player.economy.pilotDodgeRemainingMs)
+          : 0,
+      pilotDodgeCooldownRemainingMs:
+        typeof player.economy?.pilotDodgeCooldownRemainingMs === 'number'
+          ? Math.max(0, player.economy.pilotDodgeCooldownRemainingMs)
+          : 0,
+      pilotIsBlocking: Boolean(player.economy?.pilotIsBlocking),
+      pilotIncapacitated: Boolean(player.economy?.pilotIncapacitated),
+      pilotRecoveryRemainingMs:
+        typeof player.economy?.pilotRecoveryRemainingMs === 'number'
+          ? Math.max(0, player.economy.pilotRecoveryRemainingMs)
+          : 0,
     });
   });
 
@@ -1105,6 +1689,119 @@ function extractEnemiesList(
   return list;
 }
 
+const VALID_GROUND_ENEMY_CLASSES: ReadonlySet<string> = new Set([
+  'ASSAULTER',
+  'RIFLEMAN',
+  'SHOTGUNNER',
+  'HEAVY',
+  'SNIPER',
+  'SUPPORT_ENGINEER',
+]);
+
+const VALID_GROUND_ENEMY_AI_STATES: ReadonlySet<string> = new Set([
+  'PATROL',
+  'INVESTIGATE',
+  'CHASE',
+  'APPROACH',
+  'COMBAT',
+  'RETREAT',
+  'SEEK_COVER',
+  'RELOAD',
+  'GUARD',
+  'STUNNED',
+]);
+
+const VALID_GROUND_ENEMY_ANIM_STATES: ReadonlySet<string> = new Set([
+  'IDLE',
+  'WALK',
+  'RUN',
+  'AIM',
+  'PREPARE',
+  'ATTACK',
+  'RELOAD',
+  'HIT',
+  'STUNNED',
+  'DEATH',
+]);
+
+const VALID_GROUND_ENEMY_TELEGRAPH_KINDS: ReadonlySet<string> = new Set([
+  'NONE',
+  'MELEE_SLASH',
+  'HEAVY_SLAM',
+  'SNIPER_LASER',
+  'BARRIER_DEPLOY',
+]);
+
+function extractGroundEnemiesList(
+  rawState: RawColyseusArenaState | undefined
+): OnlineGroundEnemySnapshot[] {
+  const list: OnlineGroundEnemySnapshot[] = [];
+  if (
+    !rawState?.groundEnemies ||
+    typeof rawState.groundEnemies.forEach !== 'function'
+  ) {
+    return list;
+  }
+
+  rawState.groundEnemies.forEach((enemy, key) => {
+    const rawClass = enemy.classId || 'RIFLEMAN';
+    const classId: GroundEnemyClassId = VALID_GROUND_ENEMY_CLASSES.has(rawClass)
+      ? (rawClass as GroundEnemyClassId)
+      : 'RIFLEMAN';
+    const rawAi = enemy.aiState || 'PATROL';
+    const aiState: GroundEnemyAIState = VALID_GROUND_ENEMY_AI_STATES.has(rawAi)
+      ? (rawAi as GroundEnemyAIState)
+      : 'PATROL';
+    const rawAnim = enemy.animState || 'IDLE';
+    const animState: GroundEnemyAnimState = VALID_GROUND_ENEMY_ANIM_STATES.has(
+      rawAnim
+    )
+      ? (rawAnim as GroundEnemyAnimState)
+      : 'IDLE';
+    const rawTele = enemy.telegraphKind || 'NONE';
+    const telegraphKind: GroundEnemyTelegraphKind =
+      VALID_GROUND_ENEMY_TELEGRAPH_KINDS.has(rawTele)
+        ? (rawTele as GroundEnemyTelegraphKind)
+        : 'NONE';
+
+    list.push({
+      id: enemy.id || key,
+      classId,
+      name: enemy.name || 'Enemigo Terrestre',
+      x: typeof enemy.x === 'number' ? enemy.x : 0,
+      y: typeof enemy.y === 'number' ? enemy.y : 0,
+      vx: typeof enemy.vx === 'number' ? enemy.vx : 0,
+      vy: typeof enemy.vy === 'number' ? enemy.vy : 0,
+      facingAngle:
+        typeof enemy.facingAngle === 'number' ? enemy.facingAngle : 0,
+      aimAngle: typeof enemy.aimAngle === 'number' ? enemy.aimAngle : 0,
+      hp: typeof enemy.hp === 'number' ? enemy.hp : 100,
+      maxHp: typeof enemy.maxHp === 'number' ? enemy.maxHp : 100,
+      shieldHp: typeof enemy.shieldHp === 'number' ? enemy.shieldHp : 0,
+      aiState,
+      animState,
+      weaponId: enemy.weaponId || 'ENEMY_PULSE_RIFLE',
+      magAmmo: typeof enemy.magAmmo === 'number' ? enemy.magAmmo : 0,
+      maxMagAmmo: typeof enemy.maxMagAmmo === 'number' ? enemy.maxMagAmmo : 0,
+      telegraphActive: Boolean(enemy.telegraphActive),
+      telegraphKind,
+      telegraphProgress:
+        typeof enemy.telegraphProgress === 'number'
+          ? enemy.telegraphProgress
+          : 0,
+      telegraphAngle:
+        typeof enemy.telegraphAngle === 'number' ? enemy.telegraphAngle : 0,
+      telegraphRangePx:
+        typeof enemy.telegraphRangePx === 'number'
+          ? enemy.telegraphRangePx
+          : 0,
+      hasDefensiveBuff: Boolean(enemy.hasDefensiveBuff),
+    });
+  });
+
+  return list;
+}
+
 function extractProjectilesList(
   rawState: RawColyseusArenaState | undefined
 ): OnlineProjectileSnapshot[] {
@@ -1124,7 +1821,14 @@ function extractProjectilesList(
     list.push({
       id: proj.id || key,
       ownerSessionId: proj.ownerSessionId || '',
-      faction: proj.faction === 'ENEMY' ? 'ENEMY' : 'PLAYER',
+      faction:
+        proj.faction === 'ENEMY'
+          ? 'ENEMY'
+          : proj.faction === 'PILOT'
+            ? 'PILOT'
+            : proj.faction === 'GROUND_ENEMY'
+              ? 'GROUND_ENEMY'
+              : 'PLAYER',
       x: typeof proj.x === 'number' ? proj.x : 0,
       y: typeof proj.y === 'number' ? proj.y : 0,
       vx: typeof proj.vx === 'number' ? proj.vx : 0,
@@ -1559,6 +2263,36 @@ export class OnlineRoomService {
     this.sendInGameMessage(PHASE1_MESSAGE_TYPES.SECURITY_SET_SYSTEM, payload);
   }
 
+  public requestInfirmaryAction(payload: InfirmaryActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.INFIRMARY_ACTION, payload);
+  }
+
+  public requestArsenalAction(payload: ArsenalActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.ARSENAL_ACTION, payload);
+  }
+
+  public requestLaboratoryAction(payload: LaboratoryActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.LABORATORY_ACTION, payload);
+  }
+
+  public requestCommunicationsAction(
+    payload: CommunicationsActionPayload
+  ): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.COMMUNICATIONS_ACTION, payload);
+  }
+
+  public requestOperationsAction(payload: OperationsActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.OPERATIONS_ACTION, payload);
+  }
+
+  public requestPilotCombatAction(payload: PilotCombatActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.PILOT_COMBAT_ACTION, payload);
+  }
+
+  public sendPilotCombatAction(payload: PilotCombatActionPayload): void {
+    this.requestPilotCombatAction(payload);
+  }
+
   public async leaveRoom(): Promise<void> {
     await this.leaveRoomInternal(true);
     this.updateSnapshot({
@@ -1608,6 +2342,7 @@ export class OnlineRoomService {
       const players = extractPlayersList(rawState);
       const polygons = extractPolygonsList(rawState);
       const enemies = extractEnemiesList(rawState);
+      const groundEnemies = extractGroundEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
       const stationSystems = extractStationSystemsSnapshot(rawState);
       const hostSessionId = rawState?.hostSessionId || '';
@@ -1657,6 +2392,7 @@ export class OnlineRoomService {
         players,
         polygons,
         enemies,
+        groundEnemies,
         projectiles,
         serverEndpointLabel: endpointLabel,
       });

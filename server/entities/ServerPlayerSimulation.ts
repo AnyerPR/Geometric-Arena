@@ -3,6 +3,7 @@ import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import {
   getHangarBayByIndex,
+  PILOT_MOVEMENT_COMBAT_CONFIG,
   PILOT_RADIUS_PX,
   PILOT_WALK_SPEED_PX_PER_SEC,
 } from '../../shared/config/SpaceStationConfig';
@@ -28,6 +29,11 @@ export interface ServerPlayerInputState {
   moveY: number;
   aimAngle: number;
   isPrimaryFirePressed: boolean;
+  isSecondaryFirePressed: boolean;
+  isDodgeJustPressed: boolean;
+  isHeavyAttackJustPressed: boolean;
+  isKickJustPressed: boolean;
+  isReloadJustPressed: boolean;
   lastSeq: number;
   lastUpdatedAtMs: number;
 }
@@ -95,6 +101,11 @@ export class ServerPlayerSimulation {
       moveY: 0,
       aimAngle: initialAimAngle,
       isPrimaryFirePressed: false,
+      isSecondaryFirePressed: false,
+      isDodgeJustPressed: false,
+      isHeavyAttackJustPressed: false,
+      isKickJustPressed: false,
+      isReloadJustPressed: false,
       lastSeq: 0,
       lastUpdatedAtMs: Date.now(),
     });
@@ -110,11 +121,29 @@ export class ServerPlayerSimulation {
     existing.moveX = 0;
     existing.moveY = 0;
     existing.isPrimaryFirePressed = false;
+    existing.isSecondaryFirePressed = false;
+    existing.isDodgeJustPressed = false;
+    existing.isHeavyAttackJustPressed = false;
+    existing.isKickJustPressed = false;
+    existing.isReloadJustPressed = false;
   }
 
   public isPrimaryFirePressed(sessionId: string): boolean {
     const existing = this.inputsBySessionId.get(sessionId);
     return Boolean(existing?.isPrimaryFirePressed);
+  }
+
+  public getInputState(sessionId: string): ServerPlayerInputState | undefined {
+    return this.inputsBySessionId.get(sessionId);
+  }
+
+  public consumeOneShotFlags(sessionId: string): void {
+    const existing = this.inputsBySessionId.get(sessionId);
+    if (!existing) return;
+    existing.isDodgeJustPressed = false;
+    existing.isHeavyAttackJustPressed = false;
+    existing.isKickJustPressed = false;
+    existing.isReloadJustPressed = false;
   }
 
   public recordInput(
@@ -134,6 +163,11 @@ export class ServerPlayerSimulation {
     existing.moveY = payload.moveY;
     existing.aimAngle = payload.aimAngle;
     existing.isPrimaryFirePressed = payload.isPrimaryFirePressed === true;
+    existing.isSecondaryFirePressed = payload.isSecondaryFirePressed === true;
+    if (payload.isDodgeJustPressed) existing.isDodgeJustPressed = true;
+    if (payload.isHeavyAttackJustPressed) existing.isHeavyAttackJustPressed = true;
+    if (payload.isKickJustPressed) existing.isKickJustPressed = true;
+    if (payload.isReloadJustPressed) existing.isReloadJustPressed = true;
     existing.lastSeq = payload.seq;
     existing.lastUpdatedAtMs = nowMs;
   }
@@ -169,6 +203,28 @@ export class ServerPlayerSimulation {
 
     // Modo PILOTO a pie dentro de la Estación Orbital Aegis-Hex (210 px/s, radio 16 px)
     if (player.controlMode === 'PILOT') {
+      if (player.economy?.pilotIncapacitated) {
+        player.vx = 0;
+        player.vy = 0;
+        player.economy.pilotAnimState = 'INCAPACITATED';
+        if (input) {
+          player.lastProcessedSeq = input.lastSeq;
+        }
+        return;
+      }
+
+      const nextAim = normalizeAngleRad(motionInput.aimAngle);
+      player.aimAngle = Math.round(nextAim * 10000) / 10000;
+
+      // Si el piloto está ejecutando un impulso de esquiva (Dodge), el desplazamiento
+      // se resuelve en ServerPilotCombatSystem.stepPilotCombatTick
+      if ((player.economy?.pilotDodgeRemainingMs ?? 0) > 0) {
+        if (input) {
+          player.lastProcessedSeq = input.lastSeq;
+        }
+        return;
+      }
+
       const dtSec = Math.max(0, Math.min(deltaMs, 150)) / 1000;
       let dirX = motionInput.moveX;
       let dirY = motionInput.moveY;
@@ -178,10 +234,37 @@ export class ServerPlayerSimulation {
         dirY /= mag;
       }
 
-      const desiredVx = dirX * PILOT_WALK_SPEED_PX_PER_SEC;
-      const desiredVy = dirY * PILOT_WALK_SPEED_PX_PER_SEC;
-      const targetX = player.x + desiredVx * dtSec;
-      const targetY = player.y + desiredVy * dtSec;
+      let speedMult = 1.0;
+      if (player.economy?.pilotIsBlocking) {
+        speedMult *= PILOT_MOVEMENT_COMBAT_CONFIG.blockMoveSpeedMultiplier;
+      } else if ((player.economy?.pilotAttackCooldownRemainingMs ?? 0) > 0) {
+        speedMult *= PILOT_MOVEMENT_COMBAT_CONFIG.attackMoveSpeedMultiplier;
+      }
+
+      const maxSpeed = PILOT_WALK_SPEED_PX_PER_SEC * speedMult;
+      const targetVx = dirX * maxSpeed;
+      const targetVy = dirY * maxSpeed;
+
+      // Aceleración y desaceleración suave del piloto
+      const dvx = targetVx - player.vx;
+      const dvy = targetVy - player.vy;
+      const dvMag = Math.hypot(dvx, dvy);
+      let nextVx = targetVx;
+      let nextVy = targetVy;
+      if (dvMag > 0.001 && dtSec > 0) {
+        const rate =
+          mag > 0.01
+            ? PILOT_MOVEMENT_COMBAT_CONFIG.accelerationPxPerSec2
+            : PILOT_MOVEMENT_COMBAT_CONFIG.decelerationPxPerSec2;
+        const maxDeltaV = rate * dtSec;
+        if (dvMag > maxDeltaV) {
+          nextVx = player.vx + (dvx / dvMag) * maxDeltaV;
+          nextVy = player.vy + (dvy / dvMag) * maxDeltaV;
+        }
+      }
+
+      const targetX = player.x + nextVx * dtSec;
+      const targetY = player.y + nextVy * dtSec;
 
       const resolved = resolvePilotStationCollisions(
         player.x,
@@ -190,21 +273,36 @@ export class ServerPlayerSimulation {
         targetY,
         PILOT_RADIUS_PX,
         context?.openDoorIds ?? new Set<string>(),
-        desiredVx,
-        desiredVy
+        nextVx,
+        nextVy
       );
 
       player.x = Math.round(resolved.x * 100) / 100;
       player.y = Math.round(resolved.y * 100) / 100;
       player.vx = Math.round(resolved.vx * 100) / 100;
       player.vy = Math.round(resolved.vy * 100) / 100;
-      const nextAim = normalizeAngleRad(motionInput.aimAngle);
-      player.aimAngle = Math.round(nextAim * 10000) / 10000;
-      if (Math.hypot(resolved.vx, resolved.vy) > 5) {
+      const currentSpeed = Math.hypot(resolved.vx, resolved.vy);
+      if (currentSpeed > 5) {
         player.hullRotation =
           Math.round(
             normalizeAngleRad(Math.atan2(resolved.vy, resolved.vx)) * 10000
           ) / 10000;
+      }
+
+      if (player.economy) {
+        if (player.parryStatus === 'WINDOW_ACTIVE') {
+          player.economy.pilotAnimState = 'PARRY';
+        } else if (player.economy.pilotIsBlocking) {
+          player.economy.pilotAnimState = 'BLOCK';
+        } else if (player.economy.pilotAttackCooldownRemainingMs > 0) {
+          player.economy.pilotAnimState = 'ATTACK';
+        } else if (currentSpeed > 155) {
+          player.economy.pilotAnimState = 'RUN';
+        } else if (currentSpeed > 12) {
+          player.economy.pilotAnimState = 'WALK';
+        } else {
+          player.economy.pilotAnimState = 'IDLE';
+        }
       }
 
       if (input) {

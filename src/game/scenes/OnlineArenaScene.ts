@@ -9,14 +9,20 @@ import {
 import { isPointInsideCircle } from '../../../shared/math/GeometryMath';
 import {
   getHangarBayByIndex,
+  getPilotEquipmentItemById,
   getShipCalibrationProfileById,
   isEntityInStationTerminalRange,
   PILOT_BASE_MAX_HP,
+  PILOT_MOVEMENT_COMBAT_CONFIG,
   PILOT_RADIUS_PX,
   PILOT_WALK_SPEED_PX_PER_SEC,
   STATION_CENTER_X,
   STATION_CENTER_Y,
   STATION_TERMINAL_LIST,
+  type PilotActiveWeaponSlot,
+  type PilotAnimState,
+  type PilotMeleeId,
+  type PilotWeaponId,
   type ShipCalibrationProfileId,
   type StationSpaceId,
   type StationTerminalId,
@@ -60,6 +66,7 @@ import {
   SAFE_ZONE_PAVER_TEXTURES,
 } from '../config/SafeZoneConfig';
 import { EnemyTankEntity } from '../entities/EnemyTankEntity';
+import { GroundEnemyEntity } from '../entities/GroundEnemyEntity';
 import { PilotEntity } from '../entities/PilotEntity';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import { PolygonEntity } from '../entities/PolygonEntity';
@@ -103,6 +110,7 @@ import {
 import {
   onlineRoomService,
   type OnlineEnemySnapshot,
+  type OnlineGroundEnemySnapshot,
   type OnlinePlayerSnapshot,
   type OnlinePolygonSnapshot,
   type OnlineProjectileSnapshot,
@@ -217,6 +225,17 @@ interface SyncedTankActor {
   weaponHeatTemp: number;
   weaponHeatMax: number;
   weaponHeatOverheated: boolean;
+  equippedWeaponId: PilotWeaponId | '';
+  equippedMeleeId: PilotMeleeId | '';
+  activePilotWeaponSlot: PilotActiveWeaponSlot;
+  pilotAnimState: PilotAnimState;
+  pilotActiveAttackId: string;
+  pilotComboStep: number;
+  pilotIsBlocking: boolean;
+  pilotIncapacitated: boolean;
+  pilotRecoveryRemainingMs: number;
+  pilotDodgeRemainingMs: number;
+  pilotAttackCooldownRemainingMs: number;
   serverX: number;
   serverY: number;
   serverVx: number;
@@ -251,7 +270,7 @@ interface SyncedEnemyActor {
 
 interface SyncedProjectileActor {
   readonly id: string;
-  faction: 'PLAYER' | 'ENEMY';
+  faction: 'PLAYER' | 'ENEMY' | 'PILOT' | 'GROUND_ENEMY';
   x: number;
   y: number;
   vx: number;
@@ -357,6 +376,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   private readonly actors = new Map<string, SyncedTankActor>();
   private readonly polygonActors = new Map<string, SyncedPolygonActor>();
   private readonly enemyActors = new Map<string, SyncedEnemyActor>();
+  private readonly groundEnemyActors = new Map<string, GroundEnemyEntity>();
   private readonly projectileActors = new Map<string, SyncedProjectileActor>();
   private readonly processedEventIds = new Set<string>();
   private readonly processedEventOrder: string[] = [];
@@ -390,6 +410,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   private lastSentMoveY: number = 0;
   private lastSentAimAngle: number = 0;
   private lastSentFirePressed: boolean = false;
+  private lastSentSecondaryFirePressed: boolean = false;
   private lastTelemetryEmitMs: number = 0;
   private hasCenteredCameraOnce: boolean = false;
   private lastEmbarkRequestMs: number = -Infinity;
@@ -711,33 +732,108 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.inputController.isGameplayInputBlocked() ||
         localPlayerSnap.isDefeated;
 
-      // Acciones de combate one-shot hacia el servidor autoritativo (solo en modo SHIP)
-      if (!isActionBlocked && !isPilotMode) {
-        if (rawInput.isParryJustPressed) {
-          onlineRoomService.activateParry();
-        }
-        if (rawInput.isSpecialAbilityJustPressed) {
-          onlineRoomService.activateSpecialAbility();
-        }
-        if (rawInput.isAuxSlot1JustPressed) {
-          onlineRoomService.activateAuxiliarySkill('SLOT_1');
-        }
-        if (rawInput.isAuxSlot2JustPressed) {
-          onlineRoomService.activateAuxiliarySkill('SLOT_2');
-        }
-      }
-
-      const moveX = isActionBlocked ? 0 : rawInput.moveX;
-      const moveY = isActionBlocked ? 0 : rawInput.moveY;
-      const isPrimaryFirePressed =
-        isActionBlocked || isPilotMode ? false : rawInput.isPrimaryFirePressed;
-
       const desiredAimAngle = normalizeAngleRad(
         Math.atan2(
           rawInput.aimWorldY - this.localPredicted.y,
           rawInput.aimWorldX - this.localPredicted.x
         )
       );
+
+      const moveX = isActionBlocked ? 0 : rawInput.moveX;
+      const moveY = isActionBlocked ? 0 : rawInput.moveY;
+
+      // Acciones de combate one-shot hacia el servidor autoritativo (SHIP vs PILOT)
+      if (!isActionBlocked) {
+        if (isPilotMode) {
+          if (rawInput.isAuxSlot1JustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'SWITCH_SLOT',
+              slot: 'SLOT_1',
+            });
+          } else if (rawInput.isAuxSlot2JustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'SWITCH_SLOT',
+              slot: 'SLOT_2',
+            });
+          } else if (rawInput.isSlot3UnarmedJustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'SWITCH_SLOT',
+              slot: 'UNARMED',
+            });
+          }
+
+          if (rawInput.isDodgeJustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'DODGE',
+              moveX,
+              moveY,
+              aimAngle: desiredAimAngle,
+            });
+          } else if (rawInput.isParryJustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'PARRY',
+              aimAngle: desiredAimAngle,
+            });
+          } else if (rawInput.isReloadJustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'RELOAD',
+            });
+          } else if (rawInput.isKickJustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'ATTACK_KICK',
+              aimAngle: desiredAimAngle,
+            });
+          } else if (rawInput.isHeavyAttackJustPressed) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'ATTACK_HEAVY',
+              aimAngle: desiredAimAngle,
+            });
+          } else if (
+            rawInput.isPrimaryFireJustPressed ||
+            (rawInput.isPrimaryFirePressed &&
+              localPlayerSnap.activePilotWeaponSlot === 'SLOT_1' &&
+              Boolean(localPlayerSnap.equippedWeaponId) &&
+              localPlayerSnap.pilotAttackCooldownRemainingMs <= 0 &&
+              localPlayerSnap.pilotReloadRemainingMs <= 0)
+          ) {
+            onlineRoomService.sendPilotCombatAction({
+              action: 'ATTACK_LIGHT',
+              aimAngle: desiredAimAngle,
+            });
+          }
+        } else {
+          if (rawInput.isParryJustPressed) {
+            onlineRoomService.activateParry();
+          }
+          if (rawInput.isSpecialAbilityJustPressed) {
+            onlineRoomService.activateSpecialAbility();
+          }
+          if (rawInput.isAuxSlot1JustPressed) {
+            onlineRoomService.activateAuxiliarySkill('SLOT_1');
+          }
+          if (rawInput.isAuxSlot2JustPressed) {
+            onlineRoomService.activateAuxiliarySkill('SLOT_2');
+          }
+        }
+      }
+
+      const isPrimaryFirePressed = isActionBlocked
+        ? false
+        : isPilotMode
+          ? localPlayerSnap.activePilotWeaponSlot === 'SLOT_1' &&
+            Boolean(localPlayerSnap.equippedWeaponId) &&
+            rawInput.isPrimaryFirePressed
+          : rawInput.isPrimaryFirePressed;
+
+      const isSecondaryFirePressed =
+        !isActionBlocked && isPilotMode && rawInput.isSecondaryFirePressed;
+
+      if (isPilotMode && isSecondaryFirePressed !== this.lastSentSecondaryFirePressed) {
+        onlineRoomService.sendPilotCombatAction({
+          action: isSecondaryFirePressed ? 'START_BLOCK' : 'STOP_BLOCK',
+          aimAngle: desiredAimAngle,
+        });
+      }
 
       const localPhysicsParams = this.buildLocalPhysicsParams(localPlayerSnap);
 
@@ -752,17 +848,20 @@ export class OnlineArenaScene extends Phaser.Scene {
         safeDeltaMs,
         localPhysicsParams,
         localMode,
-        openDoorIds
+        openDoorIds,
+        localActor
       );
 
-      // 2. Enviar entrada al servidor (~30 Hz o al cambiar de movimiento/apuntado/disparo)
+      // 2. Enviar entrada al servidor (~30 Hz o al cambiar de movimiento/apuntado/disparo/bloqueo)
       const movedChanged =
         Math.abs(moveX - this.lastSentMoveX) > 0.04 ||
         Math.abs(moveY - this.lastSentMoveY) > 0.04;
       const aimChanged =
         Math.abs(normalizeAngleRad(desiredAimAngle - this.lastSentAimAngle)) >
         0.04;
-      const fireChanged = isPrimaryFirePressed !== this.lastSentFirePressed;
+      const fireChanged =
+        isPrimaryFirePressed !== this.lastSentFirePressed ||
+        isSecondaryFirePressed !== this.lastSentSecondaryFirePressed;
 
       if (
         timeMs - this.lastInputSendMs >= INPUT_SEND_INTERVAL_MS ||
@@ -777,6 +876,7 @@ export class OnlineArenaScene extends Phaser.Scene {
           moveY: Math.round(moveY * 1000) / 1000,
           aimAngle: Math.round(desiredAimAngle * 10000) / 10000,
           isPrimaryFirePressed,
+          isSecondaryFirePressed,
         };
         onlineRoomService.sendPlayerInput(payload);
         this.pendingInputs.push({
@@ -795,6 +895,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.lastSentMoveY = moveY;
         this.lastSentAimAngle = desiredAimAngle;
         this.lastSentFirePressed = isPrimaryFirePressed;
+        this.lastSentSecondaryFirePressed = isSecondaryFirePressed;
       }
 
       // 3. Reconciliación suave con el estado autoritativo del servidor
@@ -995,6 +1096,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         forcedOpenDoorIds: new Set(sys.forcedOpenDoorIds),
         activeCameraIds: new Set(sys.activeCameraIds),
         turretStatesById: sys.turretStatesById,
+        medicalPodsById: sys.medicalPodsById,
         reactorStatus: sys.reactorStatus,
         reactorTemperatureC: sys.reactorTemperatureC,
         securityAlarmLevel: sys.securityAlarmLevel,
@@ -1004,6 +1106,8 @@ export class OnlineArenaScene extends Phaser.Scene {
         localSpaceId,
         nearbyTerminalId: this.nearbyStationTerminal,
         activeTerminalId: this.activeStationTerminal,
+        trainingTargets: sys.trainingTargets,
+        groundBarriers: sys.groundBarriers,
       });
     }
 
@@ -1052,6 +1156,10 @@ export class OnlineArenaScene extends Phaser.Scene {
         )
       );
       enemy.entity.updateVisuals(timeMs, safeDeltaMs);
+    });
+
+    this.groundEnemyActors.forEach((groundEnemy) => {
+      groundEnemy.updateVisual(safeDeltaMs, this.stationLayoutActive);
     });
 
     // 7. Renderizar proyectiles geométricos + barras de vida de mundo + sistema VFX completo
@@ -1162,6 +1270,10 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.inputController?.queueTouchAction(action);
   }
 
+  public setTouchBlockPressed(isBlocking: boolean): void {
+    this.inputController?.setTouchBlockPressed(isBlocking);
+  }
+
   public resetTouchControls(): void {
     this.inputController?.resetTouchControls();
   }
@@ -1268,6 +1380,11 @@ export class OnlineArenaScene extends Phaser.Scene {
         pilotPositions.push(actor.pilotEntity.getPosition());
       }
     });
+    for (const enemy of this.latestSessionSnapshot.groundEnemies) {
+      if (enemy.hp > 0) {
+        pilotPositions.push({ x: enemy.x, y: enemy.y });
+      }
+    }
     const sys = this.latestSessionSnapshot.stationSystems;
     return getAutoOpenedDoorIdsForPilots(
       pilotPositions,
@@ -1328,17 +1445,94 @@ export class OnlineArenaScene extends Phaser.Scene {
     dtMs: number,
     physicsParams: TankPhysicsWorldParams,
     mode: PlayerControlMode,
-    openDoorIds: ReadonlySet<string>
+    openDoorIds: ReadonlySet<string>,
+    actor?: SyncedTankActor
   ): TankKinematicsState {
     if (this.stationLayoutActive && mode === 'PILOT') {
       const dtSec = Math.max(0, dtMs / 1000);
+      const nextAim = lerpAngleRad(
+        state.aimAngle,
+        input.aimAngle,
+        Math.min(1, 0.35 * (dtMs / 16.67))
+      );
+
+      if (actor?.pilotIncapacitated) {
+        return {
+          x: state.x,
+          y: state.y,
+          vx: 0,
+          vy: 0,
+          hullRotation: nextAim,
+          aimAngle: nextAim,
+        };
+      }
+
+      if (actor && actor.pilotDodgeRemainingMs > 0) {
+        const targetX = state.x + state.vx * dtSec;
+        const targetY = state.y + state.vy * dtSec;
+        const resolvedDodge = resolvePilotStationCollisions(
+          state.x,
+          state.y,
+          targetX,
+          targetY,
+          PILOT_RADIUS_PX,
+          openDoorIds,
+          state.vx,
+          state.vy
+        );
+        return {
+          x: Phaser.Math.Clamp(
+            resolvedDodge.x,
+            PILOT_RADIUS_PX,
+            this.worldWidth - PILOT_RADIUS_PX
+          ),
+          y: Phaser.Math.Clamp(
+            resolvedDodge.y,
+            PILOT_RADIUS_PX,
+            this.worldHeight - PILOT_RADIUS_PX
+          ),
+          vx: resolvedDodge.vx,
+          vy: resolvedDodge.vy,
+          hullRotation: nextAim,
+          aimAngle: nextAim,
+        };
+      }
+
       const rawMag = Math.hypot(input.moveX, input.moveY);
       const dirX = rawMag > 1 ? input.moveX / rawMag : input.moveX;
       const dirY = rawMag > 1 ? input.moveY / rawMag : input.moveY;
-      const desiredVx = dirX * PILOT_WALK_SPEED_PX_PER_SEC;
-      const desiredVy = dirY * PILOT_WALK_SPEED_PX_PER_SEC;
-      const targetX = state.x + desiredVx * dtSec;
-      const targetY = state.y + desiredVy * dtSec;
+
+      let speedMult = 1;
+      if (actor?.pilotIsBlocking) {
+        speedMult *= PILOT_MOVEMENT_COMBAT_CONFIG.blockingMoveSpeedMultiplier;
+      }
+      if (actor && actor.pilotAttackCooldownRemainingMs > 90) {
+        speedMult *= PILOT_MOVEMENT_COMBAT_CONFIG.attackingMoveSpeedMultiplier;
+      }
+
+      const maxSpeed = PILOT_WALK_SPEED_PX_PER_SEC * speedMult;
+      const targetVx = dirX * maxSpeed;
+      const targetVy = dirY * maxSpeed;
+      const rate =
+        rawMag > 0.05
+          ? PILOT_MOVEMENT_COMBAT_CONFIG.accelerationPxPerSec2
+          : PILOT_MOVEMENT_COMBAT_CONFIG.decelerationPxPerSec2;
+      const maxDeltaV = rate * dtSec;
+
+      const dvx = targetVx - state.vx;
+      const dvy = targetVy - state.vy;
+      const dvMag = Math.hypot(dvx, dvy);
+      const nextVx =
+        dvMag <= maxDeltaV || dvMag === 0
+          ? targetVx
+          : state.vx + (dvx / dvMag) * maxDeltaV;
+      const nextVy =
+        dvMag <= maxDeltaV || dvMag === 0
+          ? targetVy
+          : state.vy + (dvy / dvMag) * maxDeltaV;
+
+      const targetX = state.x + nextVx * dtSec;
+      const targetY = state.y + nextVy * dtSec;
 
       const resolved = resolvePilotStationCollisions(
         state.x,
@@ -1347,8 +1541,8 @@ export class OnlineArenaScene extends Phaser.Scene {
         targetY,
         PILOT_RADIUS_PX,
         openDoorIds,
-        desiredVx,
-        desiredVy
+        nextVx,
+        nextVy
       );
       const clampedX = Phaser.Math.Clamp(
         resolved.x,
@@ -1359,11 +1553,6 @@ export class OnlineArenaScene extends Phaser.Scene {
         resolved.y,
         PILOT_RADIUS_PX,
         this.worldHeight - PILOT_RADIUS_PX
-      );
-      const nextAim = lerpAngleRad(
-        state.aimAngle,
-        input.aimAngle,
-        Math.min(1, 0.35 * (dtMs / 16.67))
       );
       return {
         x: clampedX,
@@ -1972,6 +2161,194 @@ export class OnlineArenaScene extends Phaser.Scene {
         }
         return;
       }
+
+      case 'PILOT_SHOT_FIRED': {
+        const angle = event.angleRad ?? 0;
+        const muzzleX = event.x + Math.cos(angle) * 20;
+        const muzzleY = event.y + Math.sin(angle) * 20;
+        this.vfxSystem?.spawnMuzzleFlash(
+          muzzleX,
+          muzzleY,
+          angle,
+          eventColor,
+          now
+        );
+        return;
+      }
+
+      case 'PILOT_MELEE_SWING': {
+        this.vfxSystem?.spawnShockwave(
+          event.x + Math.cos(event.angleRad ?? 0) * 18,
+          event.y + Math.sin(event.angleRad ?? 0) * 18,
+          event.radiusPx ?? 48,
+          eventColor,
+          220,
+          now
+        );
+        if (isLocal && event.label && event.label.includes('PESADO')) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 34,
+            event.label,
+            event.colorHex ?? '#38bdf8',
+            '11px',
+            22,
+            650,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'PILOT_ATTACK_UNARMED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x + Math.cos(event.angleRad ?? 0) * 14,
+          event.y + Math.sin(event.angleRad ?? 0) * 14,
+          event.radiusPx ?? 36,
+          eventColor,
+          190,
+          now
+        );
+        if (
+          isLocal &&
+          event.label &&
+          (event.label.includes('3/3') ||
+            event.label.includes('Patada') ||
+            event.label.includes('Pesado'))
+        ) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 32,
+            event.label,
+            event.colorHex ?? '#7dd3fc',
+            '11px',
+            20,
+            620,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'PILOT_DODGE': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          36,
+          0x22d3ee,
+          210,
+          now
+        );
+        return;
+      }
+
+      case 'PILOT_BLOCK_HIT': {
+        this.vfxSystem?.spawnShieldAbsorb(
+          event.x,
+          event.y,
+          event.amount ?? 0,
+          false,
+          isLocal,
+          now
+        );
+        return;
+      }
+
+      case 'PILOT_PARRY_SUCCESS': {
+        if (isLocal) {
+          this.perfectParryBannerUntilMs =
+            now + PARRY_DEFAULT_CONFIG.perfectBannerDurationMs;
+        }
+        this.vfxSystem?.spawnPerfectParry(
+          event.x,
+          event.y,
+          event.radiusPx ?? 64,
+          isLocal,
+          now
+        );
+        return;
+      }
+
+      case 'PILOT_PARRY_FAIL': {
+        this.vfxSystem?.spawnFailedParry(
+          event.x,
+          event.y,
+          event.radiusPx ?? 38,
+          now
+        );
+        return;
+      }
+
+      case 'PILOT_INCAPACITATED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          68,
+          0xef4444,
+          440,
+          now
+        );
+        if (isLocal) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 40,
+            'PILOTO INCAPACITADO · REANIMANDO',
+            '#fb7185',
+            '12px',
+            26,
+            1200,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'PILOT_RECOVERED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          64,
+          0x34d399,
+          380,
+          now
+        );
+        if (isLocal) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 38,
+            event.label ?? 'PILOTO ESTABILIZADO',
+            '#34d399',
+            '12px',
+            24,
+            950,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'TRAINING_TARGET_HIT': {
+        this.vfxSystem?.spawnProjectileImpact(
+          event.x,
+          event.y,
+          event.radiusPx ?? 14,
+          eventColor,
+          now
+        );
+        if ((event.amount ?? 0) > 0) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 28,
+            `-${event.amount} [PRUEBA]`,
+            event.colorHex ?? '#fbbf24',
+            '11px',
+            22,
+            680,
+            now
+          );
+        }
+        return;
+      }
     }
   }
 
@@ -2013,7 +2390,8 @@ export class OnlineArenaScene extends Phaser.Scene {
         pending.dtMs,
         physicsParams,
         localActor.controlMode,
-        openDoorIds
+        openDoorIds,
+        localActor
       );
     }
 
@@ -2166,6 +2544,30 @@ export class OnlineArenaScene extends Phaser.Scene {
         existing.weaponHeatTemp = player.weaponHeatTemp;
         existing.weaponHeatMax = player.weaponHeatMax;
         existing.weaponHeatOverheated = player.weaponHeatOverheated;
+        existing.equippedWeaponId = player.equippedWeaponId;
+        existing.equippedMeleeId = player.equippedMeleeId;
+        existing.activePilotWeaponSlot = player.activePilotWeaponSlot;
+        existing.pilotAnimState = player.pilotAnimState;
+        existing.pilotActiveAttackId = player.pilotActiveAttackId;
+        existing.pilotComboStep = player.pilotComboStep;
+        existing.pilotIsBlocking = player.pilotIsBlocking;
+        existing.pilotIncapacitated = player.pilotIncapacitated;
+        existing.pilotRecoveryRemainingMs = player.pilotRecoveryRemainingMs;
+        existing.pilotDodgeRemainingMs = player.pilotDodgeRemainingMs;
+        existing.pilotAttackCooldownRemainingMs =
+          player.pilotAttackCooldownRemainingMs;
+
+        existing.pilotEntity.setCombatVisualState({
+          animState: player.pilotAnimState,
+          activeSlot: player.activePilotWeaponSlot,
+          equippedWeaponId: player.equippedWeaponId,
+          equippedMeleeId: player.equippedMeleeId,
+          activeAttackId: player.pilotActiveAttackId,
+          comboStep: player.pilotComboStep,
+          isBlocking: player.pilotIsBlocking,
+          isIncapacitated: player.pilotIncapacitated,
+          recoveryRemainingMs: player.pilotRecoveryRemainingMs,
+        });
 
         // Transición autoritativa SHIP <-> PILOT
         if (prevMode !== player.controlMode) {
@@ -2381,6 +2783,30 @@ export class OnlineArenaScene extends Phaser.Scene {
       if (!activeIds.has(id)) {
         actor.entity.destroy();
         this.enemyActors.delete(id);
+      }
+    });
+  }
+
+  private syncGroundEnemiesFromSnapshot(
+    groundEnemies: readonly OnlineGroundEnemySnapshot[]
+  ): void {
+    const activeIds = new Set<string>();
+
+    for (const enemy of groundEnemies) {
+      activeIds.add(enemy.id);
+      const existing = this.groundEnemyActors.get(enemy.id);
+      if (!existing) {
+        const entity = new GroundEnemyEntity(this, enemy);
+        this.groundEnemyActors.set(enemy.id, entity);
+      } else {
+        existing.applySnapshot(enemy);
+      }
+    }
+
+    this.groundEnemyActors.forEach((actor, id) => {
+      if (!activeIds.has(id)) {
+        actor.destroy();
+        this.groundEnemyActors.delete(id);
       }
     });
   }
@@ -2809,6 +3235,17 @@ export class OnlineArenaScene extends Phaser.Scene {
       weaponHeatTemp: player.weaponHeatTemp,
       weaponHeatMax: player.weaponHeatMax,
       weaponHeatOverheated: player.weaponHeatOverheated,
+      equippedWeaponId: player.equippedWeaponId,
+      equippedMeleeId: player.equippedMeleeId,
+      activePilotWeaponSlot: player.activePilotWeaponSlot,
+      pilotAnimState: player.pilotAnimState,
+      pilotActiveAttackId: player.pilotActiveAttackId,
+      pilotComboStep: player.pilotComboStep,
+      pilotIsBlocking: player.pilotIsBlocking,
+      pilotIncapacitated: player.pilotIncapacitated,
+      pilotRecoveryRemainingMs: player.pilotRecoveryRemainingMs,
+      pilotDodgeRemainingMs: player.pilotDodgeRemainingMs,
+      pilotAttackCooldownRemainingMs: player.pilotAttackCooldownRemainingMs,
       serverX: player.x,
       serverY: player.y,
       serverVx: player.vx,
@@ -2817,6 +3254,18 @@ export class OnlineArenaScene extends Phaser.Scene {
       serverAimAngle: player.aimAngle,
       serverLastProcessedSeq: player.lastProcessedSeq,
     };
+
+    actor.pilotEntity.setCombatVisualState({
+      animState: player.pilotAnimState,
+      activeSlot: player.activePilotWeaponSlot,
+      equippedWeaponId: player.equippedWeaponId,
+      equippedMeleeId: player.equippedMeleeId,
+      activeAttackId: player.pilotActiveAttackId,
+      comboStep: player.pilotComboStep,
+      isBlocking: player.pilotIsBlocking,
+      isIncapacitated: player.pilotIncapacitated,
+      recoveryRemainingMs: player.pilotRecoveryRemainingMs,
+    });
 
     this.refreshActorLabel(actor);
     this.updateActorDecorations(actor, this.currentFrameTimeMs);
@@ -3467,6 +3916,45 @@ export class OnlineArenaScene extends Phaser.Scene {
       activeAuxSpeedMultiplier: 1,
       activeTemporalDamageReductionPct: 0,
       calibrationProfileId: 'STANDARD',
+      medkitsCount: 0,
+      activeMedicalPodId: null,
+      emergencyProtocolId: 'STANDARD_TRIAGE',
+      unlockedPilotEquipmentIds: [
+        'PULSE_CARBINE',
+        'AEGIS_KINETIC_VEST',
+        'TACTICAL_SCANNER',
+      ],
+      equippedWeaponId: 'PULSE_CARBINE',
+      equippedShieldId: 'AEGIS_KINETIC_VEST',
+      equippedUtilityId: 'TACTICAL_SCANNER',
+      configuredAmmoType: 'STANDARD_CELL',
+      configuredAmmoReserve: 120,
+      activeLoadoutSlotId: 'ALPHA',
+      savedLoadoutProfiles: {},
+      availableLabSampleIds: ['SMP-POLY-SQUARE', 'SMP-POLY-TRIANGLE', 'SMP-ENM-SCOUT'],
+      analyzedLabSampleIds: [],
+      activeResearchId: null,
+      activeResearchProgressPct: 0,
+      completedResearchIds: [],
+      activeIndividualMissionIds: [],
+      individualMissionProgressById: {},
+      claimedMissionRewardIds: [],
+      equippedMeleeId: 'ENERGY_SWORD',
+      activePilotWeaponSlot: 'SLOT_1',
+      pilotMagAmmo: 24,
+      pilotReloadRemainingMs: 0,
+      pilotStamina: PILOT_MOVEMENT_COMBAT_CONFIG.maxStamina,
+      pilotMaxStamina: PILOT_MOVEMENT_COMBAT_CONFIG.maxStamina,
+      pilotAnimState: 'IDLE',
+      pilotActiveAttackId: '',
+      pilotComboStep: 0,
+      pilotComboWindowRemainingMs: 0,
+      pilotAttackCooldownRemainingMs: 0,
+      pilotDodgeRemainingMs: 0,
+      pilotDodgeCooldownRemainingMs: 0,
+      pilotIsBlocking: false,
+      pilotIncapacitated: false,
+      pilotRecoveryRemainingMs: 0,
     };
 
     const currentEvo = getEvolutionDefOrBase(fallbackPlayer.currentEvolutionId);
@@ -3603,12 +4091,23 @@ export class OnlineArenaScene extends Phaser.Scene {
       worldHeight: this.worldHeight,
       activeWeaponName:
         this.stationLayoutActive && fallbackPlayer.controlMode === 'PILOT'
-          ? 'Traje EVA (Sin Arma)'
+          ? fallbackPlayer.activePilotWeaponSlot === 'SLOT_1' &&
+            fallbackPlayer.equippedWeaponId
+            ? getPilotEquipmentItemById(fallbackPlayer.equippedWeaponId)?.name ??
+              'Carabina de Pulsos'
+            : fallbackPlayer.activePilotWeaponSlot === 'SLOT_2' &&
+                fallbackPlayer.equippedMeleeId
+              ? getPilotEquipmentItemById(fallbackPlayer.equippedMeleeId)?.name ??
+                'Espada de Energía'
+              : 'Combate Desarmado EVA'
           : currentEvo.weaponLoadout.weaponName,
       weaponReady:
-        fallbackPlayer.controlMode === 'SHIP' &&
-        weaponHeatState.canFirePrimary &&
-        !isInsideSafeZone,
+        this.stationLayoutActive && fallbackPlayer.controlMode === 'PILOT'
+          ? !fallbackPlayer.pilotIncapacitated &&
+            fallbackPlayer.pilotReloadRemainingMs <= 0
+          : fallbackPlayer.controlMode === 'SHIP' &&
+            weaponHeatState.canFirePrimary &&
+            !isInsideSafeZone,
       shotsTriggered: fallbackPlayer.shotsFiredCount,
       activeProjectiles: this.projectileActors.size,
       enemyProjectilesActive: enemyProjectilesActiveCount,
@@ -3768,6 +4267,11 @@ export class OnlineArenaScene extends Phaser.Scene {
       enemy.entity.destroy();
     });
     this.enemyActors.clear();
+
+    this.groundEnemyActors.forEach((groundEnemy) => {
+      groundEnemy.destroy();
+    });
+    this.groundEnemyActors.clear();
 
     this.projectileActors.clear();
     this.processedEventIds.clear();

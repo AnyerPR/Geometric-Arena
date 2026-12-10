@@ -19,12 +19,14 @@ interface MobileTouchControlsProps {
   readonly nearbyStationName: string | null;
   readonly nearbyStationTerminalName?: string | null;
   readonly controlMode?: 'SHIP' | 'PILOT';
+  readonly activePilotWeaponSlot?: 'SLOT_1' | 'SLOT_2' | 'UNARMED';
   readonly embarkPromptLabel?: string | null;
   readonly canToggleEmbark?: boolean;
   readonly onToggleEmbark?: () => void;
   readonly onMoveChange: (x: number, y: number) => void;
   readonly onAimChange: (x: number, y: number, isFiring: boolean) => void;
   readonly onTriggerAction: (action: TouchOneShotAction) => void;
+  readonly onBlockHoldChange?: (isBlocking: boolean) => void;
   readonly onOpenNearbyStation: () => void;
 }
 
@@ -47,12 +49,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   nearbyStationName,
   nearbyStationTerminalName = null,
   controlMode = 'SHIP',
+  activePilotWeaponSlot = 'SLOT_1',
   embarkPromptLabel = null,
   canToggleEmbark = false,
   onToggleEmbark,
   onMoveChange,
   onAimChange,
   onTriggerAction,
+  onBlockHoldChange,
   onOpenNearbyStation,
 }) => {
   const movePointerIdRef = useRef<number | null>(null);
@@ -77,6 +81,8 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     firing: false,
   });
 
+  const [isHoldingBlock, setIsHoldingBlock] = useState(false);
+
   // Limpiar sticks si se ocultan los controles (por ejemplo al abrir un modal o morir)
   useEffect(() => {
     if (!visible) {
@@ -84,10 +90,12 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       aimPointerIdRef.current = null;
       setMoveKnob({ x: 0, y: 0, active: false });
       setAimKnob({ x: 0, y: 0, active: false, firing: false });
+      setIsHoldingBlock(false);
       onMoveChange(0, 0);
       onAimChange(0, 0, false);
+      onBlockHoldChange?.(false);
     }
-  }, [visible, onMoveChange, onAimChange]);
+  }, [visible, onMoveChange, onAimChange, onBlockHoldChange]);
 
   if (!visible) {
     return null;
@@ -440,6 +448,164 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             </span>
           </button>
         )}
+          </>
+        )}
+
+        {controlMode === 'PILOT' && (
+          <>
+            {/* Botón Ataque Ligero / Disparo (arriba-izquierda del stick derecho) */}
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onTriggerAction('LIGHT_ATTACK');
+              }}
+              className="pointer-events-auto absolute right-[132px] bottom-[8px] w-12 h-12 rounded-full border border-cyan-400/85 bg-cyan-950/90 text-cyan-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              style={{ touchAction: 'none' }}
+              aria-label="Ataque ligero o disparo"
+            >
+              <UiIcon name="CROSSHAIR" size={16} />
+              <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">
+                {activePilotWeaponSlot === 'SLOT_1' ? 'FUEGO' : 'ATQ'}
+              </span>
+            </button>
+
+            {/* Botón Golpe Pesado [Q/Espacio] */}
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onTriggerAction('HEAVY_ATTACK');
+              }}
+              className="pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border border-fuchsia-400/85 bg-fuchsia-950/90 text-fuchsia-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              style={{ touchAction: 'none' }}
+              aria-label="Ataque pesado"
+            >
+              <UiIcon name="STAR" size={15} />
+              <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">
+                PESADO
+              </span>
+            </button>
+
+            {/* Botón Patada [C/V] */}
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onTriggerAction('KICK');
+              }}
+              className="pointer-events-auto absolute right-[74px] bottom-[120px] w-11 h-11 rounded-full border border-amber-400/85 bg-amber-950/90 text-amber-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              style={{ touchAction: 'none' }}
+              aria-label="Patada táctica"
+            >
+              <span className="text-[8px] font-mono-tabular font-bold leading-none">
+                PATADA
+              </span>
+            </button>
+
+            {/* Botón Esquiva [Shift] */}
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onTriggerAction('DODGE');
+              }}
+              className="pointer-events-auto absolute right-[18px] bottom-[128px] w-11 h-11 rounded-full border border-teal-400/85 bg-teal-950/90 text-teal-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              style={{ touchAction: 'none' }}
+              aria-label="Esquiva táctica"
+            >
+              <span className="text-[8px] font-mono-tabular font-bold leading-none">
+                DASH
+              </span>
+            </button>
+
+            {/* Fila táctica superior: Parry [E], Bloqueo Frontal (mantener), Recarga [R] y Ranuras [1]/[2] */}
+            <div className="pointer-events-auto absolute right-0 bottom-[184px] flex items-center gap-1.5">
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onTriggerAction('SLOT_1');
+                }}
+                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition ${
+                  activePilotWeaponSlot === 'SLOT_1'
+                    ? 'border-cyan-300 bg-cyan-900/90 text-white'
+                    : 'border-slate-700 bg-slate-950/85 text-slate-300'
+                }`}
+                style={{ touchAction: 'none' }}
+              >
+                [1]
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onTriggerAction('SLOT_2');
+                }}
+                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition ${
+                  activePilotWeaponSlot === 'SLOT_2'
+                    ? 'border-fuchsia-300 bg-fuchsia-900/90 text-white'
+                    : 'border-slate-700 bg-slate-950/85 text-slate-300'
+                }`}
+                style={{ touchAction: 'none' }}
+              >
+                [2]
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onTriggerAction('RELOAD');
+                }}
+                className="px-2 py-1.5 rounded-lg border border-cyan-500/60 bg-slate-950/90 text-[9px] font-mono-tabular font-bold text-cyan-200 backdrop-blur-sm active:scale-95"
+                style={{ touchAction: 'none' }}
+              >
+                REC
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onTriggerAction('PARRY');
+                }}
+                className="px-2 py-1.5 rounded-lg border border-amber-400/75 bg-amber-950/90 text-[9px] font-mono-tabular font-bold text-amber-100 backdrop-blur-sm active:scale-95"
+                style={{ touchAction: 'none' }}
+              >
+                PARRY
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setIsHoldingBlock(true);
+                  onBlockHoldChange?.(true);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  setIsHoldingBlock(false);
+                  onBlockHoldChange?.(false);
+                }}
+                onPointerCancel={(e) => {
+                  e.stopPropagation();
+                  setIsHoldingBlock(false);
+                  onBlockHoldChange?.(false);
+                }}
+                onPointerLeave={() => {
+                  if (isHoldingBlock) {
+                    setIsHoldingBlock(false);
+                    onBlockHoldChange?.(false);
+                  }
+                }}
+                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm transition ${
+                  isHoldingBlock
+                    ? 'border-sky-300 bg-sky-700/90 text-white shadow-lg'
+                    : 'border-sky-500/65 bg-sky-950/90 text-sky-200'
+                }`}
+                style={{ touchAction: 'none' }}
+              >
+                BLOQ
+              </button>
+            </div>
           </>
         )}
 

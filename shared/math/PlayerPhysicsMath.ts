@@ -45,6 +45,16 @@ export function normalizeAngleRad(angleRad: number): number {
 }
 
 /**
+ * Calcula la diferencia angular con signo más corta entre fromAngle y toAngle en (-PI, PI].
+ */
+export function shortestAngleDeltaRad(
+  fromAngle: number,
+  toAngle: number
+): number {
+  return normalizeAngleRad(toAngle - fromAngle);
+}
+
+/**
  * Interpola suavemente un ángulo siguiendo siempre el arco más corto.
  */
 export function lerpAngleRad(

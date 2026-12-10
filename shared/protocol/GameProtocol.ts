@@ -73,6 +73,12 @@ export const PHASE1_MESSAGE_TYPES = {
   REACTOR_ACTION: 'reactor_action',
   SECURITY_SET_DOOR: 'security_set_door',
   SECURITY_SET_SYSTEM: 'security_set_system',
+  INFIRMARY_ACTION: 'infirmary_action',
+  ARSENAL_ACTION: 'arsenal_action',
+  LABORATORY_ACTION: 'laboratory_action',
+  COMMUNICATIONS_ACTION: 'communications_action',
+  OPERATIONS_ACTION: 'operations_action',
+  PILOT_COMBAT_ACTION: 'pilot_combat_action',
   ACTION_FEEDBACK: 'action_feedback',
   COMBAT_EVENT: 'combat_event',
 } as const;
@@ -83,6 +89,34 @@ export interface Phase1PlayerInputPayload {
   readonly moveY: number;
   readonly aimAngle: number;
   readonly isPrimaryFirePressed?: boolean;
+  readonly isSecondaryFirePressed?: boolean;
+  readonly isDodgeJustPressed?: boolean;
+  readonly isHeavyAttackJustPressed?: boolean;
+  readonly isKickJustPressed?: boolean;
+  readonly isReloadJustPressed?: boolean;
+}
+
+export type PilotCombatActionKind =
+  | 'ATTACK_LIGHT'
+  | 'ATTACK_HEAVY'
+  | 'ATTACK_KICK'
+  | 'START_BLOCK'
+  | 'STOP_BLOCK'
+  | 'PARRY'
+  | 'DODGE'
+  | 'SWITCH_SLOT'
+  | 'RELOAD'
+  | 'TRIGGER_TRAINING_PULSE'
+  | 'REVIVE_INCAPACITATED';
+
+export interface PilotCombatActionPayload {
+  readonly action: PilotCombatActionKind;
+  readonly slotId?: 'SLOT_1' | 'SLOT_2' | 'UNARMED';
+  readonly slot?: 'SLOT_1' | 'SLOT_2' | 'UNARMED';
+  readonly aimAngle?: number;
+  readonly moveX?: number;
+  readonly moveY?: number;
+  readonly targetId?: string;
 }
 
 export interface SelectEvolutionPayload {
@@ -164,6 +198,82 @@ export interface SecuritySetSystemPayload {
   readonly alarmLevel?: 'NORMAL' | 'ADVISORY' | 'RED_ALERT';
 }
 
+export type InfirmaryActionKind =
+  | 'ENTER_POD'
+  | 'LEAVE_POD'
+  | 'SET_POD_SERVICE'
+  | 'BUY_MEDKIT'
+  | 'USE_MEDKIT'
+  | 'APPLY_CLINICAL_SUPPLY'
+  | 'SET_EMERGENCY_PROTOCOL';
+
+export interface InfirmaryActionPayload {
+  readonly action: InfirmaryActionKind;
+  readonly podId?: 'MED-1' | 'MED-2' | 'MED-3' | 'MED-4';
+  readonly podInService?: boolean;
+  readonly emergencyProtocolId?:
+    | 'STANDARD_TRIAGE'
+    | 'CRYO_STASIS_LINK'
+    | 'RAPID_CLONE_BUFFER';
+}
+
+export type ArsenalActionKind =
+  | 'UNLOCK_EQUIPMENT'
+  | 'EQUIP_ITEM'
+  | 'UNEQUIP_SLOT'
+  | 'CONFIGURE_AMMO'
+  | 'REFILL_AMMO'
+  | 'SAVE_PROFILE'
+  | 'LOAD_PROFILE';
+
+export interface ArsenalActionPayload {
+  readonly action: ArsenalActionKind;
+  readonly itemId?: string;
+  readonly category?: 'WEAPON' | 'MELEE' | 'SHIELD' | 'UTILITY';
+  readonly unequipSlot?: 'SLOT_1' | 'SLOT_2';
+  readonly ammoType?: 'STANDARD_CELL' | 'ION_CHARGE' | 'HIGH_DENSITY_SLUG';
+  readonly ammoReserve?: number;
+  readonly profileSlotId?: 'ALPHA' | 'BETA' | 'GAMMA';
+}
+
+export type LaboratoryActionKind =
+  | 'SYNTHESIZE_SAMPLE'
+  | 'ANALYZE_SAMPLE'
+  | 'START_RESEARCH'
+  | 'ADVANCE_RESEARCH'
+  | 'CONTRIBUTE_COOP_PROJECT';
+
+export interface LaboratoryActionPayload {
+  readonly action: LaboratoryActionKind;
+  readonly sampleId?: string;
+  readonly researchId?: string;
+  readonly coopProjectId?: string;
+}
+
+export type CommunicationsActionKind =
+  | 'SCAN_SECTOR'
+  | 'SCAN_ANOMALY'
+  | 'SEND_TACTICAL_PING';
+
+export interface CommunicationsActionPayload {
+  readonly action: CommunicationsActionKind;
+  readonly sectorId?: string;
+  readonly anomalyId?: string;
+  readonly pingId?: string;
+}
+
+export type OperationsActionKind =
+  | 'START_MISSION'
+  | 'ADVANCE_MISSION_OBJECTIVE'
+  | 'CLAIM_MISSION_REWARD'
+  | 'SET_HOST_DIRECTIVE';
+
+export interface OperationsActionPayload {
+  readonly action: OperationsActionKind;
+  readonly missionId?: string;
+  readonly directiveId?: string;
+}
+
 export type EmbarkRejectionReason =
   | 'INVALID_PAYLOAD'
   | 'NOT_IN_GAME'
@@ -217,7 +327,25 @@ export type OnlineCombatEventKind =
   | 'PLAYER_EMBARKED'
   | 'PLAYER_DAMAGED'
   | 'PLAYER_DEFEATED'
-  | 'PLAYER_RESPAWNED';
+  | 'PLAYER_RESPAWNED'
+  | 'PILOT_ATTACK_UNARMED'
+  | 'PILOT_SHOT_FIRED'
+  | 'PILOT_MELEE_SWING'
+  | 'PILOT_DODGE'
+  | 'PILOT_BLOCK_HIT'
+  | 'PILOT_PARRY_SUCCESS'
+  | 'PILOT_PARRY_FAIL'
+  | 'PILOT_INCAPACITATED'
+  | 'PILOT_RECOVERED'
+  | 'TRAINING_TARGET_HIT'
+  | 'GROUND_ENEMY_ATTACK_TELEGRAPH'
+  | 'GROUND_ENEMY_MELEE_SWING'
+  | 'GROUND_ENEMY_SHOT_FIRED'
+  | 'GROUND_ENEMY_BARRIER_DEPLOYED'
+  | 'GROUND_ENEMY_BUFF_APPLIED'
+  | 'GROUND_ENEMY_HIT'
+  | 'GROUND_ENEMY_STUNNED'
+  | 'GROUND_ENEMY_DEFEATED';
 
 export interface OnlineCombatEventPayload {
   readonly eventId: string;
@@ -237,9 +365,16 @@ export interface OnlineCombatEventPayload {
   readonly abilityKind?: string;
   readonly auxSkillKind?: string;
   readonly stationKind?: 'REPAIR_STATION' | 'SKILL_MACHINE' | 'INVENTORY_STATION';
-  readonly targetKind?: 'POLYGON' | 'ENEMY' | 'PLAYER';
+  readonly targetKind?:
+    | 'POLYGON'
+    | 'ENEMY'
+    | 'PLAYER'
+    | 'TRAINING_TARGET'
+    | 'GROUND_ENEMY'
+    | 'GROUND_BARRIER';
   readonly shieldBroken?: boolean;
   readonly label?: string;
+  readonly weaponId?: string;
 }
 
 export type OnlineCombatEventInput = Omit<OnlineCombatEventPayload, 'eventId'>;

@@ -36,6 +36,7 @@ export interface PlayerInputSnapshot {
   aimWorldX: number;
   aimWorldY: number;
   isPrimaryFirePressed: boolean;
+  isPrimaryFireJustPressed?: boolean;
   isSecondaryFirePressed: boolean;
   isSpecialAbilityPressed: boolean;
   isSpecialAbilityJustPressed: boolean;
@@ -43,6 +44,11 @@ export interface PlayerInputSnapshot {
   isStationInteractJustPressed: boolean;
   isAuxSlot1JustPressed: boolean;
   isAuxSlot2JustPressed: boolean;
+  isSlot3UnarmedJustPressed?: boolean;
+  isDodgeJustPressed?: boolean;
+  isHeavyAttackJustPressed?: boolean;
+  isKickJustPressed?: boolean;
+  isReloadJustPressed?: boolean;
   isMinimapToggleJustPressed: boolean;
   isHudToggleJustPressed: boolean;
   isEvolutionTreeToggleJustPressed: boolean;

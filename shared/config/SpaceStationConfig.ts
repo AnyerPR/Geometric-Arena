@@ -863,11 +863,25 @@ export type StationTerminalId =
   | 'HANGAR_CONSOLE'
   | 'WORKSHOP_CONSOLE'
   | 'REACTOR_CONSOLE'
-  | 'SECURITY_CONSOLE';
+  | 'SECURITY_CONSOLE'
+  | 'INFIRMARY_CONSOLE'
+  | 'ARSENAL_CONSOLE'
+  | 'LABORATORY_CONSOLE'
+  | 'COMMUNICATIONS_CONSOLE'
+  | 'OPERATIONS_CONSOLE';
 
 export interface StationTerminalSpec {
   readonly id: StationTerminalId;
-  readonly roomId: 'HANGAR_MAIN' | 'WORKSHOP' | 'REACTOR' | 'SECURITY';
+  readonly roomId:
+    | 'HANGAR_MAIN'
+    | 'WORKSHOP'
+    | 'REACTOR'
+    | 'SECURITY'
+    | 'INFIRMARY'
+    | 'ARSENAL'
+    | 'LABORATORY'
+    | 'COMMUNICATIONS'
+    | 'OPERATIONS_CENTER';
   readonly displayName: string;
   readonly shortLabel: string;
   readonly description: string;
@@ -936,6 +950,76 @@ export const STATION_TERMINALS: Readonly<Record<StationTerminalId, StationTermin
     shipInteractionRadiusPx: 145,
     accentColor: 0xf43f5e,
   },
+  INFIRMARY_CONSOLE: {
+    id: 'INFIRMARY_CONSOLE',
+    roomId: 'INFIRMARY',
+    displayName: 'Terminal Clínica de Enfermería',
+    shortLabel: 'TERMINAL ENFERMERÍA',
+    description:
+      'Gestión de las 4 cápsulas médicas de regeneración, curación pasiva ambiental, botiquines, suministros clínicos y protocolo de recuperación de emergencia.',
+    x: 3920,
+    y: 2960,
+    structureRadiusPx: 34,
+    interactionRadiusPx: 215,
+    shipInteractionRadiusPx: 215,
+    accentColor: 0x34d399,
+  },
+  ARSENAL_CONSOLE: {
+    id: 'ARSENAL_CONSOLE',
+    roomId: 'ARSENAL',
+    displayName: 'Terminal de Armamento del Arsenal',
+    shortLabel: 'TERMINAL ARSENAL',
+    description:
+      'Configuración de perfiles personales del piloto (Armas, Escudos y Utilidades), asignación de munición preparada y simulador holográfico de entrenamiento sin daño.',
+    x: 2480,
+    y: 3555,
+    structureRadiusPx: 34,
+    interactionRadiusPx: 145,
+    shipInteractionRadiusPx: 145,
+    accentColor: 0x38bdf8,
+  },
+  LABORATORY_CONSOLE: {
+    id: 'LABORATORY_CONSOLE',
+    roomId: 'LABORATORY',
+    displayName: 'Terminal Científica del Laboratorio',
+    shortLabel: 'TERMINAL LABORATORIO',
+    description:
+      'Catálogo y análisis único de muestras científicas, árbol de investigaciones en 5 categorías, proyectos cooperativos de sala e historial de descubrimientos.',
+    x: 3920,
+    y: 2500,
+    structureRadiusPx: 34,
+    interactionRadiusPx: 165,
+    shipInteractionRadiusPx: 165,
+    accentColor: 0xa78bfa,
+  },
+  COMMUNICATIONS_CONSOLE: {
+    id: 'COMMUNICATIONS_CONSOLE',
+    roomId: 'COMMUNICATIONS',
+    displayName: 'Terminal de Enlace y Comunicaciones',
+    shortLabel: 'TERMINAL COMUNICACIONES',
+    description:
+      'Radar con alcance autoritativo (amenazas confirmadas vs señales desconocidas), escaneo de sectores y anomalías, alertas de estación y avisos tácticos.',
+    x: 3200,
+    y: 2300,
+    structureRadiusPx: 34,
+    interactionRadiusPx: 165,
+    shipInteractionRadiusPx: 165,
+    accentColor: 0x38bdf8,
+  },
+  OPERATIONS_CONSOLE: {
+    id: 'OPERATIONS_CONSOLE',
+    roomId: 'OPERATIONS_CENTER',
+    displayName: 'Terminal Central de Operaciones',
+    shortLabel: 'TERMINAL OPERACIONES',
+    description:
+      'Mapa táctico de Aegis-Hex, supervisión en vivo de las 9 instalaciones, misiones individuales y cooperativas, coordinación de escuadrón y directivas de mando.',
+    x: 3200,
+    y: 2840,
+    structureRadiusPx: 38,
+    interactionRadiusPx: 175,
+    shipInteractionRadiusPx: 175,
+    accentColor: 0x22d3ee,
+  },
 };
 
 export const STATION_TERMINAL_LIST: readonly StationTerminalSpec[] = [
@@ -943,6 +1027,11 @@ export const STATION_TERMINAL_LIST: readonly StationTerminalSpec[] = [
   STATION_TERMINALS.WORKSHOP_CONSOLE,
   STATION_TERMINALS.REACTOR_CONSOLE,
   STATION_TERMINALS.SECURITY_CONSOLE,
+  STATION_TERMINALS.INFIRMARY_CONSOLE,
+  STATION_TERMINALS.ARSENAL_CONSOLE,
+  STATION_TERMINALS.LABORATORY_CONSOLE,
+  STATION_TERMINALS.COMMUNICATIONS_CONSOLE,
+  STATION_TERMINALS.OPERATIONS_CONSOLE,
 ];
 
 /**
@@ -1617,5 +1706,697 @@ export function isValidSecurityAlarmLevel(
 ): value is SecurityAlarmLevel {
   return value === 'NORMAL' || value === 'ADVISORY' || value === 'RED_ALERT';
 }
+
+// ============================================================================
+// ETAPA 4.3 — ENFERMERÍA (4 CÁPSULAS MÉDICAS, CURACIÓN, BOTIQUINES, PROTOCOLO)
+// ============================================================================
+
+export type MedicalPodId = 'MED-1' | 'MED-2' | 'MED-3' | 'MED-4';
+export type MedicalPodStatus = 'AVAILABLE' | 'OCCUPIED' | 'OUT_OF_SERVICE';
+
+export interface MedicalPodSpec {
+  readonly id: MedicalPodId;
+  readonly code: string;
+  readonly name: string;
+  readonly sectorLabel: string;
+  readonly x: number;
+  readonly y: number;
+  readonly radiusPx: number;
+  readonly requiresReactorSupportLevel2: boolean;
+}
+
+/**
+ * Las 4 cápsulas médicas ubicadas dentro de la sala INFIRMARY (X: 3660..4180, Y: 2740..3180).
+ */
+export const STATION_MEDICAL_PODS: readonly MedicalPodSpec[] = [
+  {
+    id: 'MED-1',
+    code: 'MED-01',
+    name: 'Cápsula de Regeneración Alfa',
+    sectorLabel: 'Ala Clínica Noroeste',
+    x: 3770,
+    y: 2835,
+    radiusPx: 28,
+    requiresReactorSupportLevel2: false,
+  },
+  {
+    id: 'MED-2',
+    code: 'MED-02',
+    name: 'Cápsula de Regeneración Beta',
+    sectorLabel: 'Ala Clínica Noreste',
+    x: 4070,
+    y: 2835,
+    radiusPx: 28,
+    requiresReactorSupportLevel2: false,
+  },
+  {
+    id: 'MED-3',
+    code: 'MED-03',
+    name: 'Cápsula de Regeneración Gamma',
+    sectorLabel: 'Ala Clínica Suroeste',
+    x: 3770,
+    y: 3085,
+    radiusPx: 28,
+    requiresReactorSupportLevel2: false,
+  },
+  {
+    id: 'MED-4',
+    code: 'MED-04',
+    name: 'Cápsula de Regeneración Delta',
+    sectorLabel: 'Ala Clínica Sureste (Soporte Nv. ≥ 2)',
+    x: 4070,
+    y: 3085,
+    radiusPx: 28,
+    requiresReactorSupportLevel2: true,
+  },
+];
+
+export const STATION_INFIRMARY_CONFIG = {
+  /** Curación pasiva ambiental mientras el piloto permanece dentro de INFIRMARY (HP/s). */
+  roomPassiveHealHpPerSec: 4,
+  /** Curación activa base dentro de una cápsula médica ocupada (HP/s). */
+  podActiveHealHpPerSec: 18,
+  /** Bonificación adicional de curación en cápsula cuando el circuito SUPPORT del Reactor está en Nv. 3 o 4 (HP/s). */
+  podSupportBoostHealHpPerSec: 6,
+  /** Máximo de botiquines portátiles que un piloto puede almacenar en su inventario personal. */
+  maxPersonalMedkits: 3,
+  /** Salud restaurada al consumir un botiquín portátil. */
+  medkitHealAmountHp: 45,
+  /** Coste de compra de un botiquín portátil con la economía existente. */
+  medkitPurchaseCost: {
+    parts: 6,
+    modules: 1,
+  },
+  /** Coste del suministro clínico inmediato (restaura el 100% de la salud del piloto en la terminal). */
+  clinicalSupplyFullHealCost: {
+    parts: 10,
+    modules: 2,
+  },
+} as const;
+
+export type MedicalEmergencyProtocolId =
+  | 'STANDARD_TRIAGE'
+  | 'CRYO_STASIS_LINK'
+  | 'RAPID_CLONE_BUFFER';
+
+export interface MedicalEmergencyProtocolSpec {
+  readonly id: MedicalEmergencyProtocolId;
+  readonly code: string;
+  readonly name: string;
+  readonly subtitle: string;
+  readonly description: string;
+  readonly operationalStatus: 'PREPARED_INFRASTRUCTURE';
+  readonly accentColorHex: string;
+}
+
+/**
+ * Protocolos de recuperación médica de emergencia preparados para futuras situaciones
+ * de derrota del piloto a pie, sin alterar el sistema actual de respawn de naves.
+ */
+export const MEDICAL_EMERGENCY_PROTOCOLS: readonly MedicalEmergencyProtocolSpec[] = [
+  {
+    id: 'STANDARD_TRIAGE',
+    code: 'EMG-01',
+    name: 'Triaje Orbital Estándar',
+    subtitle: 'Extracción automática a Enfermería',
+    description:
+      'Protocolo base preparado para trasladar al piloto abatido hacia una cápsula libre de Enfermería en futuras fases de combate interior. No modifica el respawn actual de naves.',
+    operationalStatus: 'PREPARED_INFRASTRUCTURE',
+    accentColorHex: '#34d399',
+  },
+  {
+    id: 'CRYO_STASIS_LINK',
+    code: 'EMG-02',
+    name: 'Enlace de Crio-Estasis',
+    subtitle: 'Preservación térmica prioritaria',
+    description:
+      'Configuración preparada para estabilizar constantes vitales del piloto antes de la reanimación clínica cuando se habiliten incursiones hostiles dentro de Aegis-Hex.',
+    operationalStatus: 'PREPARED_INFRASTRUCTURE',
+    accentColorHex: '#38bdf8',
+  },
+  {
+    id: 'RAPID_CLONE_BUFFER',
+    code: 'EMG-03',
+    name: 'Búfer Biométrico Rápido',
+    subtitle: 'Sincronización con Bahía Asignada',
+    description:
+      'Vincula la telemetría biométrica del piloto entre la Enfermería y su bahía asignada (B-1..B-8) como infraestructura preparada para futuras etapas.',
+    operationalStatus: 'PREPARED_INFRASTRUCTURE',
+    accentColorHex: '#a78bfa',
+  },
+];
+
+export function isValidMedicalPodId(value: unknown): value is MedicalPodId {
+  return STATION_MEDICAL_PODS.some((pod) => pod.id === value);
+}
+
+export function isValidMedicalEmergencyProtocolId(
+  value: unknown
+): value is MedicalEmergencyProtocolId {
+  return MEDICAL_EMERGENCY_PROTOCOLS.some((p) => p.id === value);
+}
+
+export function isPointInsideInfirmaryRoom(x: number, y: number): boolean {
+  const room = STATION_ROOM_BY_ID.INFIRMARY;
+  return (
+    x >= room.bounds.minX &&
+    x <= room.bounds.maxX &&
+    y >= room.bounds.minY &&
+    y <= room.bounds.maxY
+  );
+}
+
+// ============================================================================
+// ETAPA 4.3 — ARSENAL (EQUIPAMIENTO PERSONAL, MUNICIÓN PREPARADA Y SIMULADOR)
+// ============================================================================
+
+export type PilotEquipmentCategory = 'WEAPON' | 'MELEE' | 'SHIELD' | 'UTILITY';
+
+export type PilotWeaponId =
+  | 'PULSE_CARBINE'
+  | 'ION_SCATTERGUN'
+  | 'PRECISION_RAIL_PISTOL';
+
+export type PilotMeleeId =
+  | 'ENERGY_SWORD'
+  | 'DUAL_ION_BLADES'
+  | 'PLASMA_SPEAR'
+  | 'IMPACT_HAMMER'
+  | 'ELECTROMAGNETIC_GAUNTLETS';
+
+export type PilotShieldId =
+  | 'AEGIS_KINETIC_VEST'
+  | 'HARMONIC_DEFLECTOR'
+  | 'REACTIVE_BULWARK_SUIT';
+
+export type PilotUtilityId =
+  | 'TACTICAL_SCANNER'
+  | 'MAG_GRAPPLE_HARNESS'
+  | 'PORTABLE_BARRIER_NODE';
+
+export type PilotEquipmentItemId =
+  | PilotWeaponId
+  | PilotMeleeId
+  | PilotShieldId
+  | PilotUtilityId;
+
+export interface PilotEquipmentItemSpec {
+  readonly id: PilotEquipmentItemId;
+  readonly category: PilotEquipmentCategory;
+  readonly code: string;
+  readonly name: string;
+  readonly subtitle: string;
+  readonly description: string;
+  readonly unlockedByDefault: boolean;
+  readonly unlockCost: {
+    readonly parts: number;
+    readonly modules: number;
+  };
+  /** Parámetros de combate y simulador holográfico. */
+  readonly holoSimStats: {
+    readonly theoreticalDamage: number;
+    readonly cadenceShotsPerSec: number;
+    readonly accuracyPct: number;
+    readonly shieldRatingPts: number;
+    readonly utilityMetricLabel: string;
+  };
+  readonly operationalBadge: 'CONFIG_READY_SIM_ACTIVE';
+  readonly accentColorHex: string;
+}
+
+export const PILOT_WEAPONS_CATALOG: readonly PilotEquipmentItemSpec[] = [
+  {
+    id: 'PULSE_CARBINE',
+    category: 'WEAPON',
+    code: 'WPN-01',
+    name: 'Carabina de Pulso Aegis Mk-I',
+    subtitle: 'Cadencia equilibrada · Equipo estándar',
+    description:
+      'Rifle compacto reglamentario para tripulación orbital. Cadencia rápida (5.5 disp/s), cargador de 24 pulsos y precisión versátil.',
+    unlockedByDefault: true,
+    unlockCost: { parts: 0, modules: 0 },
+    holoSimStats: {
+      theoreticalDamage: 18,
+      cadenceShotsPerSec: 5.5,
+      accuracyPct: 88,
+      shieldRatingPts: 0,
+      utilityMetricLabel: 'Alcance Óptimo: 520 px · Cargador: 24',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#38bdf8',
+  },
+  {
+    id: 'ION_SCATTERGUN',
+    category: 'WEAPON',
+    code: 'WPN-02',
+    name: 'Dispersor Iónico de Asalto',
+    subtitle: 'Cono corto · 5 proyectiles por disparo',
+    description:
+      'Arma personal de corto alcance diseñada para contención de pasillos estrechos. Dispara 5 haces iónicos por descarga (55 daño total a quemarropa).',
+    unlockedByDefault: false,
+    unlockCost: { parts: 14, modules: 2 },
+    holoSimStats: {
+      theoreticalDamage: 55,
+      cadenceShotsPerSec: 1.5,
+      accuracyPct: 72,
+      shieldRatingPts: 0,
+      utilityMetricLabel: 'Dispersión Multi-Haz: 5 vectores · Cargador: 8',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#22d3ee',
+  },
+  {
+    id: 'PRECISION_RAIL_PISTOL',
+    category: 'WEAPON',
+    code: 'WPN-03',
+    name: 'Pistola Gauss de Precisión',
+    subtitle: 'Pulso magnético focalizado de alto impacto',
+    description:
+      'Arma lateral de alta velocidad de salida para blancos puntuales a larga distancia. Alto daño por impacto y mínima dispersión.',
+    unlockedByDefault: false,
+    unlockCost: { parts: 18, modules: 3 },
+    holoSimStats: {
+      theoreticalDamage: 42,
+      cadenceShotsPerSec: 1.9,
+      accuracyPct: 97,
+      shieldRatingPts: 0,
+      utilityMetricLabel: 'Alcance: 680 px · Cargador: 10',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#a78bfa',
+  },
+];
+
+export const PILOT_MELEE_EQUIPMENT_CATALOG: readonly PilotEquipmentItemSpec[] = [
+  {
+    id: 'ENERGY_SWORD',
+    category: 'MELEE',
+    code: 'MEL-01',
+    name: 'Espada de Energía Aegis',
+    subtitle: 'Hoja equilibrada · Guardia y parada',
+    description:
+      'Arma cuerpo a cuerpo equilibrada con velocidad media, daño constante (26 ligero / 46 pesado) y excelente eficiencia de bloqueo y parada.',
+    unlockedByDefault: true,
+    unlockCost: { parts: 0, modules: 0 },
+    holoSimStats: {
+      theoreticalDamage: 26,
+      cadenceShotsPerSec: 3.5,
+      accuracyPct: 100,
+      shieldRatingPts: 18,
+      utilityMetricLabel: 'Alcance: 74 px · Pesado: 46 dmg',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#22d3ee',
+  },
+  {
+    id: 'DUAL_ION_BLADES',
+    category: 'MELEE',
+    code: 'MEL-02',
+    name: 'Hojas Dobles Iónicas',
+    subtitle: 'Ataques rápidos · Combos encadenados',
+    description:
+      'Cuchillas gemelas de altísima cadencia para ataques rápidos y combos encadenados de bajo coste energético (20 ligero / 36 pesado).',
+    unlockedByDefault: false,
+    unlockCost: { parts: 20, modules: 1 },
+    holoSimStats: {
+      theoreticalDamage: 20,
+      cadenceShotsPerSec: 5.1,
+      accuracyPct: 100,
+      shieldRatingPts: 8,
+      utilityMetricLabel: 'Alcance: 62 px · Ráfaga rápida',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#a855f7',
+  },
+  {
+    id: 'PLASMA_SPEAR',
+    category: 'MELEE',
+    code: 'MEL-03',
+    name: 'Lanza de Plasma Direccional',
+    subtitle: 'Largo alcance · Estocada frontal',
+    description:
+      'Mayor alcance longitudinal (108 px) para mantener distancia táctica mediante ataques frontales precisos (30 ligero / 54 pesado).',
+    unlockedByDefault: false,
+    unlockCost: { parts: 26, modules: 1 },
+    holoSimStats: {
+      theoreticalDamage: 30,
+      cadenceShotsPerSec: 2.9,
+      accuracyPct: 100,
+      shieldRatingPts: 12,
+      utilityMetricLabel: 'Alcance: 108 px · Pesado: 54 dmg',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#10b981',
+  },
+  {
+    id: 'IMPACT_HAMMER',
+    category: 'MELEE',
+    code: 'MEL-04',
+    name: 'Martillo de Impacto Gravitacional',
+    subtitle: 'Alto daño · Empuje e interrupción masiva',
+    description:
+      'Ataques lentos pero devastadores con gran daño (40 ligero / 72 pesado), alto poder de interrupción y fuerte empuje cinético.',
+    unlockedByDefault: false,
+    unlockCost: { parts: 32, modules: 2 },
+    holoSimStats: {
+      theoreticalDamage: 40,
+      cadenceShotsPerSec: 2.0,
+      accuracyPct: 100,
+      shieldRatingPts: 24,
+      utilityMetricLabel: 'Alcance: 78 px · Pesado: 72 dmg',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#f59e0b',
+  },
+  {
+    id: 'ELECTROMAGNETIC_GAUNTLETS',
+    category: 'MELEE',
+    code: 'MEL-05',
+    name: 'Guanteletes Electromagnéticos',
+    subtitle: 'Combate cercano · Pulso de choque EMP',
+    description:
+      'Especializados en combate cercano con pulsos electromagnéticos de alta capacidad de aturdimiento e interrupción (24 ligero / 44 pesado).',
+    unlockedByDefault: false,
+    unlockCost: { parts: 24, modules: 1 },
+    holoSimStats: {
+      theoreticalDamage: 24,
+      cadenceShotsPerSec: 4.3,
+      accuracyPct: 100,
+      shieldRatingPts: 16,
+      utilityMetricLabel: 'Alcance: 58 px · Pulso EMP',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#38bdf8',
+  },
+];
+
+export const PILOT_SHIELDS_CATALOG: readonly PilotEquipmentItemSpec[] = [
+  {
+    id: 'AEGIS_KINETIC_VEST',
+    category: 'SHIELD',
+    code: 'SHD-01',
+    name: 'Chaleco Cinético Estándar',
+    subtitle: 'Protección EVA base homologada',
+    description:
+      'Revestimiento ligero de dotación inicial para tránsito interior. Otorga absorción cinética base y bonificación a bloqueo frontal.',
+    unlockedByDefault: true,
+    unlockCost: { parts: 0, modules: 0 },
+    holoSimStats: {
+      theoreticalDamage: 0,
+      cadenceShotsPerSec: 0,
+      accuracyPct: 100,
+      shieldRatingPts: 50,
+      utilityMetricLabel: 'Absorción Base: 50 pts · Bloqueo +10%',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#34d399',
+  },
+  {
+    id: 'HARMONIC_DEFLECTOR',
+    category: 'SHIELD',
+    code: 'SHD-02',
+    name: 'Deflector Armónico Personal',
+    subtitle: 'Matriz de parada y recarga rápida',
+    description:
+      'Emisor de campo personal orientado a recuperación ágil de energía y ventana ampliada de parada (Parry).',
+    unlockedByDefault: false,
+    unlockCost: { parts: 12, modules: 2 },
+    holoSimStats: {
+      theoreticalDamage: 0,
+      cadenceShotsPerSec: 0,
+      accuracyPct: 100,
+      shieldRatingPts: 75,
+      utilityMetricLabel: 'Recarga Energía: +15% · Parada +30 ms',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#38bdf8',
+  },
+  {
+    id: 'REACTIVE_BULWARK_SUIT',
+    category: 'SHIELD',
+    code: 'SHD-03',
+    name: 'Exotraje Baluarte Reactivo',
+    subtitle: 'Blindaje pesado de contención frontal',
+    description:
+      'Configuración de alta densidad estructural para el perfil personal del piloto. Incrementa la reducción de daño al bloquear frontalmente.',
+    unlockedByDefault: false,
+    unlockCost: { parts: 16, modules: 3 },
+    holoSimStats: {
+      theoreticalDamage: 0,
+      cadenceShotsPerSec: 0,
+      accuracyPct: 100,
+      shieldRatingPts: 110,
+      utilityMetricLabel: 'Integridad: 110 pts · Bloqueo +22%',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#f59e0b',
+  },
+];
+
+export const PILOT_UTILITIES_CATALOG: readonly PilotEquipmentItemSpec[] = [
+  {
+    id: 'TACTICAL_SCANNER',
+    category: 'UTILITY',
+    code: 'UTL-01',
+    name: 'Escáner Táctico de Proximidad',
+    subtitle: 'Telemetría interior estándar',
+    description:
+      'Módulo auxiliar de muñeca para lectura de compuertas y balizas de sala. Equipado por defecto en el perfil personal del piloto.',
+    unlockedByDefault: true,
+    unlockCost: { parts: 0, modules: 0 },
+    holoSimStats: {
+      theoreticalDamage: 0,
+      cadenceShotsPerSec: 0,
+      accuracyPct: 100,
+      shieldRatingPts: 0,
+      utilityMetricLabel: 'Barrido Sensorial: 320 px',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#22d3ee',
+  },
+  {
+    id: 'MAG_GRAPPLE_HARNESS',
+    category: 'UTILITY',
+    code: 'UTL-02',
+    name: 'Arnés Magnético de Tracción',
+    subtitle: 'Impulso táctico en esquiva EVA',
+    description:
+      'Utilidad personal preparada para estabilización rápida en maniobras interiores. Reduce ligeramente el coste energético de esquiva.',
+    unlockedByDefault: false,
+    unlockCost: { parts: 10, modules: 1 },
+    holoSimStats: {
+      theoreticalDamage: 0,
+      cadenceShotsPerSec: 0,
+      accuracyPct: 100,
+      shieldRatingPts: 0,
+      utilityMetricLabel: 'Tracción Táctica: +25%',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#34d399',
+  },
+  {
+    id: 'PORTABLE_BARRIER_NODE',
+    category: 'UTILITY',
+    code: 'UTL-03',
+    name: 'Nodo de Barrera Portátil',
+    subtitle: 'Cobertura desplegable de pasillo',
+    description:
+      'Proyector táctico preparado para operaciones defensivas dentro de Aegis-Hex. Refuerza la estabilidad durante bloqueo.',
+    unlockedByDefault: false,
+    unlockCost: { parts: 15, modules: 2 },
+    holoSimStats: {
+      theoreticalDamage: 0,
+      cadenceShotsPerSec: 0,
+      accuracyPct: 100,
+      shieldRatingPts: 40,
+      utilityMetricLabel: 'Cobertura Táctica: 120 px',
+    },
+    operationalBadge: 'CONFIG_READY_SIM_ACTIVE',
+    accentColorHex: '#f43f5e',
+  },
+];
+
+export const PILOT_EQUIPMENT_CATALOG: readonly PilotEquipmentItemSpec[] = [
+  ...PILOT_WEAPONS_CATALOG,
+  ...PILOT_MELEE_EQUIPMENT_CATALOG,
+  ...PILOT_SHIELDS_CATALOG,
+  ...PILOT_UTILITIES_CATALOG,
+];
+
+export const DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS: readonly PilotEquipmentItemId[] =
+  PILOT_EQUIPMENT_CATALOG.filter((item) => item.unlockedByDefault).map(
+    (item) => item.id
+  );
+
+export type PilotAmmoTypeId =
+  | 'STANDARD_CELL'
+  | 'ION_CHARGE'
+  | 'HIGH_DENSITY_SLUG';
+
+export interface PilotAmmoTypeSpec {
+  readonly id: PilotAmmoTypeId;
+  readonly code: string;
+  readonly name: string;
+  readonly defaultReserveCount: number;
+  readonly maxReserveCount: number;
+  readonly description: string;
+  readonly holoVelocityFactor: number;
+  readonly accentColorHex: string;
+}
+
+/**
+ * Configuración de munición personal para armas de fuego de pilotos.
+ */
+export const PILOT_AMMO_TYPES_CATALOG: readonly PilotAmmoTypeSpec[] = [
+  {
+    id: 'STANDARD_CELL',
+    code: 'AMO-01',
+    name: 'Célula Energética Estándar',
+    defaultReserveCount: 120,
+    maxReserveCount: 180,
+    description:
+      'Célula de energía estándar para armamento personal. Daño base equilibrado (x1.0) y alta capacidad de reserva.',
+    holoVelocityFactor: 1.0,
+    accentColorHex: '#38bdf8',
+  },
+  {
+    id: 'ION_CHARGE',
+    code: 'AMO-02',
+    name: 'Carga Iónica Condensada',
+    defaultReserveCount: 90,
+    maxReserveCount: 150,
+    description:
+      'Munición sobrecargada que incrementa el daño (+15%) y la velocidad del proyectil (+8%), con empuje adicional.',
+    holoVelocityFactor: 1.15,
+    accentColorHex: '#22d3ee',
+  },
+  {
+    id: 'HIGH_DENSITY_SLUG',
+    code: 'AMO-03',
+    name: 'Núcleo Magnético de Alta Densidad',
+    defaultReserveCount: 60,
+    maxReserveCount: 120,
+    description:
+      'Núcleo denso de alto impacto (+25% daño) y menor dispersión, ideal para disparos precisos y alto poder de parada.',
+    holoVelocityFactor: 1.3,
+    accentColorHex: '#a78bfa',
+  },
+];
+
+export type PilotLoadoutProfileSlotId = 'ALPHA' | 'BETA' | 'GAMMA';
+
+export interface PilotSavedLoadoutProfile {
+  readonly slotId: PilotLoadoutProfileSlotId;
+  readonly label: string;
+  readonly weaponId: PilotWeaponId;
+  readonly meleeId?: PilotMeleeId;
+  readonly shieldId: PilotShieldId;
+  readonly utilityId: PilotUtilityId;
+  readonly ammoType: PilotAmmoTypeId;
+  readonly ammoReserve: number;
+}
+
+export const PILOT_LOADOUT_PROFILE_SLOTS: readonly {
+  readonly id: PilotLoadoutProfileSlotId;
+  readonly name: string;
+}[] = [
+  { id: 'ALPHA', name: 'Perfil Alfa (Estándar)' },
+  { id: 'BETA', name: 'Perfil Beta (Asalto)' },
+  { id: 'GAMMA', name: 'Perfil Gamma (Defensa)' },
+];
+
+export interface ArsenalHoloTargetSpec {
+  readonly id: 'HOLO-DRONE-1' | 'HOLO-DRONE-2' | 'HOLO-DRONE-3';
+  readonly name: string;
+  readonly distanceLabel: string;
+  readonly virtualHp: number;
+  readonly maxHp: number;
+  readonly worldX: number;
+  readonly worldY: number;
+}
+
+export const ARSENAL_HOLO_TARGETS: readonly ArsenalHoloTargetSpec[] = [
+  {
+    id: 'HOLO-DRONE-1',
+    name: 'Dron Holográfico Corto Alcance',
+    distanceLabel: '80 px · Blanco Táctico α [PRUEBA]',
+    virtualHp: 180,
+    maxHp: 180,
+    worldX: 2335,
+    worldY: 3440,
+  },
+  {
+    id: 'HOLO-DRONE-2',
+    name: 'Dron Holográfico Medio Alcance',
+    distanceLabel: '160 px · Blanco Blindado β [PRUEBA]',
+    virtualHp: 260,
+    maxHp: 260,
+    worldX: 2480,
+    worldY: 3425,
+  },
+  {
+    id: 'HOLO-DRONE-3',
+    name: 'Dron Holográfico Blindaje Simulado',
+    distanceLabel: '240 px · Blanco Reactivo γ [PRUEBA]',
+    virtualHp: 200,
+    maxHp: 200,
+    worldX: 2625,
+    worldY: 3440,
+  },
+];
+
+export function findPilotEquipmentById(
+  itemId: string | undefined | null
+): PilotEquipmentItemSpec | undefined {
+  if (!itemId) return undefined;
+  return PILOT_EQUIPMENT_CATALOG.find((item) => item.id === itemId);
+}
+
+export const getPilotEquipmentItemById = findPilotEquipmentById;
+
+export function isValidPilotEquipmentItemId(
+  value: unknown
+): value is PilotEquipmentItemId {
+  return PILOT_EQUIPMENT_CATALOG.some((item) => item.id === value);
+}
+
+export function isValidPilotWeaponId(value: unknown): value is PilotWeaponId {
+  return PILOT_WEAPONS_CATALOG.some((item) => item.id === value);
+}
+
+export function isValidPilotMeleeId(value: unknown): value is PilotMeleeId {
+  return PILOT_MELEE_EQUIPMENT_CATALOG.some((item) => item.id === value);
+}
+
+export function isValidPilotShieldId(value: unknown): value is PilotShieldId {
+  return PILOT_SHIELDS_CATALOG.some((item) => item.id === value);
+}
+
+export function isValidPilotUtilityId(value: unknown): value is PilotUtilityId {
+  return PILOT_UTILITIES_CATALOG.some((item) => item.id === value);
+}
+
+export function isValidPilotAmmoTypeId(value: unknown): value is PilotAmmoTypeId {
+  return PILOT_AMMO_TYPES_CATALOG.some((item) => item.id === value);
+}
+
+export function findPilotAmmoTypeById(
+  ammoId: string | undefined | null
+): PilotAmmoTypeSpec | undefined {
+  if (!ammoId) return undefined;
+  return PILOT_AMMO_TYPES_CATALOG.find((item) => item.id === ammoId);
+}
+
+export function isValidPilotLoadoutProfileSlotId(
+  value: unknown
+): value is PilotLoadoutProfileSlotId {
+  return value === 'ALPHA' || value === 'BETA' || value === 'GAMMA';
+}
+
+export * from './StationStage44Config';
+export * from './PilotCombatConfig';
+
+
+
 
 

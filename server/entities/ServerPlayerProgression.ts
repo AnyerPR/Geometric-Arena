@@ -22,25 +22,55 @@ import {
   computeReactorCoolingRatePerSecC,
   computeReactorHeatGenerationPerSecC,
   computeReactorTotalConsumptionMw,
+  DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS,
+  findPilotEquipmentById,
   getHangarBayByIndex,
   getShipCalibrationProfileById,
   HANGAR_BAYS,
+  isPointInsideInfirmaryRoom,
+  isValidMedicalEmergencyProtocolId,
+  isValidMedicalPodId,
+  isValidPilotAmmoTypeId,
+  isValidPilotEquipmentItemId,
+  isValidPilotLoadoutProfileSlotId,
+  isValidPilotMeleeId,
+  isValidPilotShieldId,
+  isValidPilotUtilityId,
+  isValidPilotWeaponId,
   isValidReactorCircuitId,
   isValidReactorCircuitLevel,
   isValidSecurityAlarmLevel,
   isValidSecurityCameraId,
   isValidSecurityTurretId,
   isValidShipCalibrationProfileId,
+  MEDICAL_EMERGENCY_PROTOCOLS,
   PASSIVE_BAY_REPAIR_PERCENT_PER_SEC,
+  PILOT_AMMO_TYPES_CATALOG,
   PILOT_BASE_MAX_HP,
+  PILOT_EQUIPMENT_CATALOG,
+  PILOT_LOADOUT_PROFILE_SLOTS,
+  getPilotFirearmCombatSpecById,
   REACTOR_CIRCUITS,
+  STATION_INFIRMARY_CONFIG,
   STATION_INTERIOR_DOORS,
   STATION_INTERIOR_TURRETS,
+  STATION_MEDICAL_PODS,
   STATION_QUICK_REPAIR_OPTIONS_CONFIG,
   STATION_REACTOR_CONFIG,
   STATION_SECURITY_CAMERAS,
   STATION_SECURITY_CONFIG,
   STATION_TERMINALS,
+  type MedicalEmergencyProtocolId,
+  type MedicalPodId,
+  type MedicalPodStatus,
+  type PilotAmmoTypeId,
+  type PilotEquipmentItemId,
+  type PilotLoadoutProfileSlotId,
+  type PilotMeleeId,
+  type PilotSavedLoadoutProfile,
+  type PilotShieldId,
+  type PilotUtilityId,
+  type PilotWeaponId,
   type ReactorCircuitId,
   type ReactorCircuitLevel,
   type SecurityAlarmLevel,
@@ -50,6 +80,7 @@ import {
   type SecurityTurretId,
   type SecurityTurretState,
   type ShipCalibrationProfileId,
+  type LabSampleId,
   type StationTerminalId,
 } from '../../shared/config/SpaceStationConfig';
 import { resolveThermalConfigForEvolution } from '../../shared/config/WeaponHeatConfig';
@@ -65,10 +96,17 @@ import {
   isShipInDisembarkRangeOfBay,
 } from '../../shared/math/StationCollisionMath';
 import {
+  type ArsenalActionPayload,
+  type CommunicationsActionPayload,
+  type InfirmaryActionPayload,
+  type LaboratoryActionPayload,
   ONLINE_COOP_RULES,
   type EvolutionResultPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventInput,
+  type OperationsActionPayload,
+  type Phase1PlayerInputPayload,
+  type PilotCombatActionPayload,
   type ReactorControlActionType,
 } from '../../shared/protocol/GameProtocol';
 import {
@@ -90,6 +128,9 @@ import {
   computeHangarBaySpawnPosition,
   computeSafeZoneSpawnPosition,
 } from './ServerPlayerSimulation';
+import { ServerStage44Systems } from './ServerStage44Systems';
+import { ServerPilotCombatSystem } from './ServerPilotCombatSystem';
+import { ServerGroundEnemySystem } from './ServerGroundEnemySystem';
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
   EVOLUTION_DEFINITIONS.map((def) => [def.id, def])
@@ -126,6 +167,7 @@ interface PlayerCombatRuntime {
   lastKilledEnemyArchetype: EnemyArchetypeId | null;
   sameArchetypeKillStreak: number;
   shipHpPrecise: number;
+  pilotHpPrecise: number;
   slot1: PlayerAuxSlotRuntime;
   slot2: PlayerAuxSlotRuntime;
 }
@@ -271,8 +313,41 @@ export class ServerPlayerProgression {
   private securityLogCounter: number = 0;
   private reactorTempPrecise: number = STATION_REACTOR_CONFIG.ambientTemperatureC;
 
+  private readonly manualOutOfServicePodIds = new Set<MedicalPodId>();
+  private readonly stage44Systems: ServerStage44Systems;
+  public readonly pilotCombatSystem: ServerPilotCombatSystem;
+  public readonly groundEnemySystem: ServerGroundEnemySystem;
+
   constructor(hooks: ServerProgressionHooks) {
     this.hooks = hooks;
+    this.stage44Systems = new ServerStage44Systems({
+      isPlayerNearStationTerminal: (player, terminalId) =>
+        this.isPlayerNearStationTerminal(player, terminalId),
+      grantResources: (player, modules, parts, sourceLabel) =>
+        this.grantResources(player, modules, parts, sourceLabel),
+      onActionFeedback: (sessionId, payload) =>
+        this.hooks.onActionFeedback(sessionId, payload),
+      onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+    });
+    this.pilotCombatSystem = new ServerPilotCombatSystem({
+      onActionFeedback: (sessionId, payload) =>
+        this.hooks.onActionFeedback(sessionId, payload),
+      onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+    });
+    this.groundEnemySystem = new ServerGroundEnemySystem({
+      onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+      onEnemyDefeatedReward: (attacker, enemySpec, enemyName) => {
+        attacker.enemiesDefeated += 1;
+        this.grantXp(attacker, enemySpec.xpReward);
+        this.grantResources(
+          attacker,
+          enemySpec.modulesReward,
+          enemySpec.partsReward,
+          enemyName
+        );
+      },
+    });
+    this.pilotCombatSystem.attachGroundEnemySystem(this.groundEnemySystem);
   }
 
   public registerPlayer(player: PlayerSchema): void {
@@ -289,6 +364,44 @@ export class ServerPlayerProgression {
       player.pilotMaxHp = PILOT_BASE_MAX_HP;
       player.pilotCurrentHp = PILOT_BASE_MAX_HP;
     }
+    if (!player.economy.unlockedPilotEquipmentCsv) {
+      player.economy.unlockedPilotEquipmentCsv = joinCsv(
+        DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS
+      );
+    } else {
+      // Ensure default items (like ENERGY_SWORD) are present
+      const existingUnlocked = new Set([
+        ...DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS,
+        ...splitCsv(player.economy.unlockedPilotEquipmentCsv),
+      ]);
+      player.economy.unlockedPilotEquipmentCsv = joinCsv(existingUnlocked);
+    }
+    if (player.economy.equippedWeaponId === undefined) {
+      player.economy.equippedWeaponId = 'PULSE_CARBINE';
+    }
+    if (player.economy.equippedMeleeId === undefined) {
+      player.economy.equippedMeleeId = 'ENERGY_SWORD';
+    }
+    if (!player.economy.equippedShieldId) {
+      player.economy.equippedShieldId = 'AEGIS_KINETIC_VEST';
+    }
+    if (!player.economy.equippedUtilityId) {
+      player.economy.equippedUtilityId = 'TACTICAL_SCANNER';
+    }
+    if (!player.economy.configuredAmmoType) {
+      player.economy.configuredAmmoType = 'STANDARD_CELL';
+    }
+    if (!player.economy.configuredAmmoReserve) {
+      player.economy.configuredAmmoReserve = 120;
+    }
+    if (!player.economy.activeLoadoutSlotId) {
+      player.economy.activeLoadoutSlotId = 'ALPHA';
+    }
+    if (!player.economy.emergencyProtocolId) {
+      player.economy.emergencyProtocolId = 'STANDARD_TRIAGE';
+    }
+    this.stage44Systems.registerPlayer(player);
+    this.pilotCombatSystem.initPlayer(player);
     syncActiveHealthToHud(player);
 
     this.runtimeBySession.set(player.sessionId, {
@@ -299,6 +412,7 @@ export class ServerPlayerProgression {
       lastKilledEnemyArchetype: null,
       sameArchetypeKillStreak: 0,
       shipHpPrecise: player.shipCurrentHp,
+      pilotHpPrecise: player.pilotCurrentHp,
       slot1: {
         activeDurationMs: 0,
         cooldownDurationMs: 0,
@@ -317,7 +431,10 @@ export class ServerPlayerProgression {
 
   public removePlayer(sessionId: string, state?: ArenaRoomState): void {
     this.runtimeBySession.delete(sessionId);
+    this.stage44Systems.removePlayer(sessionId);
+    this.pilotCombatSystem.removePlayer(sessionId);
     if (state) {
+      this.releasePlayerMedicalPod(state, sessionId);
       const toDelete: string[] = [];
       this.projectileRuntime.forEach((proj, id) => {
         if (proj.faction === 'PLAYER' && proj.ownerSessionId === sessionId) {
@@ -334,6 +451,9 @@ export class ServerPlayerProgression {
   public clear(): void {
     this.runtimeBySession.clear();
     this.projectileRuntime.clear();
+    this.stage44Systems.clear();
+    this.pilotCombatSystem.resetTrainingTargets();
+    this.groundEnemySystem.clear();
     this.projectileCounter = 0;
   }
 
@@ -424,6 +544,7 @@ export class ServerPlayerProgression {
         spec.displayName
       );
     }
+    this.stage44Systems.onPolygonDestroyedByPlayer(player, polygonType);
   }
 
   public awardEnemyDefeat(
@@ -443,6 +564,7 @@ export class ServerPlayerProgression {
         spec.displayName
       );
     }
+    this.stage44Systems.onEnemyDefeatedByPlayer(player, archetypeId);
 
     // Misma regla que OFFLINE: 2 bajas consecutivas del mismo arquetipo -> DOUBLE_KILL
     const rt = this.runtimeBySession.get(player.sessionId);
@@ -584,13 +706,10 @@ export class ServerPlayerProgression {
     const rt = this.runtimeBySession.get(player.sessionId);
     if (!rt) return;
 
-    if (
-      player.isDefeated ||
-      player.combatBlocked ||
-      player.controlMode === 'PILOT'
-    ) {
+    if (player.isDefeated || player.combatBlocked || player.controlMode === 'PILOT') {
       return;
     }
+
     if (player.parryStatus === 'WINDOW_ACTIVE') {
       this.hooks.onCombatEvent({
         kind: 'PARRY_FAILED',
@@ -698,12 +817,15 @@ export class ServerPlayerProgression {
     slotKey: AuxiliarySkillSlotKey
   ): void {
     const rt = this.runtimeBySession.get(player.sessionId);
-    if (
-      !rt ||
-      player.isDefeated ||
-      player.combatBlocked ||
-      player.controlMode === 'PILOT'
-    ) {
+    if (!rt || player.isDefeated || player.combatBlocked) {
+      return;
+    }
+
+    if (player.controlMode === 'PILOT') {
+      this.pilotCombatSystem.trySwitchSlot(
+        player,
+        slotKey === 'SLOT_1' ? 'SLOT_1' : 'SLOT_2'
+      );
       return;
     }
 
@@ -1723,6 +1845,12 @@ export class ServerPlayerProgression {
         sys.lockedDoorsCsv = joinCsv(remainingLocked);
       }
     }
+
+    // 4. Sincronización de las 4 cápsulas médicas y curación pasiva/activa en Enfermería (Etapa 4.3)
+    this.stepInfirmarySystems(state, deltaTimeMs);
+
+    // 5. Simulación de Laboratorio, Comunicaciones y Centro de Operaciones (Etapa 4.4)
+    this.stage44Systems.stepStage44Systems(state, deltaTimeMs);
   }
 
   public setReactorCircuitLevel(
@@ -2354,6 +2482,1065 @@ export class ServerPlayerProgression {
     return false;
   }
 
+  // ==========================================================================
+  // ETAPA 4.3 — ENFERMERÍA (4 CÁPSULAS MÉDICAS, CURACIÓN Y BOTIQUINES) Y ARSENAL
+  // ==========================================================================
+
+  private parseMedicalPodsMap(
+    csv: string
+  ): Map<
+    MedicalPodId,
+    { status: MedicalPodStatus; occupantSessionId: string }
+  > {
+    const map = new Map<
+      MedicalPodId,
+      { status: MedicalPodStatus; occupantSessionId: string }
+    >();
+    for (const pod of STATION_MEDICAL_PODS) {
+      map.set(pod.id, { status: 'AVAILABLE', occupantSessionId: '' });
+    }
+    for (const entry of splitCsv(csv)) {
+      const parts = entry.split(':');
+      const idRaw = parts[0];
+      const statusRaw = parts[1];
+      const occupantRaw = parts[2] ?? '';
+      if (
+        isValidMedicalPodId(idRaw) &&
+        (statusRaw === 'AVAILABLE' ||
+          statusRaw === 'OCCUPIED' ||
+          statusRaw === 'OUT_OF_SERVICE')
+      ) {
+        map.set(idRaw, {
+          status: statusRaw,
+          occupantSessionId: statusRaw === 'OCCUPIED' ? occupantRaw : '',
+        });
+      }
+    }
+    return map;
+  }
+
+  private serializeMedicalPodsMap(
+    map: ReadonlyMap<
+      MedicalPodId,
+      { status: MedicalPodStatus; occupantSessionId: string }
+    >
+  ): string {
+    return STATION_MEDICAL_PODS.map((pod) => {
+      const entry = map.get(pod.id) ?? {
+        status: 'AVAILABLE',
+        occupantSessionId: '',
+      };
+      const occ =
+        entry.status === 'OCCUPIED' ? entry.occupantSessionId : '';
+      return `${pod.id}:${entry.status}:${occ}`;
+    }).join(',');
+  }
+
+  /**
+   * Libera inmediatamente cualquier cápsula médica ocupada por `sessionId`
+   * (al desconectarse, embarcar nave, salir de la sala de Enfermería o pulsar abandonar cápsula).
+   */
+  public releasePlayerMedicalPod(
+    state: ArenaRoomState,
+    sessionId: string
+  ): boolean {
+    const podsMap = this.parseMedicalPodsMap(
+      state.stationSystems.medicalPodsCsv
+    );
+    let releasedAny = false;
+    for (const pod of STATION_MEDICAL_PODS) {
+      const entry = podsMap.get(pod.id);
+      if (entry && entry.occupantSessionId === sessionId) {
+        const needsSupport2 =
+          pod.requiresReactorSupportLevel2 &&
+          state.stationSystems.supportLevel < 2;
+        const nextStatus: MedicalPodStatus =
+          this.manualOutOfServicePodIds.has(pod.id) || needsSupport2
+            ? 'OUT_OF_SERVICE'
+            : 'AVAILABLE';
+        podsMap.set(pod.id, {
+          status: nextStatus,
+          occupantSessionId: '',
+        });
+        releasedAny = true;
+      }
+    }
+
+    const player = state.players.get(sessionId);
+    if (player && player.economy.activeMedicalPodId) {
+      player.economy.activeMedicalPodId = '';
+      releasedAny = true;
+    }
+
+    if (releasedAny) {
+      state.stationSystems.medicalPodsCsv =
+        this.serializeMedicalPodsMap(podsMap);
+    }
+    return releasedAny;
+  }
+
+  /**
+   * Actualiza por tick:
+   *  - Disponibilidad de las 4 cápsulas médicas (liberando ocupantes desconectados o fuera de INFIRMARY,
+   *    y sincronizando MED-4 con el nivel del circuito SUPPORT del Reactor).
+   *  - Curación pasiva ambiental (+4 HP/s) para todo piloto dentro de la sala INFIRMARY.
+   *  - Curación activa en cápsula (+18 HP/s base, +24 HP/s con Soporte Nv. >= 3) para el piloto que ocupa la cápsula.
+   */
+  public stepInfirmarySystems(
+    state: ArenaRoomState,
+    deltaTimeMs: number
+  ): void {
+    if (!state.stationLayoutActive || deltaTimeMs <= 0) {
+      return;
+    }
+
+    const podsMap = this.parseMedicalPodsMap(
+      state.stationSystems.medicalPodsCsv
+    );
+    let podsChanged = false;
+
+    for (const pod of STATION_MEDICAL_PODS) {
+      const entry = podsMap.get(pod.id) ?? {
+        status: 'AVAILABLE' as MedicalPodStatus,
+        occupantSessionId: '',
+      };
+      const powerInsufficient =
+        pod.requiresReactorSupportLevel2 &&
+        state.stationSystems.supportLevel < 2;
+      const manuallyDisabled = this.manualOutOfServicePodIds.has(pod.id);
+
+      if (powerInsufficient || manuallyDisabled) {
+        if (entry.occupantSessionId) {
+          const prevOccupant = state.players.get(entry.occupantSessionId);
+          if (
+            prevOccupant &&
+            prevOccupant.economy.activeMedicalPodId === pod.id
+          ) {
+            prevOccupant.economy.activeMedicalPodId = '';
+          }
+        }
+        if (entry.status !== 'OUT_OF_SERVICE' || entry.occupantSessionId !== '') {
+          podsMap.set(pod.id, {
+            status: 'OUT_OF_SERVICE',
+            occupantSessionId: '',
+          });
+          podsChanged = true;
+        }
+        continue;
+      }
+
+      if (entry.status === 'OUT_OF_SERVICE') {
+        podsMap.set(pod.id, {
+          status: 'AVAILABLE',
+          occupantSessionId: '',
+        });
+        podsChanged = true;
+        continue;
+      }
+
+      if (entry.status === 'OCCUPIED') {
+        const occupant = state.players.get(entry.occupantSessionId);
+        const occupantValid =
+          Boolean(occupant) &&
+          occupant!.connected &&
+          !occupant!.isDefeated &&
+          occupant!.controlMode === 'PILOT' &&
+          isPointInsideInfirmaryRoom(occupant!.x, occupant!.y);
+
+        if (!occupantValid) {
+          if (
+            occupant &&
+            occupant.economy.activeMedicalPodId === pod.id
+          ) {
+            occupant.economy.activeMedicalPodId = '';
+          }
+          podsMap.set(pod.id, {
+            status: 'AVAILABLE',
+            occupantSessionId: '',
+          });
+          podsChanged = true;
+        } else if (occupant!.economy.activeMedicalPodId !== pod.id) {
+          occupant!.economy.activeMedicalPodId = pod.id;
+        }
+      }
+    }
+
+    if (podsChanged) {
+      state.stationSystems.medicalPodsCsv =
+        this.serializeMedicalPodsMap(podsMap);
+    }
+
+    const dtSec = deltaTimeMs / 1000;
+    const supportBoost =
+      state.stationSystems.supportLevel >= 3
+        ? STATION_INFIRMARY_CONFIG.podSupportBoostHealHpPerSec
+        : 0;
+
+    state.players.forEach((player) => {
+      if (
+        !player.connected ||
+        player.isDefeated ||
+        player.controlMode !== 'PILOT'
+      ) {
+        if (player.economy.activeMedicalPodId) {
+          this.releasePlayerMedicalPod(state, player.sessionId);
+        }
+        return;
+      }
+
+      const insideInfirmary = isPointInsideInfirmaryRoom(player.x, player.y);
+      if (!insideInfirmary) {
+        if (player.economy.activeMedicalPodId) {
+          this.releasePlayerMedicalPod(state, player.sessionId);
+        }
+        return;
+      }
+
+      const rt = this.runtimeBySession.get(player.sessionId);
+      if (
+        rt &&
+        Math.abs(rt.pilotHpPrecise - player.pilotCurrentHp) > 1.01
+      ) {
+        rt.pilotHpPrecise = player.pilotCurrentHp;
+      }
+
+      if (player.pilotCurrentHp >= player.pilotMaxHp) {
+        if (rt) {
+          rt.pilotHpPrecise = player.pilotMaxHp;
+        }
+        return;
+      }
+
+      const activePodId = player.economy.activeMedicalPodId as MedicalPodId | '';
+      const podEntry = activePodId ? podsMap.get(activePodId) : undefined;
+      const isOccupyingActivePod =
+        Boolean(podEntry) &&
+        podEntry!.status === 'OCCUPIED' &&
+        podEntry!.occupantSessionId === player.sessionId;
+
+      const healRatePerSec =
+        STATION_INFIRMARY_CONFIG.roomPassiveHealHpPerSec +
+        (isOccupyingActivePod
+          ? STATION_INFIRMARY_CONFIG.podActiveHealHpPerSec + supportBoost
+          : 0);
+
+      const healDelta = healRatePerSec * dtSec;
+      const baseHp = rt ? rt.pilotHpPrecise : player.pilotCurrentHp;
+      const nextPrecise = Math.min(player.pilotMaxHp, baseHp + healDelta);
+      if (rt) {
+        rt.pilotHpPrecise = nextPrecise;
+      }
+
+      const prevIntHp = player.pilotCurrentHp;
+      const nextIntHp = Math.min(player.pilotMaxHp, Math.round(nextPrecise));
+      if (nextIntHp > prevIntHp) {
+        player.pilotCurrentHp = nextIntHp;
+        player.economy.totalHpRepaired += nextIntHp - prevIntHp;
+        syncActiveHealthToHud(player);
+      }
+    });
+  }
+
+  public executeInfirmaryAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: InfirmaryActionPayload
+  ): boolean {
+    if (!state.stationLayoutActive || player.isDefeated) {
+      return false;
+    }
+
+    if (player.controlMode !== 'PILOT') {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Debes desembarcar como piloto a pie para utilizar los servicios médicos de Enfermería.',
+      });
+      return false;
+    }
+
+    // Abandonar cápsula médica está permitido en cualquier momento sin bloqueo de distancia
+    if (payload.action === 'LEAVE_POD') {
+      const currentPodId = player.economy.activeMedicalPodId;
+      if (!currentPodId) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: 'No te encuentras dentro de ninguna cápsula médica.',
+        });
+        return false;
+      }
+      this.releasePlayerMedicalPod(state, player.sessionId);
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Has salido de la cápsula médica ${currentPodId}.`,
+      });
+      return true;
+    }
+
+    // Usar un botiquín portátil del inventario personal del piloto
+    if (payload.action === 'USE_MEDKIT') {
+      if (player.economy.medkitsCount <= 0) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message:
+            'No dispones de botiquines portátiles. Adquiere suministros en la Terminal de Enfermería.',
+        });
+        return false;
+      }
+      if (player.pilotCurrentHp >= player.pilotMaxHp) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: 'Tu salud personal de piloto ya está al 100%.',
+        });
+        return false;
+      }
+
+      player.economy.medkitsCount -= 1;
+      const prevHp = player.pilotCurrentHp;
+      const nextHp = Math.min(
+        player.pilotMaxHp,
+        prevHp + STATION_INFIRMARY_CONFIG.medkitHealAmountHp
+      );
+      const restored = nextHp - prevHp;
+      player.pilotCurrentHp = nextHp;
+      const rt = this.runtimeBySession.get(player.sessionId);
+      if (rt) {
+        rt.pilotHpPrecise = nextHp;
+      }
+      player.economy.repairsPerformedCount += 1;
+      player.economy.totalHpRepaired += restored;
+      syncActiveHealthToHud(player);
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Botiquín aplicado: +${restored} HP restaurados (${player.pilotCurrentHp}/${player.pilotMaxHp} HP).`,
+      });
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: player.x,
+        y: player.y,
+        stationKind: 'REPAIR_STATION',
+        radiusPx: 72,
+        colorHex: '#34d399',
+        label: `+${restored} HP BOTIQUÍN`,
+      });
+      return true;
+    }
+
+    // El resto de acciones de Enfermería requieren proximidad a INFIRMARY_CONSOLE
+    if (!this.isPlayerNearStationTerminal(player, 'INFIRMARY_CONSOLE')) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Acércate a la Terminal Clínica de Enfermería para gestionar cápsulas y suministros.',
+      });
+      return false;
+    }
+
+    const podsMap = this.parseMedicalPodsMap(
+      state.stationSystems.medicalPodsCsv
+    );
+
+    if (payload.action === 'ENTER_POD') {
+      const podSpec = STATION_MEDICAL_PODS.find((p) => p.id === payload.podId);
+      if (!podSpec) {
+        return false;
+      }
+
+      const podEntry = podsMap.get(podSpec.id) ?? {
+        status: 'AVAILABLE' as MedicalPodStatus,
+        occupantSessionId: '',
+      };
+
+      if (
+        podEntry.status === 'OUT_OF_SERVICE' ||
+        (podSpec.requiresReactorSupportLevel2 &&
+          state.stationSystems.supportLevel < 2)
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `La cápsula ${podSpec.code} está fuera de servicio (requiere Circuito de Soporte Nv. >= 2 o reactivación técnica).`,
+        });
+        return false;
+      }
+
+      if (
+        podEntry.status === 'OCCUPIED' &&
+        podEntry.occupantSessionId &&
+        podEntry.occupantSessionId !== player.sessionId
+      ) {
+        const otherPlayer = state.players.get(podEntry.occupantSessionId);
+        const occupantLabel = otherPlayer?.name ?? 'otro piloto';
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `La cápsula ${podSpec.code} ya está ocupada exclusivamente por ${occupantLabel}.`,
+        });
+        return false;
+      }
+
+      if (
+        podEntry.status === 'OCCUPIED' &&
+        podEntry.occupantSessionId === player.sessionId
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: true,
+          message: `Ya estás utilizando la cápsula ${podSpec.code}.`,
+        });
+        return true;
+      }
+
+      // Liberar cualquier cápsula previa que el mismo jugador estuviera ocupando
+      for (const p of STATION_MEDICAL_PODS) {
+        const existing = podsMap.get(p.id);
+        if (existing && existing.occupantSessionId === player.sessionId) {
+          podsMap.set(p.id, {
+            status: 'AVAILABLE',
+            occupantSessionId: '',
+          });
+        }
+      }
+
+      podsMap.set(podSpec.id, {
+        status: 'OCCUPIED',
+        occupantSessionId: player.sessionId,
+      });
+      state.stationSystems.medicalPodsCsv =
+        this.serializeMedicalPodsMap(podsMap);
+
+      player.economy.activeMedicalPodId = podSpec.id;
+      player.x = podSpec.x;
+      player.y = podSpec.y;
+      player.vx = 0;
+      player.vy = 0;
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Has ingresado en ${podSpec.code} (${podSpec.name}). Regeneración biométrica activa.`,
+      });
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: podSpec.x,
+        y: podSpec.y,
+        stationKind: 'REPAIR_STATION',
+        radiusPx: 84,
+        colorHex: '#34d399',
+        label: `${podSpec.code} ACTIVA`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'SET_POD_SERVICE') {
+      const podSpec = STATION_MEDICAL_PODS.find((p) => p.id === payload.podId);
+      if (!podSpec || typeof payload.podInService !== 'boolean') {
+        return false;
+      }
+
+      if (
+        payload.podInService &&
+        podSpec.requiresReactorSupportLevel2 &&
+        state.stationSystems.supportLevel < 2
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `No se puede habilitar ${podSpec.code} mientras el Circuito de Soporte del Reactor esté en Nivel 1.`,
+        });
+        return false;
+      }
+
+      const podEntry = podsMap.get(podSpec.id);
+      if (
+        !payload.podInService &&
+        podEntry?.status === 'OCCUPIED' &&
+        podEntry.occupantSessionId &&
+        podEntry.occupantSessionId !== player.sessionId
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `No se puede poner fuera de servicio ${podSpec.code} mientras está ocupada por otro piloto.`,
+        });
+        return false;
+      }
+
+      if (payload.podInService) {
+        this.manualOutOfServicePodIds.delete(podSpec.id);
+        podsMap.set(podSpec.id, {
+          status: 'AVAILABLE',
+          occupantSessionId: '',
+        });
+      } else {
+        this.manualOutOfServicePodIds.add(podSpec.id);
+        if (podEntry?.occupantSessionId === player.sessionId) {
+          player.economy.activeMedicalPodId = '';
+        }
+        podsMap.set(podSpec.id, {
+          status: 'OUT_OF_SERVICE',
+          occupantSessionId: '',
+        });
+      }
+
+      state.stationSystems.medicalPodsCsv =
+        this.serializeMedicalPodsMap(podsMap);
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `${podSpec.code} configurada como ${payload.podInService ? 'DISPONIBLE' : 'FUERA DE SERVICIO'}.`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'BUY_MEDKIT') {
+      if (
+        player.economy.medkitsCount >=
+        STATION_INFIRMARY_CONFIG.maxPersonalMedkits
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Capacidad máxima de botiquines alcanzada (${STATION_INFIRMARY_CONFIG.maxPersonalMedkits}/${STATION_INFIRMARY_CONFIG.maxPersonalMedkits}).`,
+        });
+        return false;
+      }
+
+      const cost = STATION_INFIRMARY_CONFIG.medkitPurchaseCost;
+      if (
+        player.economy.parts < cost.parts ||
+        player.economy.modules < cost.modules
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Recursos insuficientes para Botiquín Portátil (requiere ${cost.parts} Piezas y ${cost.modules} Módulo).`,
+        });
+        return false;
+      }
+
+      player.economy.parts -= cost.parts;
+      player.economy.modules -= cost.modules;
+      player.economy.totalPartsSpent += cost.parts;
+      player.economy.totalModulesSpent += cost.modules;
+      player.economy.medkitsCount += 1;
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Botiquín Portátil adquirido (${player.economy.medkitsCount}/${STATION_INFIRMARY_CONFIG.maxPersonalMedkits} disponibles).`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'APPLY_CLINICAL_SUPPLY') {
+      if (player.pilotCurrentHp >= player.pilotMaxHp) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: 'La salud de tu piloto ya se encuentra al 100%.',
+        });
+        return false;
+      }
+
+      const cost = STATION_INFIRMARY_CONFIG.clinicalSupplyFullHealCost;
+      if (
+        player.economy.parts < cost.parts ||
+        player.economy.modules < cost.modules
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Recursos insuficientes para Suministro Clínico Completo (requiere ${cost.parts} Piezas y ${cost.modules} Módulos).`,
+        });
+        return false;
+      }
+
+      player.economy.parts -= cost.parts;
+      player.economy.modules -= cost.modules;
+      player.economy.totalPartsSpent += cost.parts;
+      player.economy.totalModulesSpent += cost.modules;
+
+      const restored = player.pilotMaxHp - player.pilotCurrentHp;
+      player.pilotCurrentHp = player.pilotMaxHp;
+      const rt = this.runtimeBySession.get(player.sessionId);
+      if (rt) {
+        rt.pilotHpPrecise = player.pilotMaxHp;
+      }
+      player.economy.repairsPerformedCount += 1;
+      player.economy.totalHpRepaired += restored;
+      syncActiveHealthToHud(player);
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Suministro Clínico Completo aplicado: salud del piloto restaurada al 100% (+${restored} HP).`,
+      });
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: STATION_TERMINALS.INFIRMARY_CONSOLE.x,
+        y: STATION_TERMINALS.INFIRMARY_CONSOLE.y,
+        stationKind: 'REPAIR_STATION',
+        radiusPx: 96,
+        colorHex: '#34d399',
+        label: 'SALUD PILOTO 100%',
+      });
+      return true;
+    }
+
+    if (payload.action === 'SET_EMERGENCY_PROTOCOL') {
+      if (!isValidMedicalEmergencyProtocolId(payload.emergencyProtocolId)) {
+        return false;
+      }
+      const spec = MEDICAL_EMERGENCY_PROTOCOLS.find(
+        (p) => p.id === payload.emergencyProtocolId
+      );
+      player.economy.emergencyProtocolId = payload.emergencyProtocolId;
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Protocolo de emergencia configurado en ${spec?.name ?? payload.emergencyProtocolId} (infraestructura preparada; respawn actual de naves sin cambios).`,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  private parseSavedLoadoutProfiles(
+    rawJson: string
+  ): Partial<Record<PilotLoadoutProfileSlotId, PilotSavedLoadoutProfile>> {
+    if (!rawJson) return {};
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Partial<
+          Record<PilotLoadoutProfileSlotId, PilotSavedLoadoutProfile>
+        >;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+    return {};
+  }
+
+  public executeArsenalAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: ArsenalActionPayload
+  ): boolean {
+    if (!state.stationLayoutActive || player.isDefeated) {
+      return false;
+    }
+
+    if (player.controlMode !== 'PILOT') {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Debes desembarcar como piloto a pie para acceder a la Terminal del Arsenal.',
+      });
+      return false;
+    }
+
+    if (!this.isPlayerNearStationTerminal(player, 'ARSENAL_CONSOLE')) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Acércate a la Terminal del Arsenal para configurar tu equipamiento personal.',
+      });
+      return false;
+    }
+
+    const unlockedSet = new Set<string>([
+      ...DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS,
+      ...splitCsv(player.economy.unlockedPilotEquipmentCsv),
+    ]);
+
+    if (payload.action === 'UNLOCK_EQUIPMENT') {
+      const itemSpec = findPilotEquipmentById(payload.itemId);
+      if (!itemSpec) {
+        return false;
+      }
+
+      if (unlockedSet.has(itemSpec.id)) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `El módulo personal ${itemSpec.name} ya está desbloqueado en tu inventario.`,
+        });
+        return false;
+      }
+
+      if (
+        player.economy.parts < itemSpec.unlockCost.parts ||
+        player.economy.modules < itemSpec.unlockCost.modules
+      ) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Recursos insuficientes para desbloquear ${itemSpec.name} (requiere ${itemSpec.unlockCost.parts} Piezas y ${itemSpec.unlockCost.modules} Módulos).`,
+        });
+        return false;
+      }
+
+      player.economy.parts -= itemSpec.unlockCost.parts;
+      player.economy.modules -= itemSpec.unlockCost.modules;
+      player.economy.totalPartsSpent += itemSpec.unlockCost.parts;
+      player.economy.totalModulesSpent += itemSpec.unlockCost.modules;
+
+      unlockedSet.add(itemSpec.id);
+      player.economy.unlockedPilotEquipmentCsv = joinCsv(unlockedSet);
+
+      if (itemSpec.category === 'WEAPON') {
+        player.economy.equippedWeaponId = itemSpec.id;
+        const firearmSpec = getPilotFirearmCombatSpecById(itemSpec.id);
+        if (firearmSpec) {
+          player.economy.pilotMagAmmo = firearmSpec.magazineCapacity;
+          player.economy.pilotReloadRemainingMs = 0;
+        }
+      } else if (itemSpec.category === 'MELEE') {
+        player.economy.equippedMeleeId = itemSpec.id;
+      } else if (itemSpec.category === 'SHIELD') {
+        player.economy.equippedShieldId = itemSpec.id;
+      } else if (itemSpec.category === 'UTILITY') {
+        player.economy.equippedUtilityId = itemSpec.id;
+      }
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `${itemSpec.name} desbloqueado y equipado en tu perfil personal del piloto.`,
+      });
+      this.hooks.onCombatEvent({
+        kind: 'STATION_USED',
+        sessionId: player.sessionId,
+        x: STATION_TERMINALS.ARSENAL_CONSOLE.x,
+        y: STATION_TERMINALS.ARSENAL_CONSOLE.y,
+        stationKind: 'SKILL_MACHINE',
+        radiusPx: 92,
+        colorHex: itemSpec.accentColorHex,
+        label: `${itemSpec.code} EQUIPADO`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'EQUIP_ITEM') {
+      const itemSpec = findPilotEquipmentById(payload.itemId);
+      if (!itemSpec) {
+        return false;
+      }
+
+      if (!unlockedSet.has(itemSpec.id)) {
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: false,
+          message: `Primero debes desbloquear ${itemSpec.name} con recursos antes de equiparlo.`,
+        });
+        return false;
+      }
+
+      if (itemSpec.category === 'WEAPON') {
+        player.economy.equippedWeaponId = itemSpec.id;
+        const firearmSpec = getPilotFirearmCombatSpecById(itemSpec.id);
+        if (firearmSpec) {
+          player.economy.pilotMagAmmo = firearmSpec.magazineCapacity;
+          player.economy.pilotReloadRemainingMs = 0;
+        }
+      } else if (itemSpec.category === 'MELEE') {
+        player.economy.equippedMeleeId = itemSpec.id;
+      } else if (itemSpec.category === 'SHIELD') {
+        player.economy.equippedShieldId = itemSpec.id;
+      } else if (itemSpec.category === 'UTILITY') {
+        player.economy.equippedUtilityId = itemSpec.id;
+      }
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `${itemSpec.name} seleccionado en la categoría ${
+          itemSpec.category === 'WEAPON'
+            ? 'Ranura 1 (Armas de Fuego)'
+            : itemSpec.category === 'MELEE'
+              ? 'Ranura 2 (Cuerpo a Cuerpo)'
+              : itemSpec.category === 'SHIELD'
+                ? 'Escudos'
+                : 'Utilidades'
+        }.`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'UNEQUIP_SLOT') {
+      if (payload.category === 'WEAPON') {
+        player.economy.equippedWeaponId = '';
+        player.economy.pilotMagAmmo = 0;
+        player.economy.pilotReloadRemainingMs = 0;
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: true,
+          message: 'Ranura 1 (Arma de Fuego) vaciada. Combate sin armas activo para esta ranura.',
+        });
+        return true;
+      }
+      if (payload.category === 'MELEE') {
+        player.economy.equippedMeleeId = '';
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: true,
+          message: 'Ranura 2 (Arma Cuerpo a Cuerpo) vaciada. Combate sin armas activo para esta ranura.',
+        });
+        return true;
+      }
+      return false;
+    }
+
+    if (payload.action === 'REFILL_AMMO') {
+      const ammoSpec =
+        PILOT_AMMO_TYPES_CATALOG.find(
+          (a) => a.id === player.economy.configuredAmmoType
+        ) ?? PILOT_AMMO_TYPES_CATALOG[0];
+      player.economy.configuredAmmoReserve = ammoSpec.maxReserveCount;
+      const firearmSpec = getPilotFirearmCombatSpecById(
+        player.economy.equippedWeaponId
+      );
+      if (firearmSpec) {
+        player.economy.pilotMagAmmo = firearmSpec.magazineCapacity;
+        player.economy.pilotReloadRemainingMs = 0;
+      }
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Munición recargada al máximo en el Arsenal (${player.economy.pilotMagAmmo} en cargador + ${player.economy.configuredAmmoReserve} en reserva).`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'CONFIGURE_AMMO') {
+      if (!isValidPilotAmmoTypeId(payload.ammoType)) {
+        return false;
+      }
+      const ammoSpec = PILOT_AMMO_TYPES_CATALOG.find(
+        (a) => a.id === payload.ammoType
+      );
+      if (!ammoSpec) {
+        return false;
+      }
+      const reserve =
+        typeof payload.ammoReserve === 'number' &&
+        Number.isFinite(payload.ammoReserve)
+          ? Math.max(
+              15,
+              Math.min(ammoSpec.maxReserveCount, Math.round(payload.ammoReserve))
+            )
+          : ammoSpec.defaultReserveCount;
+
+      player.economy.configuredAmmoType = ammoSpec.id;
+      player.economy.configuredAmmoReserve = reserve;
+      const firearmSpec = getPilotFirearmCombatSpecById(
+        player.economy.equippedWeaponId
+      );
+      if (firearmSpec) {
+        player.economy.pilotMagAmmo = firearmSpec.magazineCapacity;
+        player.economy.pilotReloadRemainingMs = 0;
+      }
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `Munición configurada: ${ammoSpec.name} (${reserve}/${ammoSpec.maxReserveCount} uds. en reserva).`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'SAVE_PROFILE') {
+      if (!isValidPilotLoadoutProfileSlotId(payload.profileSlotId)) {
+        return false;
+      }
+      const slotMeta = PILOT_LOADOUT_PROFILE_SLOTS.find(
+        (s) => s.id === payload.profileSlotId
+      );
+      const profiles = this.parseSavedLoadoutProfiles(
+        player.economy.savedLoadoutProfilesJson
+      );
+
+      const weaponId: PilotWeaponId = isValidPilotWeaponId(
+        player.economy.equippedWeaponId
+      )
+        ? player.economy.equippedWeaponId
+        : 'PULSE_CARBINE';
+      const meleeId: PilotMeleeId | undefined = isValidPilotMeleeId(
+        player.economy.equippedMeleeId
+      )
+        ? player.economy.equippedMeleeId
+        : undefined;
+      const shieldId: PilotShieldId = isValidPilotShieldId(
+        player.economy.equippedShieldId
+      )
+        ? player.economy.equippedShieldId
+        : 'AEGIS_KINETIC_VEST';
+      const utilityId: PilotUtilityId = isValidPilotUtilityId(
+        player.economy.equippedUtilityId
+      )
+        ? player.economy.equippedUtilityId
+        : 'TACTICAL_SCANNER';
+      const ammoType: PilotAmmoTypeId = isValidPilotAmmoTypeId(
+        player.economy.configuredAmmoType
+      )
+        ? player.economy.configuredAmmoType
+        : 'STANDARD_CELL';
+
+      profiles[payload.profileSlotId] = {
+        slotId: payload.profileSlotId,
+        label: slotMeta?.name ?? `Perfil ${payload.profileSlotId}`,
+        weaponId,
+        meleeId,
+        shieldId,
+        utilityId,
+        ammoType,
+        ammoReserve: player.economy.configuredAmmoReserve || 120,
+      };
+
+      player.economy.savedLoadoutProfilesJson = JSON.stringify(profiles);
+      player.economy.activeLoadoutSlotId = payload.profileSlotId;
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `${slotMeta?.name ?? payload.profileSlotId} guardado con tu configuración personal actual (Ranura 1 + Ranura 2).`,
+      });
+      return true;
+    }
+
+    if (payload.action === 'LOAD_PROFILE') {
+      if (!isValidPilotLoadoutProfileSlotId(payload.profileSlotId)) {
+        return false;
+      }
+      const slotMeta = PILOT_LOADOUT_PROFILE_SLOTS.find(
+        (s) => s.id === payload.profileSlotId
+      );
+      const profiles = this.parseSavedLoadoutProfiles(
+        player.economy.savedLoadoutProfilesJson
+      );
+      const saved = profiles[payload.profileSlotId];
+
+      if (!saved) {
+        player.economy.activeLoadoutSlotId = payload.profileSlotId;
+        this.hooks.onActionFeedback(player.sessionId, {
+          scope: 'STATION',
+          accepted: true,
+          message: `Ranura ${slotMeta?.name ?? payload.profileSlotId} seleccionada (usa Guardar Perfil para registrar una combinación personalizada).`,
+        });
+        return true;
+      }
+
+      if (
+        isValidPilotWeaponId(saved.weaponId) &&
+        unlockedSet.has(saved.weaponId)
+      ) {
+        player.economy.equippedWeaponId = saved.weaponId;
+        const firearmSpec = getPilotFirearmCombatSpecById(saved.weaponId);
+        if (firearmSpec) {
+          player.economy.pilotMagAmmo = firearmSpec.magazineCapacity;
+          player.economy.pilotReloadRemainingMs = 0;
+        }
+      }
+      if (
+        saved.meleeId &&
+        isValidPilotMeleeId(saved.meleeId) &&
+        unlockedSet.has(saved.meleeId)
+      ) {
+        player.economy.equippedMeleeId = saved.meleeId;
+      }
+      if (
+        isValidPilotShieldId(saved.shieldId) &&
+        unlockedSet.has(saved.shieldId)
+      ) {
+        player.economy.equippedShieldId = saved.shieldId;
+      }
+      if (
+        isValidPilotUtilityId(saved.utilityId) &&
+        unlockedSet.has(saved.utilityId)
+      ) {
+        player.economy.equippedUtilityId = saved.utilityId;
+      }
+      if (isValidPilotAmmoTypeId(saved.ammoType)) {
+        player.economy.configuredAmmoType = saved.ammoType;
+      }
+      if (
+        typeof saved.ammoReserve === 'number' &&
+        Number.isFinite(saved.ammoReserve)
+      ) {
+        player.economy.configuredAmmoReserve = Math.max(
+          15,
+          Math.min(180, Math.round(saved.ammoReserve))
+        );
+      }
+      player.economy.activeLoadoutSlotId = payload.profileSlotId;
+
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: true,
+        message: `${saved.label} cargado en tu equipamiento personal del piloto.`,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  // ==========================================================================
+  // ETAPA 4.4 — LABORATORIO, COMUNICACIONES Y CENTRO DE OPERACIONES
+  // ==========================================================================
+
+  public unlockLabSampleForPlayer(
+    player: PlayerSchema,
+    sampleId: LabSampleId
+  ): boolean {
+    return this.stage44Systems.unlockSampleForPlayer(player, sampleId);
+  }
+
+  public executeLaboratoryAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: LaboratoryActionPayload
+  ): boolean {
+    return this.stage44Systems.executeLaboratoryAction(state, player, payload);
+  }
+
+  public executeCommunicationsAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: CommunicationsActionPayload
+  ): boolean {
+    return this.stage44Systems.executeCommunicationsAction(
+      state,
+      player,
+      payload
+    );
+  }
+
+  public executeOperationsAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: OperationsActionPayload
+  ): boolean {
+    return this.stage44Systems.executeOperationsAction(state, player, payload);
+  }
+
   /**
    * Aplica daño autoritativo a un jugador separando:
    *  - Protección exterior (`STATION_HULL_RECT` + `SAFE_ZONE_CONFIG`) frente a futuras invasiones interiores (`INTERIOR_INVASION`).
@@ -2369,6 +3556,8 @@ export class ServerPlayerProgression {
       bypassSafeZone?: boolean;
       bypassParry?: boolean;
       damageOrigin?: 'EXTERIOR' | 'INTERIOR_INVASION' | 'SELF';
+      attackOriginPos?: { x: number; y: number };
+      attackerTargetId?: string;
     }
   ): boolean {
     if (player.isDefeated || rawDamage <= 0) return false;
@@ -2385,86 +3574,95 @@ export class ServerPlayerProgression {
     const rt = this.runtimeBySession.get(player.sessionId);
     const isPilotMode = player.controlMode === 'PILOT';
 
+    if (isPilotMode) {
+      const outcome = this.pilotCombatSystem.applyAuthoritativeDamageToPilot(
+        state,
+        player,
+        rawDamage,
+        sourceName,
+        options?.attackOriginPos,
+        options?.attackerTargetId
+      );
+      if (rt) {
+        rt.pilotHpPrecise = player.pilotCurrentHp;
+      }
+      return outcome.applied;
+    }
+
     // En modo NAVE: Parry Perfecto [E], Blindaje Temporal y Escudo de Energía [ESPACIO]
     let effectiveDamage = rawDamage;
-    if (!isPilotMode) {
-      if (!options?.bypassParry && player.parryStatus === 'WINDOW_ACTIVE') {
-        player.parryStatus = 'PERFECT_TRIGGERED';
-        player.parryWindowRemainingMs = 0;
-        player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
-        player.parryPerfectCount += 1;
-        if (rt) {
-          rt.parryBannerRemainingMs =
-            PARRY_DEFAULT_CONFIG.perfectBannerDurationMs;
+    if (!options?.bypassParry && player.parryStatus === 'WINDOW_ACTIVE') {
+      player.parryStatus = 'PERFECT_TRIGGERED';
+      player.parryWindowRemainingMs = 0;
+      player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
+      player.parryPerfectCount += 1;
+      if (rt) {
+        rt.parryBannerRemainingMs =
+          PARRY_DEFAULT_CONFIG.perfectBannerDurationMs;
+      }
+      this.hooks.onPushEntitiesNear?.(
+        state,
+        player.x,
+        player.y,
+        PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+        PARRY_DEFAULT_CONFIG.shockwavePushForce,
+        0,
+        player
+      );
+      this.hooks.onCombatEvent({
+        kind: 'PARRY_PERFECT',
+        sessionId: player.sessionId,
+        x: player.x,
+        y: player.y,
+        radiusPx: PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
+      });
+      return false;
+    }
+
+    if (
+      player.economy.activeTemporalDamageReductionPct > 0 &&
+      !options?.bypassSafeZone
+    ) {
+      effectiveDamage = Math.max(
+        1,
+        Math.round(
+          effectiveDamage *
+            (1 - player.economy.activeTemporalDamageReductionPct / 100)
+        )
+      );
+    }
+
+    if (player.abilityShieldCurrent > 0 && !options?.bypassSafeZone) {
+      const absorbed = Math.min(player.abilityShieldCurrent, effectiveDamage);
+      player.abilityShieldCurrent -= absorbed;
+      effectiveDamage -= absorbed;
+      const shieldBroken = player.abilityShieldCurrent <= 0;
+      if (shieldBroken && player.abilityStatus === 'ACTIVE') {
+        const evo = getEvolutionDefinition(player.currentEvolutionId);
+        const ability = evo.specialAbilities[0];
+        if (ability?.kind === 'ENERGY_SHIELD') {
+          player.abilityStatus = 'COOLDOWN';
+          player.abilityActiveRemainingMs = 0;
+          player.abilityCooldownRemainingMs = ability.cooldownMs;
         }
-        this.hooks.onPushEntitiesNear?.(
-          state,
-          player.x,
-          player.y,
-          PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
-          PARRY_DEFAULT_CONFIG.shockwavePushForce,
-          0,
-          player
-        );
-        this.hooks.onCombatEvent({
-          kind: 'PARRY_PERFECT',
-          sessionId: player.sessionId,
-          x: player.x,
-          y: player.y,
-          radiusPx: PARRY_DEFAULT_CONFIG.shockwaveRadiusPx,
-        });
+      }
+      this.hooks.onCombatEvent({
+        kind: 'SHIELD_ABSORB',
+        sessionId: player.sessionId,
+        x: player.x,
+        y: player.y,
+        amount: Math.round(absorbed),
+        shieldBroken,
+      });
+      if (effectiveDamage <= 0) {
         return false;
-      }
-
-      if (
-        player.economy.activeTemporalDamageReductionPct > 0 &&
-        !options?.bypassSafeZone
-      ) {
-        effectiveDamage = Math.max(
-          1,
-          Math.round(
-            effectiveDamage *
-              (1 - player.economy.activeTemporalDamageReductionPct / 100)
-          )
-        );
-      }
-
-      if (player.abilityShieldCurrent > 0 && !options?.bypassSafeZone) {
-        const absorbed = Math.min(player.abilityShieldCurrent, effectiveDamage);
-        player.abilityShieldCurrent -= absorbed;
-        effectiveDamage -= absorbed;
-        const shieldBroken = player.abilityShieldCurrent <= 0;
-        if (shieldBroken && player.abilityStatus === 'ACTIVE') {
-          const evo = getEvolutionDefinition(player.currentEvolutionId);
-          const ability = evo.specialAbilities[0];
-          if (ability?.kind === 'ENERGY_SHIELD') {
-            player.abilityStatus = 'COOLDOWN';
-            player.abilityActiveRemainingMs = 0;
-            player.abilityCooldownRemainingMs = ability.cooldownMs;
-          }
-        }
-        this.hooks.onCombatEvent({
-          kind: 'SHIELD_ABSORB',
-          sessionId: player.sessionId,
-          x: player.x,
-          y: player.y,
-          amount: Math.round(absorbed),
-          shieldBroken,
-        });
-        if (effectiveDamage <= 0) {
-          return false;
-        }
       }
     }
 
     const appliedDamage = Math.max(1, Math.round(effectiveDamage));
-    if (isPilotMode) {
-      player.pilotCurrentHp = Math.max(0, player.pilotCurrentHp - appliedDamage);
-    } else {
-      player.shipCurrentHp = Math.max(0, player.shipCurrentHp - appliedDamage);
-      if (rt) {
-        rt.shipHpPrecise = player.shipCurrentHp;
-      }
+    player.shipCurrentHp = Math.max(0, player.shipCurrentHp - appliedDamage);
+    if (rt) {
+      rt.shipHpPrecise = player.shipCurrentHp;
     }
     syncActiveHealthToHud(player);
     player.lastDamageTaken = appliedDamage;
@@ -2480,10 +3678,7 @@ export class ServerPlayerProgression {
       label: sourceName,
     });
 
-    const activeHpRemaining = isPilotMode
-      ? player.pilotCurrentHp
-      : player.shipCurrentHp;
-    if (activeHpRemaining <= 0) {
+    if (player.shipCurrentHp <= 0) {
       player.isDefeated = true;
       player.respawnRemainingMs = ONLINE_COOP_RULES.respawnDelayMs;
       player.vx = 0;
@@ -2739,47 +3934,49 @@ export class ServerPlayerProgression {
       thermal.criticalThreshold
     );
 
-    // 4. Temporizador de Parry [E]
-    if (player.parryStatus === 'WINDOW_ACTIVE') {
-      if (player.parryWindowRemainingMs > deltaMs) {
-        player.parryWindowRemainingMs = Math.round(
-          player.parryWindowRemainingMs - deltaMs
-        );
-      } else {
-        player.parryWindowRemainingMs = 0;
-        player.parryStatus = 'COOLDOWN';
-        player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
-        this.hooks.onCombatEvent({
-          kind: 'PARRY_FAILED',
-          sessionId: player.sessionId,
-          x: player.x,
-          y: player.y,
-          radiusPx: evo.hull.radius + 24,
-        });
-      }
-    } else if (
-      player.parryStatus === 'PERFECT_TRIGGERED' ||
-      player.parryStatus === 'COOLDOWN'
-    ) {
-      if (rt.parryBannerRemainingMs > 0) {
-        rt.parryBannerRemainingMs = Math.max(
-          0,
-          rt.parryBannerRemainingMs - deltaMs
-        );
-      }
-      if (player.parryCooldownRemainingMs > deltaMs) {
-        player.parryCooldownRemainingMs = Math.round(
-          player.parryCooldownRemainingMs - deltaMs
-        );
-        if (
-          player.parryStatus === 'PERFECT_TRIGGERED' &&
-          rt.parryBannerRemainingMs <= 0
-        ) {
+    // 4. Temporizador de Parry [E] (en modo SHIP; en modo PILOT lo gestiona pilotCombatSystem)
+    if (player.controlMode !== 'PILOT') {
+      if (player.parryStatus === 'WINDOW_ACTIVE') {
+        if (player.parryWindowRemainingMs > deltaMs) {
+          player.parryWindowRemainingMs = Math.round(
+            player.parryWindowRemainingMs - deltaMs
+          );
+        } else {
+          player.parryWindowRemainingMs = 0;
           player.parryStatus = 'COOLDOWN';
+          player.parryCooldownRemainingMs = PARRY_DEFAULT_CONFIG.cooldownMs;
+          this.hooks.onCombatEvent({
+            kind: 'PARRY_FAILED',
+            sessionId: player.sessionId,
+            x: player.x,
+            y: player.y,
+            radiusPx: evo.hull.radius + 24,
+          });
         }
-      } else {
-        player.parryCooldownRemainingMs = 0;
-        player.parryStatus = 'READY';
+      } else if (
+        player.parryStatus === 'PERFECT_TRIGGERED' ||
+        player.parryStatus === 'COOLDOWN'
+      ) {
+        if (rt.parryBannerRemainingMs > 0) {
+          rt.parryBannerRemainingMs = Math.max(
+            0,
+            rt.parryBannerRemainingMs - deltaMs
+          );
+        }
+        if (player.parryCooldownRemainingMs > deltaMs) {
+          player.parryCooldownRemainingMs = Math.round(
+            player.parryCooldownRemainingMs - deltaMs
+          );
+          if (
+            player.parryStatus === 'PERFECT_TRIGGERED' &&
+            rt.parryBannerRemainingMs <= 0
+          ) {
+            player.parryStatus = 'COOLDOWN';
+          }
+        } else {
+          player.parryCooldownRemainingMs = 0;
+          player.parryStatus = 'READY';
+        }
       }
     }
 

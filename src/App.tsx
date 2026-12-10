@@ -45,6 +45,13 @@ import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
 import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
+import { PilotCombatHud } from './components/PilotCombatHud';
+import {
+  type PilotWeaponSlotId,
+} from '../shared/config/PilotCombatConfig';
+import {
+  type PilotCombatActionKind,
+} from '../shared/protocol/GameProtocol';
 import {
   type ReactorCircuitId,
   type ReactorCircuitLevel,
@@ -118,7 +125,12 @@ import {
   type OnlineSessionSnapshot,
 } from './network/ColyseusClient';
 import {
+  type ArsenalActionPayload,
+  type CommunicationsActionPayload,
   type GameSessionMode,
+  type InfirmaryActionPayload,
+  type LaboratoryActionPayload,
+  type OperationsActionPayload,
   type ReactorControlActionType,
   type SecuritySetSystemPayload,
 } from '../shared/protocol/GameProtocol';
@@ -1090,7 +1102,14 @@ export default function App() {
         event.key === 'v' ||
         event.key === 'V'
       ) {
-        setShowCombatHud((prev) => !prev);
+        if (
+          !(
+            sessionMode === 'ONLINE_COOP' &&
+            onlineExtras.controlMode === 'PILOT'
+          )
+        ) {
+          setShowCombatHud((prev) => !prev);
+        }
       } else if (
         event.code === 'KeyT' ||
         event.key === 't' ||
@@ -1118,7 +1137,13 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [showOnlineModal, showReturnToMainMenuConfirm, isInMainMenu]);
+  }, [
+    showOnlineModal,
+    showReturnToMainMenuConfirm,
+    isInMainMenu,
+    sessionMode,
+    onlineExtras.controlMode,
+  ]);
 
   const handleSelectSurvivalFromMainMenu = useCallback(async () => {
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
@@ -1225,6 +1250,26 @@ export default function App() {
       } else {
         sceneRef.current?.triggerTouchAction(action);
       }
+    },
+    [sessionMode]
+  );
+
+  const handleTouchBlockHoldChange = useCallback(
+    (isBlocking: boolean) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineSceneRef.current?.setTouchBlockPressed(isBlocking);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handlePilotCombatAction = useCallback(
+    (action: PilotCombatActionKind, targetSlot?: PilotWeaponSlotId) => {
+      if (sessionMode !== 'ONLINE_COOP') return;
+      onlineRoomService.requestPilotCombatAction({
+        action,
+        slotId: targetSlot,
+      });
     },
     [sessionMode]
   );
@@ -1551,6 +1596,51 @@ export default function App() {
     (payload: SecuritySetSystemPayload) => {
       if (sessionMode === 'ONLINE_COOP') {
         onlineRoomService.requestSetSecuritySystem(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteInfirmaryAction = useCallback(
+    (payload: InfirmaryActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestInfirmaryAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteArsenalAction = useCallback(
+    (payload: ArsenalActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestArsenalAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteLaboratoryAction = useCallback(
+    (payload: LaboratoryActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestLaboratoryAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteCommunicationsAction = useCallback(
+    (payload: CommunicationsActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestCommunicationsAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteOperationsAction = useCallback(
+    (payload: OperationsActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestOperationsAction(payload);
       }
     },
     [sessionMode]
@@ -2830,6 +2920,11 @@ export default function App() {
             onExecuteReactorAction={handleExecuteReactorAction}
             onSetSecurityDoor={handleSetSecurityDoor}
             onSetSecuritySystem={handleSetSecuritySystem}
+            onExecuteInfirmaryAction={handleExecuteInfirmaryAction}
+            onExecuteArsenalAction={handleExecuteArsenalAction}
+            onExecuteLaboratoryAction={handleExecuteLaboratoryAction}
+            onExecuteCommunicationsAction={handleExecuteCommunicationsAction}
+            onExecuteOperationsAction={handleExecuteOperationsAction}
           />
         )}
 
@@ -4451,6 +4546,26 @@ export default function App() {
         </aside>
       )}
 
+      {/* HUD Contextual de Combate Terrestre del Piloto (Etapa 5.1) */}
+      {isOnlineStationActive &&
+        isOnlinePilotMode &&
+        showCombatHud &&
+        !isAnyOverlayModalOpen && (
+          <PilotCombatHud
+            localPlayer={
+              onlineSession.players.find(
+                (p) => p.sessionId === onlineSession.localSessionId
+              ) ?? null
+            }
+            onCombatAction={handlePilotCombatAction}
+            onOpenArsenal={
+              onlineExtras.nearbyStationTerminal === 'ARSENAL_CONSOLE'
+                ? handleOpenNearbyStation
+                : undefined
+            }
+          />
+        )}
+
       {/* Controles Táctiles Twin-Stick para Teléfonos y Tablets (se ocultan al usar mando físico o abrir menús) */}
       <MobileTouchControls
         visible={isTouchControlsVisible}
@@ -4465,6 +4580,11 @@ export default function App() {
           isOnlineStationActive ? onlineExtras.nearbyStationTerminalName : null
         }
         controlMode={isOnlineStationActive ? onlineExtras.controlMode : 'SHIP'}
+        activePilotWeaponSlot={
+          onlineSession.players.find(
+            (p) => p.sessionId === onlineSession.localSessionId
+          )?.activePilotWeaponSlot ?? 'SLOT_1'
+        }
         embarkPromptLabel={
           isOnlineStationActive ? onlineExtras.embarkPromptText : null
         }
@@ -4475,6 +4595,7 @@ export default function App() {
         onMoveChange={handleTouchMove}
         onAimChange={handleTouchAim}
         onTriggerAction={handleTouchAction}
+        onBlockHoldChange={handleTouchBlockHoldChange}
         onOpenNearbyStation={handleOpenNearbyStation}
       />
         </>

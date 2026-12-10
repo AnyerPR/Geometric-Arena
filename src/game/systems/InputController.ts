@@ -16,12 +16,19 @@ interface WASDKeyMap {
   DOWN: Phaser.Input.Keyboard.Key;
   RIGHT: Phaser.Input.Keyboard.Key;
   SPACE: Phaser.Input.Keyboard.Key;
+  SHIFT: Phaser.Input.Keyboard.Key;
   E: Phaser.Input.Keyboard.Key;
   F: Phaser.Input.Keyboard.Key;
+  R: Phaser.Input.Keyboard.Key;
+  Q: Phaser.Input.Keyboard.Key;
+  C: Phaser.Input.Keyboard.Key;
+  V: Phaser.Input.Keyboard.Key;
   ONE: Phaser.Input.Keyboard.Key;
   TWO: Phaser.Input.Keyboard.Key;
+  THREE: Phaser.Input.Keyboard.Key;
   NUMPAD_ONE: Phaser.Input.Keyboard.Key;
   NUMPAD_TWO: Phaser.Input.Keyboard.Key;
+  NUMPAD_THREE: Phaser.Input.Keyboard.Key;
   M: Phaser.Input.Keyboard.Key;
 }
 
@@ -30,7 +37,13 @@ export type TouchOneShotAction =
   | 'ABILITY'
   | 'SLOT_1'
   | 'SLOT_2'
-  | 'INTERACT';
+  | 'INTERACT'
+  | 'DODGE'
+  | 'LIGHT_ATTACK'
+  | 'HEAVY_ATTACK'
+  | 'KICK'
+  | 'RELOAD'
+  | 'UNARMED';
 
 interface TouchControlRuntimeState {
   moveX: number;
@@ -38,6 +51,7 @@ interface TouchControlRuntimeState {
   aimX: number;
   aimY: number;
   isFiring: boolean;
+  isBlocking: boolean;
   isTouchActive: boolean;
 }
 
@@ -132,9 +146,11 @@ export class InputController {
     aimX: 0,
     aimY: 0,
     isFiring: false,
+    isBlocking: false,
     isTouchActive: false,
   };
 
+  private prevPrimaryFireDown: boolean = false;
   private readonly queuedTouchActions: Set<TouchOneShotAction> = new Set();
 
   private prevGamepadButtons: GamepadPreviousButtonsState = {
@@ -209,12 +225,19 @@ export class InputController {
         DOWN: Phaser.Input.Keyboard.KeyCodes.DOWN,
         RIGHT: Phaser.Input.Keyboard.KeyCodes.RIGHT,
         SPACE: Phaser.Input.Keyboard.KeyCodes.SPACE,
+        SHIFT: Phaser.Input.Keyboard.KeyCodes.SHIFT,
         E: Phaser.Input.Keyboard.KeyCodes.E,
         F: Phaser.Input.Keyboard.KeyCodes.F,
+        R: Phaser.Input.Keyboard.KeyCodes.R,
+        Q: Phaser.Input.Keyboard.KeyCodes.Q,
+        C: Phaser.Input.Keyboard.KeyCodes.C,
+        V: Phaser.Input.Keyboard.KeyCodes.V,
         ONE: Phaser.Input.Keyboard.KeyCodes.ONE,
         TWO: Phaser.Input.Keyboard.KeyCodes.TWO,
+        THREE: Phaser.Input.Keyboard.KeyCodes.THREE,
         NUMPAD_ONE: Phaser.Input.Keyboard.KeyCodes.NUMPAD_ONE,
         NUMPAD_TWO: Phaser.Input.Keyboard.KeyCodes.NUMPAD_TWO,
+        NUMPAD_THREE: Phaser.Input.Keyboard.KeyCodes.NUMPAD_THREE,
         M: Phaser.Input.Keyboard.KeyCodes.M,
       },
       false
@@ -271,6 +294,14 @@ export class InputController {
     }
   }
 
+  public setTouchBlockPressed(isBlocking: boolean): void {
+    this.touchState.isBlocking = isBlocking;
+    if (isBlocking) {
+      this.touchState.isTouchActive = true;
+      this.activeInputMode = 'TOUCH';
+    }
+  }
+
   public queueTouchAction(action: TouchOneShotAction): void {
     this.touchState.isTouchActive = true;
     this.activeInputMode = 'TOUCH';
@@ -283,6 +314,7 @@ export class InputController {
     this.touchState.aimX = 0;
     this.touchState.aimY = 0;
     this.touchState.isFiring = false;
+    this.touchState.isBlocking = false;
     this.queuedTouchActions.clear();
   }
 
@@ -390,6 +422,7 @@ export class InputController {
         aimWorldX: this.lastAimWorldX,
         aimWorldY: this.lastAimWorldY,
         isPrimaryFirePressed: false,
+        isPrimaryFireJustPressed: false,
         isSecondaryFirePressed: false,
         isSpecialAbilityPressed: false,
         isSpecialAbilityJustPressed: false,
@@ -397,6 +430,11 @@ export class InputController {
         isStationInteractJustPressed: false,
         isAuxSlot1JustPressed: false,
         isAuxSlot2JustPressed: false,
+        isSlot3UnarmedJustPressed: false,
+        isDodgeJustPressed: false,
+        isHeavyAttackJustPressed: false,
+        isKickJustPressed: false,
+        isReloadJustPressed: false,
         isMinimapToggleJustPressed: false,
         isHudToggleJustPressed: false,
         isEvolutionTreeToggleJustPressed: gamepadEvolutionTreeJustPressed,
@@ -636,25 +674,63 @@ export class InputController {
       pointer.leftButtonDown() &&
       !pointer.wasTouch;
     const isSecondaryFirePressed =
-      this.activeInputMode === 'KEYBOARD_MOUSE' && pointer.rightButtonDown();
+      (this.activeInputMode === 'KEYBOARD_MOUSE' && pointer.rightButtonDown()) ||
+      this.touchState.isBlocking;
 
+    const touchLightAttackTriggered =
+      this.queuedTouchActions.delete('LIGHT_ATTACK');
     const isPrimaryFirePressed =
+      isMouseFirePressed ||
+      this.touchState.isFiring ||
+      touchLightAttackTriggered ||
+      gamepadPrimaryFire;
+    const isPrimaryFireJustPressed =
+      (isPrimaryFirePressed && !this.prevPrimaryFireDown) ||
+      touchLightAttackTriggered;
+    this.prevPrimaryFireDown =
       isMouseFirePressed || this.touchState.isFiring || gamepadPrimaryFire;
 
     const touchAbilityTriggered = this.queuedTouchActions.delete('ABILITY');
     const touchParryTriggered = this.queuedTouchActions.delete('PARRY');
     const touchSlot1Triggered = this.queuedTouchActions.delete('SLOT_1');
     const touchSlot2Triggered = this.queuedTouchActions.delete('SLOT_2');
+    const touchUnarmedTriggered = this.queuedTouchActions.delete('UNARMED');
     const touchInteractTriggered = this.queuedTouchActions.delete('INTERACT');
+    const touchDodgeTriggered = this.queuedTouchActions.delete('DODGE');
+    const touchHeavyAttackTriggered =
+      this.queuedTouchActions.delete('HEAVY_ATTACK');
+    const touchKickTriggered = this.queuedTouchActions.delete('KICK');
+    const touchReloadTriggered = this.queuedTouchActions.delete('RELOAD');
+
+    const spaceJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.SPACE)
+      : false;
+    const qJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.Q)
+      : false;
+    const shiftJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.SHIFT)
+      : false;
+    const rJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.R)
+      : false;
+    const cJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.C)
+      : false;
+    const vJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.V)
+      : false;
+    const threeJustDown = this.keys
+      ? Phaser.Input.Keyboard.JustDown(this.keys.THREE) ||
+        Phaser.Input.Keyboard.JustDown(this.keys.NUMPAD_THREE)
+      : false;
 
     const isSpecialAbilityPressed =
       (this.keys ? this.keys.SPACE.isDown : false) ||
       gamepadAbilityPressed ||
       touchAbilityTriggered;
     const isSpecialAbilityJustPressed =
-      (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.SPACE) : false) ||
-      gamepadAbilityJustPressed ||
-      touchAbilityTriggered;
+      spaceJustDown || gamepadAbilityJustPressed || touchAbilityTriggered;
     const isParryJustPressed =
       (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.E) : false) ||
       gamepadParryJustPressed ||
@@ -677,6 +753,16 @@ export class InputController {
         : false) ||
       gamepadSlot2JustPressed ||
       touchSlot2Triggered;
+    const isSlot3UnarmedJustPressed = threeJustDown || touchUnarmedTriggered;
+    const isDodgeJustPressed = shiftJustDown || touchDodgeTriggered;
+    const isHeavyAttackJustPressed =
+      qJustDown ||
+      spaceJustDown ||
+      touchHeavyAttackTriggered ||
+      touchAbilityTriggered ||
+      gamepadAbilityJustPressed;
+    const isKickJustPressed = cJustDown || vJustDown || touchKickTriggered;
+    const isReloadJustPressed = rJustDown || touchReloadTriggered;
     const isMinimapToggleJustPressed =
       (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.M) : false) ||
       gamepadMinimapJustPressed;
@@ -691,6 +777,7 @@ export class InputController {
       aimWorldX,
       aimWorldY,
       isPrimaryFirePressed,
+      isPrimaryFireJustPressed,
       isSecondaryFirePressed,
       isSpecialAbilityPressed,
       isSpecialAbilityJustPressed,
@@ -698,6 +785,11 @@ export class InputController {
       isStationInteractJustPressed,
       isAuxSlot1JustPressed,
       isAuxSlot2JustPressed,
+      isSlot3UnarmedJustPressed,
+      isDodgeJustPressed,
+      isHeavyAttackJustPressed,
+      isKickJustPressed,
+      isReloadJustPressed,
       isMinimapToggleJustPressed,
       isHudToggleJustPressed,
       isEvolutionTreeToggleJustPressed: gamepadEvolutionTreeJustPressed,

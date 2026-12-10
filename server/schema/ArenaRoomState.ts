@@ -37,6 +37,52 @@ export const PlayerEconomySchema = schema(
     slot2CooldownRemainingMs: t.uint16().default(0),
     activeAuxSpeedMultiplier: t.number().default(1),
     activeTemporalDamageReductionPct: t.uint8().default(0),
+
+    // Etapa 4.3 — Enfermería (inventario médico personal, cápsula activa y protocolo de emergencia preparado)
+    medkitsCount: t.uint8().default(1),
+    activeMedicalPodId: t.string().default(''),
+    emergencyProtocolId: t.string().default('STANDARD_TRIAGE'),
+
+    // Etapa 4.3 — Arsenal (equipamiento personal del piloto, munición configurada y perfiles guardados)
+    unlockedPilotEquipmentCsv: t
+      .string()
+      .default('PULSE_CARBINE,ENERGY_SWORD,AEGIS_KINETIC_VEST,TACTICAL_SCANNER'),
+    equippedWeaponId: t.string().default('PULSE_CARBINE'),
+    equippedShieldId: t.string().default('AEGIS_KINETIC_VEST'),
+    equippedUtilityId: t.string().default('TACTICAL_SCANNER'),
+    configuredAmmoType: t.string().default('STANDARD_CELL'),
+    configuredAmmoReserve: t.uint16().default(120),
+    activeLoadoutSlotId: t.string().default('ALPHA'),
+    savedLoadoutProfilesJson: t.string().default(''),
+
+    // Etapa 4.4 — Laboratorio y Operaciones (muestras personales, investigaciones individuales y progreso de misiones)
+    availableLabSamplesCsv: t
+      .string()
+      .default('SMP-POLY-SQUARE,SMP-ANOM-FLUX'),
+    analyzedLabSamplesCsv: t.string().default(''),
+    activeResearchId: t.string().default(''),
+    activeResearchProgressPct: t.uint8().default(0),
+    completedResearchIdsCsv: t.string().default(''),
+    activeIndividualMissionIdsCsv: t.string().default(''),
+    individualMissionProgressJson: t.string().default('{}'),
+    claimedMissionRewardIdsCsv: t.string().default(''),
+
+    // Etapa 5.1 — Combate Terrestre de Pilotos (dos ranuras, munición en cargador, energía/stamina, combos, bloqueo, parada, esquiva e incapacitación)
+    equippedMeleeId: t.string().default('ENERGY_SWORD'),
+    activePilotWeaponSlot: t.string().default('SLOT_1'),
+    pilotMagAmmo: t.uint16().default(24),
+    pilotReloadRemainingMs: t.uint16().default(0),
+    pilotStamina: t.uint8().default(100),
+    pilotAnimState: t.string().default('IDLE'),
+    pilotActiveAttackId: t.string().default(''),
+    pilotComboStep: t.uint8().default(0),
+    pilotComboWindowRemainingMs: t.uint16().default(0),
+    pilotAttackCooldownRemainingMs: t.uint16().default(0),
+    pilotDodgeRemainingMs: t.uint16().default(0),
+    pilotDodgeCooldownRemainingMs: t.uint16().default(0),
+    pilotIsBlocking: t.boolean().default(false),
+    pilotIncapacitated: t.boolean().default(false),
+    pilotRecoveryRemainingMs: t.uint16().default(0),
   },
   'PlayerEconomySchema'
 );
@@ -177,6 +223,40 @@ export const EnemySchema = schema(
 export type EnemySchema = SchemaType<typeof EnemySchema>;
 
 /**
+ * Etapa 5.2 — Estado sincronizado de cada enemigo terrestre IA dentro de Aegis-Hex.
+ */
+export const GroundEnemySchema = schema(
+  {
+    id: t.string().default(''),
+    classId: t.string().default('RIFLEMAN'),
+    name: t.string().default('Enemigo Terrestre'),
+    x: t.number().default(0),
+    y: t.number().default(0),
+    vx: t.number().default(0),
+    vy: t.number().default(0),
+    facingAngle: t.number().default(0),
+    aimAngle: t.number().default(0),
+    hp: t.uint16().default(100),
+    maxHp: t.uint16().default(100),
+    shieldHp: t.uint16().default(0),
+    aiState: t.string().default('PATROL'),
+    animState: t.string().default('IDLE'),
+    weaponId: t.string().default('ENEMY_PULSE_RIFLE'),
+    magAmmo: t.uint8().default(0),
+    maxMagAmmo: t.uint8().default(0),
+    telegraphActive: t.boolean().default(false),
+    telegraphKind: t.string().default('NONE'),
+    telegraphProgress: t.number().default(0),
+    telegraphAngle: t.number().default(0),
+    telegraphRangePx: t.uint16().default(0),
+    hasDefensiveBuff: t.boolean().default(false),
+  },
+  'GroundEnemySchema'
+);
+
+export type GroundEnemySchema = SchemaType<typeof GroundEnemySchema>;
+
+/**
  * Estado sincronizado de proyectiles autoritativos (jugadores aliados y enemigos IA).
  */
 export const ProjectileSchema = schema(
@@ -200,7 +280,7 @@ export const ProjectileSchema = schema(
 export type ProjectileSchema = SchemaType<typeof ProjectileSchema>;
 
 /**
- * Sub-esquema autoritativo de los sistemas de la Estación Orbital Aegis-Hex (Etapa 4.2: Reactor y Seguridad).
+ * Sub-esquema autoritativo de los sistemas de la Estación Orbital Aegis-Hex (Etapa 4.2, 4.3, 4.4, 5.1 y 5.2).
  * Separado de ArenaRoomState para mantener modularidad y respetar el límite de campos por Schema en Colyseus.
  */
 export const StationSystemsSchema = schema(
@@ -229,6 +309,49 @@ export const StationSystemsSchema = schema(
       .default('TUR-1:STANDBY,TUR-2:STANDBY,TUR-3:STANDBY,TUR-4:STANDBY'),
     securityAlarmLevel: t.string().default('NORMAL'),
     securityLogsJson: t.string().default('[]'),
+
+    // Etapa 4.3 — Enfermería: 4 cápsulas médicas (POD_ID:STATUS:OCCUPANT_SESSION_ID)
+    medicalPodsCsv: t
+      .string()
+      .default(
+        'MED-1:AVAILABLE:,MED-2:AVAILABLE:,MED-3:AVAILABLE:,MED-4:AVAILABLE:'
+      ),
+
+    // Etapa 4.4 — Laboratorio (proyectos cooperativos de sala e historial de descubrimientos)
+    coopProjectsProgressCsv: t
+      .string()
+      .default(
+        'COOP-PROJ-SHIELD-HARMONICS:0,COOP-PROJ-DEEP-ARRAY:0,COOP-PROJ-BIO-ARCHIVE:0'
+      ),
+    labDiscoveryHistoryJson: t.string().default('[]'),
+
+    // Etapa 4.4 — Comunicaciones (escaneos, anomalías, alertas y mensajes tácticos)
+    commsScanBoostRemainingMs: t.uint16().default(0),
+    commsSectorScanCooldownMs: t.uint16().default(0),
+    commsAnomalyScanCooldownMs: t.uint16().default(0),
+    lastScannedSectorId: t.string().default(''),
+    decodedAnomalyIdsCsv: t.string().default(''),
+    commsHistoryJson: t.string().default('[]'),
+    stationAlertsJson: t.string().default('[]'),
+
+    // Etapa 4.4 — Centro de Operaciones (misiones cooperativas de sala, directiva del anfitrión e historial operativo)
+    coopMissionsStateCsv: t
+      .string()
+      .default(
+        'MIS-COOP-PERIMETER-SWEEP:AVAILABLE:0,MIS-COOP-HOST-AEGIS-PROTOCOL:AVAILABLE:0,MIS-COOP-HOST-UNIFIED-SYNTHESIS:AVAILABLE:0'
+      ),
+    activeHostDirectiveId: t.string().default('DIR_STANDARD_READINESS'),
+    operationsHistoryJson: t.string().default('[]'),
+
+    // Etapa 5.1 — Objetivos de Entrenamiento Controlados del Arsenal (id|x|y|hp|maxHp|status)
+    trainingTargetsStateCsv: t
+      .string()
+      .default(
+        'HOLO-DRONE-1|2335|3440|180|180|ACTIVE;HOLO-DRONE-2|2480|3425|260|260|ACTIVE;HOLO-DRONE-3|2625|3440|200|200|ACTIVE'
+      ),
+
+    // Etapa 5.2 — Barreras temporales desplegadas por Ingenieros de Apoyo
+    groundBarriersStateCsv: t.string().default(''),
   },
   'StationSystemsSchema'
 );
@@ -254,6 +377,7 @@ export const ArenaRoomState = schema(
     players: t.map(PlayerSchema),
     polygons: t.map(PolygonSchema),
     enemies: t.map(EnemySchema),
+    groundEnemies: t.map(GroundEnemySchema),
     projectiles: t.map(ProjectileSchema),
   },
   'ArenaRoomState'

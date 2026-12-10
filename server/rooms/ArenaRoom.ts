@@ -48,9 +48,15 @@ import {
 import {
   SlidingWindowRateLimiter,
   validateActivateAuxSkillPayload,
+  validateArsenalActionPayload,
+  validateCommunicationsActionPayload,
   validateEquipAuxSkillPayload,
   validateHangarRealignShipPayload,
+  validateInfirmaryActionPayload,
   validateJoinOptions,
+  validateLaboratoryActionPayload,
+  validateOperationsActionPayload,
+  validatePilotCombatActionPayload,
   validatePlayerInputPayload,
   validateReactorActionPayload,
   validateReactorSetCircuitPayload,
@@ -200,6 +206,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       state.safeZoneCenterX = STATION_CENTER_X;
       state.safeZoneCenterY = STATION_CENTER_Y;
       state.stationLayoutActive = true;
+      this.progression.groundEnemySystem.initializeStationGroundEnemies(state);
     }
 
     this.worldSimulation.initializeWorldOnce(state);
@@ -341,6 +348,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
     this.inputRateLimiter.remove(sessionId);
     this.simulation.clearInput(sessionId);
+    this.progression.releasePlayerMedicalPod(this.state, sessionId);
 
     const isConsented = code === CloseCode.CONSENTED;
     const isInWaitingRoom = this.state.phase === 'WAITING';
@@ -471,7 +479,11 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       if (this.state.phase !== 'IN_GAME') return;
       const player = this.state.players.get(client.sessionId);
       if (!player || !player.connected) return;
-      this.progression.activateParry(player);
+      if (player.controlMode === 'PILOT') {
+        this.progression.pilotCombatSystem.tryActivateParry(player);
+      } else {
+        this.progression.activateParry(player);
+      }
     });
 
     this.onMessage(PHASE1_MESSAGE_TYPES.ACTIVATE_ABILITY, (client: Client) => {
@@ -757,6 +769,167 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         );
       }
     );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.INFIRMARY_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateInfirmaryActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de acción de Enfermería inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeInfirmaryAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.ARSENAL_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateArsenalActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de acción de Arsenal inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeArsenalAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.LABORATORY_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateLaboratoryActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de acción del Laboratorio inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeLaboratoryAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.COMMUNICATIONS_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateCommunicationsActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de acción de Comunicaciones inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeCommunicationsAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.OPERATIONS_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateOperationsActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de acción del Centro de Operaciones inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeOperationsAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.PILOT_COMBAT_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validatePilotCombatActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de acción de combate terrestre inválida.',
+          });
+          return;
+        }
+
+        this.progression.pilotCombatSystem.handlePilotCombatAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
   }
 
   private handlePlayerToggleEmbark(client: Client, rawMessage: unknown): void {
@@ -869,6 +1042,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       player.vy = 0;
       player.hullRotation = -Math.PI / 2;
       player.aimAngle = -Math.PI / 2;
+      player.economy.pilotIsBlocking = false;
+      player.economy.pilotDodgeRemainingMs = 0;
+      player.economy.pilotComboStep = 0;
+      player.economy.pilotComboWindowRemainingMs = 0;
+      player.economy.pilotAnimState = player.economy.pilotIncapacitated
+        ? 'INCAPACITATED'
+        : 'IDLE';
       this.simulation.clearInput(player.sessionId);
       syncActiveHealthToHud(player);
 
@@ -896,6 +1076,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
 
     // Transición PILOT -> SHIP
+    if (player.economy.pilotIncapacitated) {
+      sendReject(
+        'PLAYER_DEFEATED',
+        'No puedes embarcar mientras el piloto está incapacitado.'
+      );
+      return;
+    }
+
     if (!isPilotNearAssignedBay(player.x, player.y, bayIndex)) {
       sendReject(
         'PILOT_OUT_OF_BAY_RANGE',
@@ -915,6 +1103,12 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     player.shipRotation = bay.shipRotationRad;
     player.vx = 0;
     player.vy = 0;
+    player.economy.pilotIsBlocking = false;
+    player.economy.pilotDodgeRemainingMs = 0;
+    player.economy.pilotReloadRemainingMs = 0;
+    player.economy.pilotComboStep = 0;
+    player.economy.pilotComboWindowRemainingMs = 0;
+    player.economy.pilotAnimState = 'IDLE';
     this.simulation.clearInput(player.sessionId);
     syncActiveHealthToHud(player);
 
@@ -981,6 +1175,30 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     };
 
     this.state.players.forEach((player) => {
+      const inputState = this.simulation.getInputState(player.sessionId);
+      if (player.controlMode === 'PILOT') {
+        this.progression.pilotCombatSystem.stepPilotCombatTick(
+          this.state,
+          player,
+          inputState
+            ? {
+                seq: inputState.lastSeq,
+                moveX: inputState.moveX,
+                moveY: inputState.moveY,
+                aimAngle: inputState.aimAngle,
+                isPrimaryFirePressed: inputState.isPrimaryFirePressed,
+                isSecondaryFirePressed: inputState.isSecondaryFirePressed,
+                isDodgeJustPressed: inputState.isDodgeJustPressed,
+                isHeavyAttackJustPressed: inputState.isHeavyAttackJustPressed,
+                isKickJustPressed: inputState.isKickJustPressed,
+                isReloadJustPressed: inputState.isReloadJustPressed,
+              }
+            : undefined,
+          deltaTimeMs,
+          openDoorIds
+        );
+        this.simulation.consumeOneShotFlags(player.sessionId);
+      }
       this.simulation.stepPlayer(player, deltaTimeMs, stepContext);
       this.progression.stepPlayerProgression(
         this.state,
@@ -989,6 +1207,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         this.simulation.isPrimaryFirePressed(player.sessionId)
       );
     });
+
+    // Proyectiles interiores de pilotos y objetivos de entrenamiento controlados a 20 Hz
+    this.progression.pilotCombatSystem.stepPilotProjectilesAndTrainingTargets(
+      this.state,
+      deltaTimeMs,
+      openDoorIds
+    );
 
     // IA enemiga completa y disparos enemigos a 20 Hz (autoridad del servidor)
     this.worldSimulation.stepEnemiesAI(

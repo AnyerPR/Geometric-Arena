@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import {
+  ARSENAL_HOLO_TARGETS,
   HANGAR_BAYS,
   HANGAR_CENTRAL_LAUNCH_LANE_RECT,
   HANGAR_SHIP_BOLLARD_Y,
@@ -9,6 +10,7 @@ import {
   STATION_HULL_RECT,
   STATION_INTERIOR_DOORS,
   STATION_INTERIOR_TURRETS,
+  STATION_MEDICAL_PODS,
   STATION_ROOMS,
   STATION_SECURITY_CAMERAS,
   STATION_SOUTH_MAGNETIC_SHIELD,
@@ -18,7 +20,9 @@ import {
   StationRoomId,
   StationSpaceId,
   StationTerminalId,
+  type TrainingTargetRuntimeSnapshot,
 } from '../../../shared/config/SpaceStationConfig';
+import { type GroundBarrierRuntimeSnapshot } from '../../../shared/config/GroundEnemyConfig';
 
 export interface StationBayVisualStatus {
   readonly bayIndex: number;
@@ -39,6 +43,9 @@ export interface StationRenderUpdateState {
   readonly forcedOpenDoorIds?: ReadonlySet<string>;
   readonly activeCameraIds?: ReadonlySet<string>;
   readonly turretStatesById?: Readonly<Record<string, string>>;
+  readonly medicalPodsById?: Readonly<
+    Record<string, { id: string; status: string; occupantSessionId: string | null }>
+  >;
   readonly reactorStatus?: string;
   readonly reactorTemperatureC?: number;
   readonly securityAlarmLevel?: string;
@@ -48,6 +55,8 @@ export interface StationRenderUpdateState {
   readonly localSpaceId?: StationSpaceId;
   readonly nearbyTerminalId?: StationTerminalId | null;
   readonly activeTerminalId?: StationTerminalId | null;
+  readonly trainingTargets?: readonly TrainingTargetRuntimeSnapshot[];
+  readonly groundBarriers?: readonly GroundBarrierRuntimeSnapshot[];
 }
 
 export interface MinimapRectPercent {
@@ -384,7 +393,7 @@ export class SpaceStationRenderer {
       g.strokeRect(port.x - 18, port.y - 12, 36, 24);
     }
 
-    // 7. Terminales interactivas funcionales (Etapa 4.1: Hangar y Taller)
+    // 7. Terminales interactivas funcionales (Etapa 4.1..4.3: Hangar, Taller, Reactor, Seguridad, Enfermería, Arsenal)
     for (const term of STATION_TERMINAL_LIST) {
       // Anillo de alcance de interacción peatonal en suelo
       g.lineStyle(1.5, term.accentColor, 0.22);
@@ -401,7 +410,73 @@ export class SpaceStationRenderer {
       g.fillStyle(term.accentColor, 0.24);
       g.fillCircle(term.x, term.y, r - 6);
       g.lineStyle(2, 0xe0f2fe, 0.78);
-      g.strokeRect(term.x - 12, term.y - 8, 24, 16);
+      if (term.id === 'INFIRMARY_CONSOLE') {
+        // Símbolo de cruz médica clínica
+        g.fillStyle(0x34d399, 0.88);
+        g.fillRect(term.x - 10, term.y - 3, 20, 6);
+        g.fillRect(term.x - 3, term.y - 10, 6, 20);
+      } else if (term.id === 'ARSENAL_CONSOLE') {
+        // Símbolo de retícula táctica
+        g.strokeCircle(term.x, term.y, 10);
+        g.beginPath();
+        g.moveTo(term.x - 14, term.y);
+        g.lineTo(term.x + 14, term.y);
+        g.moveTo(term.x, term.y - 14);
+        g.lineTo(term.x, term.y + 14);
+        g.strokePath();
+      } else if (term.id === 'LABORATORY_CONSOLE') {
+        // Símbolo hexagonal molecular científico
+        g.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3 - Math.PI / 2;
+          const px = term.x + Math.cos(a) * 12;
+          const py = term.y + Math.sin(a) * 12;
+          if (i === 0) g.moveTo(px, py);
+          else g.lineTo(px, py);
+        }
+        g.closePath();
+        g.strokePath();
+        g.fillStyle(0xc084fc, 0.9);
+        g.fillCircle(term.x, term.y, 4);
+      } else if (term.id === 'COMMUNICATIONS_CONSOLE') {
+        // Símbolo de matriz de radar y ondas concéntricas
+        g.strokeCircle(term.x, term.y, 11);
+        g.strokeCircle(term.x, term.y, 6);
+        g.fillStyle(0x38bdf8, 0.92);
+        g.fillCircle(term.x, term.y, 2.5);
+      } else if (term.id === 'OPERATIONS_CONSOLE') {
+        // Símbolo de mesa táctica de mando central (rombo + brújula)
+        g.beginPath();
+        g.moveTo(term.x, term.y - 13);
+        g.lineTo(term.x + 13, term.y);
+        g.lineTo(term.x, term.y + 13);
+        g.lineTo(term.x - 13, term.y);
+        g.closePath();
+        g.strokePath();
+        g.strokeCircle(term.x, term.y, 5);
+      } else {
+        g.strokeRect(term.x - 12, term.y - 8, 24, 16);
+      }
+    }
+
+    // 8. Plataformas base de las 4 Cápsulas Médicas en Enfermería (MED-1..MED-4)
+    for (const pod of STATION_MEDICAL_PODS) {
+      g.fillStyle(0x06241d, 0.94);
+      g.fillCircle(pod.x, pod.y, pod.radiusPx + 4);
+      g.lineStyle(2, 0x10b981, 0.65);
+      g.strokeCircle(pod.x, pod.y, pod.radiusPx + 4);
+      g.lineStyle(1, 0x34d399, 0.3);
+      g.strokeCircle(pod.x, pod.y, pod.radiusPx + 18);
+    }
+
+    // 9. Pedestales del Simulador Holográfico de Entrenamiento en Arsenal (HOLO-DRONE-1..3)
+    for (const holo of ARSENAL_HOLO_TARGETS) {
+      g.fillStyle(0x231510, 0.92);
+      g.fillCircle(holo.worldX, holo.worldY, 24);
+      g.lineStyle(1.8, 0xf97316, 0.65);
+      g.strokeCircle(holo.worldX, holo.worldY, 24);
+      g.lineStyle(1, 0xfb923c, 0.35);
+      g.strokeCircle(holo.worldX, holo.worldY, 34);
     }
   }
 
@@ -488,7 +563,12 @@ export class SpaceStationRenderer {
           ? HANGAR_UPPER_WALKWAY_RECT.minY + 24
           : room.id === 'WORKSHOP' ||
               room.id === 'REACTOR' ||
-              room.id === 'SECURITY'
+              room.id === 'SECURITY' ||
+              room.id === 'INFIRMARY' ||
+              room.id === 'ARSENAL' ||
+              room.id === 'LABORATORY' ||
+              room.id === 'COMMUNICATIONS' ||
+              room.id === 'OPERATIONS_CENTER'
             ? room.bounds.minY + 38
             : room.centerY;
 
@@ -644,6 +724,40 @@ export class SpaceStationRenderer {
         .setAlpha(0.85)
         .setDepth(5);
       this.labels.push(turLabel);
+    }
+
+    // Etiquetas de las 4 Cápsulas Médicas en Enfermería (Etapa 4.3)
+    for (const pod of STATION_MEDICAL_PODS) {
+      const podLabel = this.scene.add
+        .text(pod.x, pod.y + pod.radiusPx + 16, pod.code, {
+          fontFamily: 'monospace',
+          fontSize: '10px',
+          fontStyle: 'bold',
+          color: '#34d399',
+          stroke: '#020617',
+          strokeThickness: 3,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.9)
+        .setDepth(5);
+      this.labels.push(podLabel);
+    }
+
+    // Etiquetas de los 3 Drones Holográficos del Arsenal (Etapa 4.3)
+    for (const holo of ARSENAL_HOLO_TARGETS) {
+      const holoLabel = this.scene.add
+        .text(holo.worldX, holo.worldY + 32, holo.name, {
+          fontFamily: 'monospace',
+          fontSize: '9px',
+          fontStyle: 'bold',
+          color: '#fdba74',
+          stroke: '#020617',
+          strokeThickness: 2,
+        })
+        .setOrigin(0.5)
+        .setAlpha(0.84)
+        .setDepth(5);
+      this.labels.push(holoLabel);
     }
   }
 
@@ -850,6 +964,114 @@ export class SpaceStationRenderer {
       bayG.strokePath();
     }
 
+    // 1d. 4 Cápsulas Médicas en Enfermería (MED-1..MED-4)
+    for (const pod of STATION_MEDICAL_PODS) {
+      const podSnap = state.medicalPodsById?.[pod.id];
+      const podStatus = podSnap?.status ?? 'AVAILABLE';
+      const podColor =
+        podStatus === 'OCCUPIED'
+          ? 0x22d3ee
+          : podStatus === 'OUT_OF_SERVICE'
+            ? 0xef4444
+            : 0x10b981;
+
+      bayG.fillStyle(
+        podStatus === 'OCCUPIED'
+          ? 0x083344
+          : podStatus === 'OUT_OF_SERVICE'
+            ? 0x450a0a
+            : 0x064e3b,
+        0.55 + pulse * 0.25
+      );
+      bayG.fillCircle(pod.x, pod.y, pod.radiusPx);
+      bayG.lineStyle(2.5, podColor, 0.85 + pulse * 0.15);
+      bayG.strokeCircle(pod.x, pod.y, pod.radiusPx);
+
+      // Símbolo de cruz interior de la cápsula
+      bayG.fillStyle(podColor, 0.9);
+      bayG.fillRect(pod.x - 8, pod.y - 2.5, 16, 5);
+      bayG.fillRect(pod.x - 2.5, pod.y - 8, 5, 16);
+
+      if (podStatus === 'OCCUPIED') {
+        bayG.lineStyle(2, 0x38bdf8, 0.45 + pulse * 0.4);
+        bayG.strokeCircle(pod.x, pod.y, pod.radiusPx + 8 + pulse * 5);
+      }
+    }
+
+    // 1e. 3 Drones Holográficos del Simulador del Arsenal (HOLO-DRONE-1..3) con estado de daño y reconstrucción en tiempo real
+    const trainingTargetMap = new Map<string, TrainingTargetRuntimeSnapshot>();
+    if (state.trainingTargets) {
+      for (const target of state.trainingTargets) {
+        trainingTargetMap.set(target.id, target);
+      }
+    }
+
+    for (const holo of ARSENAL_HOLO_TARGETS) {
+      const targetSnap = trainingTargetMap.get(holo.id);
+      const isReconstructing = targetSnap?.status === 'RECONSTRUCTING';
+      const isStunned = targetSnap?.status === 'STUNNED';
+      const currentHp = targetSnap ? targetSnap.currentHp : holo.maxHp;
+      const maxHp = targetSnap ? targetSnap.maxHp : holo.maxHp;
+      const hpRatio = Math.max(0, Math.min(1, currentHp / Math.max(1, maxHp)));
+
+      const holoAngle =
+        state.timeMs * (isStunned || isReconstructing ? 0.0004 : 0.002) +
+        holo.worldX * 0.01;
+      const ringColor = isReconstructing
+        ? 0x64748b
+        : isStunned
+          ? 0x38bdf8
+          : 0xf97316;
+      const droneFillColor = isReconstructing
+        ? 0x475569
+        : isStunned
+          ? 0x7dd3fc
+          : 0xfdba74;
+
+      bayG.lineStyle(
+        isStunned ? 2.6 : 1.8,
+        ringColor,
+        isReconstructing ? 0.25 : 0.5 + pulse * 0.35
+      );
+      bayG.strokeCircle(holo.worldX, holo.worldY, 15 + pulse * 3);
+
+      // Silueta geométrica de dron holográfico (rombo táctico)
+      bayG.lineStyle(2, droneFillColor, isReconstructing ? 0.32 : 0.9);
+      bayG.beginPath();
+      for (let i = 0; i < 4; i++) {
+        const a = holoAngle + (i * Math.PI) / 2;
+        const px = holo.worldX + Math.cos(a) * 12;
+        const py = holo.worldY + Math.sin(a) * 12;
+        if (i === 0) {
+          bayG.moveTo(px, py);
+        } else {
+          bayG.lineTo(px, py);
+        }
+      }
+      bayG.closePath();
+      bayG.strokePath();
+
+      // Barra de integridad [PRUEBA] sobre el objetivo de entrenamiento
+      const barW = 34;
+      const barH = 4;
+      const barX = holo.worldX - barW / 2;
+      const barY = holo.worldY - 26;
+      bayG.fillStyle(0x020617, 0.85);
+      bayG.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
+      if (isReconstructing) {
+        const respawnProgress = targetSnap
+          ? Math.max(0.05, Math.min(1, 1 - targetSnap.respawnRemainingMs / 3500))
+          : 0.5;
+        bayG.fillStyle(0x38bdf8, 0.75);
+        bayG.fillRect(barX, barY, barW * respawnProgress, barH);
+      } else {
+        const hpBarColor =
+          hpRatio > 0.5 ? 0x10b981 : hpRatio > 0.25 ? 0xf59e0b : 0xef4444;
+        bayG.fillStyle(hpBarColor, 0.92);
+        bayG.fillRect(barX, barY, barW * hpRatio, barH);
+      }
+    }
+
     // 2. Animación de las 30 puertas interiores + Escudo Magnético Sur
     const dsG = this.dynamicDoorShieldGraphics;
     dsG.clear();
@@ -948,6 +1170,59 @@ export class SpaceStationRenderer {
       }
     }
     dsG.strokePath();
+
+    // 4. Etapa 5.2 — Barreras energéticas temporales desplegadas por Ingenieros de Apoyo
+    if (state.groundBarriers && state.groundBarriers.length > 0) {
+      for (const barrier of state.groundBarriers) {
+        if (barrier.hp <= 0 || barrier.remainingMs <= 0) continue;
+        const cosA = Math.cos(barrier.angleRad);
+        const sinA = Math.sin(barrier.angleRad);
+        const perpX = -sinA;
+        const perpY = cosA;
+        const halfW = barrier.widthPx * 0.5;
+        const halfT = barrier.thicknessPx * 0.5;
+        const hpRatio = Phaser.Math.Clamp(
+          barrier.hp / Math.max(1, barrier.maxHp),
+          0.15,
+          1
+        );
+
+        const p1 = new Phaser.Math.Vector2(
+          barrier.x - cosA * halfT - perpX * halfW,
+          barrier.y - sinA * halfT - perpY * halfW
+        );
+        const p2 = new Phaser.Math.Vector2(
+          barrier.x + cosA * halfT - perpX * halfW,
+          barrier.y + sinA * halfT - perpY * halfW
+        );
+        const p3 = new Phaser.Math.Vector2(
+          barrier.x + cosA * halfT + perpX * halfW,
+          barrier.y + sinA * halfT + perpY * halfW
+        );
+        const p4 = new Phaser.Math.Vector2(
+          barrier.x - cosA * halfT + perpX * halfW,
+          barrier.y - sinA * halfT + perpY * halfW
+        );
+
+        dsG.fillStyle(0x14b8a6, (0.28 + pulse * 0.18) * hpRatio);
+        dsG.fillPoints([p1, p2, p3, p4], true);
+        dsG.lineStyle(2.4, 0x2dd4bf, 0.88);
+        dsG.strokePoints([p1, p2, p3, p4], true);
+
+        // Nodos emisores en ambos extremos de la barrera
+        dsG.fillStyle(0x99f6e4, 0.95);
+        dsG.fillCircle(
+          barrier.x - perpX * halfW,
+          barrier.y - perpY * halfW,
+          4
+        );
+        dsG.fillCircle(
+          barrier.x + perpX * halfW,
+          barrier.y + perpY * halfW,
+          4
+        );
+      }
+    }
   }
 
   public setVisible(visible: boolean): void {
