@@ -30,6 +30,12 @@ import {
 } from '../../shared/protocol/GameProtocol';
 import { loadServerConfig, type ServerConfigSpec } from '../config/ServerConfig';
 import {
+  getSharedAccountAuthService,
+  type AccountAuthService,
+  type VerifiedSessionContext,
+} from '../auth/AccountAuthService';
+import { ServerAccountAutosave } from '../entities/ServerAccountAutosave';
+import {
   ServerPlayerProgression,
   syncActiveHealthToHud,
 } from '../entities/ServerPlayerProgression';
@@ -53,8 +59,10 @@ import {
   validateEquipAuxSkillPayload,
   validateHangarRealignShipPayload,
   validateInfirmaryActionPayload,
+  validateInvasionActionPayload,
   validateJoinOptions,
   validateLaboratoryActionPayload,
+  validateMissionProgressionActionPayload,
   validateOperationsActionPayload,
   validatePilotCombatActionPayload,
   validatePlayerInputPayload,
@@ -131,6 +139,9 @@ export function validateToggleEmbarkPayload(
  */
 export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   private readonly serverConfig: ServerConfigSpec = loadServerConfig();
+  private readonly authService: AccountAuthService = getSharedAccountAuthService();
+  private readonly accountAutosave: ServerAccountAutosave =
+    new ServerAccountAutosave(this.authService);
   private readonly simulation = new ServerPlayerSimulation();
   private readonly worldSimulation = new ServerWorldSimulation();
   private readonly progression: ServerPlayerProgression;
@@ -153,6 +164,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.progression = new ServerPlayerProgression({
       onActionFeedback: (sessionId, payload) => {
         this.sendActionFeedback(sessionId, payload);
+        if (payload.accepted && this.state) {
+          this.accountAutosave.notifyImportantProgressEvent(
+            this.state,
+            sessionId,
+            this.progression,
+            false
+          );
+        }
       },
       onCombatEvent: (payload) => {
         this.broadcastCombatEvent(payload);
@@ -207,6 +226,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       state.safeZoneCenterY = STATION_CENTER_Y;
       state.stationLayoutActive = true;
       this.progression.groundEnemySystem.initializeStationGroundEnemies(state);
+      this.progression.invasionSystem.initializeForStation(state);
+      this.progression.missionProgressionSystem.setPersistenceMode(
+        this.authService.storageMode === 'FIRESTORE_ACTIVE'
+          ? 'FIRESTORE_ACTIVE'
+          : 'SESSION_MEMORY_ONLY'
+      );
+      this.progression.missionProgressionSystem.initializeForStation(state);
     }
 
     this.worldSimulation.initializeWorldOnce(state);
@@ -220,7 +246,10 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }, this.serverConfig.simulationTickMs);
   }
 
-  public onAuth(_client: Client, _options: unknown): boolean {
+  public async onAuth(
+    _client: Client,
+    rawOptions: unknown
+  ): Promise<VerifiedSessionContext | boolean> {
     if (
       this.state.players.size >= this.state.maxPlayers ||
       this.clients.length >= this.maxClients ||
@@ -228,15 +257,84 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     ) {
       throw new Error('ROOM_FULL');
     }
+
+    const opts =
+      rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+
+    const rawToken =
+      typeof opts.accessToken === 'string' ? opts.accessToken.trim() : '';
+
+    // Impedir suplantación: un cliente nunca puede reclamar un accountId sin accessToken verificado
+    if (!rawToken && (opts.accountId !== undefined || opts.playerId !== undefined)) {
+      throw new Error('AUTH_IMPERSONATION_BLOCKED');
+    }
+
+    if (rawToken.length > 0) {
+      try {
+        const verified =
+          await this.authService.verifyAccessTokenAndLoadAccount(rawToken);
+        // Si el cliente además envió un accountId que no coincide con el token, rechazar
+        if (
+          typeof opts.accountId === 'string' &&
+          opts.accountId.trim() !== '' &&
+          opts.accountId.trim() !== verified.account.accountId
+        ) {
+          throw new Error('AUTH_IMPERSONATION_BLOCKED');
+        }
+        return verified;
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.message === 'AUTH_IMPERSONATION_BLOCKED'
+        ) {
+          throw err;
+        }
+        throw new Error('AUTH_INVALID');
+      }
+    }
+
     return true;
   }
 
-  public async onJoin(client: Client, rawOptions?: unknown): Promise<void> {
+  public async onJoin(
+    client: Client,
+    rawOptions?: unknown,
+    auth?: VerifiedSessionContext | boolean
+  ): Promise<void> {
     if (
       this.state.players.size >= this.state.maxPlayers ||
       this.bayOwnerByIndex.size >= HANGAR_BAYS.length
     ) {
       throw new Error('ROOM_FULL');
+    }
+
+    const verifiedAuth =
+      auth && typeof auth === 'object' && 'account' in auth
+        ? (auth as VerifiedSessionContext)
+        : null;
+
+    // Si la misma cuenta estaba en periodo de gracia tras desconexión abrupta, limpiar su slot anterior primero
+    if (verifiedAuth) {
+      const staleSessionIds: string[] = [];
+      this.state.players.forEach((existing, sid) => {
+        if (
+          existing.playerId === verifiedAuth.account.accountId &&
+          !existing.connected
+        ) {
+          staleSessionIds.push(sid);
+        }
+      });
+      for (const staleSid of staleSessionIds) {
+        await this.accountAutosave.flushPlayerProgress(
+          this.state,
+          staleSid,
+          this.progression,
+          true
+        );
+        this.removePlayerCompletely(staleSid);
+      }
     }
 
     const assignedBayIndex = this.allocateFreeBayIndex(client.sessionId);
@@ -289,8 +387,10 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     const player = new PlayerSchema();
     player.economy = new PlayerEconomySchema();
     player.sessionId = client.sessionId;
-    player.playerId = `P-${this.nextPlayerOrder}`;
-    player.name = validated.name;
+    player.playerId = verifiedAuth
+      ? verifiedAuth.account.accountId
+      : `P-${this.nextPlayerOrder}`;
+    player.name = verifiedAuth ? verifiedAuth.account.username : validated.name;
     player.x = spawn.x;
     player.y = spawn.y;
     player.vx = 0;
@@ -325,7 +425,33 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
     this.state.players.set(client.sessionId, player);
     this.simulation.registerPlayer(client.sessionId, spawn.initialAngle);
-    this.progression.registerPlayer(player);
+    this.progression.registerPlayer(player, this.state);
+
+    // Si el jugador está autenticado, cargar e hidratar su progreso permanente desde el servidor/Firestore
+    if (verifiedAuth) {
+      try {
+        const progress = await this.authService.getAccountProgress(
+          verifiedAuth.account.accountId
+        );
+        this.accountAutosave.hydratePlayerFromAccountProgress(
+          this.state,
+          player,
+          this.progression,
+          progress
+        );
+        if (this.state.missionsProgression) {
+          this.state.missionsProgression.persistenceMode =
+            this.authService.storageMode === 'FIRESTORE_ACTIVE'
+              ? 'FIRESTORE_ACTIVE'
+              : 'SESSION_MEMORY_ONLY';
+        }
+      } catch (err) {
+        console.error(
+          `[Stage6 ArenaRoom] No se pudo hidratar progreso de ${verifiedAuth.account.accountId}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
 
     if (this.state.phase === 'WAITING') {
       this.rebalanceWaitingSpawnPositions();
@@ -349,6 +475,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.inputRateLimiter.remove(sessionId);
     this.simulation.clearInput(sessionId);
     this.progression.releasePlayerMedicalPod(this.state, sessionId);
+
+    // Guardado inmediato al salir o desconectarse para cuentas autenticadas
+    await this.accountAutosave.flushPlayerProgress(
+      this.state,
+      sessionId,
+      this.progression,
+      true
+    );
 
     const isConsented = code === CloseCode.CONSENTED;
     const isInWaitingRoom = this.state.phase === 'WAITING';
@@ -386,7 +520,24 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     await this.syncRoomMetadata();
   }
 
-  public onDispose(): void {
+  public async onDispose(): Promise<void> {
+    const flushPromises: Promise<unknown>[] = [];
+    this.state?.players.forEach((_p, sid) => {
+      if (this.accountAutosave.isSessionTracked(sid)) {
+        flushPromises.push(
+          this.accountAutosave.flushPlayerProgress(
+            this.state,
+            sid,
+            this.progression,
+            true
+          )
+        );
+      }
+    });
+    if (flushPromises.length > 0) {
+      await Promise.allSettled(flushPromises);
+    }
+
     this.pendingDisconnectCleanup.forEach((timer) => timer.clear());
     this.pendingDisconnectCleanup.clear();
     this.bayOwnerByIndex.clear();
@@ -394,6 +545,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.simulation.clear();
     this.progression.clear();
     this.worldSimulation.clear();
+    this.accountAutosave.clear();
     RoomCodeRegistry.releaseRoom(this.roomId);
   }
 
@@ -930,6 +1082,60 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         );
       }
     );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.INVASION_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateInvasionActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de invasión/defensa inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeInvasionAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.MISSION_PROGRESSION_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateMissionProgressionActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de misiones y progresión inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeMissionProgressionAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
   }
 
   private handlePlayerToggleEmbark(client: Client, rawMessage: unknown): void {
@@ -1142,13 +1348,15 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     // Simular Reactor (generación térmica, enfriamiento, SAFE_MODE, OVERDRIVE) y Seguridad (expiración de bloqueos)
     this.progression.stepStationSystems(this.state, deltaTimeMs);
 
-    // Calcular puertas interiores abiertas automáticamente por proximidad de pilotos activos y overrides de Seguridad
+    // Calcular puertas interiores abiertas automáticamente por proximidad de pilotos, enemigos terrestres y overrides de Seguridad
     const pilotPositions: Array<{ x: number; y: number }> = [];
     this.state.players.forEach((player) => {
       if (player.connected && !player.isDefeated && player.controlMode === 'PILOT') {
         pilotPositions.push({ x: player.x, y: player.y });
       }
     });
+    const groundEnemyPositions =
+      this.progression.groundEnemySystem.getActiveGroundEnemyPositions(this.state);
     const forcedOpenDoorIds = this.state.stationSystems.forcedOpenDoorsCsv
       ? this.state.stationSystems.forcedOpenDoorsCsv
           .split(',')
@@ -1162,7 +1370,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           .filter(Boolean)
       : [];
     const openDoorIds = getAutoOpenedDoorIdsForPilots(
-      pilotPositions,
+      [...pilotPositions, ...groundEnemyPositions],
       undefined,
       forcedOpenDoorIds,
       lockedDoorIds
@@ -1215,7 +1423,24 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       openDoorIds
     );
 
-    // IA enemiga completa y disparos enemigos a 20 Hz (autoridad del servidor)
+    // Enemigos terrestres interiores (Etapa 5.2) + invasores (Etapa 5.3) a 20 Hz
+    this.progression.groundEnemySystem.stepGroundEnemies(
+      this.state,
+      this.progression.pilotCombatSystem,
+      deltaTimeMs,
+      openDoorIds
+    );
+
+    // Sistema dinámico de invasiones, emergencias, sabotajes y objetivos cooperativos (Etapa 5.3)
+    this.progression.invasionSystem.stepInvasion(this.state, deltaTimeMs);
+
+    // Sistema de misiones, operaciones multifase, contratos y reputación Aegis-Hex (Etapa 5.4)
+    this.progression.missionProgressionSystem.stepSimulation(
+      this.state,
+      deltaTimeMs
+    );
+
+    // IA enemiga exterior y disparos enemigos a 20 Hz (autoridad del servidor)
     this.worldSimulation.stepEnemiesAI(
       this.state,
       this.progression,
@@ -1224,6 +1449,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
     // Proyectiles (aliados y enemigos) e impactos a 20 Hz para respuesta táctil precisa
     this.worldSimulation.stepProjectilesAndCombat(
+      this.state,
+      this.progression,
+      deltaTimeMs
+    );
+
+    // Autoguardado periódico eficiente para cuentas autenticadas (Etapa 6 · Spark-friendly)
+    this.accountAutosave.stepPeriodicAutosave(
       this.state,
       this.progression,
       deltaTimeMs
@@ -1245,6 +1477,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       this.pendingDisconnectCleanup.delete(sessionId);
     }
 
+    this.accountAutosave.untrackSession(sessionId);
     this.simulation.removePlayer(sessionId);
     this.progression.removePlayer(sessionId, this.state);
     this.inputRateLimiter.remove(sessionId);

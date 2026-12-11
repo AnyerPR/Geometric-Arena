@@ -92,12 +92,24 @@ export class OnlineAudioController {
     }
     this.unlockAudioIfNeeded();
 
-    const isLocal = Boolean(localSessionId) && event.sessionId === localSessionId;
-    const spatialGain = isLocal
-      ? 1
-      : this.computeSpatialGain(event.x, event.y, listenerPosition);
+    const isStationWideAlert =
+      event.kind === 'INVASION_PHASE_CHANGED' ||
+      event.kind === 'INVASION_BREACH_WARNING' ||
+      event.kind === 'INVASION_BREACH_OPENED' ||
+      event.kind === 'INVASION_SABOTAGE_STARTED' ||
+      event.kind === 'INVASION_SABOTAGE_RESOLVED' ||
+      event.kind === 'INVASION_OBJECTIVE_COMPLETED' ||
+      event.kind === 'INVASION_REWARD_GRANTED' ||
+      event.kind === 'OPERATION_PHASE_COMPLETED' ||
+      event.kind === 'OPERATION_COMPLETED';
 
-    if (!isLocal && spatialGain <= 0.04) {
+    const isLocal = Boolean(localSessionId) && event.sessionId === localSessionId;
+    const spatialGain =
+      isLocal || isStationWideAlert
+        ? 1
+        : this.computeSpatialGain(event.x, event.y, listenerPosition);
+
+    if (!isLocal && !isStationWideAlert && spatialGain <= 0.04) {
       return;
     }
 
@@ -478,6 +490,73 @@ export class OnlineAudioController {
         this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
           volume: 0.48 * scale,
           detune: 360,
+        });
+        return;
+      }
+
+      case 'INVASION_PHASE_CHANGED': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.52,
+          detune: -240,
+        });
+        return;
+      }
+
+      case 'INVASION_BREACH_WARNING': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_CHARGE.key, {
+          volume: 0.56,
+          detune: 180,
+        });
+        return;
+      }
+
+      case 'INVASION_BREACH_OPENED':
+      case 'DEMOLITION_CHARGE_BLAST': {
+        const scale = event.kind === 'INVASION_BREACH_OPENED' ? 0.72 : 0.62 * spatialGain;
+        if (
+          !this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+            volume: scale,
+            detune: -480,
+          })
+        ) {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: scale,
+            detune: -720,
+          });
+        }
+        return;
+      }
+
+      case 'INVASION_SABOTAGE_STARTED':
+      case 'SABOTEUR_TERMINAL_HIT':
+      case 'INVASION_FACILITY_DAMAGED': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_FAILED.key, {
+          volume: 0.54 * spatialGain,
+          detune: -160,
+        });
+        return;
+      }
+
+      case 'INVASION_SABOTAGE_RESOLVED':
+      case 'INVASION_FACILITY_REPAIRED':
+      case 'INVASION_OBJECTIVE_COMPLETED':
+      case 'INVASION_REWARD_GRANTED':
+      case 'MISSION_COMPLETED':
+      case 'MISSION_REWARD_CLAIMED':
+      case 'CONTRACT_COMPLETED':
+      case 'OPERATION_PHASE_COMPLETED':
+      case 'OPERATION_COMPLETED': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+          volume: 0.62,
+          detune: 240,
+        });
+        return;
+      }
+
+      case 'REPUTATION_RANK_UP': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+          volume: 0.72,
+          detune: 420,
         });
         return;
       }

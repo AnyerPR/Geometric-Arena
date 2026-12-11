@@ -1,0 +1,49 @@
+rules_version = '2';
+
+// ============================================================================
+// GEOMETRIC ARENA — ETAPA 6 · REGLAS DE SEGURIDAD DE FIRESTORE (ZERO-TRUST)
+// ============================================================================
+// Arquitectura de seguridad:
+//   - Geometric Arena NO utiliza Firebase Authentication ni SDK cliente de Firebase.
+//   - TODAS las lecturas y escrituras en Firestore se realizan EXCLUSIVAMENTE
+//     desde el servidor autoritativo Node.js / Express / Colyseus mediante
+//     Firebase Admin SDK (que opera con permisos de cuenta de servicio IAM).
+//   - Por lo tanto, cualquier acceso directo desde navegadores, apps móviles o
+//     clientes externos queda DENEGADO de forma absoluta en todas las colecciones.
+//   - La autenticación, autorización, unicidad de usuario/correo, protección
+//     anti-manipulación y aislamiento entre cuentas se validan en el servidor.
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Regla global de denegación por defecto
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Colecciones explícitas del esquema Etapa 6 (todas cerradas a clientes directos)
+    match /accounts/{accountId} {
+      allow read, write: if false;
+    }
+
+    match /usernames/{usernameLower} {
+      allow read, write: if false;
+    }
+
+    match /emails/{emailHash} {
+      allow read, write: if false;
+    }
+
+    match /account_progress/{accountId} {
+      allow read, write: if false;
+    }
+
+    match /sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /auth_tokens/{tokenHash} {
+      allow read, write: if false;
+    }
+  }
+}

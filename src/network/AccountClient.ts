@@ -1,0 +1,849 @@
+/**
+ * ETAPA 6 — CLIENTE DE CUENTAS PROPIAS Y SINCRONIZACIÓN DE PROGRESO
+ *
+ * Seguridad y restricciones:
+ *  - Los tokens de acceso y refresco residen EXCLUSIVAMENTE en memoria JS.
+ *    Nunca se almacenan en localStorage ni sessionStorage.
+ *  - Nunca contiene credenciales ni claves de Firebase.
+ *  - Mantiene intacto el modo Invitado y el modo Solo.
+ *  - Al migrar progreso de invitado, nunca limpia el búfer local hasta recibir
+ *    confirmación `{ ok: true }` del servidor.
+ */
+
+import {
+  buildColyseusEndpointsFromUrl,
+  DEFAULT_PRODUCTION_COLYSEUS_URL,
+} from '../../shared/protocol/GameProtocol';
+import {
+  type AccountProgressDocument,
+  type AccountStorageMode,
+  type AccountSyncState,
+  type AuthServiceStatusResponse,
+  type AuthSessionResponse,
+  type EmailDeliveryMode,
+  type GuestSessionMigrationPayload,
+  type PublicAccountProfile,
+  type SoloProgressCheckpointPayload,
+} from '../../shared/config/AccountSchemaConfig';
+import { resolveColyseusEndpoints } from './ColyseusClient';
+
+export interface UsernameAvailabilityState {
+  readonly available: boolean;
+  readonly normalized: string;
+  readonly reason?: string;
+}
+
+export interface AccountActionResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly message: string;
+  readonly previewCode?: string;
+  readonly alreadyApplied?: boolean;
+}
+
+export interface AccountClientSnapshot {
+  readonly initialized: boolean;
+  readonly isAuthenticated: boolean;
+  readonly isBusy: boolean;
+  readonly storageMode: AccountStorageMode;
+  readonly emailDeliveryMode: EmailDeliveryMode;
+  readonly firestoreConfigured: boolean;
+  readonly persistenceNote: string;
+  readonly account: PublicAccountProfile | null;
+  readonly progress: AccountProgressDocument | null;
+  readonly syncState: AccountSyncState;
+  readonly lastSavedAtMs: number | null;
+  readonly lastSyncMessage: string | null;
+  readonly pendingGuestMigration: GuestSessionMigrationPayload | null;
+  readonly latestVerificationPreviewCode: string | null;
+  readonly latestResetPreviewCode: string | null;
+  readonly apiBaseUrl: string;
+}
+
+type AccountSnapshotListener = (snapshot: AccountClientSnapshot) => void;
+
+function createInitialSnapshot(): AccountClientSnapshot {
+  const endpoints = resolveColyseusEndpoints();
+  return {
+    initialized: false,
+    isAuthenticated: false,
+    isBusy: false,
+    storageMode: 'MEMORY_FALLBACK',
+    emailDeliveryMode: 'DEV_PREVIEW',
+    firestoreConfigured: false,
+    persistenceNote:
+      'Conectando con el servidor de cuentas de Geometric Arena...',
+    account: null,
+    progress: null,
+    syncState: 'LOCAL_ONLY',
+    lastSavedAtMs: null,
+    lastSyncMessage: null,
+    pendingGuestMigration: null,
+    latestVerificationPreviewCode: null,
+    latestResetPreviewCode: null,
+    apiBaseUrl: endpoints.httpBaseUrl,
+  };
+}
+
+interface ParsedApiError {
+  readonly code: string;
+  readonly message: string;
+  readonly status: number;
+}
+
+function generateClientMigrationId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `mig_${Date.now().toString(36)}_${rand}`;
+}
+
+export class AccountClientService {
+  private snapshot: AccountClientSnapshot = createInitialSnapshot();
+  private readonly listeners = new Set<AccountSnapshotListener>();
+
+  // Tokens estrictamente en memoria (nunca localStorage/sessionStorage)
+  private accessToken: string | null = null;
+  private accessTokenExpiresAtMs = 0;
+  private refreshToken: string | null = null;
+  private refreshTokenExpiresAtMs = 0;
+
+  private activeBaseUrl: string = resolveColyseusEndpoints().httpBaseUrl;
+  private refreshPromise: Promise<boolean> | null = null;
+  private autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  public getSnapshot(): AccountClientSnapshot {
+    return this.snapshot;
+  }
+
+  public subscribe(listener: AccountSnapshotListener): () => void {
+    this.listeners.add(listener);
+    listener(this.snapshot);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private updateSnapshot(partial: Partial<AccountClientSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...partial };
+    this.listeners.forEach((listener) => {
+      try {
+        listener(this.snapshot);
+      } catch {
+        // Ignorar fallos de suscriptores individuales
+      }
+    });
+  }
+
+  private clearTokens(): void {
+    this.accessToken = null;
+    this.accessTokenExpiresAtMs = 0;
+    this.refreshToken = null;
+    this.refreshTokenExpiresAtMs = 0;
+    if (this.autoRefreshTimer !== null) {
+      clearTimeout(this.autoRefreshTimer);
+      this.autoRefreshTimer = null;
+    }
+  }
+
+  private scheduleAutoRefresh(): void {
+    if (this.autoRefreshTimer !== null) {
+      clearTimeout(this.autoRefreshTimer);
+      this.autoRefreshTimer = null;
+    }
+    if (!this.refreshToken || !this.accessTokenExpiresAtMs) return;
+
+    const leadMs = 60 * 1000;
+    const delayMs = Math.max(
+      10_000,
+      this.accessTokenExpiresAtMs - Date.now() - leadMs
+    );
+    this.autoRefreshTimer = setTimeout(() => {
+      void this.tryRefreshAccessToken();
+    }, delayMs);
+  }
+
+  private applySessionResponse(
+    session: AuthSessionResponse,
+    syncMessage?: string
+  ): void {
+    this.accessToken = session.accessToken;
+    this.accessTokenExpiresAtMs = session.accessTokenExpiresAtMs;
+    this.refreshToken = session.refreshToken;
+    this.refreshTokenExpiresAtMs = session.refreshTokenExpiresAtMs;
+    this.scheduleAutoRefresh();
+
+    const syncState: AccountSyncState =
+      session.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY';
+
+    this.updateSnapshot({
+      initialized: true,
+      isAuthenticated: true,
+      isBusy: false,
+      storageMode: session.storageMode,
+      emailDeliveryMode: session.emailDeliveryMode,
+      firestoreConfigured: session.storageMode === 'FIRESTORE_ACTIVE',
+      account: session.account,
+      progress: session.progress,
+      syncState,
+      lastSavedAtMs: session.progress.updatedAtMs,
+      lastSyncMessage:
+        syncMessage ??
+        (session.storageMode === 'FIRESTORE_ACTIVE'
+          ? 'Progreso sincronizado con Firebase Firestore.'
+          : 'Sesión activa en memoria del servidor (configura credenciales de Firebase para guardado permanente).'),
+      latestVerificationPreviewCode:
+        session.verificationPreviewCode ??
+        this.snapshot.latestVerificationPreviewCode,
+      apiBaseUrl: this.activeBaseUrl,
+    });
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init: {
+      method?: 'GET' | 'POST' | 'PATCH';
+      body?: unknown;
+      requireAuth?: boolean;
+      retryOnUnauthorized?: boolean;
+    } = {}
+  ): Promise<{ ok: true; data: T } | { ok: false; error: ParsedApiError }> {
+    const method = init.method ?? 'GET';
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (init.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (init.requireAuth) {
+      const token = await this.getValidAccessToken();
+      if (!token) {
+        return {
+          ok: false,
+          error: {
+            code: 'UNAUTHORIZED',
+            message: 'Debes iniciar sesión para realizar esta acción.',
+            status: 401,
+          },
+        };
+      }
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const executeFetch = async (baseUrl: string): Promise<Response> =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      });
+
+    try {
+      let response = await executeFetch(this.activeBaseUrl);
+
+      // Fallback automático a Render si el entorno local no expone /api/auth/*
+      const renderBaseUrl = buildColyseusEndpointsFromUrl(
+        DEFAULT_PRODUCTION_COLYSEUS_URL
+      ).httpBaseUrl;
+      if (
+        response.status === 404 &&
+        this.activeBaseUrl !== renderBaseUrl &&
+        path.startsWith('/api/auth/')
+      ) {
+        try {
+          const fallback = await executeFetch(renderBaseUrl);
+          if (fallback.status !== 404) {
+            response = fallback;
+            this.activeBaseUrl = renderBaseUrl;
+            this.updateSnapshot({ apiBaseUrl: renderBaseUrl });
+          }
+        } catch {
+          // Conservar respuesta original
+        }
+      }
+
+      if (
+        response.status === 401 &&
+        init.requireAuth &&
+        init.retryOnUnauthorized !== false &&
+        this.refreshToken
+      ) {
+        const refreshed = await this.tryRefreshAccessToken();
+        if (refreshed) {
+          return this.requestJson<T>(path, {
+            ...init,
+            retryOnUnauthorized: false,
+          });
+        }
+      }
+
+      let jsonBody: Record<string, unknown> | null = null;
+      try {
+        jsonBody = (await response.json()) as Record<string, unknown>;
+      } catch {
+        jsonBody = null;
+      }
+
+      if (!response.ok) {
+        const code =
+          typeof jsonBody?.code === 'string'
+            ? jsonBody.code
+            : response.status === 429
+              ? 'RATE_LIMITED'
+              : 'INTERNAL_ERROR';
+        const message =
+          typeof jsonBody?.message === 'string' && jsonBody.message.trim()
+            ? jsonBody.message.trim()
+            : `Error de servidor (HTTP ${response.status}).`;
+        return {
+          ok: false,
+          error: { code, message, status: response.status },
+        };
+      }
+
+      return { ok: true, data: jsonBody as unknown as T };
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'INTERNAL_ERROR',
+          message:
+            'No se pudo contactar con el servidor de cuentas. Si estás en modo offline, puedes continuar jugando como invitado.',
+          status: 0,
+        },
+      };
+    }
+  }
+
+  public async fetchServiceStatus(): Promise<void> {
+    const res = await this.requestJson<AuthServiceStatusResponse>(
+      '/api/auth/status'
+    );
+    if (!res.ok) {
+      this.updateSnapshot({
+        initialized: true,
+        persistenceNote:
+          'Servidor de cuentas no disponible en este momento. Puedes jugar en modo Solo o Invitado.',
+      });
+      return;
+    }
+
+    const status = res.data;
+    this.updateSnapshot({
+      initialized: true,
+      storageMode: status.storageMode,
+      emailDeliveryMode: status.emailDeliveryMode,
+      firestoreConfigured: status.firestoreConfigured,
+      persistenceNote: status.persistenceNote,
+      syncState: this.snapshot.isAuthenticated
+        ? status.storageMode === 'FIRESTORE_ACTIVE'
+          ? 'SAVED'
+          : 'LOCAL_ONLY'
+        : 'LOCAL_ONLY',
+    });
+  }
+
+  public async getValidAccessToken(): Promise<string | null> {
+    if (!this.accessToken) return null;
+    if (Date.now() < this.accessTokenExpiresAtMs - 15_000) {
+      return this.accessToken;
+    }
+    if (this.refreshToken && Date.now() < this.refreshTokenExpiresAtMs - 5_000) {
+      const ok = await this.tryRefreshAccessToken();
+      if (ok) return this.accessToken;
+    }
+    return this.accessToken;
+  }
+
+  public async tryRefreshAccessToken(): Promise<boolean> {
+    if (!this.refreshToken) return false;
+    if (this.refreshPromise) return this.refreshPromise;
+
+    this.refreshPromise = (async () => {
+      const res = await this.requestJson<AuthSessionResponse>(
+        '/api/auth/refresh',
+        {
+          method: 'POST',
+          body: { refreshToken: this.refreshToken },
+          requireAuth: false,
+        }
+      );
+      if (!res.ok) {
+        this.clearTokens();
+        this.updateSnapshot({
+          isAuthenticated: false,
+          account: null,
+          progress: null,
+          syncState: 'LOCAL_ONLY',
+          lastSyncMessage:
+            'Tu sesión expiró. Inicia sesión nuevamente para guardar progreso en tu cuenta.',
+        });
+        return false;
+      }
+      this.applySessionResponse(res.data);
+      return true;
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
+
+    return this.refreshPromise;
+  }
+
+  public async checkUsernameAvailability(
+    username: string
+  ): Promise<UsernameAvailabilityState> {
+    const res = await this.requestJson<
+      { ok: true } & UsernameAvailabilityState
+    >(
+      `/api/auth/username-available?username=${encodeURIComponent(username.trim())}`
+    );
+    if (!res.ok) {
+      return {
+        available: false,
+        normalized: username.trim().toLowerCase(),
+        reason: res.error.message,
+      };
+    }
+    return {
+      available: res.data.available,
+      normalized: res.data.normalized,
+      reason: res.data.reason,
+    };
+  }
+
+  public async register(input: {
+    email: string;
+    username: string;
+    password: string;
+  }): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<AuthSessionResponse>(
+      '/api/auth/register',
+      {
+        method: 'POST',
+        body: input,
+      }
+    );
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+
+    this.applySessionResponse(
+      res.data,
+      'Cuenta creada y sesión iniciada correctamente.'
+    );
+    return {
+      ok: true,
+      message: 'Cuenta creada correctamente.',
+      previewCode: res.data.verificationPreviewCode,
+    };
+  }
+
+  public async login(input: {
+    identifier: string;
+    password: string;
+  }): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<AuthSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: input,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+
+    this.applySessionResponse(
+      res.data,
+      'Sesión iniciada. Progreso cargado desde tu cuenta.'
+    );
+    return { ok: true, message: 'Sesión iniciada correctamente.' };
+  }
+
+  public async logout(): Promise<AccountActionResult> {
+    const token = this.accessToken;
+    const refresh = this.refreshToken;
+    this.updateSnapshot({ isBusy: true });
+
+    if (token || refresh) {
+      await fetch(`${this.activeBaseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ refreshToken: refresh ?? undefined }),
+      }).catch(() => {
+        // Limpiar estado cliente incluso si la red falla
+      });
+    }
+
+    this.clearTokens();
+    this.updateSnapshot({
+      isBusy: false,
+      isAuthenticated: false,
+      account: null,
+      progress: null,
+      syncState: 'LOCAL_ONLY',
+      lastSyncMessage: 'Sesión cerrada. Ahora juegas en modo Invitado.',
+      latestVerificationPreviewCode: null,
+      latestResetPreviewCode: null,
+    });
+    return { ok: true, message: 'Sesión cerrada correctamente.' };
+  }
+
+  public async refreshProfile(): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return { ok: false, message: 'No hay sesión activa.' };
+    }
+    this.updateSnapshot({ syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      emailDeliveryMode: EmailDeliveryMode;
+      account: PublicAccountProfile;
+      progress: AccountProgressDocument;
+    }>('/api/account/me', { requireAuth: true });
+
+    if (!res.ok) {
+      const nextState: AccountSyncState =
+        res.error.code === 'QUOTA_EXCEEDED' ? 'QUOTA_LIMIT' : 'ERROR';
+      this.updateSnapshot({
+        syncState: nextState,
+        lastSyncMessage: res.error.message,
+      });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+
+    this.updateSnapshot({
+      storageMode: res.data.storageMode,
+      emailDeliveryMode: res.data.emailDeliveryMode,
+      firestoreConfigured: res.data.storageMode === 'FIRESTORE_ACTIVE',
+      account: res.data.account,
+      progress: res.data.progress,
+      syncState:
+        res.data.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: 'Perfil y progreso actualizados.',
+    });
+    return { ok: true, message: 'Perfil sincronizado.' };
+  }
+
+  public async updateUsername(username: string): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<{
+      ok: true;
+      account: PublicAccountProfile;
+    }>('/api/account/username', {
+      method: 'PATCH',
+      body: { username },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    this.updateSnapshot({
+      isBusy: false,
+      account: res.data.account,
+      lastSyncMessage: `Nombre de usuario actualizado a @${res.data.account.username}.`,
+    });
+    return { ok: true, message: 'Nombre de usuario actualizado.' };
+  }
+
+  public async verifyEmail(code: string): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<{
+      ok: true;
+      account: PublicAccountProfile;
+    }>('/api/auth/verify-email', {
+      method: 'POST',
+      body: { code },
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    this.updateSnapshot({
+      isBusy: false,
+      account: res.data.account,
+      latestVerificationPreviewCode: null,
+      lastSyncMessage: 'Correo electrónico verificado.',
+    });
+    return { ok: true, message: 'Correo verificado correctamente.' };
+  }
+
+  public async resendVerification(): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<{
+      ok: true;
+      emailDeliveryMode: EmailDeliveryMode;
+      message: string;
+      previewCode?: string;
+    }>('/api/auth/resend-verification', {
+      method: 'POST',
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    this.updateSnapshot({
+      isBusy: false,
+      emailDeliveryMode: res.data.emailDeliveryMode,
+      latestVerificationPreviewCode: res.data.previewCode ?? null,
+    });
+    return {
+      ok: true,
+      message: res.data.message,
+      previewCode: res.data.previewCode,
+    };
+  }
+
+  public async requestPasswordReset(
+    email: string
+  ): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<{
+      ok: true;
+      emailDeliveryMode: EmailDeliveryMode;
+      message: string;
+      previewCode?: string;
+    }>('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: { email },
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    this.updateSnapshot({
+      isBusy: false,
+      emailDeliveryMode: res.data.emailDeliveryMode,
+      latestResetPreviewCode: res.data.previewCode ?? null,
+    });
+    return {
+      ok: true,
+      message: res.data.message,
+      previewCode: res.data.previewCode,
+    };
+  }
+
+  public async confirmPasswordReset(
+    code: string,
+    newPassword: string
+  ): Promise<AccountActionResult> {
+    this.updateSnapshot({ isBusy: true });
+    const res = await this.requestJson<{ ok: true; message: string }>(
+      '/api/auth/password-reset/confirm',
+      {
+        method: 'POST',
+        body: { code, newPassword },
+      }
+    );
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    this.updateSnapshot({
+      isBusy: false,
+      latestResetPreviewCode: null,
+    });
+    return { ok: true, message: res.data.message };
+  }
+
+  public async saveSoloCheckpoint(
+    payload: SoloProgressCheckpointPayload
+  ): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      this.captureGuestProgress({
+        source: 'SOLO',
+        soloBestLevel: payload.level,
+        soloBestScore: payload.score,
+        soloPolygonsDestroyed: payload.polygonsDestroyed,
+        soloEnemiesDefeated: payload.enemiesDefeated,
+        parts: payload.partsEarnedDelta,
+        modules: payload.modulesEarnedDelta,
+        unlockedEvolutionIds: payload.unlockedEvolutionIds,
+        currentEvolutionId: payload.currentEvolutionId,
+        selectedBranch: payload.selectedBranch,
+      });
+      return {
+        ok: true,
+        message: 'Progreso de invitado conservado en memoria de sesión.',
+      };
+    }
+
+    this.updateSnapshot({ syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+    }>('/api/account/progress/solo-checkpoint', {
+      method: 'POST',
+      body: payload,
+      requireAuth: true,
+    });
+
+    if (!res.ok) {
+      const nextState: AccountSyncState =
+        res.error.code === 'QUOTA_EXCEEDED' ? 'QUOTA_LIMIT' : 'ERROR';
+      this.updateSnapshot({
+        syncState: nextState,
+        lastSyncMessage: res.error.message,
+      });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+
+    this.updateSnapshot({
+      storageMode: res.data.storageMode,
+      progress: res.data.progress,
+      syncState:
+        res.data.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage:
+        res.data.storageMode === 'FIRESTORE_ACTIVE'
+          ? 'Progreso Solo guardado en Firestore.'
+          : 'Progreso Solo guardado en sesión del servidor.',
+    });
+    return { ok: true, message: 'Progreso Solo guardado.' };
+  }
+
+  /**
+   * Captura progreso temporal de invitado en memoria de sesión para ofrecer
+   * migración segura cuando el jugador inicie sesión o cree una cuenta.
+   */
+  public captureGuestProgress(
+    partial: Omit<GuestSessionMigrationPayload, 'migrationId' | 'capturedAtMs'>
+  ): void {
+    if (this.snapshot.isAuthenticated) return;
+
+    const hasMeaningfulProgress =
+      (partial.soloBestLevel ?? 1) > 1 ||
+      (partial.soloBestScore ?? 0) > 0 ||
+      (partial.parts ?? 0) > 0 ||
+      (partial.modules ?? 0) > 0 ||
+      (partial.reputation ?? 0) > 0 ||
+      (partial.completedMissionsCount ?? 0) > 0;
+
+    if (!hasMeaningfulProgress) return;
+
+    const prev = this.snapshot.pendingGuestMigration;
+    const mergedUnlocked = Array.from(
+      new Set([
+        ...(prev?.unlockedEvolutionIds ?? []),
+        ...(partial.unlockedEvolutionIds ?? []),
+      ])
+    );
+
+    const nextPayload: GuestSessionMigrationPayload = {
+      migrationId: prev?.migrationId ?? generateClientMigrationId(),
+      source: partial.source,
+      capturedAtMs: Date.now(),
+      soloBestLevel: Math.max(
+        prev?.soloBestLevel ?? 1,
+        partial.soloBestLevel ?? 1
+      ),
+      soloBestScore: Math.max(
+        prev?.soloBestScore ?? 0,
+        partial.soloBestScore ?? 0
+      ),
+      soloPolygonsDestroyed: Math.max(
+        prev?.soloPolygonsDestroyed ?? 0,
+        partial.soloPolygonsDestroyed ?? 0
+      ),
+      soloEnemiesDefeated: Math.max(
+        prev?.soloEnemiesDefeated ?? 0,
+        partial.soloEnemiesDefeated ?? 0
+      ),
+      parts: (prev?.parts ?? 0) + Math.max(0, partial.parts ?? 0),
+      modules: (prev?.modules ?? 0) + Math.max(0, partial.modules ?? 0),
+      unlockedEvolutionIds: mergedUnlocked,
+      currentEvolutionId: partial.currentEvolutionId ?? prev?.currentEvolutionId,
+      selectedBranch: partial.selectedBranch ?? prev?.selectedBranch,
+      reputation: Math.max(prev?.reputation ?? 0, partial.reputation ?? 0),
+      stationXp: Math.max(prev?.stationXp ?? 0, partial.stationXp ?? 0),
+      completedMissionsCount: Math.max(
+        prev?.completedMissionsCount ?? 0,
+        partial.completedMissionsCount ?? 0
+      ),
+      completedOperationsCount: Math.max(
+        prev?.completedOperationsCount ?? 0,
+        partial.completedOperationsCount ?? 0
+      ),
+      completedContractsCount: Math.max(
+        prev?.completedContractsCount ?? 0,
+        partial.completedContractsCount ?? 0
+      ),
+    };
+
+    this.updateSnapshot({ pendingGuestMigration: nextPayload });
+  }
+
+  /**
+   * Migra el progreso de invitado a la cuenta autenticada.
+   * REGLA DE SEGURIDAD: nunca borra `pendingGuestMigration` hasta que el
+   * servidor confirme `{ ok: true }`.
+   */
+  public async migratePendingGuestProgress(): Promise<AccountActionResult> {
+    const pending = this.snapshot.pendingGuestMigration;
+    if (!pending) {
+      return { ok: false, message: 'No hay progreso de invitado pendiente.' };
+    }
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        message: 'Inicia sesión o crea una cuenta para migrar tu progreso.',
+      };
+    }
+
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      alreadyApplied: boolean;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+    }>('/api/account/progress/migrate', {
+      method: 'POST',
+      body: pending,
+      requireAuth: true,
+    });
+
+    if (!res.ok) {
+      // Conservar pendingGuestMigration intacto si falló el servidor
+      const nextState: AccountSyncState =
+        res.error.code === 'QUOTA_EXCEEDED' ? 'QUOTA_LIMIT' : 'ERROR';
+      this.updateSnapshot({
+        isBusy: false,
+        syncState: nextState,
+        lastSyncMessage: `Migración pendiente (datos locales preservados): ${res.error.message}`,
+      });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+
+    // Solo limpiar el progreso temporal tras confirmación explícita del servidor
+    this.updateSnapshot({
+      isBusy: false,
+      storageMode: res.data.storageMode,
+      progress: res.data.progress,
+      pendingGuestMigration: null,
+      syncState:
+        res.data.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.alreadyApplied
+        ? 'Ese progreso de invitado ya estaba aplicado en tu cuenta.'
+        : 'Progreso de invitado migrado y guardado en tu cuenta.',
+    });
+    return {
+      ok: true,
+      alreadyApplied: res.data.alreadyApplied,
+      message: res.data.alreadyApplied
+        ? 'La migración ya había sido aplicada previamente.'
+        : 'Progreso de invitado migrado correctamente.',
+    };
+  }
+
+  public dismissGuestMigrationPrompt(): void {
+    this.updateSnapshot({ pendingGuestMigration: null });
+  }
+}
+
+export const accountClient = new AccountClientService();

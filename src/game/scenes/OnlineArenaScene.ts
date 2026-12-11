@@ -168,6 +168,7 @@ export interface OnlineArenaExtraState {
   readonly activeStationTerminal: StationTerminalId | null;
   readonly calibrationProfileId: ShipCalibrationProfileId;
   readonly stationSystems: OnlineStationSystemsSnapshot;
+  readonly nearbyInvasionPrompt?: string | null;
 }
 
 export type OnlineArenaTelemetryListener = (
@@ -431,6 +432,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   private activeStationTerminal: StationTerminalId | null = null;
   private nearbyStationTerminal: StationTerminalId | null = null;
   private nearbyStationTerminalName: string | null = null;
+  private nearbyInvasionPrompt: string | null = null;
   private lastSentCombatBlocked: boolean | null = null;
 
   // Feedback local efímero derivado de mensajes autoritativos del servidor
@@ -690,6 +692,11 @@ export class OnlineArenaScene extends Phaser.Scene {
           localActor,
           localPlayerSnap.isDefeated
         );
+        this.nearbyInvasionPrompt = this.computeNearbyInvasionInteractionPrompt(
+          this.localPredicted,
+          localMode,
+          localPlayerSnap.isDefeated
+        );
 
         if (
           rawInput.isStationInteractJustPressed &&
@@ -698,6 +705,13 @@ export class OnlineArenaScene extends Phaser.Scene {
         ) {
           if (this.activeStationTerminal !== null) {
             this.closeStationModal();
+          } else if (
+            this.tryExecuteNearbyInvasionInteraction(
+              this.localPredicted,
+              localMode
+            )
+          ) {
+            // Interacción táctica de invasión enviada al servidor (desactivar dispositivo / reparar sistema / sellar brecha)
           } else if (this.nearbyStationTerminal !== null) {
             this.openNearbyStationModal();
           } else {
@@ -1088,6 +1102,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         : undefined;
 
       const sys = this.latestSessionSnapshot.stationSystems;
+      const inv = this.latestSessionSnapshot.invasion;
       this.spaceStationRenderer.update({
         timeMs,
         deltaMs: safeDeltaMs,
@@ -1108,6 +1123,11 @@ export class OnlineArenaScene extends Phaser.Scene {
         activeTerminalId: this.activeStationTerminal,
         trainingTargets: sys.trainingTargets,
         groundBarriers: sys.groundBarriers,
+        invasionPhase: inv.phase,
+        breaches: inv.breaches,
+        sabotageDevices: inv.sabotageDevices,
+        damagedSystems: inv.damagedSystems,
+        lightingBlackoutActive: inv.lightingBlackoutActive,
       });
     }
 
@@ -1667,6 +1687,81 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.activeStationTerminal = null;
       this.syncCombatBlockedToServer();
     }
+  }
+
+  private computeNearbyInvasionInteractionPrompt(
+    pos: Vector2D,
+    controlMode: PlayerControlMode,
+    isDefeated: boolean
+  ): string | null {
+    if (isDefeated || controlMode !== 'PILOT') return null;
+    const inv = this.latestSessionSnapshot.invasion;
+    for (const dev of inv.sabotageDevices) {
+      if (dev.active && Math.hypot(pos.x - dev.x, pos.y - dev.y) <= 135) {
+        return `[F] Desactivar ${dev.label}`;
+      }
+    }
+    for (const dmg of inv.damagedSystems) {
+      if (
+        dmg.integrityPct < 100 &&
+        Math.hypot(pos.x - dmg.x, pos.y - dmg.y) <= 130
+      ) {
+        return `[F] Reparar ${dmg.label}`;
+      }
+    }
+    for (const br of inv.breaches) {
+      if (
+        br.status === 'OPEN' &&
+        Math.hypot(pos.x - br.x, pos.y - br.y) <= 145
+      ) {
+        return `[F] Sellar ${br.label}`;
+      }
+    }
+    return null;
+  }
+
+  private tryExecuteNearbyInvasionInteraction(
+    pos: Vector2D,
+    controlMode: PlayerControlMode
+  ): boolean {
+    if (controlMode !== 'PILOT') return false;
+    const inv = this.latestSessionSnapshot.invasion;
+    for (const dev of inv.sabotageDevices) {
+      if (dev.active && Math.hypot(pos.x - dev.x, pos.y - dev.y) <= 135) {
+        onlineRoomService.sendInvasionAction({
+          action: 'DISARM_DEVICE',
+          deviceId: dev.id,
+        });
+        return true;
+      }
+    }
+    for (const dmg of inv.damagedSystems) {
+      if (
+        dmg.integrityPct < 100 &&
+        Math.hypot(pos.x - dmg.x, pos.y - dmg.y) <= 130
+      ) {
+        onlineRoomService.sendInvasionAction({
+          action: 'REPAIR_SYSTEM',
+          targetId: dmg.id,
+          useResources: true,
+        });
+        return true;
+      }
+    }
+    for (const br of inv.breaches) {
+      if (
+        br.status === 'OPEN' &&
+        Math.hypot(pos.x - br.x, pos.y - br.y) <= 145
+      ) {
+        onlineRoomService.sendInvasionAction({
+          action: 'REPAIR_BREACH',
+          breachId: br.id,
+          useResources: true,
+        });
+        return true;
+      }
+    }
+    return false;
   }
 
   private updateNearbyStationState(pos: Vector2D, isDefeated: boolean): void {
@@ -2344,6 +2439,141 @@ export class OnlineArenaScene extends Phaser.Scene {
             '11px',
             22,
             680,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'INVASION_BREACH_WARNING': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          event.radiusPx ?? 110,
+          0xf59e0b,
+          560,
+          now
+        );
+        this.vfxSystem?.spawnFloatingLabel(
+          event.x,
+          event.y - 42,
+          event.label ?? '⚠ BRECHA INMINENTE',
+          '#fde047',
+          '13px',
+          26,
+          1400,
+          now
+        );
+        return;
+      }
+
+      case 'INVASION_BREACH_OPENED': {
+        this.vfxSystem?.spawnGeometricExplosion(
+          event.x,
+          event.y,
+          event.radiusPx ?? 125,
+          0xef4444,
+          0xf97316,
+          now
+        );
+        this.vfxSystem?.spawnFloatingLabel(
+          event.x,
+          event.y - 46,
+          event.label ?? '¡BRECHA ABIERTA!',
+          '#fda4af',
+          '14px',
+          30,
+          1500,
+          now
+        );
+        return;
+      }
+
+      case 'DEMOLITION_CHARGE_BLAST': {
+        this.vfxSystem?.spawnGeometricExplosion(
+          event.x,
+          event.y,
+          event.radiusPx ?? 145,
+          0xf97316,
+          0xfef08a,
+          now
+        );
+        this.vfxSystem?.spawnFloatingLabel(
+          event.x,
+          event.y - 44,
+          event.label ?? '¡CARGA DE DEMOLICIÓN!',
+          '#fdba74',
+          '13px',
+          28,
+          1200,
+          now
+        );
+        return;
+      }
+
+      case 'INVASION_SABOTAGE_STARTED':
+      case 'SABOTEUR_TERMINAL_HIT':
+      case 'INVASION_FACILITY_DAMAGED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          event.radiusPx ?? 90,
+          0xfacc15,
+          440,
+          now
+        );
+        if (event.label) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 36,
+            event.label,
+            event.colorHex ?? '#fde047',
+            '12px',
+            24,
+            1200,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'INVASION_SABOTAGE_RESOLVED':
+      case 'INVASION_FACILITY_REPAIRED':
+      case 'INVASION_OBJECTIVE_COMPLETED':
+      case 'INVASION_REWARD_GRANTED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          event.radiusPx ?? 95,
+          0x34d399,
+          460,
+          now
+        );
+        if (event.label) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 40,
+            event.label,
+            event.colorHex ?? '#6ee7b7',
+            '13px',
+            26,
+            1250,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'INVASION_PHASE_CHANGED': {
+        if (event.label) {
+          this.vfxSystem?.spawnFloatingLabel(
+            listenerPos.x,
+            listenerPos.y - 54,
+            event.label,
+            event.colorHex ?? '#f87171',
+            '13px',
+            22,
+            1350,
             now
           );
         }
@@ -4217,6 +4447,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         fallbackPlayer.calibrationProfileId
       ).id,
       stationSystems: snap.stationSystems,
+      nearbyInvasionPrompt: this.nearbyInvasionPrompt,
     };
 
     this.onTelemetryUpdate(telemetry, extras);

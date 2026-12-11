@@ -99,7 +99,9 @@ import {
   type ArsenalActionPayload,
   type CommunicationsActionPayload,
   type InfirmaryActionPayload,
+  type InvasionActionPayload,
   type LaboratoryActionPayload,
+  type MissionProgressionActionPayload,
   ONLINE_COOP_RULES,
   type EvolutionResultPayload,
   type OnlineActionFeedbackPayload,
@@ -131,6 +133,9 @@ import {
 import { ServerStage44Systems } from './ServerStage44Systems';
 import { ServerPilotCombatSystem } from './ServerPilotCombatSystem';
 import { ServerGroundEnemySystem } from './ServerGroundEnemySystem';
+import { ServerInvasionSystem } from './ServerInvasionSystem';
+import { ServerMissionProgressionSystem } from './ServerMissionProgressionSystem';
+import type { AnyGroundEnemyClassId } from '../../shared/config/StationInvasionConfig';
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
   EVOLUTION_DEFINITIONS.map((def) => [def.id, def])
@@ -317,9 +322,20 @@ export class ServerPlayerProgression {
   private readonly stage44Systems: ServerStage44Systems;
   public readonly pilotCombatSystem: ServerPilotCombatSystem;
   public readonly groundEnemySystem: ServerGroundEnemySystem;
+  public readonly invasionSystem: ServerInvasionSystem;
+  public readonly missionProgressionSystem: ServerMissionProgressionSystem;
 
   constructor(hooks: ServerProgressionHooks) {
     this.hooks = hooks;
+    this.missionProgressionSystem = new ServerMissionProgressionSystem({
+      isPlayerNearStationTerminal: (player, terminalId) =>
+        this.isPlayerNearStationTerminal(player, terminalId),
+      grantResources: (player, modules, parts, sourceLabel) =>
+        this.grantResources(player, modules, parts, sourceLabel),
+      onActionFeedback: (sessionId, payload) =>
+        this.hooks.onActionFeedback(sessionId, payload),
+      onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+    });
     this.stage44Systems = new ServerStage44Systems({
       isPlayerNearStationTerminal: (player, terminalId) =>
         this.isPlayerNearStationTerminal(player, terminalId),
@@ -333,6 +349,58 @@ export class ServerPlayerProgression {
       onActionFeedback: (sessionId, payload) =>
         this.hooks.onActionFeedback(sessionId, payload),
       onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+      onTrainingTargetHit: (state, attackerSessionId) => {
+        const attacker = state.players.get(attackerSessionId);
+        if (attacker) {
+          this.missionProgressionSystem.onHoloTrainingHit(state, attacker);
+        }
+      },
+    });
+    this.invasionSystem = new ServerInvasionSystem({
+      isPlayerNearStationTerminal: (player, terminalId) =>
+        this.isPlayerNearStationTerminal(player, terminalId),
+      grantXp: (player, xp) => this.grantXp(player, xp),
+      grantResources: (player, modules, parts, sourceLabel) =>
+        this.grantResources(player, modules, parts, sourceLabel),
+      onActionFeedback: (sessionId, payload) =>
+        this.hooks.onActionFeedback(sessionId, payload),
+      onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+      onSabotageDeviceDisarmed: (state, player) => {
+        this.missionProgressionSystem.onSabotageDeviceDisarmed(state, player);
+      },
+      onSabotageResolvedByPlayer: (state, player, affectedRoomId) => {
+        this.missionProgressionSystem.onSabotageResolved(
+          state,
+          player,
+          affectedRoomId
+        );
+      },
+      onDamagedSystemOrBreachRepaired: (state, player, targetKind) => {
+        this.missionProgressionSystem.onDamagedSystemOrBreachRepaired(
+          state,
+          player,
+          targetKind
+        );
+      },
+      onInvasionWaveCleared: (state, participantPlayerIds) => {
+        this.missionProgressionSystem.onInvasionWaveCleared(
+          state,
+          participantPlayerIds
+        );
+      },
+      onInvasionCompleted: (
+        state,
+        intensity,
+        facilitiesIntact,
+        participantPlayerIds
+      ) => {
+        this.missionProgressionSystem.onInvasionCompleted(
+          state,
+          intensity,
+          facilitiesIntact,
+          participantPlayerIds
+        );
+      },
     });
     this.groundEnemySystem = new ServerGroundEnemySystem({
       onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
@@ -346,11 +414,42 @@ export class ServerPlayerProgression {
           enemyName
         );
       },
+      onGroundEnemyDefeated: (state, enemy, attacker, isInvasionUnit) => {
+        this.invasionSystem.onGroundEnemyDefeated(
+          state,
+          enemy,
+          attacker,
+          isInvasionUnit
+        );
+        if (attacker) {
+          this.missionProgressionSystem.onGroundEnemyKilled(
+            state,
+            attacker,
+            enemy.classId as AnyGroundEnemyClassId
+          );
+        }
+      },
+      onSaboteurCompletedSabotage: (state, enemy, terminalId) => {
+        this.invasionSystem.onSaboteurCompletedSabotage(
+          state,
+          enemy,
+          terminalId
+        );
+      },
+      onDemolitionDamagedDoor: (state, enemy, doorId, damage) => {
+        this.invasionSystem.onDemolitionDamagedDoor(
+          state,
+          enemy,
+          doorId,
+          damage
+        );
+      },
     });
     this.pilotCombatSystem.attachGroundEnemySystem(this.groundEnemySystem);
+    this.invasionSystem.attachGroundEnemySystem(this.groundEnemySystem);
   }
 
-  public registerPlayer(player: PlayerSchema): void {
+  public registerPlayer(player: PlayerSchema, state?: ArenaRoomState): void {
     // Compatibilidad con arneses de prueba que fijan directamente maxHp/currentHp en modo SHIP
     if (player.controlMode !== 'PILOT') {
       if (player.maxHp > 0 && player.shipMaxHp !== player.maxHp) {
@@ -402,6 +501,9 @@ export class ServerPlayerProgression {
     }
     this.stage44Systems.registerPlayer(player);
     this.pilotCombatSystem.initPlayer(player);
+    if (state) {
+      this.missionProgressionSystem.registerPlayer(state, player);
+    }
     syncActiveHealthToHud(player);
 
     this.runtimeBySession.set(player.sessionId, {
@@ -430,10 +532,15 @@ export class ServerPlayerProgression {
   }
 
   public removePlayer(sessionId: string, state?: ArenaRoomState): void {
+    const leavingPlayer = state?.players.get(sessionId);
     this.runtimeBySession.delete(sessionId);
     this.stage44Systems.removePlayer(sessionId);
     this.pilotCombatSystem.removePlayer(sessionId);
     if (state) {
+      if (leavingPlayer) {
+        this.missionProgressionSystem.onPlayerDisconnected(state, leavingPlayer);
+      }
+      this.invasionSystem.onPlayerDisconnected(state, sessionId);
       this.releasePlayerMedicalPod(state, sessionId);
       const toDelete: string[] = [];
       this.projectileRuntime.forEach((proj, id) => {
@@ -454,6 +561,8 @@ export class ServerPlayerProgression {
     this.stage44Systems.clear();
     this.pilotCombatSystem.resetTrainingTargets();
     this.groundEnemySystem.clear();
+    this.invasionSystem.clear();
+    this.missionProgressionSystem.clear();
     this.projectileCounter = 0;
   }
 
@@ -1131,6 +1240,14 @@ export class ServerPlayerProgression {
       colorHex: '#34d399',
       label: `+${healAmount} HP REPARADO`,
     });
+    if (state?.stationLayoutActive) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'HANGAR',
+        'QUICK_REPAIR'
+      );
+    }
   }
 
   public buyAuxiliarySkill(
@@ -1235,6 +1352,14 @@ export class ServerPlayerProgression {
       colorHex: skill.accentColorHex,
       label: skill.name,
     });
+    if (state?.stationLayoutActive) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'WORKSHOP',
+        'BUY_SKILL'
+      );
+    }
   }
 
   public equipAuxiliarySkill(
@@ -1334,6 +1459,29 @@ export class ServerPlayerProgression {
    * y velocidad segura cuando la nave está en modo vuelo dentro del Hangar.
    */
   public realignShipInBay(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    bayOwnerByIndex: ReadonlyMap<number, string>,
+    clearPlayerInput?: (sessionId: string) => void
+  ): boolean {
+    const ok = this.realignShipInBayInternal(
+      state,
+      player,
+      bayOwnerByIndex,
+      clearPlayerInput
+    );
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'HANGAR',
+        'REALIGN_BAY'
+      );
+    }
+    return ok;
+  }
+
+  private realignShipInBayInternal(
     state: ArenaRoomState,
     player: PlayerSchema,
     bayOwnerByIndex: ReadonlyMap<number, string>,
@@ -1446,6 +1594,23 @@ export class ServerPlayerProgression {
    * No otorga ventajas de combate no previstas.
    */
   public setCalibrationProfile(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    profileId: ShipCalibrationProfileId
+  ): boolean {
+    const ok = this.setCalibrationProfileInternal(state, player, profileId);
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'WORKSHOP',
+        'SET_CALIBRATION'
+      );
+    }
+    return ok;
+  }
+
+  private setCalibrationProfileInternal(
     state: ArenaRoomState,
     player: PlayerSchema,
     profileId: ShipCalibrationProfileId
@@ -1859,6 +2024,29 @@ export class ServerPlayerProgression {
     circuitId: ReactorCircuitId,
     level: ReactorCircuitLevel
   ): boolean {
+    const ok = this.setReactorCircuitLevelInternal(
+      state,
+      player,
+      circuitId,
+      level
+    );
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'REACTOR',
+        `SET_CIRCUIT_${circuitId}`
+      );
+    }
+    return ok;
+  }
+
+  private setReactorCircuitLevelInternal(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    circuitId: ReactorCircuitId,
+    level: ReactorCircuitLevel
+  ): boolean {
     if (!state.stationLayoutActive || player.isDefeated) {
       return false;
     }
@@ -1954,6 +2142,23 @@ export class ServerPlayerProgression {
   }
 
   public executeReactorAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    action: ReactorControlActionType
+  ): boolean {
+    const ok = this.executeReactorActionInternal(state, player, action);
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'REACTOR',
+        action
+      );
+    }
+    return ok;
+  }
+
+  private executeReactorActionInternal(
     state: ArenaRoomState,
     player: PlayerSchema,
     action: ReactorControlActionType
@@ -2226,6 +2431,26 @@ export class ServerPlayerProgression {
       mode: SecurityDoorControlMode | 'RESET_ALL_DOORS';
     }
   ): boolean {
+    const ok = this.setSecurityDoorModeInternal(state, player, payload);
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'SECURITY',
+        `DOOR_${payload.mode}`
+      );
+    }
+    return ok;
+  }
+
+  private setSecurityDoorModeInternal(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: {
+      doorId: string;
+      mode: SecurityDoorControlMode | 'RESET_ALL_DOORS';
+    }
+  ): boolean {
     if (!state.stationLayoutActive || player.isDefeated) {
       return false;
     }
@@ -2344,6 +2569,29 @@ export class ServerPlayerProgression {
   }
 
   public setSecuritySystemState(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: {
+      systemKind: 'CAMERA' | 'TURRET' | 'ALARM';
+      targetId?: SecurityCameraId | SecurityTurretId;
+      cameraActive?: boolean;
+      turretState?: SecurityTurretState;
+      alarmLevel?: SecurityAlarmLevel;
+    }
+  ): boolean {
+    const ok = this.setSecuritySystemStateInternal(state, player, payload);
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'SECURITY',
+        payload.systemKind
+      );
+    }
+    return ok;
+  }
+
+  private setSecuritySystemStateInternal(
     state: ArenaRoomState,
     player: PlayerSchema,
     payload: {
@@ -2607,7 +2855,9 @@ export class ServerPlayerProgression {
       const powerInsufficient =
         pod.requiresReactorSupportLevel2 &&
         state.stationSystems.supportLevel < 2;
-      const manuallyDisabled = this.manualOutOfServicePodIds.has(pod.id);
+      const manuallyDisabled =
+        this.manualOutOfServicePodIds.has(pod.id) ||
+        this.invasionSystem.isMedicalPodSabotaged(pod.id);
 
       if (powerInsufficient || manuallyDisabled) {
         if (entry.occupantSessionId) {
@@ -2742,6 +2992,23 @@ export class ServerPlayerProgression {
   }
 
   public executeInfirmaryAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: InfirmaryActionPayload
+  ): boolean {
+    const ok = this.executeInfirmaryActionInternal(state, player, payload);
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'INFIRMARY',
+        payload.action
+      );
+    }
+    return ok;
+  }
+
+  private executeInfirmaryActionInternal(
     state: ArenaRoomState,
     player: PlayerSchema,
     payload: InfirmaryActionPayload
@@ -3141,6 +3408,23 @@ export class ServerPlayerProgression {
     player: PlayerSchema,
     payload: ArsenalActionPayload
   ): boolean {
+    const ok = this.executeArsenalActionInternal(state, player, payload);
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'ARSENAL',
+        payload.action
+      );
+    }
+    return ok;
+  }
+
+  private executeArsenalActionInternal(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: ArsenalActionPayload
+  ): boolean {
     if (!state.stationLayoutActive || player.isDefeated) {
       return false;
     }
@@ -3518,7 +3802,20 @@ export class ServerPlayerProgression {
     player: PlayerSchema,
     payload: LaboratoryActionPayload
   ): boolean {
-    return this.stage44Systems.executeLaboratoryAction(state, player, payload);
+    const ok = this.stage44Systems.executeLaboratoryAction(
+      state,
+      player,
+      payload
+    );
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'LABORATORY',
+        payload.action
+      );
+    }
+    return ok;
   }
 
   public executeCommunicationsAction(
@@ -3526,11 +3823,29 @@ export class ServerPlayerProgression {
     player: PlayerSchema,
     payload: CommunicationsActionPayload
   ): boolean {
-    return this.stage44Systems.executeCommunicationsAction(
+    if (this.invasionSystem.isCommsBlackoutActive()) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Interferencia activa en Comunicaciones: repara el sabotaje o espera la recuperación antes de escanear.',
+      });
+      return false;
+    }
+    const ok = this.stage44Systems.executeCommunicationsAction(
       state,
       player,
       payload
     );
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'COMMUNICATIONS',
+        payload.action
+      );
+    }
+    return ok;
   }
 
   public executeOperationsAction(
@@ -3538,7 +3853,36 @@ export class ServerPlayerProgression {
     player: PlayerSchema,
     payload: OperationsActionPayload
   ): boolean {
-    return this.stage44Systems.executeOperationsAction(state, player, payload);
+    const ok = this.stage44Systems.executeOperationsAction(
+      state,
+      player,
+      payload
+    );
+    if (ok) {
+      this.missionProgressionSystem.onFacilityAction(
+        state,
+        player,
+        'OPERATIONS',
+        payload.action
+      );
+    }
+    return ok;
+  }
+
+  public executeInvasionAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: InvasionActionPayload
+  ): boolean {
+    return this.invasionSystem.handleInvasionAction(state, player, payload);
+  }
+
+  public executeMissionProgressionAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: MissionProgressionActionPayload
+  ): boolean {
+    return this.missionProgressionSystem.executeAction(state, player, payload);
   }
 
   /**

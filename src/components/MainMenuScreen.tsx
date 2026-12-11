@@ -17,6 +17,7 @@ import {
   TacticalPips,
   UiIcon,
 } from './SciFiUiKit';
+import { type AccountClientSnapshot } from '../network/AccountClient';
 import { TankPreviewSvg } from './TankPreviewSvg';
 
 interface MainMenuScreenProps {
@@ -27,6 +28,8 @@ interface MainMenuScreenProps {
   readonly onOpenControlsGuide: () => void;
   readonly isTouchDevice: boolean;
   readonly isGamepadConnected: boolean;
+  readonly accountSnapshot?: AccountClientSnapshot;
+  readonly onOpenAccountModal?: () => void;
 }
 
 const SHOWCASE_TANKS = [
@@ -72,6 +75,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   onOpenControlsGuide,
   isTouchDevice,
   isGamepadConnected,
+  accountSnapshot,
+  onOpenAccountModal,
 }) => {
   const showcaseEntries = SHOWCASE_TANKS.map((item) => ({
     ...item,
@@ -186,7 +191,37 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          {onOpenAccountModal && (
+            <SciFiButton
+              size="sm"
+              tone={accountSnapshot?.isAuthenticated ? 'mint' : 'amber'}
+              onClick={onOpenAccountModal}
+              title={
+                accountSnapshot?.isAuthenticated && accountSnapshot.account
+                  ? `Perfil de @${accountSnapshot.account.username} · ${
+                      accountSnapshot.firestoreConfigured
+                        ? 'Guardado Firestore'
+                        : 'Sesión activa'
+                    }`
+                  : 'Iniciar sesión, crear cuenta o migrar progreso'
+              }
+            >
+              <GreenBadgeIcon
+                name={accountSnapshot?.isAuthenticated ? 'CHECK' : 'SHIELD'}
+                tone={accountSnapshot?.isAuthenticated ? 'emerald' : 'amber'}
+                size={18}
+              />
+              <span>
+                {accountSnapshot?.isAuthenticated && accountSnapshot.account
+                  ? `@${accountSnapshot.account.username}`
+                  : accountSnapshot?.pendingGuestMigration
+                    ? 'Guardar Progreso'
+                    : 'Cuenta / Entrar'}
+              </span>
+            </SciFiButton>
+          )}
+
           <SciFiButton
             size="sm"
             tone="mint"

@@ -1,0 +1,256 @@
+{
+  "entities": {
+    "Account": {
+      "title": "Account",
+      "description": "Cuenta de jugador administrada exclusivamente por el servidor (Firebase Admin SDK). Nunca accesible directamente desde clientes.",
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^acc_[a-zA-Z0-9_-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 18,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{2,17}$"
+        },
+        "usernameLower": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 18,
+          "pattern": "^[a-z0-9][a-z0-9_-]{2,17}$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "emailHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "passwordHash": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Hash Argon2id con sal aleatoria única por cuenta."
+        },
+        "emailVerified": {
+          "type": "boolean"
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "lastLoginAtMs": {
+          "type": "number"
+        },
+        "updatedAtMs": {
+          "type": "number"
+        },
+        "failedLoginCount": {
+          "type": "number"
+        },
+        "lockedUntilMs": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "accountId",
+        "username",
+        "usernameLower",
+        "email",
+        "emailHash",
+        "passwordHash",
+        "emailVerified",
+        "createdAtMs",
+        "lastLoginAtMs",
+        "updatedAtMs"
+      ]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Índice atómico de unicidad para nombres de usuario normalizados en minúsculas.",
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 18
+        },
+        "createdAtMs": {
+          "type": "number"
+        }
+      },
+      "required": ["accountId", "username", "createdAtMs"]
+    },
+    "EmailReservation": {
+      "title": "EmailReservation",
+      "description": "Índice atómico de unicidad por hash SHA-256 de correo normalizado.",
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAtMs": {
+          "type": "number"
+        }
+      },
+      "required": ["accountId", "createdAtMs"]
+    },
+    "AccountProgress": {
+      "title": "AccountProgress",
+      "description": "Progreso permanente autoritativo de la cuenta: nave, evoluciones, recursos, equipamiento, estación Aegis-Hex, misiones, operaciones y estadísticas.",
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "type": "number"
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "saveRevision": {
+          "type": "number"
+        },
+        "updatedAtMs": {
+          "type": "number"
+        },
+        "lastSavedSource": {
+          "type": "string",
+          "enum": ["INIT", "ONLINE_ROOM", "SOLO_CHECKPOINT", "GUEST_MIGRATION"]
+        },
+        "ship": {
+          "type": "object"
+        },
+        "resources": {
+          "type": "object"
+        },
+        "equipment": {
+          "type": "object"
+        },
+        "station": {
+          "type": "object"
+        },
+        "stats": {
+          "type": "object"
+        },
+        "appliedRewardIds": {
+          "type": "array"
+        },
+        "appliedMigrationIds": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "accountId",
+        "saveRevision",
+        "updatedAtMs",
+        "ship",
+        "resources",
+        "equipment",
+        "station",
+        "stats"
+      ]
+    },
+    "AccountSession": {
+      "title": "AccountSession",
+      "description": "Registro de sesión activa con hash SHA-256 del token de renovación y soporte de rotación/revocación.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "refreshTokenHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "expiresAtMs": {
+          "type": "number"
+        },
+        "revokedAtMs": {
+          "type": "number"
+        },
+        "userAgent": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "sessionId",
+        "accountId",
+        "refreshTokenHash",
+        "createdAtMs",
+        "expiresAtMs"
+      ]
+    },
+    "AuthActionToken": {
+      "title": "AuthActionToken",
+      "description": "Token de un solo uso (almacenado solo como hash SHA-256) para verificación de correo o recuperación de contraseña.",
+      "type": "object",
+      "properties": {
+        "tokenHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["EMAIL_VERIFY", "PASSWORD_RESET"]
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "expiresAtMs": {
+          "type": "number"
+        },
+        "usedAtMs": {
+          "type": "number"
+        }
+      },
+      "required": ["tokenHash", "kind", "accountId", "createdAtMs", "expiresAtMs"]
+    }
+  },
+  "firestore": {
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/Account" },
+      "description": "Datos principales y credenciales hasheadas de cada cuenta (solo servidor Admin SDK)."
+    },
+    "/usernames/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameReservation" },
+      "description": "Reserva atómica de nombres de usuario únicos en minúsculas."
+    },
+    "/emails/{emailHash}": {
+      "schema": { "$ref": "#/entities/EmailReservation" },
+      "description": "Reserva atómica de correos únicos mediante hash SHA-256."
+    },
+    "/account_progress/{accountId}": {
+      "schema": { "$ref": "#/entities/AccountProgress" },
+      "description": "Progreso permanente autoritativo de la cuenta (nave, recursos, equipamiento, Aegis-Hex, misiones, operaciones y estadísticas)."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AccountSession" },
+      "description": "Sesiones activas y hashes de tokens de renovación."
+    },
+    "/auth_tokens/{tokenHash}": {
+      "schema": { "$ref": "#/entities/AuthActionToken" },
+      "description": "Tokens de un solo uso para verificación de correo y recuperación de contraseña."
+    }
+  }
+}

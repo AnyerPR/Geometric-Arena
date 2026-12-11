@@ -80,6 +80,10 @@ export interface ServerPilotCombatHooks {
     sessionId: string,
     payload: OnlineActionFeedbackPayload
   ) => void;
+  onTrainingTargetHit?: (
+    state: ArenaRoomState,
+    attackerSessionId: string
+  ) => void;
 }
 
 interface TrainingTargetServerRuntime extends TrainingTargetRuntimeSnapshot {
@@ -1498,6 +1502,7 @@ export class ServerPilotCombatSystem {
       weaponId,
       label: `${target.id} -${applied} HP`,
     });
+    this.hooks.onTrainingTargetHit?.(state, attackerSessionId);
   }
 
   /**

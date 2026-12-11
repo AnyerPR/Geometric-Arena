@@ -49,7 +49,11 @@ import {
   type ArsenalActionPayload,
   type CommunicationsActionPayload,
   type InfirmaryActionPayload,
+  type InvasionActionKind,
+  type InvasionActionPayload,
   type LaboratoryActionPayload,
+  type MissionProgressionActionKind,
+  type MissionProgressionActionPayload,
   type OperationsActionPayload,
   Phase1PlayerInputPayload,
   type PilotCombatActionKind,
@@ -57,6 +61,15 @@ import {
   type ReactorControlActionType,
   sanitizePlayerName,
 } from '../../shared/protocol/GameProtocol';
+import {
+  isValidInvasionIntensity,
+} from '../../shared/config/StationInvasionConfig';
+import {
+  AEGIS_UNLOCK_BY_ID,
+  CONTRACT_TEMPLATE_BY_ID,
+  isValidStage54MissionId,
+  isValidStationOperationId,
+} from '../../shared/config/StationMissionProgressionConfig';
 
 export interface ValidatedJoinOptions {
   readonly name: string;
@@ -116,6 +129,14 @@ const FORBIDDEN_TAMPER_KEYS = [
   'reactorCapacityMw',
   'reserve',
   'reactorReserveMw',
+  'reputation',
+  'stationXp',
+  'rank',
+  'rankIndex',
+  'rankId',
+  'claimed',
+  'rewardClaimed',
+  'serverClockMs',
 ] as const;
 
 function hasForbiddenTamperKeys(record: Record<string, unknown>): boolean {
@@ -1172,6 +1193,330 @@ export function validateOperationsActionPayload(
   }
 
   return { ok: false, reason: 'Acción de Centro de Operaciones desconocida' };
+}
+
+const VALID_INVASION_ACTIONS = new Set<InvasionActionKind>([
+  'SET_INTENSITY',
+  'TRIGGER_INVASION',
+  'REPAIR_SYSTEM',
+  'REPAIR_BREACH',
+  'RESOLVE_SABOTAGE',
+  'DISARM_DEVICE',
+  'CONTRIBUTE_OBJECTIVE',
+  'EMERGENCY_RECOVERY',
+]);
+
+export function validateInvasionActionPayload(
+  rawPayload: unknown
+): ValidationResult<InvasionActionPayload> {
+  if (
+    typeof rawPayload !== 'object' ||
+    rawPayload === null ||
+    Array.isArray(rawPayload)
+  ) {
+    return { ok: false, reason: 'Payload de invasión inválido' };
+  }
+  const record = rawPayload as Record<string, unknown>;
+  if (hasForbiddenTamperKeys(record)) {
+    return {
+      ok: false,
+      reason: 'Campos no autorizados en acción de invasión/defensa',
+    };
+  }
+  const allowedKeys = Object.keys(record).every(
+    (k) =>
+      k === 'action' ||
+      k === 'intensity' ||
+      k === 'targetId' ||
+      k === 'breachId' ||
+      k === 'sabotageId' ||
+      k === 'deviceId' ||
+      k === 'objectiveId' ||
+      k === 'useResources'
+  );
+  if (!allowedKeys) {
+    return {
+      ok: false,
+      reason: 'Propiedades desconocidas en acción de invasión/defensa',
+    };
+  }
+
+  const action = record.action;
+  if (
+    typeof action !== 'string' ||
+    !VALID_INVASION_ACTIONS.has(action as InvasionActionKind)
+  ) {
+    return { ok: false, reason: 'Acción de invasión/defensa desconocida' };
+  }
+
+  const cleanId = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const t = v.trim();
+    return t.length > 0 && t.length <= 64 ? t : undefined;
+  };
+
+  if (action === 'SET_INTENSITY') {
+    if (!isValidInvasionIntensity(record.intensity)) {
+      return { ok: false, reason: 'Intensidad de invasión inválida' };
+    }
+    return {
+      ok: true,
+      data: { action: 'SET_INTENSITY', intensity: record.intensity },
+    };
+  }
+
+  if (action === 'TRIGGER_INVASION') {
+    const intensity =
+      record.intensity !== undefined
+        ? isValidInvasionIntensity(record.intensity)
+          ? record.intensity
+          : null
+        : undefined;
+    if (intensity === null) {
+      return { ok: false, reason: 'Intensidad de invasión inválida' };
+    }
+    return {
+      ok: true,
+      data: { action: 'TRIGGER_INVASION', intensity },
+    };
+  }
+
+  if (action === 'REPAIR_SYSTEM') {
+    const targetId = cleanId(record.targetId);
+    if (!targetId) {
+      return { ok: false, reason: 'Identificador de sistema dañado requerido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action: 'REPAIR_SYSTEM',
+        targetId,
+        useResources: record.useResources !== false,
+      },
+    };
+  }
+
+  if (action === 'REPAIR_BREACH') {
+    const breachId = cleanId(record.breachId ?? record.targetId);
+    if (!breachId) {
+      return { ok: false, reason: 'Identificador de brecha requerido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action: 'REPAIR_BREACH',
+        breachId,
+        useResources: record.useResources !== false,
+      },
+    };
+  }
+
+  if (action === 'RESOLVE_SABOTAGE') {
+    const sabotageId = cleanId(record.sabotageId ?? record.targetId);
+    if (!sabotageId) {
+      return { ok: false, reason: 'Identificador de sabotaje requerido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action: 'RESOLVE_SABOTAGE',
+        sabotageId,
+        useResources: record.useResources !== false,
+      },
+    };
+  }
+
+  if (action === 'DISARM_DEVICE') {
+    const deviceId = cleanId(record.deviceId ?? record.targetId);
+    if (!deviceId) {
+      return { ok: false, reason: 'Identificador de dispositivo requerido' };
+    }
+    return {
+      ok: true,
+      data: { action: 'DISARM_DEVICE', deviceId },
+    };
+  }
+
+  if (action === 'CONTRIBUTE_OBJECTIVE') {
+    const objectiveId = cleanId(record.objectiveId ?? record.targetId);
+    if (!objectiveId) {
+      return { ok: false, reason: 'Identificador de objetivo requerido' };
+    }
+    return {
+      ok: true,
+      data: { action: 'CONTRIBUTE_OBJECTIVE', objectiveId },
+    };
+  }
+
+  return {
+    ok: true,
+    data: { action: 'EMERGENCY_RECOVERY' },
+  };
+}
+
+const VALID_MISSION_PROGRESSION_ACTIONS = new Set<MissionProgressionActionKind>([
+  'ACTIVATE_MISSION',
+  'ABANDON_MISSION',
+  'TRACK_MISSION',
+  'CLAIM_MISSION_REWARD',
+  'START_OPERATION',
+  'VERIFY_OPERATION_PHASE',
+  'CLAIM_OPERATION_REWARD',
+  'ACTIVATE_CONTRACT',
+  'CLAIM_CONTRACT_REWARD',
+  'EQUIP_UNLOCK',
+  'REFRESH_CONTRACTS',
+]);
+
+export function validateMissionProgressionActionPayload(
+  rawPayload: unknown
+): ValidationResult<MissionProgressionActionPayload> {
+  if (
+    typeof rawPayload !== 'object' ||
+    rawPayload === null ||
+    Array.isArray(rawPayload)
+  ) {
+    return { ok: false, reason: 'Payload de misiones y progresión inválido' };
+  }
+  const record = rawPayload as Record<string, unknown>;
+  if (hasForbiddenTamperKeys(record)) {
+    return {
+      ok: false,
+      reason: 'Campos no autorizados en solicitud de misiones y progresión',
+    };
+  }
+  const allowedKeys = Object.keys(record).every(
+    (k) =>
+      k === 'action' ||
+      k === 'missionId' ||
+      k === 'operationId' ||
+      k === 'contractId' ||
+      k === 'unlockId' ||
+      k === 'unlockKind'
+  );
+  if (!allowedKeys) {
+    return {
+      ok: false,
+      reason: 'Propiedades desconocidas en solicitud de misiones y progresión',
+    };
+  }
+
+  const action = record.action;
+  if (
+    typeof action !== 'string' ||
+    !VALID_MISSION_PROGRESSION_ACTIONS.has(action as MissionProgressionActionKind)
+  ) {
+    return { ok: false, reason: 'Acción de misiones y progresión desconocida' };
+  }
+
+  if (
+    action === 'ACTIVATE_MISSION' ||
+    action === 'ABANDON_MISSION' ||
+    action === 'TRACK_MISSION' ||
+    action === 'CLAIM_MISSION_REWARD'
+  ) {
+    if (action === 'TRACK_MISSION' && record.missionId === '') {
+      return { ok: true, data: { action: 'TRACK_MISSION', missionId: '' } };
+    }
+    if (!isValidStage54MissionId(record.missionId)) {
+      return { ok: false, reason: 'Identificador de misión desconocido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action,
+        missionId: record.missionId,
+      },
+    };
+  }
+
+  if (action === 'START_OPERATION') {
+    if (!isValidStationOperationId(record.operationId)) {
+      return { ok: false, reason: 'Identificador de operación desconocido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action: 'START_OPERATION',
+        operationId: record.operationId,
+      },
+    };
+  }
+
+  if (
+    action === 'VERIFY_OPERATION_PHASE' ||
+    action === 'CLAIM_OPERATION_REWARD'
+  ) {
+    const operationId =
+      record.operationId !== undefined
+        ? isValidStationOperationId(record.operationId)
+          ? record.operationId
+          : null
+        : undefined;
+    if (operationId === null) {
+      return { ok: false, reason: 'Identificador de operación inválido' };
+    }
+    return {
+      ok: true,
+      data: { action, operationId },
+    };
+  }
+
+  if (action === 'ACTIVATE_CONTRACT' || action === 'CLAIM_CONTRACT_REWARD') {
+    if (
+      typeof record.contractId !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(
+        CONTRACT_TEMPLATE_BY_ID,
+        record.contractId
+      )
+    ) {
+      return { ok: false, reason: 'Identificador de contrato desconocido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action,
+        contractId: record.contractId,
+      },
+    };
+  }
+
+  if (action === 'EQUIP_UNLOCK') {
+    const unlockKind = record.unlockKind;
+    if (
+      unlockKind !== 'COSMETIC' &&
+      unlockKind !== 'BADGE' &&
+      unlockKind !== 'TITLE' &&
+      unlockKind !== 'VISUAL_DESIGN'
+    ) {
+      return { ok: false, reason: 'Tipo de desbloqueo inválido' };
+    }
+    if (record.unlockId === '') {
+      return {
+        ok: true,
+        data: { action: 'EQUIP_UNLOCK', unlockId: '', unlockKind },
+      };
+    }
+    if (
+      typeof record.unlockId !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(AEGIS_UNLOCK_BY_ID, record.unlockId)
+    ) {
+      return { ok: false, reason: 'Identificador de desbloqueo desconocido' };
+    }
+    return {
+      ok: true,
+      data: {
+        action: 'EQUIP_UNLOCK',
+        unlockId: record.unlockId,
+        unlockKind,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    data: { action: 'REFRESH_CONTRACTS' },
+  };
 }
 
 /**

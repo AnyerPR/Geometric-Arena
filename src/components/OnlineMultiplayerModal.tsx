@@ -21,6 +21,10 @@ import {
   type OnlineSessionSnapshot,
 } from '../network/ColyseusClient';
 import {
+  accountClient,
+  type AccountClientSnapshot,
+} from '../network/AccountClient';
+import {
   GreenBadgeIcon,
   SciFiButton,
   SciFiPanel,
@@ -32,6 +36,8 @@ interface OnlineMultiplayerModalProps {
   readonly session: OnlineSessionSnapshot;
   readonly onCloseToOffline: () => void;
   readonly backButtonLabel?: string;
+  readonly accountSnapshot?: AccountClientSnapshot;
+  readonly onOpenAccountModal?: () => void;
 }
 
 const PLAYER_NAME_STORAGE_KEY = 'hex_arena_online_player_name';
@@ -53,6 +59,8 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
   session,
   onCloseToOffline,
   backButtonLabel = 'Volver al Menú Principal',
+  accountSnapshot,
+  onOpenAccountModal,
 }) => {
   const [playerName, setPlayerName] = useState<string>(() =>
     loadSavedPlayerName()
@@ -88,16 +96,42 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
     }
   };
 
+  const authenticatedAccount =
+    accountSnapshot?.isAuthenticated && accountSnapshot.account
+      ? accountSnapshot.account
+      : null;
+
   const handleCreateRoom = async () => {
-    persistName(playerName);
-    await onlineRoomService.createPrivateRoom(playerName, { stationMode });
+    const token = authenticatedAccount
+      ? (await accountClient.getValidAccessToken()) ?? undefined
+      : undefined;
+    const effectiveName = authenticatedAccount
+      ? authenticatedAccount.username
+      : playerName;
+    if (!authenticatedAccount) {
+      persistName(playerName);
+    }
+    await onlineRoomService.createPrivateRoom(effectiveName, {
+      stationMode,
+      accessToken: token,
+    });
   };
 
   const handleJoinRoom = async (event?: React.FormEvent) => {
     event?.preventDefault();
     if (!canSubmitJoin) return;
-    persistName(playerName);
-    await onlineRoomService.joinRoomByCode(normalizedCode, playerName);
+    const token = authenticatedAccount
+      ? (await accountClient.getValidAccessToken()) ?? undefined
+      : undefined;
+    const effectiveName = authenticatedAccount
+      ? authenticatedAccount.username
+      : playerName;
+    if (!authenticatedAccount) {
+      persistName(playerName);
+    }
+    await onlineRoomService.joinRoomByCode(normalizedCode, effectiveName, {
+      accessToken: token,
+    });
   };
 
   const handleCopyRoomCode = async () => {
@@ -203,26 +237,68 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
         {!isInWaitingRoom ? (
           /* ===================== VISTA 1: MENÚ ONLINE ===================== */
           <div className="mt-4 space-y-4">
-            {/* Alias del piloto */}
+            {/* Alias del piloto o cuenta verificada */}
             <div className="rounded-xl border border-teal-500/30 bg-[#041418]/90 p-3.5">
-              <label
-                htmlFor="online-player-name"
-                className="block text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300/90 mb-1.5"
-              >
-                Nombre de Piloto (máx. {PLAYER_NAME_MAX_LENGTH} caracteres)
-              </label>
-              <input
-                id="online-player-name"
-                type="text"
-                maxLength={PLAYER_NAME_MAX_LENGTH}
-                value={playerName}
-                onChange={(e) => setPlayerName(e.target.value)}
-                onKeyDown={stopInputKeyPropagation}
-                onKeyUp={stopInputKeyPropagation}
-                placeholder="Ej. Comandante Vega"
-                disabled={isBusy}
-                className="w-full rounded-lg border border-teal-500/40 bg-[#030e12] px-3 py-2 text-sm text-teal-50 placeholder:text-teal-200/35 focus:border-teal-300 focus:outline-none"
-              />
+              {authenticatedAccount ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] font-mono-tabular uppercase tracking-wider text-emerald-300">
+                      Identidad de Cuenta Verificada
+                    </div>
+                    <div className="mt-0.5 text-sm font-bold text-teal-50">
+                      @{authenticatedAccount.username}
+                    </div>
+                    <div className="text-[11px] font-mono-tabular text-teal-200/75">
+                      Tu progreso online se sincronizará automáticamente con tu
+                      cuenta.
+                    </div>
+                  </div>
+                  {onOpenAccountModal && (
+                    <SciFiButton
+                      size="sm"
+                      tone="mint"
+                      disabled={isBusy}
+                      onClick={onOpenAccountModal}
+                    >
+                      <span>Ver Perfil</span>
+                    </SciFiButton>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="online-player-name"
+                      className="block text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300/90"
+                    >
+                      Nombre de Invitado (máx. {PLAYER_NAME_MAX_LENGTH}{' '}
+                      caracteres)
+                    </label>
+                    {onOpenAccountModal && (
+                      <button
+                        type="button"
+                        onClick={onOpenAccountModal}
+                        disabled={isBusy}
+                        className="text-[11px] font-mono-tabular text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                      >
+                        Iniciar sesión para guardar progreso
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="online-player-name"
+                    type="text"
+                    maxLength={PLAYER_NAME_MAX_LENGTH}
+                    value={playerName}
+                    onChange={(e) => setPlayerName(e.target.value)}
+                    onKeyDown={stopInputKeyPropagation}
+                    onKeyUp={stopInputKeyPropagation}
+                    placeholder="Ej. Comandante Vega"
+                    disabled={isBusy}
+                    className="w-full rounded-lg border border-teal-500/40 bg-[#030e12] px-3 py-2 text-sm text-teal-50 placeholder:text-teal-200/35 focus:border-teal-300 focus:outline-none"
+                  />
+                </>
+              )}
             </div>
 
             {/* Dos acciones principales: Crear o Unirse */}

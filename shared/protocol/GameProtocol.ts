@@ -79,6 +79,8 @@ export const PHASE1_MESSAGE_TYPES = {
   COMMUNICATIONS_ACTION: 'communications_action',
   OPERATIONS_ACTION: 'operations_action',
   PILOT_COMBAT_ACTION: 'pilot_combat_action',
+  INVASION_ACTION: 'invasion_action',
+  MISSION_PROGRESSION_ACTION: 'mission_progression_action',
   ACTION_FEEDBACK: 'action_feedback',
   COMBAT_EVENT: 'combat_event',
 } as const;
@@ -274,6 +276,49 @@ export interface OperationsActionPayload {
   readonly directiveId?: string;
 }
 
+export type InvasionActionKind =
+  | 'SET_INTENSITY'
+  | 'TRIGGER_INVASION'
+  | 'REPAIR_SYSTEM'
+  | 'REPAIR_BREACH'
+  | 'RESOLVE_SABOTAGE'
+  | 'DISARM_DEVICE'
+  | 'CONTRIBUTE_OBJECTIVE'
+  | 'EMERGENCY_RECOVERY';
+
+export interface InvasionActionPayload {
+  readonly action: InvasionActionKind;
+  readonly intensity?: 'LOW' | 'NORMAL' | 'HIGH' | 'EXTREME';
+  readonly targetId?: string;
+  readonly breachId?: string;
+  readonly sabotageId?: string;
+  readonly deviceId?: string;
+  readonly objectiveId?: string;
+  readonly useResources?: boolean;
+}
+
+export type MissionProgressionActionKind =
+  | 'ACTIVATE_MISSION'
+  | 'ABANDON_MISSION'
+  | 'TRACK_MISSION'
+  | 'CLAIM_MISSION_REWARD'
+  | 'START_OPERATION'
+  | 'VERIFY_OPERATION_PHASE'
+  | 'CLAIM_OPERATION_REWARD'
+  | 'ACTIVATE_CONTRACT'
+  | 'CLAIM_CONTRACT_REWARD'
+  | 'EQUIP_UNLOCK'
+  | 'REFRESH_CONTRACTS';
+
+export interface MissionProgressionActionPayload {
+  readonly action: MissionProgressionActionKind;
+  readonly missionId?: string;
+  readonly operationId?: string;
+  readonly contractId?: string;
+  readonly unlockId?: string;
+  readonly unlockKind?: 'COSMETIC' | 'BADGE' | 'TITLE' | 'VISUAL_DESIGN';
+}
+
 export type EmbarkRejectionReason =
   | 'INVALID_PAYLOAD'
   | 'NOT_IN_GAME'
@@ -345,7 +390,25 @@ export type OnlineCombatEventKind =
   | 'GROUND_ENEMY_BUFF_APPLIED'
   | 'GROUND_ENEMY_HIT'
   | 'GROUND_ENEMY_STUNNED'
-  | 'GROUND_ENEMY_DEFEATED';
+  | 'GROUND_ENEMY_DEFEATED'
+  | 'INVASION_PHASE_CHANGED'
+  | 'INVASION_BREACH_WARNING'
+  | 'INVASION_BREACH_OPENED'
+  | 'INVASION_SABOTAGE_STARTED'
+  | 'INVASION_SABOTAGE_RESOLVED'
+  | 'INVASION_OBJECTIVE_UPDATED'
+  | 'INVASION_OBJECTIVE_COMPLETED'
+  | 'INVASION_FACILITY_DAMAGED'
+  | 'INVASION_FACILITY_REPAIRED'
+  | 'INVASION_REWARD_GRANTED'
+  | 'DEMOLITION_CHARGE_BLAST'
+  | 'SABOTEUR_TERMINAL_HIT'
+  | 'MISSION_COMPLETED'
+  | 'MISSION_REWARD_CLAIMED'
+  | 'OPERATION_PHASE_COMPLETED'
+  | 'OPERATION_COMPLETED'
+  | 'REPUTATION_RANK_UP'
+  | 'CONTRACT_COMPLETED';
 
 export interface OnlineCombatEventPayload {
   readonly eventId: string;

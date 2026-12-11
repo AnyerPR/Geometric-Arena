@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Phaser from 'phaser';
 import {
   Crosshair,
@@ -40,6 +40,7 @@ import {
   Users,
   LogOut,
 } from 'lucide-react';
+import { AccountModal } from './components/AccountModal';
 import { AegisStationTerminalsModal } from './components/AegisStationTerminalsModal';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
@@ -50,8 +51,12 @@ import {
   type PilotWeaponSlotId,
 } from '../shared/config/PilotCombatConfig';
 import {
+  type InvasionActionPayload,
+  type MissionProgressionActionPayload,
   type PilotCombatActionKind,
 } from '../shared/protocol/GameProtocol';
+import { INVASION_PHASE_LABELS } from '../shared/config/StationInvasionConfig';
+import { STATION_MISSION_BY_ID } from '../shared/config/StationMissionProgressionConfig';
 import {
   type ReactorCircuitId,
   type ReactorCircuitLevel,
@@ -124,6 +129,10 @@ import {
   onlineRoomService,
   type OnlineSessionSnapshot,
 } from './network/ColyseusClient';
+import {
+  accountClient,
+  type AccountClientSnapshot,
+} from './network/AccountClient';
 import {
   type ArsenalActionPayload,
   type CommunicationsActionPayload,
@@ -753,6 +762,26 @@ export default function App() {
     useState<boolean>(false);
   const [sessionMode, setSessionMode] = useState<GameSessionMode>('OFFLINE');
   const [showOnlineModal, setShowOnlineModal] = useState<boolean>(false);
+  const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
+  const [accountSnapshot, setAccountSnapshot] =
+    useState<AccountClientSnapshot>(() => accountClient.getSnapshot());
+  const soloCheckpointTrackerRef = useRef<{
+    lastLevel: number;
+    lastEvolutionId: string;
+    lastPartsEarned: number;
+    lastModulesEarned: number;
+    lastDefeatedSent: boolean;
+    lastCheckpointMs: number;
+  }>({
+    lastLevel: 1,
+    lastEvolutionId: INITIAL_EVOLUTION_ID,
+    lastPartsEarned: 0,
+    lastModulesEarned: 0,
+    lastDefeatedSent: false,
+    lastCheckpointMs: 0,
+  });
+  const [isMissionHudCollapsed, setIsMissionHudCollapsed] =
+    useState<boolean>(false);
   const [onlineSession, setOnlineSession] = useState<OnlineSessionSnapshot>(
     () => onlineRoomService.getSnapshot()
   );
@@ -1021,6 +1050,86 @@ export default function App() {
     onlineSceneRef.current?.setAudioMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode, isInMainMenu]);
 
+  // Suscripción al servicio de cuentas propias y verificación inicial de estado del servidor
+  useEffect(() => {
+    const unsubscribe = accountClient.subscribe((next) => {
+      setAccountSnapshot(next);
+    });
+    void accountClient.fetchServiceStatus();
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  // Guardado inteligente por hitos en modo Solo (sin escribir en cada tick)
+  const flushSoloProgressCheckpoint = useCallback(
+    (forceFinish: boolean = false) => {
+      if (sessionMode !== 'OFFLINE' || isInMainMenu) return;
+      const tracker = soloCheckpointTrackerRef.current;
+      const partsDelta = Math.max(
+        0,
+        telemetry.economy.totalPartsEarned - tracker.lastPartsEarned
+      );
+      const modulesDelta = Math.max(
+        0,
+        telemetry.economy.totalModulesEarned - tracker.lastModulesEarned
+      );
+      const levelChanged = telemetry.level > tracker.lastLevel;
+      const evoChanged =
+        telemetry.evolution.currentEvolutionId !== tracker.lastEvolutionId;
+      const defeatedNow = telemetry.isDefeated && !tracker.lastDefeatedSent;
+      const hasAnyProgress =
+        telemetry.level > 1 ||
+        telemetry.totalXpAccumulated > 0 ||
+        partsDelta > 0 ||
+        modulesDelta > 0 ||
+        telemetry.polygonsDestroyed > 0 ||
+        telemetry.enemiesDefeated > 0;
+
+      if (
+        !hasAnyProgress ||
+        (!forceFinish && !levelChanged && !evoChanged && !defeatedNow)
+      ) {
+        return;
+      }
+
+      tracker.lastLevel = Math.max(tracker.lastLevel, telemetry.level);
+      tracker.lastEvolutionId = telemetry.evolution.currentEvolutionId;
+      tracker.lastPartsEarned = telemetry.economy.totalPartsEarned;
+      tracker.lastModulesEarned = telemetry.economy.totalModulesEarned;
+      tracker.lastDefeatedSent = telemetry.isDefeated;
+      tracker.lastCheckpointMs = Date.now();
+
+      void accountClient.saveSoloCheckpoint({
+        level: telemetry.level,
+        currentLevelXp: telemetry.currentLevelXp,
+        totalXpAccumulated: telemetry.totalXpAccumulated,
+        score: telemetry.totalXpAccumulated,
+        polygonsDestroyed: telemetry.polygonsDestroyed,
+        enemiesDefeated: telemetry.enemiesDefeated,
+        selectedBranch: telemetry.evolution.selectedBranch ?? '',
+        currentEvolutionId: telemetry.evolution.currentEvolutionId,
+        unlockedEvolutionIds: telemetry.evolution.unlockedEvolutionIds,
+        partsEarnedDelta: partsDelta,
+        modulesEarnedDelta: modulesDelta,
+        matchFinished: forceFinish || telemetry.isDefeated,
+      });
+    },
+    [sessionMode, isInMainMenu, telemetry]
+  );
+
+  useEffect(() => {
+    if (sessionMode !== 'OFFLINE' || isInMainMenu) return;
+    flushSoloProgressCheckpoint(false);
+  }, [
+    sessionMode,
+    isInMainMenu,
+    telemetry.level,
+    telemetry.evolution.currentEvolutionId,
+    telemetry.isDefeated,
+    flushSoloProgressCheckpoint,
+  ]);
+
   // Sincronizar bloqueo de controles del jugador local al abrir cualquier menú, modal, sala de espera o estación
   useEffect(() => {
     const shouldLockCombat =
@@ -1028,6 +1137,7 @@ export default function App() {
       showReturnToMainMenuConfirm ||
       (showEvolutionTree && !telemetry.isDefeated) ||
       showOnlineModal ||
+      showAccountModal ||
       showControlsGuide ||
       showMobileMenu ||
       showOnlineSquadPanel ||
@@ -1041,6 +1151,7 @@ export default function App() {
     showEvolutionTree,
     telemetry.isDefeated,
     showOnlineModal,
+    showAccountModal,
     showControlsGuide,
     showMobileMenu,
     showOnlineSquadPanel,
@@ -1073,6 +1184,12 @@ export default function App() {
             activeEl.tagName === 'SELECT' ||
             activeEl.isContentEditable))
       ) {
+        return;
+      }
+      if (showAccountModal) {
+        if (event.code === 'Escape' || event.key === 'Escape') {
+          setShowAccountModal(false);
+        }
         return;
       }
       if (showOnlineModal) {
@@ -1138,11 +1255,64 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [
+    showAccountModal,
     showOnlineModal,
     showReturnToMainMenuConfirm,
     isInMainMenu,
     sessionMode,
     onlineExtras.controlMode,
+  ]);
+
+  const syncAccountAfterLeavingSession = useCallback(() => {
+    const accSnap = accountClient.getSnapshot();
+    if (sessionMode === 'OFFLINE') {
+      flushSoloProgressCheckpoint(true);
+      soloCheckpointTrackerRef.current = {
+        lastLevel: 1,
+        lastEvolutionId: INITIAL_EVOLUTION_ID,
+        lastPartsEarned: 0,
+        lastModulesEarned: 0,
+        lastDefeatedSent: false,
+        lastCheckpointMs: 0,
+      };
+      return;
+    }
+
+    if (accSnap.isAuthenticated) {
+      window.setTimeout(() => {
+        void accountClient.refreshProfile();
+      }, 350);
+    } else {
+      const localOnline = onlineSession.players.find(
+        (p) => p.sessionId === onlineSession.localSessionId
+      );
+      if (localOnline) {
+        const mp =
+          onlineSession.missionsProgression.playersByPlayerId[
+            localOnline.playerId
+          ];
+        accountClient.captureGuestProgress({
+          source: 'ONLINE_GUEST',
+          soloBestLevel: localOnline.level,
+          parts: localOnline.parts,
+          modules: localOnline.modules,
+          unlockedEvolutionIds: localOnline.unlockedEvolutionIds,
+          currentEvolutionId: localOnline.currentEvolutionId,
+          selectedBranch: localOnline.selectedBranch ?? undefined,
+          reputation: mp?.reputation ?? 0,
+          stationXp: mp?.stationXp ?? 0,
+          completedMissionsCount: mp?.completedMissionsCount ?? 0,
+          completedOperationsCount: mp?.completedOperationsCount ?? 0,
+          completedContractsCount: mp?.completedContractsCount ?? 0,
+        });
+      }
+    }
+  }, [
+    sessionMode,
+    flushSoloProgressCheckpoint,
+    onlineSession.players,
+    onlineSession.localSessionId,
+    onlineSession.missionsProgression.playersByPlayerId,
   ]);
 
   const handleSelectSurvivalFromMainMenu = useCallback(async () => {
@@ -1174,6 +1344,7 @@ export default function App() {
   }, []);
 
   const handleConfirmReturnToMainMenu = useCallback(async () => {
+    syncAccountAfterLeavingSession();
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
       await onlineRoomService.leaveRoom();
     } else {
@@ -1187,9 +1358,10 @@ export default function App() {
     setShowArchitecturePanel(false);
     setSessionMode('OFFLINE');
     setIsInMainMenu(true);
-  }, []);
+  }, [syncAccountAfterLeavingSession]);
 
   const handleLeaveOnlineToOffline = useCallback(async () => {
+    syncAccountAfterLeavingSession();
     await onlineRoomService.leaveRoom();
     setShowOnlineModal(false);
     setShowReturnToMainMenuConfirm(false);
@@ -1197,9 +1369,10 @@ export default function App() {
     setShowEvolutionTree(false);
     setSessionMode('OFFLINE');
     setIsInMainMenu(false);
-  }, []);
+  }, [syncAccountAfterLeavingSession]);
 
   const handleLeaveOnlineToMenu = useCallback(async () => {
+    syncAccountAfterLeavingSession();
     await onlineRoomService.leaveRoom();
     setShowReturnToMainMenuConfirm(false);
     setShowOnlineSquadPanel(false);
@@ -1207,7 +1380,7 @@ export default function App() {
     setSessionMode('OFFLINE');
     setIsInMainMenu(true);
     setShowOnlineModal(true);
-  }, []);
+  }, [syncAccountAfterLeavingSession]);
 
   const handleCopyOnlineRoomCode = useCallback(async () => {
     const code = onlineExtras.roomCode || onlineSession.roomCode;
@@ -1646,8 +1819,43 @@ export default function App() {
     [sessionMode]
   );
 
+  const handleExecuteInvasionAction = useCallback(
+    (payload: InvasionActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestInvasionAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
+  const handleExecuteMissionProgressionAction = useCallback(
+    (payload: MissionProgressionActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.requestMissionProgressionAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
   const isOnlineStationActive =
     sessionMode === 'ONLINE_COOP' && onlineExtras.stationLayoutActive;
+  const localOnlinePlayerSnapshot = useMemo(
+    () =>
+      onlineSession.players.find(
+        (p) => p.sessionId === onlineSession.localSessionId
+      ) ?? null,
+    [onlineSession.players, onlineSession.localSessionId]
+  );
+  const localMissionProfile = useMemo(() => {
+    const map = onlineSession.missionsProgression.playersByPlayerId;
+    if (localOnlinePlayerSnapshot?.playerId && map[localOnlinePlayerSnapshot.playerId]) {
+      return map[localOnlinePlayerSnapshot.playerId];
+    }
+    return null;
+  }, [
+    onlineSession.missionsProgression.playersByPlayerId,
+    localOnlinePlayerSnapshot?.playerId,
+  ]);
   const isOnlinePilotMode =
     isOnlineStationActive && onlineExtras.controlMode === 'PILOT';
   const stationMinimap = isOnlineStationActive
@@ -1826,6 +2034,8 @@ export default function App() {
           onOpenControlsGuide={() => setShowControlsGuide(true)}
           isTouchDevice={isTouchDevice}
           isGamepadConnected={inputDevice.connected}
+          accountSnapshot={accountSnapshot}
+          onOpenAccountModal={() => setShowAccountModal(true)}
         />
       )}
 
@@ -1839,6 +2049,42 @@ export default function App() {
             <span className="sm:hidden">G. Arena</span>
             <span className="hidden sm:inline">Geometric Arena</span>
           </span>
+          <button
+            type="button"
+            onClick={() => setShowAccountModal(true)}
+            className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono-tabular transition-colors cursor-pointer shrink-0 ${
+              accountSnapshot.isAuthenticated
+                ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-200 hover:bg-emerald-900/60'
+                : 'bg-[#05181c]/90 border-teal-500/35 text-teal-200/80 hover:border-amber-300/60'
+            }`}
+            title={
+              accountSnapshot.isAuthenticated && accountSnapshot.account
+                ? `Cuenta @${accountSnapshot.account.username} · ${
+                    accountSnapshot.syncState === 'SAVED'
+                      ? 'Guardado en Firestore'
+                      : accountSnapshot.syncState === 'SYNCING'
+                        ? 'Sincronizando...'
+                        : 'Sesión activa'
+                  }`
+                : 'Jugando como Invitado · Pulsa para iniciar sesión o crear cuenta'
+            }
+          >
+            <span>
+              {accountSnapshot.isAuthenticated && accountSnapshot.account
+                ? `@${accountSnapshot.account.username}`
+                : 'Invitado'}
+            </span>
+            {accountSnapshot.isAuthenticated && (
+              <span className="text-[9px] opacity-80">
+                ·{' '}
+                {accountSnapshot.syncState === 'SYNCING'
+                  ? 'Guardando'
+                  : accountSnapshot.firestoreConfigured
+                    ? 'Cloud'
+                    : 'Sesión'}
+              </span>
+            )}
+          </button>
           {sessionMode === 'ONLINE_COOP' && (
             <>
               <button
@@ -2580,6 +2826,162 @@ export default function App() {
             </div>
           )}
 
+          {/* Banner táctico de Invasión y Emergencias de Aegis-Hex (Etapa 5.3) */}
+          {isOnlineStationActive &&
+            (onlineSession.invasion.phase !== 'STANDBY' ||
+              onlineSession.invasion.sabotages.length > 0 ||
+              onlineSession.invasion.damagedSystems.some(
+                (d) => d.integrityPct < 100
+              )) && (
+              <div className="pointer-events-none px-3.5 py-2 rounded-xl bg-rose-950/88 border border-rose-400/75 shadow-2xl backdrop-blur-md max-w-xl w-full text-center space-y-1">
+                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-mono-tabular font-bold">
+                  <span className="px-1.5 py-0.5 rounded bg-rose-500/35 border border-rose-300/60 text-rose-100">
+                    {INVASION_PHASE_LABELS[onlineSession.invasion.phase]}
+                  </span>
+                  <span className="text-amber-200">
+                    AMENAZA {onlineSession.invasion.threatLevel}%
+                  </span>
+                  {onlineSession.invasion.activeSectorLabel && (
+                    <span className="text-teal-100">
+                      · {onlineSession.invasion.activeSectorLabel}
+                    </span>
+                  )}
+                  {onlineSession.invasion.invadersRemaining > 0 && (
+                    <span className="text-rose-200">
+                      · {onlineSession.invasion.invadersRemaining} Invasores
+                    </span>
+                  )}
+                  {onlineSession.invasion.sabotages.length > 0 && (
+                    <span className="text-yellow-200">
+                      · {onlineSession.invasion.sabotages.length} Sabotaje(s)
+                    </span>
+                  )}
+                  {onlineSession.invasion.phaseRemainingMs > 0 && (
+                    <span className="text-cyan-200">
+                      · {Math.ceil(onlineSession.invasion.phaseRemainingMs / 1000)}s
+                    </span>
+                  )}
+                </div>
+                {onlineSession.invasion.objectives.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-[10px] font-mono-tabular text-teal-100/90">
+                    {onlineSession.invasion.objectives.slice(0, 2).map((obj) => (
+                      <span
+                        key={obj.id}
+                        className={`px-2 py-0.5 rounded border ${
+                          obj.completed
+                            ? 'bg-emerald-950/70 border-emerald-400/60 text-emerald-200'
+                            : 'bg-slate-950/70 border-cyan-400/45 text-cyan-100'
+                        }`}
+                      >
+                        {obj.title}: {obj.progress}/{obj.target}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+          {/* Indicador compacto no intrusivo de Misión Activa, Operación y Rango Aegis-Hex (Etapa 5.4) */}
+          {isOnlineStationActive &&
+            !telemetry.isDefeated &&
+            !onlineExtras.activeStationTerminal &&
+            localMissionProfile &&
+            (() => {
+              const trackedRt = localMissionProfile.trackedMissionId
+                ? localMissionProfile.missions.find(
+                    (m) => m.missionId === localMissionProfile.trackedMissionId
+                  )
+                : localMissionProfile.missions.find(
+                    (m) => m.state === 'ACTIVE' || m.state === 'COMPLETED'
+                  );
+              const trackedDef = trackedRt
+                ? STATION_MISSION_BY_ID[trackedRt.missionId]
+                : null;
+              const activeOp = onlineSession.missionsProgression.activeOperation;
+              const readyCount =
+                localMissionProfile.missions.filter(
+                  (m) => m.state === 'COMPLETED'
+                ).length +
+                localMissionProfile.contracts.filter(
+                  (c) => c.state === 'COMPLETED'
+                ).length +
+                (activeOp &&
+                activeOp.status === 'COMPLETED' &&
+                activeOp.participantContributions[localMissionProfile.playerId]
+                  ?.contributionPoints > 0 &&
+                !activeOp.participantContributions[localMissionProfile.playerId]
+                  ?.rewardClaimed
+                  ? 1
+                  : 0);
+
+              return (
+                <div className="pointer-events-auto max-w-xs w-full px-3 py-1.5 rounded-xl bg-slate-950/82 border border-cyan-500/40 shadow-lg backdrop-blur-md text-[11px] font-mono-tabular">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-cyan-200 font-bold truncate">
+                      {localMissionProfile.rankIndex}.{' '}
+                      {localMissionProfile.rankName} ·{' '}
+                      {localMissionProfile.reputation} rep
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIsMissionHudCollapsed((v) => !v)}
+                      className="text-[10px] text-teal-200/80 hover:text-cyan-200 cursor-pointer whitespace-nowrap"
+                    >
+                      {isMissionHudCollapsed ? 'Objetivos +' : 'Ocultar'}
+                    </button>
+                  </div>
+                  {!isMissionHudCollapsed && (
+                    <div className="mt-1 space-y-1 border-t border-cyan-500/20 pt-1">
+                      {activeOp && activeOp.status === 'ACTIVE' && (
+                        <div className="text-[10px] text-amber-200 truncate">
+                          Op: {activeOp.name.replace('Operación ', '')} · F
+                          {activeOp.currentPhaseIndex}/{activeOp.totalPhases}
+                        </div>
+                      )}
+                      {trackedDef && trackedRt && (
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="text-teal-100 truncate">
+                              {trackedDef.name}
+                            </span>
+                            <span className="text-cyan-300 font-bold tabular-nums whitespace-nowrap">
+                              {trackedRt.state === 'COMPLETED'
+                                ? 'LISTA'
+                                : `${trackedRt.objectives[0]?.current ?? 0}/${trackedRt.objectives[0]?.target ?? 1}`}
+                            </span>
+                          </div>
+                          <div className="h-1 rounded-full bg-slate-900 overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${
+                                trackedRt.state === 'COMPLETED'
+                                  ? 'bg-emerald-400'
+                                  : 'bg-cyan-400'
+                              }`}
+                              style={{ width: `${trackedRt.progressPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                      {readyCount > 0 && (
+                        <div className="text-[10px] text-emerald-300 font-semibold">
+                          {readyCount} recompensa(s) lista(s) en Operaciones
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+          {/* Indicación de interacción directa con dispositivo de sabotaje / brecha / sistema dañado */}
+          {isOnlineStationActive &&
+            onlineExtras.nearbyInvasionPrompt &&
+            !onlineExtras.activeStationTerminal && (
+              <div className="px-3 py-1.5 rounded-lg bg-amber-950/90 border border-yellow-400/75 text-yellow-100 text-[11px] font-mono-tabular font-bold shadow-xl backdrop-blur-md">
+                {onlineExtras.nearbyInvasionPrompt}
+              </div>
+            )}
+
           {/* Indicación contextual de Terminal Interactiva de Aegis-Hex (Hangar / Taller) */}
           {isOnlineStationActive &&
             onlineExtras.nearbyStationTerminal &&
@@ -2907,6 +3309,8 @@ export default function App() {
             controlMode={onlineExtras.controlMode}
             calibrationProfileId={onlineExtras.calibrationProfileId}
             stationSystems={onlineExtras.stationSystems}
+            invasion={onlineSession.invasion}
+            missionsProgression={onlineSession.missionsProgression}
             evolutionFeedback={evolutionTreeFeedback}
             onClose={handleCloseStationModal}
             onRepairShip={handleRepairAtStation}
@@ -2925,6 +3329,10 @@ export default function App() {
             onExecuteLaboratoryAction={handleExecuteLaboratoryAction}
             onExecuteCommunicationsAction={handleExecuteCommunicationsAction}
             onExecuteOperationsAction={handleExecuteOperationsAction}
+            onExecuteInvasionAction={handleExecuteInvasionAction}
+            onExecuteMissionProgressionAction={
+              handleExecuteMissionProgressionAction
+            }
           />
         )}
 
@@ -5831,6 +6239,15 @@ export default function App() {
           isInMainMenu ? 'Volver al Menú Principal' : 'Volver a la Partida'
         }
         onCloseToOffline={() => setShowOnlineModal(false)}
+        accountSnapshot={accountSnapshot}
+        onOpenAccountModal={() => setShowAccountModal(true)}
+      />
+
+      {/* Modal de Cuenta Propia, Perfil y Guardado Permanente (Etapa 6) */}
+      <AccountModal
+        isOpen={showAccountModal}
+        snapshot={accountSnapshot}
+        onClose={() => setShowAccountModal(false)}
       />
     </div>
   );

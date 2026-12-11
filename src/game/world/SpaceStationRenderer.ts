@@ -23,6 +23,12 @@ import {
   type TrainingTargetRuntimeSnapshot,
 } from '../../../shared/config/SpaceStationConfig';
 import { type GroundBarrierRuntimeSnapshot } from '../../../shared/config/GroundEnemyConfig';
+import {
+  type InvasionBreachSnapshot,
+  type InvasionDamagedSystemSnapshot,
+  type InvasionPhase,
+  type InvasionSabotageDeviceSnapshot,
+} from '../../../shared/config/StationInvasionConfig';
 
 export interface StationBayVisualStatus {
   readonly bayIndex: number;
@@ -57,6 +63,11 @@ export interface StationRenderUpdateState {
   readonly activeTerminalId?: StationTerminalId | null;
   readonly trainingTargets?: readonly TrainingTargetRuntimeSnapshot[];
   readonly groundBarriers?: readonly GroundBarrierRuntimeSnapshot[];
+  readonly invasionPhase?: InvasionPhase;
+  readonly breaches?: readonly InvasionBreachSnapshot[];
+  readonly sabotageDevices?: readonly InvasionSabotageDeviceSnapshot[];
+  readonly damagedSystems?: readonly InvasionDamagedSystemSnapshot[];
+  readonly lightingBlackoutActive?: boolean;
 }
 
 export interface MinimapRectPercent {
@@ -183,6 +194,8 @@ export class SpaceStationRenderer {
   private readonly dynamicBayGraphics: Phaser.GameObjects.Graphics;
   private readonly staticWallGraphics: Phaser.GameObjects.Graphics;
   private readonly dynamicDoorShieldGraphics: Phaser.GameObjects.Graphics;
+  private readonly invasionOverlayGraphics: Phaser.GameObjects.Graphics;
+  private readonly blackoutOverlayGraphics: Phaser.GameObjects.Graphics;
   private readonly labels: Phaser.GameObjects.Text[] = [];
   private readonly bayOwnerLabels = new Map<number, Phaser.GameObjects.Text>();
   private readonly doorOpenProgress = new Map<string, number>();
@@ -196,6 +209,8 @@ export class SpaceStationRenderer {
     this.dynamicBayGraphics = scene.add.graphics().setDepth(-2);
     this.staticWallGraphics = scene.add.graphics().setDepth(4);
     this.dynamicDoorShieldGraphics = scene.add.graphics().setDepth(6);
+    this.invasionOverlayGraphics = scene.add.graphics().setDepth(7);
+    this.blackoutOverlayGraphics = scene.add.graphics().setDepth(34);
 
     for (const door of STATION_INTERIOR_DOORS) {
       this.doorOpenProgress.set(door.id, 0);
@@ -1223,6 +1238,108 @@ export class SpaceStationRenderer {
         );
       }
     }
+
+    // 5. Etapa 5.3 — Brechas activas, dispositivos de sabotaje, sistemas dañados y apagón parcial
+    const invG = this.invasionOverlayGraphics;
+    invG.clear();
+
+    if (state.breaches && state.breaches.length > 0) {
+      for (const breach of state.breaches) {
+        if (breach.status === 'SEALED') continue;
+        const isOpen = breach.status === 'OPEN';
+        const baseColor = isOpen ? 0xef4444 : 0xf59e0b;
+        const accentColor = isOpen ? 0xfb923c : 0xfde047;
+        const radius = isOpen ? 52 + pulse * 10 : 40 + pulse * 8;
+
+        invG.fillStyle(baseColor, isOpen ? 0.22 + pulse * 0.14 : 0.14 + pulse * 0.1);
+        invG.fillCircle(breach.x, breach.y, radius);
+        invG.lineStyle(isOpen ? 3 : 2.2, accentColor, 0.75 + pulse * 0.25);
+        invG.strokeCircle(breach.x, breach.y, radius);
+
+        if (isOpen) {
+          // Grieta energética en X + núcleo pulsante
+          invG.lineStyle(2.5, 0xfef08a, 0.9);
+          invG.beginPath();
+          invG.moveTo(breach.x - 24, breach.y - 18);
+          invG.lineTo(breach.x + 24, breach.y + 18);
+          invG.moveTo(breach.x + 22, breach.y - 20);
+          invG.lineTo(breach.x - 22, breach.y + 20);
+          invG.strokePath();
+          invG.fillStyle(0xfef08a, 0.85);
+          invG.fillCircle(breach.x, breach.y, 8 + pulse * 3);
+        } else {
+          // Triángulo de advertencia previa a brecha
+          const triR = 22;
+          const pTop = new Phaser.Math.Vector2(breach.x, breach.y - triR);
+          const pLeft = new Phaser.Math.Vector2(breach.x - triR * 0.9, breach.y + triR * 0.75);
+          const pRight = new Phaser.Math.Vector2(breach.x + triR * 0.9, breach.y + triR * 0.75);
+          invG.lineStyle(2.4, 0xfde047, 0.92);
+          invG.strokePoints([pTop, pLeft, pRight], true);
+        }
+      }
+    }
+
+    if (state.sabotageDevices && state.sabotageDevices.length > 0) {
+      for (const dev of state.sabotageDevices) {
+        if (!dev.active) continue;
+        // Anillo de interacción [F]
+        invG.lineStyle(1.6, 0xfacc15, 0.35 + pulse * 0.3);
+        invG.strokeCircle(dev.x, dev.y, 115);
+
+        // Rombo de dispositivo saboteador pulsante
+        const dR = 16 + pulse * 3;
+        const pts = [
+          new Phaser.Math.Vector2(dev.x, dev.y - dR),
+          new Phaser.Math.Vector2(dev.x + dR, dev.y),
+          new Phaser.Math.Vector2(dev.x, dev.y + dR),
+          new Phaser.Math.Vector2(dev.x - dR, dev.y),
+        ];
+        invG.fillStyle(0x7f1d1d, 0.92);
+        invG.fillPoints(pts, true);
+        invG.lineStyle(2.5, 0xfacc15, 0.95);
+        invG.strokePoints(pts, true);
+        invG.fillStyle(0xef4444, 0.7 + pulse * 0.3);
+        invG.fillCircle(dev.x, dev.y, 5);
+      }
+    }
+
+    if (state.damagedSystems && state.damagedSystems.length > 0) {
+      const sparkPhase = Math.sin(state.timeMs * 0.025);
+      for (const dmg of state.damagedSystems) {
+        if (dmg.integrityPct >= 100) continue;
+        invG.lineStyle(2, 0xf97316, 0.65 + Math.abs(sparkPhase) * 0.3);
+        invG.strokeCircle(dmg.x, dmg.y, 26 + pulse * 6);
+        invG.lineStyle(1.8, 0xfef08a, 0.85);
+        invG.beginPath();
+        invG.moveTo(dmg.x - 10, dmg.y - 10);
+        invG.lineTo(dmg.x + 10, dmg.y + 10);
+        invG.moveTo(dmg.x + 10, dmg.y - 10);
+        invG.lineTo(dmg.x - 10, dmg.y + 10);
+        invG.strokePath();
+      }
+    }
+
+    // 6. Iluminación de emergencia por apagón parcial (`LIGHTING_BLACKOUT`)
+    const blkG = this.blackoutOverlayGraphics;
+    blkG.clear();
+    if (state.lightingBlackoutActive) {
+      const hullW = STATION_HULL_RECT.maxX - STATION_HULL_RECT.minX;
+      const hullH = STATION_HULL_RECT.maxY - STATION_HULL_RECT.minY;
+      blkG.fillStyle(0x02040a, 0.36);
+      blkG.fillRect(
+        STATION_HULL_RECT.minX,
+        STATION_HULL_RECT.minY,
+        hullW,
+        hullH
+      );
+      blkG.lineStyle(6, 0xef4444, 0.22 + pulse * 0.2);
+      blkG.strokeRect(
+        STATION_HULL_RECT.minX + 6,
+        STATION_HULL_RECT.minY + 6,
+        hullW - 12,
+        hullH - 12
+      );
+    }
   }
 
   public setVisible(visible: boolean): void {
@@ -1231,6 +1348,8 @@ export class SpaceStationRenderer {
     this.dynamicBayGraphics.setVisible(visible);
     this.staticWallGraphics.setVisible(visible);
     this.dynamicDoorShieldGraphics.setVisible(visible);
+    this.invasionOverlayGraphics.setVisible(visible);
+    this.blackoutOverlayGraphics.setVisible(visible);
     for (const label of this.labels) {
       label.setVisible(visible);
     }
@@ -1243,6 +1362,8 @@ export class SpaceStationRenderer {
     this.dynamicBayGraphics.destroy();
     this.staticWallGraphics.destroy();
     this.dynamicDoorShieldGraphics.destroy();
+    this.invasionOverlayGraphics.destroy();
+    this.blackoutOverlayGraphics.destroy();
     for (const label of this.labels) {
       label.destroy();
     }

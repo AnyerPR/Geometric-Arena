@@ -86,16 +86,29 @@ import {
   verifyStationEvacuationConnectivity,
 } from '../../shared/math/StationCollisionMath';
 import {
+  BREACH_SEAL_REPAIR_COST,
+  INVASION_INTENSITY_CONFIG,
+  INVASION_OBJECTIVE_TEMPLATES,
+  INVASION_PHASE_LABELS,
+  type InvasionIntensity,
+} from '../../shared/config/StationInvasionConfig';
+import {
   type ArsenalActionPayload,
   type CommunicationsActionPayload,
   type InfirmaryActionPayload,
+  type InvasionActionPayload,
   type LaboratoryActionPayload,
+  type MissionProgressionActionPayload,
   type OperationsActionPayload,
   type ReactorControlActionType,
   type SecuritySetSystemPayload,
 } from '../../shared/protocol/GameProtocol';
 import {
+  createInitialInvasionSnapshot,
+  createInitialMissionProgressionSnapshot,
   createInitialStationSystemsSnapshot,
+  type OnlineInvasionSnapshot,
+  type OnlineMissionProgressionSnapshot,
   type OnlinePlayerSnapshot,
   type OnlineStationSystemsSnapshot,
 } from '../network/ColyseusClient';
@@ -103,6 +116,7 @@ import {
   type ArenaTelemetryState,
   type AuxiliarySkillSlotKey,
 } from '../game/types/GameTypes';
+import { AegisMissionsProgressionPanel } from './AegisMissionsProgressionPanel';
 import { SciFiButton, SciFiPanel, SkillArtIcon, UiIcon } from './SciFiUiKit';
 
 export interface AegisStationTerminalsModalProps {
@@ -119,6 +133,8 @@ export interface AegisStationTerminalsModalProps {
   readonly controlMode: 'SHIP' | 'PILOT';
   readonly calibrationProfileId: ShipCalibrationProfileId;
   readonly stationSystems?: OnlineStationSystemsSnapshot;
+  readonly invasion?: OnlineInvasionSnapshot;
+  readonly missionsProgression?: OnlineMissionProgressionSnapshot;
   readonly evolutionFeedback: {
     readonly kind: 'SUCCESS' | 'ERROR';
     readonly text: string;
@@ -157,6 +173,10 @@ export interface AegisStationTerminalsModalProps {
   readonly onExecuteOperationsAction?: (
     payload: OperationsActionPayload
   ) => void;
+  readonly onExecuteInvasionAction?: (payload: InvasionActionPayload) => void;
+  readonly onExecuteMissionProgressionAction?: (
+    payload: MissionProgressionActionPayload
+  ) => void;
 }
 
 type WorkshopTabId = 'REPAIR' | 'SKILLS' | 'EVOLUTION' | 'CALIBRATION';
@@ -172,7 +192,9 @@ type OperationsTabId =
   | 'TACTICAL_MAP'
   | 'FACILITIES_STATUS'
   | 'MISSIONS'
-  | 'CREW_DIRECTIVES';
+  | 'CREW_DIRECTIVES'
+  | 'INVASION_DEFENSE'
+  | 'MISSION_PROGRESSION';
 
 interface SavedLoadoutProfileEntry {
   readonly weaponId: string;
@@ -212,6 +234,8 @@ export const AegisStationTerminalsModal: React.FC<
   controlMode,
   calibrationProfileId,
   stationSystems,
+  invasion,
+  missionsProgression,
   evolutionFeedback,
   onClose,
   onRepairShip,
@@ -230,6 +254,8 @@ export const AegisStationTerminalsModal: React.FC<
   onExecuteLaboratoryAction,
   onExecuteCommunicationsAction,
   onExecuteOperationsAction,
+  onExecuteInvasionAction,
+  onExecuteMissionProgressionAction,
 }) => {
   const [workshopTab, setWorkshopTab] = useState<WorkshopTabId>('REPAIR');
   const [securityTab, setSecurityTab] = useState<SecurityTabId>('DOORS');
@@ -5193,26 +5219,41 @@ export const AegisStationTerminalsModal: React.FC<
           <div
             role="tablist"
             aria-label="Secciones del Centro de Operaciones"
-            className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4"
+            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mb-4"
           >
             {(
               [
-                { id: 'TACTICAL_MAP', label: '1. Mapa Táctico Aegis-Hex' },
+                { id: 'TACTICAL_MAP', label: '1. Mapa Táctico' },
                 {
                   id: 'FACILITIES_STATUS',
-                  label: '2. Estado 9 Instalaciones',
+                  label: '2. 9 Instalaciones',
                 },
                 {
                   id: 'MISSIONS',
-                  label: `3. Misiones (${STATION_MISSIONS_CATALOG.length})`,
+                  label: `3. Contratos Sala (${STATION_MISSIONS_CATALOG.length})`,
                 },
                 {
                   id: 'CREW_DIRECTIVES',
-                  label: `4. Tripulación y Mando (${players.length})`,
+                  label: `4. Tripulación (${players.length})`,
+                },
+                {
+                  id: 'INVASION_DEFENSE',
+                  label:
+                    (invasion?.phase ?? 'STANDBY') !== 'STANDBY'
+                      ? `5. Defensa (${INVASION_PHASE_LABELS[invasion!.phase]})`
+                      : '5. Defensa e Invasiones',
+                },
+                {
+                  id: 'MISSION_PROGRESSION',
+                  label: '6. Misión y Progresión',
                 },
               ] as const
             ).map((tab) => {
               const active = opsTab === tab.id;
+              const isAlertTab =
+                tab.id === 'INVASION_DEFENSE' &&
+                ((invasion?.phase ?? 'STANDBY') !== 'STANDBY' ||
+                  (invasion?.sabotages.length ?? 0) > 0);
               return (
                 <button
                   key={tab.id}
@@ -5222,8 +5263,12 @@ export const AegisStationTerminalsModal: React.FC<
                   onClick={() => setOpsTab(tab.id)}
                   className={`px-3 py-2 rounded-xl text-xs font-mono-tabular font-bold border transition-colors cursor-pointer ${
                     active
-                      ? 'bg-cyan-500/25 border-cyan-400 text-cyan-100 shadow'
-                      : 'bg-[#041013]/90 border-teal-500/25 text-teal-200/75 hover:border-teal-400/50'
+                      ? isAlertTab
+                        ? 'bg-rose-500/30 border-rose-400 text-rose-100 shadow'
+                        : 'bg-cyan-500/25 border-cyan-400 text-cyan-100 shadow'
+                      : isAlertTab
+                        ? 'bg-rose-950/60 border-rose-400/70 text-rose-200 animate-pulse'
+                        : 'bg-[#041013]/90 border-teal-500/25 text-teal-200/75 hover:border-teal-400/50'
                   }`}
                 >
                   {tab.label}
@@ -5375,6 +5420,66 @@ export const AegisStationTerminalsModal: React.FC<
                         />
                       );
                     })}
+
+                    {/* Brechas de Invasión, Dispositivos Saboteadores y Sistemas Dañados (Etapa 5.3) */}
+                    {(invasion?.breaches ?? [])
+                      .filter((b) => b.status !== 'SEALED')
+                      .map((br) => (
+                        <g key={br.pointId}>
+                          <circle
+                            cx={br.x}
+                            cy={br.y}
+                            r={52}
+                            fill={
+                              br.status === 'OPEN'
+                                ? 'rgba(239, 68, 68, 0.35)'
+                                : 'rgba(245, 158, 11, 0.28)'
+                            }
+                            stroke={br.status === 'OPEN' ? '#ef4444' : '#f59e0b'}
+                            strokeWidth={12}
+                          />
+                          <text
+                            x={br.x}
+                            y={br.y - 62}
+                            fill={br.status === 'OPEN' ? '#fca5a5' : '#fde047'}
+                            fontSize="34"
+                            fontFamily="monospace"
+                            fontWeight="bold"
+                            textAnchor="middle"
+                          >
+                            {br.status === 'OPEN' ? 'BRECHA' : 'ALERTA'}
+                          </text>
+                        </g>
+                      ))}
+
+                    {(invasion?.sabotageDevices ?? [])
+                      .filter((d) => d.active)
+                      .map((dev) => (
+                        <circle
+                          key={dev.id}
+                          cx={dev.x}
+                          cy={dev.y}
+                          r={30}
+                          fill="#facc15"
+                          stroke="#ef4444"
+                          strokeWidth={10}
+                        />
+                      ))}
+
+                    {(invasion?.damagedSystems ?? [])
+                      .filter((d) => d.integrityPct < 100)
+                      .map((dmg) => (
+                        <rect
+                          key={dmg.id}
+                          x={dmg.x - 24}
+                          y={dmg.y - 24}
+                          width={48}
+                          height={48}
+                          fill="rgba(249, 115, 22, 0.45)"
+                          stroke="#fb923c"
+                          strokeWidth={8}
+                        />
+                      ))}
 
                     {/* Tripulantes aliados (Naves y Pilotos) */}
                     {players.map((p) => (
@@ -6052,6 +6157,439 @@ export const AegisStationTerminalsModal: React.FC<
                 )}
               </div>
             </div>
+          )}
+
+          {/* PESTAÑA 5: DEFENSA DE AEGIS-HEX, INVASIONES, SABOTAJES Y OBJETIVOS COOPERATIVOS (ETAPA 5.3) */}
+          {opsTab === 'INVASION_DEFENSE' &&
+            (() => {
+              const inv = invasion ?? createInitialInvasionSnapshot();
+              const isInvasionActive = inv.phase !== 'STANDBY';
+              const activeDamaged = inv.damagedSystems.filter(
+                (d) => d.integrityPct < 100
+              );
+              const activeDevices = inv.sabotageDevices.filter((d) => d.active);
+              return (
+                <div className="space-y-3.5 mb-4">
+                  {/* Resumen General de Defensa + Controles de Anfitrión */}
+                  <div className="p-3.5 rounded-xl bg-[#051518]/95 border border-rose-500/40 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-rose-200">
+                            Sistema de Defensa Dinámica · Aegis-Hex
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono-tabular font-bold ${
+                              isInvasionActive
+                                ? 'bg-rose-500/30 border border-rose-400/70 text-rose-100'
+                                : 'bg-emerald-500/20 border border-emerald-400/50 text-emerald-200'
+                            }`}
+                          >
+                            {INVASION_PHASE_LABELS[inv.phase]}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-teal-200/75 mt-0.5">
+                          {isInvasionActive
+                            ? `Sector afectado: ${inv.activeSectorLabel || 'Perímetro'} · Invasores activos: ${inv.invadersRemaining} · Abatidos: ${inv.invadersDefeated} · Fase restante: ${Math.ceil(inv.phaseRemainingMs / 1000)}s`
+                            : `Estación segura en vigilancia. Próxima ventana de detección en ~${Math.ceil(inv.nextInvasionCooldownMs / 1000)}s.`}
+                        </p>
+                      </div>
+                      <div className="text-right font-mono-tabular">
+                        <span className="block text-[10px] text-teal-200/65">
+                          Nivel de Amenaza
+                        </span>
+                        <span
+                          className={`text-sm font-bold ${
+                            inv.threatLevel >= 65
+                              ? 'text-rose-300'
+                              : inv.threatLevel >= 30
+                                ? 'text-amber-300'
+                                : 'text-emerald-300'
+                          }`}
+                        >
+                          {inv.threatLevel}%
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="h-2 rounded-full bg-slate-950 border border-rose-500/35 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-amber-400 via-orange-500 to-rose-500 transition-all duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, inv.threatLevel))}%`,
+                        }}
+                      />
+                    </div>
+
+                    {/* Controles de Intensidad y Simulacro (Solo Anfitrión) */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-teal-500/20">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-mono-tabular text-teal-200/75 mr-1">
+                          Intensidad:
+                        </span>
+                        {(
+                          ['LOW', 'NORMAL', 'HIGH', 'EXTREME'] as InvasionIntensity[]
+                        ).map((lvl) => {
+                          const cfg = INVASION_INTENSITY_CONFIG[lvl];
+                          const selected = inv.intensity === lvl;
+                          return (
+                            <button
+                              key={lvl}
+                              type="button"
+                              disabled={!isLocalHost || !onExecuteInvasionAction}
+                              onClick={() =>
+                                onExecuteInvasionAction?.({
+                                  action: 'SET_INTENSITY',
+                                  intensity: lvl,
+                                })
+                              }
+                              className={`px-2 py-1 rounded-lg text-[10px] font-mono-tabular font-bold border transition-colors ${
+                                selected
+                                  ? 'bg-rose-500/30 border-rose-400 text-rose-100'
+                                  : 'bg-[#041013] border-teal-500/25 text-teal-200/75 hover:border-teal-400'
+                              } ${!isLocalHost ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                            >
+                              {cfg.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <SciFiButton
+                          size="sm"
+                          tone="amber"
+                          disabled={
+                            !isLocalHost ||
+                            isInvasionActive ||
+                            !onExecuteInvasionAction
+                          }
+                          onClick={() =>
+                            onExecuteInvasionAction?.({
+                              action: 'TRIGGER_INVASION',
+                              intensity: inv.intensity,
+                            })
+                          }
+                        >
+                          <span>
+                            {isLocalHost
+                              ? 'Iniciar Simulacro de Invasión'
+                              : 'Simulacro (Solo Anfitrión)'}
+                          </span>
+                        </SciFiButton>
+                        {isInvasionActive && (
+                          <SciFiButton
+                            size="sm"
+                            tone="mint"
+                            disabled={!isLocalHost || !onExecuteInvasionAction}
+                            onClick={() =>
+                              onExecuteInvasionAction?.({
+                                action: 'EMERGENCY_RECOVERY',
+                              })
+                            }
+                          >
+                            <span>Protocolo Estabilización</span>
+                          </SciFiButton>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Objetivos Cooperativos de Defensa */}
+                  <div className="p-3.5 rounded-xl bg-[#051518]/92 border border-cyan-500/35 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-xs font-bold text-cyan-200">
+                        Objetivos Cooperativos de Defensa ({inv.objectives.length})
+                      </h4>
+                      <span className="text-[10px] font-mono-tabular text-teal-200/70">
+                        Recursos: {economy.parts} Pzs · {economy.modules} Mód
+                      </span>
+                    </div>
+                    {inv.objectives.length === 0 ? (
+                      <div className="p-2.5 rounded-lg bg-[#041013] border border-teal-500/20 text-[11px] text-teal-200/70">
+                        No hay objetivos de defensa activos. Se generarán automáticamente al iniciar una invasión.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {inv.objectives.map((obj) => {
+                          const tpl = INVASION_OBJECTIVE_TEMPLATES[obj.type];
+                          const pct = Math.min(
+                            100,
+                            Math.round(
+                              (obj.progress / Math.max(1, obj.target)) * 100
+                            )
+                          );
+                          return (
+                            <div
+                              key={obj.id}
+                              className={`p-2.5 rounded-xl border space-y-1.5 text-xs ${
+                                obj.completed
+                                  ? 'bg-emerald-950/35 border-emerald-400/60'
+                                  : 'bg-[#041013] border-cyan-500/30'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 font-mono-tabular">
+                                <span className="font-bold text-teal-50">
+                                  {obj.title}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                    obj.completed
+                                      ? 'bg-emerald-500/25 text-emerald-200'
+                                      : 'bg-cyan-500/20 text-cyan-200'
+                                  }`}
+                                >
+                                  {obj.completed
+                                    ? 'COMPLETADO'
+                                    : `${obj.progress}/${obj.target}`}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-teal-200/75">
+                                {obj.description}
+                              </p>
+                              <div className="h-1.5 rounded-full bg-slate-950 overflow-hidden">
+                                <div
+                                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <div className="flex justify-between text-[10px] font-mono-tabular text-teal-200/70">
+                                <span>
+                                  Colaboradores: {obj.contributorsCount}
+                                </span>
+                                <span className="text-emerald-300">
+                                  +{tpl.rewardParts} Pzs · +{tpl.rewardModules}{' '}
+                                  Mód
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Brechas, Sabotajes Activos y Sistemas Dañados */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    {/* Brechas y Dispositivos Saboteadores */}
+                    <div className="p-3.5 rounded-xl bg-[#051518]/92 border border-amber-500/35 space-y-2.5">
+                      <h4 className="text-xs font-bold text-amber-200">
+                        Brechas Perimetrales ({inv.breaches.length}) y Dispositivos ({activeDevices.length})
+                      </h4>
+                      {inv.breaches.length === 0 && activeDevices.length === 0 ? (
+                        <div className="p-2.5 rounded-lg bg-[#041013] border border-teal-500/20 text-[11px] text-emerald-300">
+                          Perímetro íntegro. Sin brechas ni cargas activas.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {inv.breaches.map((br) => (
+                            <div
+                              key={br.id}
+                              className="p-2.5 rounded-xl bg-[#041013] border border-amber-500/30 flex items-center justify-between gap-2 text-xs font-mono-tabular"
+                            >
+                              <div>
+                                <span className="font-bold text-amber-100 block">
+                                  {br.label} ({br.status})
+                                </span>
+                                <span className="text-[10px] text-teal-200/70">
+                                  {br.status === 'WARNING'
+                                    ? `Apertura en ${Math.ceil(br.warningRemainingMs / 1000)}s`
+                                    : br.status === 'OPEN'
+                                      ? `Invasores desplegados: ${br.spawnedCount}`
+                                      : 'Brecha sellada'}
+                                </span>
+                              </div>
+                              {br.status === 'OPEN' && (
+                                <SciFiButton
+                                  size="sm"
+                                  tone="mint"
+                                  disabled={
+                                    !onExecuteInvasionAction ||
+                                    economy.parts < BREACH_SEAL_REPAIR_COST.parts ||
+                                    economy.modules <
+                                      BREACH_SEAL_REPAIR_COST.modules
+                                  }
+                                  onClick={() =>
+                                    onExecuteInvasionAction?.({
+                                      action: 'REPAIR_BREACH',
+                                      breachId: br.id,
+                                      useResources: true,
+                                    })
+                                  }
+                                >
+                                  <span>
+                                    Sellar ({BREACH_SEAL_REPAIR_COST.parts}P/
+                                    {BREACH_SEAL_REPAIR_COST.modules}M)
+                                  </span>
+                                </SciFiButton>
+                              )}
+                            </div>
+                          ))}
+
+                          {activeDevices.map((dev) => (
+                            <div
+                              key={dev.id}
+                              className="p-2.5 rounded-xl bg-rose-950/35 border border-yellow-400/55 flex items-center justify-between gap-2 text-xs font-mono-tabular"
+                            >
+                              <div>
+                                <span className="font-bold text-yellow-200 block">
+                                  ⚠ {dev.label}
+                                </span>
+                                <span className="text-[10px] text-teal-200/75">
+                                  Acércate a pie y pulsa [F] o desactiva aquí ·{' '}
+                                  {Math.ceil(dev.remainingMs / 1000)}s
+                                </span>
+                              </div>
+                              <SciFiButton
+                                size="sm"
+                                tone="amber"
+                                disabled={!onExecuteInvasionAction}
+                                onClick={() =>
+                                  onExecuteInvasionAction?.({
+                                    action: 'DISARM_DEVICE',
+                                    deviceId: dev.id,
+                                  })
+                                }
+                              >
+                                <span>Desactivar</span>
+                              </SciFiButton>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Sabotajes Activos y Sistemas Dañados Recuperables */}
+                    <div className="p-3.5 rounded-xl bg-[#051518]/92 border border-rose-500/35 space-y-2.5">
+                      <h4 className="text-xs font-bold text-rose-200">
+                        Emergencias ({inv.sabotages.length}) y Sistemas Dañados ({activeDamaged.length})
+                      </h4>
+                      {inv.sabotages.length === 0 && activeDamaged.length === 0 ? (
+                        <div className="p-2.5 rounded-lg bg-[#041013] border border-teal-500/20 text-[11px] text-emerald-300">
+                          Todos los subsistemas de Aegis-Hex operan nominalmente.
+                        </div>
+                      ) : (
+                        <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                          {inv.sabotages.map((sab) => {
+                            const canAfford =
+                              economy.parts >= sab.repairParts &&
+                              economy.modules >= sab.repairModules;
+                            return (
+                              <div
+                                key={sab.id}
+                                className="p-2.5 rounded-xl bg-rose-950/30 border border-rose-400/45 flex items-center justify-between gap-2 text-xs font-mono-tabular"
+                              >
+                                <div>
+                                  <span className="font-bold text-rose-200 block">
+                                    {sab.name}
+                                  </span>
+                                  <span className="text-[10px] text-teal-200/75">
+                                    Auto-recuperación:{' '}
+                                    {Math.ceil(sab.remainingMs / 1000)}s
+                                  </span>
+                                </div>
+                                <SciFiButton
+                                  size="sm"
+                                  tone="mint"
+                                  disabled={!canAfford || !onExecuteInvasionAction}
+                                  onClick={() =>
+                                    onExecuteInvasionAction?.({
+                                      action: 'RESOLVE_SABOTAGE',
+                                      sabotageId: sab.id,
+                                      useResources: true,
+                                    })
+                                  }
+                                >
+                                  <span>
+                                    Reparar ({sab.repairParts}P/
+                                    {sab.repairModules}M)
+                                  </span>
+                                </SciFiButton>
+                              </div>
+                            );
+                          })}
+
+                          {activeDamaged.map((dmg) => {
+                            const canAfford =
+                              economy.parts >= dmg.repairParts &&
+                              economy.modules >= dmg.repairModules;
+                            return (
+                              <div
+                                key={dmg.id}
+                                className="p-2.5 rounded-xl bg-[#041013] border border-orange-400/45 flex items-center justify-between gap-2 text-xs font-mono-tabular"
+                              >
+                                <div>
+                                  <span className="font-bold text-orange-200 block">
+                                    {dmg.label}
+                                  </span>
+                                  <span className="text-[10px] text-teal-200/75">
+                                    Auto-reparación:{' '}
+                                    {Math.ceil(dmg.remainingAutoRecoverMs / 1000)}s
+                                  </span>
+                                </div>
+                                <SciFiButton
+                                  size="sm"
+                                  tone="amber"
+                                  disabled={!canAfford || !onExecuteInvasionAction}
+                                  onClick={() =>
+                                    onExecuteInvasionAction?.({
+                                      action: 'REPAIR_SYSTEM',
+                                      targetId: dmg.id,
+                                      useResources: true,
+                                    })
+                                  }
+                                >
+                                  <span>
+                                    Reparar ({dmg.repairParts}P/
+                                    {dmg.repairModules}M)
+                                  </span>
+                                </SciFiButton>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Participación Cooperativa */}
+                  {inv.participation.length > 0 && (
+                    <div className="p-3 rounded-xl bg-[#051518]/92 border border-teal-500/30">
+                      <h4 className="text-xs font-bold text-teal-100 mb-2">
+                        Contribución Cooperativa de la Tripulación
+                      </h4>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono-tabular">
+                        {inv.participation.map((part) => (
+                          <div
+                            key={part.sessionId}
+                            className="p-2 rounded-lg bg-[#041013] border border-teal-500/20 flex items-center justify-between"
+                          >
+                            <span className="font-bold text-teal-50">
+                              {part.name}
+                            </span>
+                            <span className="text-teal-200/80">
+                              Bajas: {part.invadersDefeated} · Rep:{' '}
+                              {part.repairsCompleted} · Sab:{' '}
+                              {part.sabotagesResolved}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+          {opsTab === 'MISSION_PROGRESSION' && (
+            <AegisMissionsProgressionPanel
+              missionsProgression={
+                missionsProgression ?? createInitialMissionProgressionSnapshot()
+              }
+              localPlayerId={localPlayer?.playerId ?? ''}
+              localPlayerName={localPlayer?.name ?? ''}
+              onExecuteAction={onExecuteMissionProgressionAction}
+            />
           )}
 
           {/* Feedback autoritativo del servidor */}

@@ -77,10 +77,30 @@ import {
   type GroundBarrierRuntimeSnapshot,
   type GroundEnemyAIState,
   type GroundEnemyAnimState,
-  type GroundEnemyClassId,
-  type GroundEnemyTelegraphKind,
 } from '../../shared/config/GroundEnemyConfig';
+import {
+  type AnyGroundEnemyClassId,
+  type ExtendedGroundEnemyTelegraphKind,
+  type InvasionBreachSnapshot,
+  type InvasionDamagedSystemSnapshot,
+  type InvasionHistoryEntry,
+  type InvasionIntensity,
+  type InvasionObjectiveSnapshot,
+  type InvasionPhase,
+  type InvasionPlayerParticipationSnapshot,
+  type InvasionSabotageDeviceSnapshot,
+  type InvasionSabotageSnapshot,
+} from '../../shared/config/StationInvasionConfig';
 import { BASE_WEAPON_HEAT_CONFIG } from '../../shared/config/WeaponHeatConfig';
+import {
+  computeServerContractCycleInfo,
+  hydratePlayerProgressionFromWire,
+  type AegisPersistenceMode,
+  type CompactPlayerProgressionWire,
+  type CoopContributionSummaryEntry,
+  type PlayerProgressionSummarySnapshot,
+  type RoomOperationRuntimeSnapshot,
+} from '../../shared/config/StationMissionProgressionConfig';
 import {
   ARENA_ROOM_NAME,
   buildColyseusEndpointsFromUrl,
@@ -95,7 +115,9 @@ import {
   type EmbarkResultPayload,
   type EvolutionResultPayload,
   type InfirmaryActionPayload,
+  type InvasionActionPayload,
   type LaboratoryActionPayload,
+  type MissionProgressionActionPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventPayload,
   type OnlineRoomPhase,
@@ -308,7 +330,7 @@ export interface OnlineEnemySnapshot {
 
 export interface OnlineGroundEnemySnapshot {
   readonly id: string;
-  readonly classId: GroundEnemyClassId;
+  readonly classId: AnyGroundEnemyClassId;
   readonly name: string;
   readonly x: number;
   readonly y: number;
@@ -325,11 +347,53 @@ export interface OnlineGroundEnemySnapshot {
   readonly magAmmo: number;
   readonly maxMagAmmo: number;
   readonly telegraphActive: boolean;
-  readonly telegraphKind: GroundEnemyTelegraphKind;
+  readonly telegraphKind: ExtendedGroundEnemyTelegraphKind;
   readonly telegraphProgress: number;
   readonly telegraphAngle: number;
   readonly telegraphRangePx: number;
   readonly hasDefensiveBuff: boolean;
+  readonly isInvasionUnit: boolean;
+}
+
+export interface OnlineInvasionSnapshot {
+  readonly invasionId: string;
+  readonly phase: InvasionPhase;
+  readonly intensity: InvasionIntensity;
+  readonly threatLevel: number;
+  readonly phaseRemainingMs: number;
+  readonly nextInvasionCooldownMs: number;
+  readonly activeSectorId: string;
+  readonly activeSectorLabel: string;
+  readonly invadersSpawnedTotal: number;
+  readonly invadersRemaining: number;
+  readonly invadersDefeated: number;
+  readonly breaches: readonly InvasionBreachSnapshot[];
+  readonly sabotages: readonly InvasionSabotageSnapshot[];
+  readonly damagedSystems: readonly InvasionDamagedSystemSnapshot[];
+  readonly objectives: readonly InvasionObjectiveSnapshot[];
+  readonly sabotageDevices: readonly InvasionSabotageDeviceSnapshot[];
+  readonly participation: readonly InvasionPlayerParticipationSnapshot[];
+  readonly history: readonly InvasionHistoryEntry[];
+  readonly lightingBlackoutActive: boolean;
+  readonly commsBlackoutActive: boolean;
+  readonly medicalSupportDegraded: boolean;
+  readonly securityBarriersCompromised: boolean;
+}
+
+export interface OnlineMissionProgressionSnapshot {
+  readonly serverClockMs: number;
+  readonly dailyCycleId: string;
+  readonly dailyResetsInMs: number;
+  readonly weeklyCycleId: string;
+  readonly weeklyResetsInMs: number;
+  readonly persistenceMode: AegisPersistenceMode;
+  readonly activeOperationId: string;
+  readonly activeOperation: RoomOperationRuntimeSnapshot | null;
+  readonly completedOperationsCount: number;
+  readonly coopContributions: readonly CoopContributionSummaryEntry[];
+  readonly playersByPlayerId: Readonly<
+    Record<string, PlayerProgressionSummarySnapshot>
+  >;
 }
 
 export interface OnlineProjectileSnapshot {
@@ -419,6 +483,8 @@ export interface OnlineSessionSnapshot {
   readonly safeZoneRadius: number;
   readonly stationLayoutActive: boolean;
   readonly stationSystems: OnlineStationSystemsSnapshot;
+  readonly invasion: OnlineInvasionSnapshot;
+  readonly missionsProgression: OnlineMissionProgressionSnapshot;
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
   readonly enemies: readonly OnlineEnemySnapshot[];
@@ -610,6 +676,7 @@ interface RawColyseusGroundEnemyState {
   telegraphAngle?: number;
   telegraphRangePx?: number;
   hasDefensiveBuff?: boolean;
+  isInvasionUnit?: boolean;
 }
 
 interface RawColyseusProjectileState {
@@ -664,6 +731,46 @@ interface RawColyseusStationSystemsState {
   groundBarriersStateCsv?: string;
 }
 
+interface RawColyseusInvasionState {
+  invasionId?: string;
+  phase?: string;
+  intensity?: string;
+  threatLevel?: number;
+  phaseRemainingMs?: number;
+  nextInvasionCooldownMs?: number;
+  activeSectorId?: string;
+  activeSectorLabel?: string;
+  invadersSpawnedTotal?: number;
+  invadersRemaining?: number;
+  invadersDefeated?: number;
+  breachesJson?: string;
+  sabotagesJson?: string;
+  damagedSystemsJson?: string;
+  objectivesJson?: string;
+  sabotageDevicesJson?: string;
+  participationJson?: string;
+  invasionHistoryJson?: string;
+  lightingBlackoutActive?: boolean;
+  commsBlackoutActive?: boolean;
+  medicalSupportDegraded?: boolean;
+  securityBarriersCompromised?: boolean;
+}
+
+interface RawColyseusMissionsProgressionState {
+  serverClockMs?: number;
+  dailyCycleId?: string;
+  dailyResetsInMs?: number;
+  weeklyCycleId?: string;
+  weeklyResetsInMs?: number;
+  persistenceMode?: string;
+  activeOperationId?: string;
+  activeOperationJson?: string;
+  completedOperationsCount?: number;
+  coopContributionsJson?: string;
+  roomContractsJson?: string;
+  playersProgressionJson?: string;
+}
+
 interface RawColyseusArenaState {
   roomCode?: string;
   phase?: string;
@@ -676,6 +783,8 @@ interface RawColyseusArenaState {
   safeZoneRadius?: number;
   stationLayoutActive?: boolean;
   stationSystems?: RawColyseusStationSystemsState;
+  invasion?: RawColyseusInvasionState;
+  missionsProgression?: RawColyseusMissionsProgressionState;
   players?: {
     forEach: (cb: (value: RawColyseusPlayerState, key: string) => void) => void;
     size?: number;
@@ -1132,6 +1241,226 @@ function extractStationSystemsSnapshot(
   };
 }
 
+const VALID_INVASION_PHASES: ReadonlySet<string> = new Set([
+  'STANDBY',
+  'ALERT',
+  'PREPARATION',
+  'BREACH',
+  'INVASION',
+  'CONTAINMENT',
+  'RECOVERY',
+  'COMPLETED',
+]);
+
+const VALID_INVASION_INTENSITIES: ReadonlySet<string> = new Set([
+  'LOW',
+  'NORMAL',
+  'HIGH',
+  'EXTREME',
+]);
+
+export function createInitialInvasionSnapshot(): OnlineInvasionSnapshot {
+  return {
+    invasionId: '',
+    phase: 'STANDBY',
+    intensity: 'NORMAL',
+    threatLevel: 0,
+    phaseRemainingMs: 0,
+    nextInvasionCooldownMs: 0,
+    activeSectorId: '',
+    activeSectorLabel: 'Estación en Calma',
+    invadersSpawnedTotal: 0,
+    invadersRemaining: 0,
+    invadersDefeated: 0,
+    breaches: [],
+    sabotages: [],
+    damagedSystems: [],
+    objectives: [],
+    sabotageDevices: [],
+    participation: [],
+    history: [],
+    lightingBlackoutActive: false,
+    commsBlackoutActive: false,
+    medicalSupportDegraded: false,
+    securityBarriersCompromised: false,
+  };
+}
+
+function extractInvasionSnapshot(
+  rawState: RawColyseusArenaState | undefined
+): OnlineInvasionSnapshot {
+  const raw = rawState?.invasion;
+  if (!raw) {
+    return createInitialInvasionSnapshot();
+  }
+  const phase: InvasionPhase =
+    raw.phase && VALID_INVASION_PHASES.has(raw.phase)
+      ? (raw.phase as InvasionPhase)
+      : 'STANDBY';
+  const intensity: InvasionIntensity =
+    raw.intensity && VALID_INVASION_INTENSITIES.has(raw.intensity)
+      ? (raw.intensity as InvasionIntensity)
+      : 'NORMAL';
+
+  return {
+    invasionId: typeof raw.invasionId === 'string' ? raw.invasionId : '',
+    phase,
+    intensity,
+    threatLevel:
+      typeof raw.threatLevel === 'number'
+        ? Math.max(0, Math.min(100, Math.round(raw.threatLevel)))
+        : 0,
+    phaseRemainingMs:
+      typeof raw.phaseRemainingMs === 'number'
+        ? Math.max(0, raw.phaseRemainingMs)
+        : 0,
+    nextInvasionCooldownMs:
+      typeof raw.nextInvasionCooldownMs === 'number'
+        ? Math.max(0, raw.nextInvasionCooldownMs)
+        : 0,
+    activeSectorId:
+      typeof raw.activeSectorId === 'string' ? raw.activeSectorId : '',
+    activeSectorLabel:
+      typeof raw.activeSectorLabel === 'string' ? raw.activeSectorLabel : '',
+    invadersSpawnedTotal:
+      typeof raw.invadersSpawnedTotal === 'number'
+        ? Math.max(0, raw.invadersSpawnedTotal)
+        : 0,
+    invadersRemaining:
+      typeof raw.invadersRemaining === 'number'
+        ? Math.max(0, raw.invadersRemaining)
+        : 0,
+    invadersDefeated:
+      typeof raw.invadersDefeated === 'number'
+        ? Math.max(0, raw.invadersDefeated)
+        : 0,
+    breaches: parseJsonArraySafe<InvasionBreachSnapshot>(raw.breachesJson),
+    sabotages: parseJsonArraySafe<InvasionSabotageSnapshot>(raw.sabotagesJson),
+    damagedSystems: parseJsonArraySafe<InvasionDamagedSystemSnapshot>(
+      raw.damagedSystemsJson
+    ),
+    objectives: parseJsonArraySafe<InvasionObjectiveSnapshot>(
+      raw.objectivesJson
+    ),
+    sabotageDevices: parseJsonArraySafe<InvasionSabotageDeviceSnapshot>(
+      raw.sabotageDevicesJson
+    ),
+    participation: parseJsonArraySafe<InvasionPlayerParticipationSnapshot>(
+      raw.participationJson
+    ),
+    history: parseJsonArraySafe<InvasionHistoryEntry>(raw.invasionHistoryJson),
+    lightingBlackoutActive: Boolean(raw.lightingBlackoutActive),
+    commsBlackoutActive: Boolean(raw.commsBlackoutActive),
+    medicalSupportDegraded: Boolean(raw.medicalSupportDegraded),
+    securityBarriersCompromised: Boolean(raw.securityBarriersCompromised),
+  };
+}
+
+export function createInitialMissionProgressionSnapshot(): OnlineMissionProgressionSnapshot {
+  return {
+    serverClockMs: 0,
+    dailyCycleId: 'DAY-0',
+    dailyResetsInMs: 86400000,
+    weeklyCycleId: 'WEEK-0',
+    weeklyResetsInMs: 604800000,
+    persistenceMode: 'SESSION_MEMORY_ONLY',
+    activeOperationId: '',
+    activeOperation: null,
+    completedOperationsCount: 0,
+    coopContributions: [],
+    playersByPlayerId: {},
+  };
+}
+
+function extractMissionProgressionSnapshot(
+  rawState: RawColyseusArenaState | undefined
+): OnlineMissionProgressionSnapshot {
+  const raw = rawState?.missionsProgression;
+  if (!raw) {
+    return createInitialMissionProgressionSnapshot();
+  }
+
+  let activeOperation: RoomOperationRuntimeSnapshot | null = null;
+  if (typeof raw.activeOperationJson === 'string' && raw.activeOperationJson !== 'null') {
+    try {
+      const parsed = JSON.parse(raw.activeOperationJson);
+      if (parsed && typeof parsed === 'object') {
+        activeOperation = parsed as RoomOperationRuntimeSnapshot;
+      }
+    } catch {
+      activeOperation = null;
+    }
+  }
+
+  const serverClockMs =
+    typeof raw.serverClockMs === 'number' && raw.serverClockMs > 0
+      ? raw.serverClockMs
+      : Date.now();
+  const cycleInfo = computeServerContractCycleInfo(serverClockMs);
+  const invPhase = rawState?.invasion?.phase;
+  const emergencyActive =
+    invPhase === 'ALERT' ||
+    invPhase === 'PREPARATION' ||
+    invPhase === 'BREACH' ||
+    invPhase === 'INVASION' ||
+    invPhase === 'CONTAINMENT' ||
+    invPhase === 'RECOVERY';
+
+  const playersByPlayerId: Record<string, PlayerProgressionSummarySnapshot> = {};
+  if (typeof raw.playersProgressionJson === 'string') {
+    try {
+      const parsed = JSON.parse(raw.playersProgressionJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [pid, rawEntry] of Object.entries(parsed)) {
+          if (rawEntry && typeof rawEntry === 'object') {
+            playersByPlayerId[pid] = hydratePlayerProgressionFromWire(
+              rawEntry as
+                | CompactPlayerProgressionWire
+                | PlayerProgressionSummarySnapshot,
+              cycleInfo,
+              emergencyActive
+            );
+          }
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+
+  return {
+    serverClockMs:
+      typeof raw.serverClockMs === 'number' ? raw.serverClockMs : 0,
+    dailyCycleId:
+      typeof raw.dailyCycleId === 'string' ? raw.dailyCycleId : 'DAY-0',
+    dailyResetsInMs:
+      typeof raw.dailyResetsInMs === 'number'
+        ? Math.max(0, raw.dailyResetsInMs)
+        : 86400000,
+    weeklyCycleId:
+      typeof raw.weeklyCycleId === 'string' ? raw.weeklyCycleId : 'WEEK-0',
+    weeklyResetsInMs:
+      typeof raw.weeklyResetsInMs === 'number'
+        ? Math.max(0, raw.weeklyResetsInMs)
+        : 604800000,
+    persistenceMode:
+      raw.persistenceMode === 'FIRESTORE_ACTIVE'
+        ? 'FIRESTORE_ACTIVE'
+        : 'SESSION_MEMORY_ONLY',
+    activeOperationId:
+      typeof raw.activeOperationId === 'string' ? raw.activeOperationId : '',
+    activeOperation,
+    completedOperationsCount:
+      typeof raw.completedOperationsCount === 'number'
+        ? Math.max(0, raw.completedOperationsCount)
+        : 0,
+    coopContributions: parseJsonArraySafe<CoopContributionSummaryEntry>(
+      raw.coopContributionsJson
+    ),
+    playersByPlayerId,
+  };
+}
+
 function createInitialSnapshot(): OnlineSessionSnapshot {
   const endpoints = resolveColyseusEndpoints();
   return {
@@ -1150,6 +1479,8 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     safeZoneRadius: SAFE_ZONE_CONFIG.radiusPx,
     stationLayoutActive: false,
     stationSystems: createInitialStationSystemsSnapshot(),
+    invasion: createInitialInvasionSnapshot(),
+    missionsProgression: createInitialMissionProgressionSnapshot(),
     players: [],
     polygons: [],
     enemies: [],
@@ -1696,6 +2027,8 @@ const VALID_GROUND_ENEMY_CLASSES: ReadonlySet<string> = new Set([
   'HEAVY',
   'SNIPER',
   'SUPPORT_ENGINEER',
+  'SABOTEUR',
+  'DEMOLITION',
 ]);
 
 const VALID_GROUND_ENEMY_AI_STATES: ReadonlySet<string> = new Set([
@@ -1730,6 +2063,8 @@ const VALID_GROUND_ENEMY_TELEGRAPH_KINDS: ReadonlySet<string> = new Set([
   'HEAVY_SLAM',
   'SNIPER_LASER',
   'BARRIER_DEPLOY',
+  'SABOTAGE_CHANNEL',
+  'DEMOLITION_CHARGE',
 ]);
 
 function extractGroundEnemiesList(
@@ -1745,8 +2080,8 @@ function extractGroundEnemiesList(
 
   rawState.groundEnemies.forEach((enemy, key) => {
     const rawClass = enemy.classId || 'RIFLEMAN';
-    const classId: GroundEnemyClassId = VALID_GROUND_ENEMY_CLASSES.has(rawClass)
-      ? (rawClass as GroundEnemyClassId)
+    const classId: AnyGroundEnemyClassId = VALID_GROUND_ENEMY_CLASSES.has(rawClass)
+      ? (rawClass as AnyGroundEnemyClassId)
       : 'RIFLEMAN';
     const rawAi = enemy.aiState || 'PATROL';
     const aiState: GroundEnemyAIState = VALID_GROUND_ENEMY_AI_STATES.has(rawAi)
@@ -1759,9 +2094,9 @@ function extractGroundEnemiesList(
       ? (rawAnim as GroundEnemyAnimState)
       : 'IDLE';
     const rawTele = enemy.telegraphKind || 'NONE';
-    const telegraphKind: GroundEnemyTelegraphKind =
+    const telegraphKind: ExtendedGroundEnemyTelegraphKind =
       VALID_GROUND_ENEMY_TELEGRAPH_KINDS.has(rawTele)
-        ? (rawTele as GroundEnemyTelegraphKind)
+        ? (rawTele as ExtendedGroundEnemyTelegraphKind)
         : 'NONE';
 
     list.push({
@@ -1796,6 +2131,7 @@ function extractGroundEnemiesList(
           ? enemy.telegraphRangePx
           : 0,
       hasDefensiveBuff: Boolean(enemy.hasDefensiveBuff),
+      isInvasionUnit: Boolean(enemy.isInvasionUnit),
     });
   });
 
@@ -1856,6 +2192,12 @@ function mapConnectionErrorToSpanish(
         ? error
         : '';
 
+  if (rawMessage.includes('AUTH_IMPERSONATION_BLOCKED')) {
+    return 'El servidor rechazó un intento de suplantación de identidad. Inicia sesión con tu cuenta o accede como invitado.';
+  }
+  if (rawMessage.includes('AUTH_INVALID')) {
+    return 'Tu sesión de cuenta expiró o no es válida. Vuelve a iniciar sesión e inténtalo de nuevo.';
+  }
   if (
     rawMessage.includes('ROOM_FULL') ||
     rawMessage.includes('is full') ||
@@ -1896,10 +2238,12 @@ type EmbarkResultListener = (payload: EmbarkResultPayload) => void;
 export interface CreatePrivateRoomOptions {
   readonly stationMode?: boolean;
   readonly endpointOverride?: string;
+  readonly accessToken?: string;
 }
 
 export interface JoinRoomOptions {
   readonly endpointOverride?: string;
+  readonly accessToken?: string;
 }
 
 /**
@@ -1990,10 +2334,14 @@ export class OnlineRoomService {
 
     try {
       const client = new Client(endpoints.wsEndpoint);
-      const room = await client.create(ARENA_ROOM_NAME, {
+      const createPayload: Record<string, unknown> = {
         name: safeName,
         stationMode,
-      });
+      };
+      if (options?.accessToken && options.accessToken.trim().length > 0) {
+        createPayload.accessToken = options.accessToken.trim();
+      }
+      const room = await client.create(ARENA_ROOM_NAME, createPayload);
       this.attachRoom(room, endpoints.label);
       return true;
     } catch (error) {
@@ -2129,7 +2477,11 @@ export class OnlineRoomService {
       }
 
       const client = new Client(activeEndpoints.wsEndpoint);
-      const room = await client.joinById(resolved.roomId, { name: safeName });
+      const joinPayload: Record<string, unknown> = { name: safeName };
+      if (options?.accessToken && options.accessToken.trim().length > 0) {
+        joinPayload.accessToken = options.accessToken.trim();
+      }
+      const room = await client.joinById(resolved.roomId, joinPayload);
       this.attachRoom(
         room,
         activeEndpoints.label,
@@ -2293,6 +2645,29 @@ export class OnlineRoomService {
     this.requestPilotCombatAction(payload);
   }
 
+  public requestInvasionAction(payload: InvasionActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.INVASION_ACTION, payload);
+  }
+
+  public sendInvasionAction(payload: InvasionActionPayload): void {
+    this.requestInvasionAction(payload);
+  }
+
+  public requestMissionProgressionAction(
+    payload: MissionProgressionActionPayload
+  ): void {
+    this.sendInGameMessage(
+      PHASE1_MESSAGE_TYPES.MISSION_PROGRESSION_ACTION,
+      payload
+    );
+  }
+
+  public sendMissionProgressionAction(
+    payload: MissionProgressionActionPayload
+  ): void {
+    this.requestMissionProgressionAction(payload);
+  }
+
   public async leaveRoom(): Promise<void> {
     await this.leaveRoomInternal(true);
     this.updateSnapshot({
@@ -2345,6 +2720,8 @@ export class OnlineRoomService {
       const groundEnemies = extractGroundEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
       const stationSystems = extractStationSystemsSnapshot(rawState);
+      const invasion = extractInvasionSnapshot(rawState);
+      const missionsProgression = extractMissionProgressionSnapshot(rawState);
       const hostSessionId = rawState?.hostSessionId || '';
       const phase: OnlineRoomPhase =
         rawState?.phase === 'IN_GAME' ||
@@ -2389,6 +2766,8 @@ export class OnlineRoomService {
             : SAFE_ZONE_CONFIG.radiusPx,
         stationLayoutActive: Boolean(rawState?.stationLayoutActive),
         stationSystems,
+        invasion,
+        missionsProgression,
         players,
         polygons,
         enemies,

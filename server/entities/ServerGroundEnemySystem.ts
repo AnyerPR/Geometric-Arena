@@ -26,7 +26,15 @@ import {
   type GroundEnemySpawnSlotSpec,
 } from '../../shared/config/GroundEnemyConfig';
 import {
+  getAnyGroundEnemyClassSpec,
+  type AnyGroundEnemyClassId,
+  type InvasionUnitClassSpec,
+} from '../../shared/config/StationInvasionConfig';
+import {
+  STATION_INTERIOR_DOORS,
   STATION_INTERIOR_TURRETS,
+  STATION_TERMINALS,
+  type StationTerminalId,
 } from '../../shared/config/SpaceStationConfig';
 import {
   type OnlineCombatEventInput,
@@ -58,7 +66,7 @@ export interface GroundEnemyAttackCycleState {
 export interface GroundEnemyServerRuntime {
   id: string;
   slot: GroundEnemySpawnSlotSpec;
-  spec: GroundEnemyClassSpec;
+  spec: InvasionUnitClassSpec;
   aiState: GroundEnemyAIState;
   animState: GroundEnemyAnimState;
   targetSessionId: string;
@@ -86,6 +94,15 @@ export interface GroundEnemyServerRuntime {
   lastProgressY: number;
   strafeSign: 1 | -1;
   attackCycle: GroundEnemyAttackCycleState;
+  // Etapa 5.3 — Invasiones y unidades especiales (Saboteador / Demolición)
+  isInvasionUnit: boolean;
+  invasionId: string;
+  hpMultiplier: number;
+  damageMultiplier: number;
+  assignedTerminalId?: StationTerminalId;
+  assignedDoorId?: string;
+  specialChannelElapsedMs: number;
+  specialCooldownRemainingMs: number;
 }
 
 export interface GroundEnemyProjectileMeta {
@@ -103,10 +120,27 @@ export interface ServerGroundEnemyHooks {
   onCombatEvent: (event: OnlineCombatEventInput) => void;
   onEnemyDefeatedReward?: (
     attacker: PlayerSchema,
-    enemySpec: GroundEnemyClassSpec,
+    enemySpec: InvasionUnitClassSpec,
     enemyName: string,
     x: number,
     y: number
+  ) => void;
+  onGroundEnemyDefeated?: (
+    state: ArenaRoomState,
+    enemy: GroundEnemySchema,
+    attacker: PlayerSchema | undefined,
+    isInvasionUnit: boolean
+  ) => void;
+  onSaboteurCompletedSabotage?: (
+    state: ArenaRoomState,
+    enemy: GroundEnemySchema,
+    terminalId: StationTerminalId
+  ) => void;
+  onDemolitionDamagedDoor?: (
+    state: ArenaRoomState,
+    enemy: GroundEnemySchema,
+    doorId: string,
+    damage: number
   ) => void;
 }
 
@@ -233,7 +267,7 @@ export class ServerGroundEnemySystem {
     connectedPlayerCount: number = 1,
     staggerIndex: number = 0
   ): GroundEnemySchema {
-    const spec = getGroundEnemyClassSpec(slot.classId);
+    const spec = getAnyGroundEnemyClassSpec(slot.classId);
     const scaledMaxHp = computeScaledGroundEnemyMaxHp(
       spec.baseMaxHp,
       connectedPlayerCount
@@ -263,6 +297,7 @@ export class ServerGroundEnemySystem {
     schemaEnemy.telegraphAngle = slot.guardAngleRad;
     schemaEnemy.telegraphRangePx = spec.weapon.rangePx;
     schemaEnemy.hasDefensiveBuff = false;
+    schemaEnemy.isInvasionUnit = false;
 
     state.groundEnemies.set(slot.id, schemaEnemy);
 
@@ -309,10 +344,177 @@ export class ServerGroundEnemySystem {
         nextBurstShotAtElapsedMs: 0,
         comboStep: 0,
       },
+      isInvasionUnit: false,
+      invasionId: '',
+      hpMultiplier: 1,
+      damageMultiplier: 1,
+      specialChannelElapsedMs: 0,
+      specialCooldownRemainingMs: 0,
     };
 
     this.enemies.set(slot.id, runtime);
     return schemaEnemy;
+  }
+
+  /**
+   * Etapa 5.3 — Despliega una unidad invasora autoritativa (6 clases base + Saboteador / Demolición)
+   * desde un punto de brecha válido, sin reaparición automática y con validaciones de zona protegida.
+   */
+  public spawnInvasionGroundEnemy(
+    state: ArenaRoomState,
+    options: {
+      readonly id: string;
+      readonly invasionId: string;
+      readonly classId: AnyGroundEnemyClassId;
+      readonly name: string;
+      readonly spawnX: number;
+      readonly spawnY: number;
+      readonly entryAngleRad: number;
+      readonly patrolWaypoints: readonly { readonly x: number; readonly y: number }[];
+      readonly hpMultiplier: number;
+      readonly damageMultiplier: number;
+      readonly assignedTerminalId?: StationTerminalId;
+      readonly assignedDoorId?: string;
+    }
+  ): GroundEnemySchema | null {
+    if (this.enemies.has(options.id) || state.groundEnemies.has(options.id)) {
+      return null;
+    }
+    if (
+      !isPointInsideStationHull(options.spawnX, options.spawnY) ||
+      isPointInGroundProtectedZone(options.spawnX, options.spawnY)
+    ) {
+      return null;
+    }
+
+    const spec = getAnyGroundEnemyClassSpec(options.classId);
+    const scaledMaxHp = Math.max(
+      35,
+      Math.round(spec.baseMaxHp * Math.max(0.75, Math.min(2.2, options.hpMultiplier)))
+    );
+
+    const schemaEnemy = new GroundEnemySchema();
+    schemaEnemy.id = options.id;
+    schemaEnemy.classId = options.classId;
+    schemaEnemy.name = options.name;
+    schemaEnemy.x = Math.round(options.spawnX * 100) / 100;
+    schemaEnemy.y = Math.round(options.spawnY * 100) / 100;
+    schemaEnemy.vx = 0;
+    schemaEnemy.vy = 0;
+    schemaEnemy.facingAngle = options.entryAngleRad;
+    schemaEnemy.aimAngle = options.entryAngleRad;
+    schemaEnemy.hp = scaledMaxHp;
+    schemaEnemy.maxHp = scaledMaxHp;
+    schemaEnemy.shieldHp = 0;
+    schemaEnemy.aiState = 'PATROL';
+    schemaEnemy.animState = 'RUN';
+    schemaEnemy.weaponId = spec.weapon.id;
+    schemaEnemy.magAmmo = spec.weapon.magSize;
+    schemaEnemy.maxMagAmmo = spec.weapon.magSize;
+    schemaEnemy.telegraphActive = false;
+    schemaEnemy.telegraphKind = 'NONE';
+    schemaEnemy.telegraphProgress = 0;
+    schemaEnemy.telegraphAngle = options.entryAngleRad;
+    schemaEnemy.telegraphRangePx = spec.weapon.rangePx;
+    schemaEnemy.hasDefensiveBuff = false;
+    schemaEnemy.isInvasionUnit = true;
+
+    state.groundEnemies.set(options.id, schemaEnemy);
+
+    const slot: GroundEnemySpawnSlotSpec = {
+      id: options.id,
+      classId:
+        options.classId === 'SABOTEUR' || options.classId === 'DEMOLITION'
+          ? 'RIFLEMAN'
+          : options.classId,
+      name: options.name,
+      sectorLabel: 'Invasión',
+      spawnX: options.spawnX,
+      spawnY: options.spawnY,
+      guardAngleRad: options.entryAngleRad,
+      patrolWaypoints: options.patrolWaypoints,
+      coverPoints: options.patrolWaypoints.slice(0, 2),
+    };
+
+    const runtime: GroundEnemyServerRuntime = {
+      id: options.id,
+      slot,
+      spec,
+      aiState: 'PATROL',
+      animState: 'RUN',
+      targetSessionId: '',
+      lastKnownTargetX: options.spawnX,
+      lastKnownTargetY: options.spawnY,
+      hasLastKnownTarget: false,
+      investigateRemainingMs: 0,
+      patrolWaypointIndex: 0,
+      guardPauseRemainingMs: 0,
+      attackCooldownRemainingMs: 250,
+      reloadRemainingMs: 0,
+      stunRemainingMs: 0,
+      hitFlashRemainingMs: 0,
+      retreatRemainingMs: 0,
+      dodgeCooldownRemainingMs: 900,
+      dodgeActiveRemainingMs: 0,
+      dodgeVelX: 0,
+      dodgeVelY: 0,
+      barrierCooldownRemainingMs: 1400,
+      buffCooldownRemainingMs: 900,
+      defensiveBuffRemainingMs: 0,
+      respawnRemainingMs: -1,
+      stuckTimerMs: 0,
+      lastProgressX: options.spawnX,
+      lastProgressY: options.spawnY,
+      strafeSign: this.enemies.size % 2 === 0 ? 1 : -1,
+      attackCycle: {
+        phase: 'NONE',
+        elapsedMs: 0,
+        startupMs: spec.weapon.startupMs,
+        activeWindowMs: spec.weapon.activeWindowMs,
+        recoveryMs: spec.weapon.recoveryMs,
+        lockedAimAngleRad: options.entryAngleRad,
+        damageAppliedInWindow: false,
+        burstShotsFired: 0,
+        nextBurstShotAtElapsedMs: 0,
+        comboStep: 0,
+      },
+      isInvasionUnit: true,
+      invasionId: options.invasionId,
+      hpMultiplier: options.hpMultiplier,
+      damageMultiplier: options.damageMultiplier,
+      assignedTerminalId: options.assignedTerminalId,
+      assignedDoorId: options.assignedDoorId,
+      specialChannelElapsedMs: 0,
+      specialCooldownRemainingMs: 1200,
+    };
+
+    this.enemies.set(options.id, runtime);
+    return schemaEnemy;
+  }
+
+  public getActiveInvasionEnemyCount(state: ArenaRoomState): number {
+    let count = 0;
+    this.enemies.forEach((rt) => {
+      if (!rt.isInvasionUnit) return;
+      const schemaEnemy = state.groundEnemies.get(rt.id);
+      if (schemaEnemy && schemaEnemy.hp > 0) {
+        count += 1;
+      }
+    });
+    return count;
+  }
+
+  public removeAllInvasionEnemies(state: ArenaRoomState): void {
+    const toRemove: string[] = [];
+    this.enemies.forEach((rt, id) => {
+      if (rt.isInvasionUnit) {
+        toRemove.push(id);
+      }
+    });
+    for (const id of toRemove) {
+      this.enemies.delete(id);
+      state.groundEnemies.delete(id);
+    }
   }
 
   /**
@@ -400,12 +602,15 @@ export class ServerGroundEnemySystem {
       const enemy = state.groundEnemies.get(rt.id);
       if (!enemy) return;
 
-      // Si fue derrotado, procesar temporizador de reaparición controlada
+      // Si fue derrotado, procesar temporizador de reaparición controlada (solo unidades base, no invasoras)
       if (enemy.hp <= 0) {
         enemy.animState = 'DEATH';
         enemy.telegraphActive = false;
         enemy.vx = 0;
         enemy.vy = 0;
+        if (rt.isInvasionUnit) {
+          return;
+        }
         if (rt.respawnRemainingMs > deltaTimeMs) {
           rt.respawnRemainingMs -= deltaTimeMs;
         } else if (rt.respawnRemainingMs > 0) {
@@ -568,6 +773,14 @@ export class ServerGroundEnemySystem {
       return;
     }
 
+    // Decrementar enfriamiento de habilidad especial de invasión (Saboteador / Demolición)
+    if (rt.specialCooldownRemainingMs > 0) {
+      rt.specialCooldownRemainingMs = Math.max(
+        0,
+        rt.specialCooldownRemainingMs - deltaTimeMs
+      );
+    }
+
     // 5. Selección de objetivo válido (pilotos a pie fuera de zonas protegidas)
     const targetInfo = this.selectBestPilotTarget(
       state,
@@ -575,6 +788,41 @@ export class ServerGroundEnemySystem {
       enemy,
       openDoorIds
     );
+
+    // 5b. Comportamiento dedicado del Saboteador (Etapa 5.3)
+    if (rt.spec.id === 'SABOTEUR') {
+      if (
+        this.stepSaboteurBehavior(
+          state,
+          rt,
+          enemy,
+          targetInfo,
+          deltaTimeMs,
+          dtSec,
+          openDoorIds
+        )
+      ) {
+        return;
+      }
+    }
+
+    // 5c. Comportamiento dedicado de la Unidad de Demolición (Etapa 5.3)
+    if (rt.spec.id === 'DEMOLITION') {
+      if (
+        this.stepDemolitionBehavior(
+          state,
+          rt,
+          enemy,
+          pilotCombatSystem,
+          targetInfo,
+          deltaTimeMs,
+          dtSec,
+          openDoorIds
+        )
+      ) {
+        return;
+      }
+    }
 
     // 6. Habilidades tácticas del Ingeniero de Apoyo (SUPPORT_ENGINEER)
     if (rt.spec.id === 'SUPPORT_ENGINEER') {
@@ -1039,10 +1287,14 @@ export class ServerGroundEnemySystem {
         return;
       }
 
+      const scaledMeleeDamage = Math.max(
+        1,
+        Math.round(w.damage * (rt.damageMultiplier || 1))
+      );
       const dmgResult = pilotCombatSystem.applyAuthoritativeDamageToPilot(
         state,
         player,
-        w.damage,
+        scaledMeleeDamage,
         `${enemy.name} (${w.name})`,
         { x: enemy.x, y: enemy.y },
         enemy.id
@@ -1155,7 +1407,7 @@ export class ServerGroundEnemySystem {
         ownerEnemyId: enemy.id,
         sourceName: `${enemy.name} (${w.name})`,
         weaponId: w.id,
-        damage: w.damage,
+        damage: Math.max(1, Math.round(w.damage * (rt.damageMultiplier || 1))),
         knockbackPx: w.knockbackPx,
         maxRangePx: w.rangePx,
         traveledPx: 0,
@@ -1592,7 +1844,9 @@ export class ServerGroundEnemySystem {
       enemy.animState = 'DEATH';
       enemy.vx = 0;
       enemy.vy = 0;
-      rt.respawnRemainingMs = GROUND_ENEMY_AI_CONFIG.defaultRespawnDelayMs;
+      rt.respawnRemainingMs = rt.isInvasionUnit
+        ? -1
+        : GROUND_ENEMY_AI_CONFIG.defaultRespawnDelayMs;
 
       if (attacker && this.hooks.onEnemyDefeatedReward) {
         this.hooks.onEnemyDefeatedReward(
@@ -1603,6 +1857,13 @@ export class ServerGroundEnemySystem {
           enemy.y
         );
       }
+
+      this.hooks.onGroundEnemyDefeated?.(
+        state,
+        enemy,
+        attacker,
+        rt.isInvasionUnit
+      );
 
       this.hooks.onCombatEvent({
         kind: 'GROUND_ENEMY_DEFEATED',
@@ -2041,6 +2302,277 @@ export class ServerGroundEnemySystem {
       if (p.connected) count += 1;
     });
     return count;
+  }
+
+  /**
+   * Etapa 5.3 — Comportamiento táctico del Saboteador (`SABOTEUR`):
+   *  - Se desplaza hacia una terminal/instalación objetivo para deshabilitarla temporalmente.
+   *  - Si es descubierto de cerca por un piloto o recibe daño, interrumpe el sabotaje y
+   *    retrocede o combate con su pistola disruptora.
+   */
+  private stepSaboteurBehavior(
+    state: ArenaRoomState,
+    rt: GroundEnemyServerRuntime,
+    enemy: GroundEnemySchema,
+    targetInfo: {
+      player: PlayerSchema;
+      distancePx: number;
+      hasLineOfSight: boolean;
+      angleToTarget: number;
+    } | null,
+    deltaTimeMs: number,
+    dtSec: number,
+    openDoorIds: ReadonlySet<string>
+  ): boolean {
+    const discoveredClose =
+      Boolean(targetInfo && targetInfo.hasLineOfSight && targetInfo.distancePx < 190) ||
+      rt.hitFlashRemainingMs > 0;
+
+    if (discoveredClose) {
+      if (rt.specialChannelElapsedMs > 0) {
+        rt.specialChannelElapsedMs = 0;
+        enemy.telegraphActive = false;
+        enemy.telegraphKind = 'NONE';
+        enemy.telegraphProgress = 0;
+      }
+      // Dejar que el flujo de combate normal gestione RETREAT o COMBAT
+      return false;
+    }
+
+    const terminalId: StationTerminalId =
+      rt.assignedTerminalId && rt.assignedTerminalId !== 'HANGAR_CONSOLE'
+        ? rt.assignedTerminalId
+        : 'OPERATIONS_CONSOLE';
+    const terminal = STATION_TERMINALS[terminalId];
+    if (!terminal || rt.specialCooldownRemainingMs > 0) {
+      return false;
+    }
+
+    const distToTerminal = distanceBetween(
+      enemy.x,
+      enemy.y,
+      terminal.x,
+      terminal.y
+    );
+
+    if (distToTerminal > 110) {
+      rt.specialChannelElapsedMs = 0;
+      enemy.telegraphActive = false;
+      this.transitionAIState(rt, enemy, 'APPROACH');
+      this.steerEnemyTowards(
+        enemy,
+        rt,
+        terminal.x,
+        terminal.y,
+        rt.spec.runSpeedPxPerSec,
+        dtSec,
+        openDoorIds
+      );
+      enemy.animState = 'RUN';
+      return true;
+    }
+
+    // Canalizando sabotaje sobre la terminal
+    const channelDurationMs = rt.spec.sabotageChannelMs ?? 2200;
+    rt.specialChannelElapsedMs += deltaTimeMs;
+    const progress = clamp(rt.specialChannelElapsedMs / channelDurationMs, 0, 1);
+
+    this.transitionAIState(rt, enemy, 'COMBAT');
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.animState = 'PREPARE';
+    enemy.facingAngle = Math.atan2(terminal.y - enemy.y, terminal.x - enemy.x);
+    enemy.aimAngle = enemy.facingAngle;
+    enemy.telegraphActive = true;
+    enemy.telegraphKind = 'SABOTAGE_CHANNEL';
+    enemy.telegraphProgress = Math.round(progress * 100) / 100;
+    enemy.telegraphAngle = enemy.facingAngle;
+    enemy.telegraphRangePx = 95;
+
+    if (rt.specialChannelElapsedMs >= channelDurationMs) {
+      rt.specialChannelElapsedMs = 0;
+      rt.specialCooldownRemainingMs = 9500;
+      enemy.telegraphActive = false;
+      enemy.telegraphKind = 'NONE';
+      enemy.telegraphProgress = 0;
+      enemy.animState = 'ATTACK';
+
+      this.hooks.onCombatEvent({
+        kind: 'SABOTEUR_TERMINAL_HIT',
+        sessionId: '',
+        enemyId: enemy.id,
+        x: terminal.x,
+        y: terminal.y,
+        radiusPx: 95,
+        colorHex: '#eab308',
+        label: `SABOTAJE EN ${terminal.shortLabel}`,
+      });
+
+      this.hooks.onSaboteurCompletedSabotage?.(state, enemy, terminalId);
+
+      // Tras sabotear, retrocede brevemente para recolocarse
+      rt.retreatRemainingMs = 1500;
+      this.transitionAIState(rt, enemy, 'RETREAT');
+    }
+
+    return true;
+  }
+
+  /**
+   * Etapa 5.3 — Comportamiento táctico de la Unidad de Demolición (`DEMOLITION`):
+   *  - Se dirige a compuertas interiores y accesos vulnerables.
+   *  - Telegrafía claramente una carga de demolición (`DEMOLITION_CHARGE`) antes de detonar.
+   *  - Daña temporalmente compuertas y a pilotos cercanos no protegidos; jamás destruye la estación.
+   */
+  private stepDemolitionBehavior(
+    state: ArenaRoomState,
+    rt: GroundEnemyServerRuntime,
+    enemy: GroundEnemySchema,
+    pilotCombatSystem: ServerPilotCombatSystem,
+    targetInfo: {
+      player: PlayerSchema;
+      distancePx: number;
+      hasLineOfSight: boolean;
+      angleToTarget: number;
+    } | null,
+    deltaTimeMs: number,
+    dtSec: number,
+    openDoorIds: ReadonlySet<string>
+  ): boolean {
+    // Si hay un piloto muy cerca (< 90 px) y no está ya cargando demolición, combate directo
+    if (
+      rt.specialChannelElapsedMs <= 0 &&
+      targetInfo &&
+      targetInfo.hasLineOfSight &&
+      targetInfo.distancePx <= 90
+    ) {
+      return false;
+    }
+
+    const targetDoor =
+      STATION_INTERIOR_DOORS.find(
+        (d) =>
+          d.id === rt.assignedDoorId &&
+          !d.connects.includes('HANGAR_MAIN')
+      ) ??
+      STATION_INTERIOR_DOORS.find(
+        (d) => !d.connects.includes('HANGAR_MAIN') && d.id === 'D-OPS-S'
+      );
+
+    if (!targetDoor || rt.specialCooldownRemainingMs > 0) {
+      return false;
+    }
+
+    const distToDoor = distanceBetween(
+      enemy.x,
+      enemy.y,
+      targetDoor.centerX,
+      targetDoor.centerY
+    );
+
+    if (distToDoor > 110 && rt.specialChannelElapsedMs <= 0) {
+      this.transitionAIState(rt, enemy, 'APPROACH');
+      this.steerEnemyTowards(
+        enemy,
+        rt,
+        targetDoor.centerX,
+        targetDoor.centerY,
+        rt.spec.walkSpeedPxPerSec,
+        dtSec,
+        openDoorIds
+      );
+      enemy.animState = 'WALK';
+      return true;
+    }
+
+    const chargeMs = rt.spec.demolitionChargeMs ?? 1450;
+    const blastRadius = rt.spec.demolitionBlastRadiusPx ?? 115;
+    const doorDamage = rt.spec.demolitionDoorDamage ?? 45;
+
+    if (rt.specialChannelElapsedMs === 0) {
+      this.hooks.onCombatEvent({
+        kind: 'GROUND_ENEMY_ATTACK_TELEGRAPH',
+        sessionId: '',
+        enemyId: enemy.id,
+        x: enemy.x,
+        y: enemy.y,
+        angleRad: Math.atan2(
+          targetDoor.centerY - enemy.y,
+          targetDoor.centerX - enemy.x
+        ),
+        radiusPx: blastRadius,
+        colorHex: '#fb7185',
+        weaponId: rt.spec.weapon.id,
+        label: '¡CARGA DE DEMOLICIÓN INMINENTE!',
+      });
+    }
+
+    rt.specialChannelElapsedMs += deltaTimeMs;
+    const progress = clamp(rt.specialChannelElapsedMs / chargeMs, 0, 1);
+
+    this.transitionAIState(rt, enemy, 'COMBAT');
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.animState = 'PREPARE';
+    enemy.facingAngle = Math.atan2(
+      targetDoor.centerY - enemy.y,
+      targetDoor.centerX - enemy.x
+    );
+    enemy.aimAngle = enemy.facingAngle;
+    enemy.telegraphActive = true;
+    enemy.telegraphKind = 'DEMOLITION_CHARGE';
+    enemy.telegraphProgress = Math.round(progress * 100) / 100;
+    enemy.telegraphAngle = enemy.facingAngle;
+    enemy.telegraphRangePx = blastRadius;
+
+    if (rt.specialChannelElapsedMs >= chargeMs) {
+      rt.specialChannelElapsedMs = 0;
+      rt.specialCooldownRemainingMs = 8500;
+      enemy.telegraphActive = false;
+      enemy.telegraphKind = 'NONE';
+      enemy.telegraphProgress = 0;
+      enemy.animState = 'ATTACK';
+
+      this.hooks.onCombatEvent({
+        kind: 'DEMOLITION_CHARGE_BLAST',
+        sessionId: '',
+        enemyId: enemy.id,
+        x: targetDoor.centerX,
+        y: targetDoor.centerY,
+        radiusPx: blastRadius,
+        colorHex: '#fb7185',
+        label: `CARGA DE DEMOLICIÓN EN ${targetDoor.id}`,
+      });
+
+      this.hooks.onDemolitionDamagedDoor?.(state, enemy, targetDoor.id, doorDamage);
+
+      // Daño en área a pilotos cercanos no protegidos que no esquiven
+      const blastDmg = Math.max(
+        1,
+        Math.round(rt.spec.weapon.damage * (rt.damageMultiplier || 1))
+      );
+      state.players.forEach((player) => {
+        if (isPilotInGroundProtectedZone(player)) return;
+        const d = distanceBetween(
+          targetDoor.centerX,
+          targetDoor.centerY,
+          player.x,
+          player.y
+        );
+        if (d <= blastRadius) {
+          pilotCombatSystem.applyAuthoritativeDamageToPilot(
+            state,
+            player,
+            blastDmg,
+            `${enemy.name} (Carga de Demolición)`,
+            { x: targetDoor.centerX, y: targetDoor.centerY },
+            enemy.id
+          );
+        }
+      });
+    }
+
+    return true;
   }
 
   private transitionAIState(

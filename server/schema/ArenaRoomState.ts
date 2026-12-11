@@ -1,4 +1,4 @@
-import { schema, t, type SchemaType } from '@colyseus/schema';
+import { Encoder, schema, t, type SchemaType } from '@colyseus/schema';
 import { ARENA_CONFIG } from '../../shared/config/ArenaConfig';
 import { INITIAL_EVOLUTION_ID } from '../../shared/config/EvolutionConfig';
 import { calculateRequiredXpForLevel } from '../../shared/config/ExperienceConfig';
@@ -7,6 +7,10 @@ import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import { PILOT_BASE_MAX_HP } from '../../shared/config/SpaceStationConfig';
 import { BASE_WEAPON_HEAT_CONFIG } from '../../shared/config/WeaponHeatConfig';
 import { MAX_ROOM_PLAYERS } from '../../shared/protocol/GameProtocol';
+
+if (Encoder.BUFFER_SIZE < 64 * 1024) {
+  Encoder.BUFFER_SIZE = 64 * 1024;
+}
 
 const INITIAL_LEVEL_XP_REQ = calculateRequiredXpForLevel(1);
 
@@ -250,6 +254,7 @@ export const GroundEnemySchema = schema(
     telegraphAngle: t.number().default(0),
     telegraphRangePx: t.uint16().default(0),
     hasDefensiveBuff: t.boolean().default(false),
+    isInvasionUnit: t.boolean().default(false),
   },
   'GroundEnemySchema'
 );
@@ -359,6 +364,66 @@ export const StationSystemsSchema = schema(
 export type StationSystemsSchema = SchemaType<typeof StationSystemsSchema>;
 
 /**
+ * Sub-esquema autoritativo de Invasiones, Emergencias y Defensa de Aegis-Hex (Etapa 5.3).
+ * Separado de ArenaRoomState y StationSystemsSchema para respetar holgadamente el límite de 63 campos.
+ */
+export const StationInvasionSchema = schema(
+  {
+    invasionId: t.string().default(''),
+    phase: t.string().default('STANDBY'),
+    intensity: t.string().default('NORMAL'),
+    threatLevel: t.uint8().default(0),
+    phaseRemainingMs: t.uint32().default(0),
+    nextInvasionCooldownMs: t.uint32().default(65000),
+    activeSectorId: t.string().default(''),
+    activeSectorLabel: t.string().default('Estación en Calma'),
+    invadersSpawnedTotal: t.uint16().default(0),
+    invadersRemaining: t.uint16().default(0),
+    invadersDefeated: t.uint16().default(0),
+    lightingBlackoutActive: t.boolean().default(false),
+    commsBlackoutActive: t.boolean().default(false),
+    medicalSupportDegraded: t.boolean().default(false),
+    securityBarriersCompromised: t.boolean().default(false),
+    breachesJson: t.string().default('[]'),
+    sabotagesJson: t.string().default('[]'),
+    damagedSystemsJson: t.string().default('[]'),
+    objectivesJson: t.string().default('[]'),
+    sabotageDevicesJson: t.string().default('[]'),
+    participationJson: t.string().default('[]'),
+    invasionHistoryJson: t.string().default('[]'),
+  },
+  'StationInvasionSchema'
+);
+
+export type StationInvasionSchema = SchemaType<typeof StationInvasionSchema>;
+
+/**
+ * Sub-esquema autoritativo de Misiones, Operaciones Multifase, Contratos y Reputación de Aegis-Hex (Etapa 5.4).
+ * Separado de PlayerSchema (63/63) y StationSystemsSchema para mantener holgura de campos Colyseus.
+ */
+export const StationMissionsProgressionSchema = schema(
+  {
+    serverClockMs: t.number().default(0),
+    dailyCycleId: t.string().default('DAY-0'),
+    dailyResetsInMs: t.uint32().default(86400000),
+    weeklyCycleId: t.string().default('WEEK-0'),
+    weeklyResetsInMs: t.uint32().default(604800000),
+    persistenceMode: t.string().default('SESSION_MEMORY_ONLY'),
+    activeOperationId: t.string().default(''),
+    activeOperationJson: t.string().default('null'),
+    completedOperationsCount: t.uint16().default(0),
+    coopContributionsJson: t.string().default('[]'),
+    roomContractsJson: t.string().default('[]'),
+    playersProgressionJson: t.string().default('{}'),
+  },
+  'StationMissionsProgressionSchema'
+);
+
+export type StationMissionsProgressionSchema = SchemaType<
+  typeof StationMissionsProgressionSchema
+>;
+
+/**
  * Estado autoritativo compartido de una sala cooperativa privada.
  */
 export const ArenaRoomState = schema(
@@ -374,6 +439,8 @@ export const ArenaRoomState = schema(
     safeZoneRadius: t.uint16().default(SAFE_ZONE_CONFIG.radiusPx),
     stationLayoutActive: t.boolean().default(false),
     stationSystems: StationSystemsSchema,
+    invasion: StationInvasionSchema,
+    missionsProgression: StationMissionsProgressionSchema,
     players: t.map(PlayerSchema),
     polygons: t.map(PolygonSchema),
     enemies: t.map(EnemySchema),

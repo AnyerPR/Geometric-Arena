@@ -9,9 +9,11 @@ import {
   type RoomResolveResponse,
 } from '../../shared/protocol/GameProtocol';
 import { type ServerConfigSpec } from '../config/ServerConfig';
+import { getSharedAccountAuthService } from '../auth/AccountAuthService';
 import { type ArenaRoomMetadata } from '../rooms/ArenaRoom';
 import { RoomCodeRegistry } from '../rooms/RoomCodeRegistry';
 import { SlidingWindowRateLimiter } from '../validation/MessageValidator';
+import { registerAccountRoutes } from './AccountRoutes';
 
 function sendApiError(
   res: Response,
@@ -65,15 +67,16 @@ function isOriginAllowed(
 }
 
 /**
- * Crea la aplicación Express que expone las rutas HTTP de salud y resolución
- * de códigos de sala privada (sin importar Phaser ni código del navegador).
+ * Crea la aplicación Express que expone las rutas HTTP de salud, cuentas propias (Etapa 6)
+ * y resolución de códigos de sala privada (sin importar Phaser ni código del navegador).
  */
 export function createHttpApp(config: ServerConfigSpec): Express {
   const app = express();
   const resolveRateLimiter = new SlidingWindowRateLimiter(30, 10_000);
+  const authService = getSharedAccountAuthService();
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16kb' }));
+  app.use(express.json({ limit: '32kb' }));
   app.use(
     cors({
       origin: (origin, callback) => {
@@ -83,8 +86,14 @@ export function createHttpApp(config: ServerConfigSpec): Express {
         }
         callback(null, false);
       },
-      methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Accept', 'Cache-Control', 'Pragma'],
+      methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+      allowedHeaders: [
+        'Content-Type',
+        'Accept',
+        'Authorization',
+        'Cache-Control',
+        'Pragma',
+      ],
     })
   );
 
@@ -93,11 +102,15 @@ export function createHttpApp(config: ServerConfigSpec): Express {
     res.json({
       ok: true,
       service: 'hex-arena-colyseus',
-      phase: 1,
+      phase: 6,
       activeRooms: RoomCodeRegistry.getActiveRoomCount(),
       maxPlayers: config.maxPlayersPerRoom,
+      accountStorageMode: authService.storageMode,
+      firestoreConfigured: authService.store.firestoreConfigured,
     });
   });
+
+  registerAccountRoutes(app, authService);
 
   app.get('/api/rooms/resolve/:code', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');

@@ -1,12 +1,14 @@
 import Phaser from 'phaser';
 import {
-  getGroundEnemyClassSpec,
   type GroundEnemyAIState,
   type GroundEnemyAnimState,
-  type GroundEnemyClassId,
-  type GroundEnemyClassSpec,
-  type GroundEnemyTelegraphKind,
 } from '../../../shared/config/GroundEnemyConfig';
+import {
+  getAnyGroundEnemyClassSpec,
+  type AnyGroundEnemyClassId,
+  type ExtendedGroundEnemyTelegraphKind,
+  type InvasionUnitClassSpec,
+} from '../../../shared/config/StationInvasionConfig';
 import { type OnlineGroundEnemySnapshot } from '../../network/ColyseusClient';
 
 const DEPTH_GROUND_ENEMY_TELEGRAPH = 28.4;
@@ -48,8 +50,8 @@ export class GroundEnemyEntity {
   private readonly nameLabel: Phaser.GameObjects.Text;
   private readonly stateLabel: Phaser.GameObjects.Text;
 
-  private classId: GroundEnemyClassId;
-  private spec: GroundEnemyClassSpec;
+  private classId: AnyGroundEnemyClassId;
+  private spec: InvasionUnitClassSpec;
   private x: number;
   private y: number;
   private targetX: number;
@@ -62,11 +64,12 @@ export class GroundEnemyEntity {
   private aiState: GroundEnemyAIState = 'PATROL';
   private animState: GroundEnemyAnimState = 'IDLE';
   private telegraphActive: boolean = false;
-  private telegraphKind: GroundEnemyTelegraphKind = 'NONE';
+  private telegraphKind: ExtendedGroundEnemyTelegraphKind = 'NONE';
   private telegraphProgress: number = 0;
   private telegraphAngle: number = 0;
   private telegraphRangePx: number = 0;
   private hasDefensiveBuff: boolean = false;
+  private isInvasionUnit: boolean = false;
   private walkPhaseRad: number = 0;
   private pulseClockMs: number = 0;
   private attackSwingTimerMs: number = 0;
@@ -76,7 +79,7 @@ export class GroundEnemyEntity {
     this.scene = scene;
     this.id = snapshot.id;
     this.classId = snapshot.classId;
-    this.spec = getGroundEnemyClassSpec(snapshot.classId);
+    this.spec = getAnyGroundEnemyClassSpec(snapshot.classId);
     this.x = snapshot.x;
     this.y = snapshot.y;
     this.targetX = snapshot.x;
@@ -127,7 +130,7 @@ export class GroundEnemyEntity {
   public applySnapshot(snapshot: OnlineGroundEnemySnapshot): void {
     if (snapshot.classId !== this.classId) {
       this.classId = snapshot.classId;
-      this.spec = getGroundEnemyClassSpec(snapshot.classId);
+      this.spec = getAnyGroundEnemyClassSpec(snapshot.classId);
     }
     if (snapshot.hp < this.hp) {
       this.hitFlashTimerMs = 170;
@@ -151,6 +154,7 @@ export class GroundEnemyEntity {
     this.telegraphAngle = snapshot.telegraphAngle;
     this.telegraphRangePx = snapshot.telegraphRangePx;
     this.hasDefensiveBuff = snapshot.hasDefensiveBuff;
+    this.isInvasionUnit = Boolean(snapshot.isInvasionUnit);
   }
 
   public triggerSwingVisual(): void {
@@ -286,6 +290,44 @@ export class GroundEnemyEntity {
       g.arc(this.x, this.y, range, angle - halfArc, angle + halfArc, false);
       g.closePath();
       g.strokePath();
+      return;
+    }
+
+    if (this.telegraphKind === 'SABOTAGE_CHANNEL') {
+      const ringRadius = Math.max(32, this.telegraphRangePx || 44);
+      const pulseAlpha =
+        0.4 + 0.45 * Math.abs(Math.sin(this.pulseClockMs * 0.014));
+      g.fillStyle(0xfacc15, 0.1 + progress * 0.16);
+      g.fillCircle(this.x, this.y, ringRadius);
+      g.lineStyle(2, 0xfde047, pulseAlpha);
+      g.strokeCircle(this.x, this.y, ringRadius);
+      // Arco de progreso de sabotaje
+      g.lineStyle(4, 0xfacc15, 0.95);
+      g.beginPath();
+      g.arc(
+        this.x,
+        this.y,
+        ringRadius + 5,
+        -Math.PI / 2,
+        -Math.PI / 2 + Math.PI * 2 * progress,
+        false
+      );
+      g.strokePath();
+      return;
+    }
+
+    if (this.telegraphKind === 'DEMOLITION_CHARGE') {
+      const blastRadius = Math.max(85, this.telegraphRangePx || 145);
+      const pulseAlpha =
+        0.45 + 0.45 * Math.abs(Math.sin(this.pulseClockMs * 0.02));
+      g.fillStyle(0xef4444, 0.12 + progress * 0.18);
+      g.fillCircle(this.x, this.y, blastRadius);
+      g.fillStyle(0xf97316, 0.22 + progress * 0.28);
+      g.fillCircle(this.x, this.y, blastRadius * progress);
+      g.lineStyle(2.5, 0xfb923c, pulseAlpha);
+      g.strokeCircle(this.x, this.y, blastRadius);
+      g.lineStyle(2, 0xfef08a, 0.85);
+      g.strokeCircle(this.x, this.y, blastRadius * progress);
     }
   }
 
@@ -315,6 +357,13 @@ export class GroundEnemyEntity {
     if (this.hasDefensiveBuff || this.shieldHp > 0) {
       g.lineStyle(2, 0x2dd4bf, 0.8);
       g.strokeCircle(this.x, this.y, r + 6);
+    }
+
+    // 2b. Anillo táctico de unidad de invasión (Etapa 5.3)
+    if (this.isInvasionUnit) {
+      const invPulse = 0.45 + 0.4 * Math.abs(Math.sin(this.pulseClockMs * 0.01));
+      g.lineStyle(1.6, 0xf43f5e, invPulse);
+      g.strokeCircle(this.x, this.y, r + 9);
     }
 
     // 3. Piernas animadas (paso alterno al caminar/correr)
@@ -393,6 +442,28 @@ export class GroundEnemyEntity {
       g.strokePath();
       g.fillStyle(weaponColor, 0.95);
       g.fillCircle(muzzleX, muzzleY, 3.2);
+    } else if (this.classId === 'SABOTEUR') {
+      // Pistola disruptora compacta + baliza de interferencia amarilla
+      const muzzleX = handX + cosA * 15;
+      const muzzleY = handY + sinA * 15;
+      g.lineStyle(3, 0x1e293b, 1);
+      g.beginPath();
+      g.moveTo(handX, handY);
+      g.lineTo(muzzleX, muzzleY);
+      g.strokePath();
+      g.fillStyle(0xfacc15, 0.98);
+      g.fillCircle(muzzleX, muzzleY, 3.2);
+    } else if (this.classId === 'DEMOLITION') {
+      // Lanzador de cargas de brecha pesado con núcleo incandescente
+      const muzzleX = handX + cosA * 22;
+      const muzzleY = handY + sinA * 22;
+      g.lineStyle(5.5, 0x450a0a, 1);
+      g.beginPath();
+      g.moveTo(handX, handY);
+      g.lineTo(muzzleX, muzzleY);
+      g.strokePath();
+      g.fillStyle(0xf97316, 0.98);
+      g.fillCircle(muzzleX, muzzleY, 4.2);
     } else {
       // RIFLEMAN / SUPPORT_ENGINEER: rifle o pistola táctica de energía
       const len = this.classId === 'RIFLEMAN' ? 20 : 14;
@@ -423,6 +494,42 @@ export class GroundEnemyEntity {
           )
         );
       }
+      g.fillPoints(pts, true);
+      g.strokePoints(pts, true);
+    } else if (this.classId === 'DEMOLITION') {
+      // Octágono acorazado de demolición con franja de carga explosiva
+      const pts: Phaser.Math.Vector2[] = [];
+      for (let i = 0; i < 8; i += 1) {
+        const a = rot + (i * Math.PI) / 4;
+        pts.push(
+          new Phaser.Math.Vector2(
+            this.x + Math.cos(a) * r,
+            this.y + Math.sin(a) * r
+          )
+        );
+      }
+      g.fillPoints(pts, true);
+      g.strokePoints(pts, true);
+    } else if (this.classId === 'SABOTEUR') {
+      // Chevron triangular sigiloso
+      const pts: Phaser.Math.Vector2[] = [
+        new Phaser.Math.Vector2(
+          this.x + cosA * (r * 1.25),
+          this.y + sinA * (r * 1.25)
+        ),
+        new Phaser.Math.Vector2(
+          this.x - cosA * (r * 0.85) + perpX * (r * 1.05),
+          this.y - sinA * (r * 0.85) + perpY * (r * 1.05)
+        ),
+        new Phaser.Math.Vector2(
+          this.x - cosA * (r * 0.45),
+          this.y - sinA * (r * 0.45)
+        ),
+        new Phaser.Math.Vector2(
+          this.x - cosA * (r * 0.85) - perpX * (r * 1.05),
+          this.y - sinA * (r * 0.85) - perpY * (r * 1.05)
+        ),
+      ];
       g.fillPoints(pts, true);
       g.strokePoints(pts, true);
     } else if (this.classId === 'ASSAULTER' || this.classId === 'SNIPER') {
