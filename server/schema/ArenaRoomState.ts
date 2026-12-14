@@ -154,8 +154,8 @@ export const PlayerSchema = schema(
     parryCooldownRemainingMs: t.uint16().default(0),
     parryPerfectCount: t.uint16().default(0),
 
-    // Habilidad especial de evolución [ESPACIO]
-    abilityStatus: t.string().default('LOCKED'),
+    // Habilidad especial de evolución [ESPACIO] (tanque inicial incluye Impulso Cinético)
+    abilityStatus: t.string().default('READY'),
     abilityActiveRemainingMs: t.uint16().default(0),
     abilityCooldownRemainingMs: t.uint16().default(0),
     abilityShieldCurrent: t.uint16().default(0),
@@ -424,6 +424,30 @@ export type StationMissionsProgressionSchema = SchemaType<
 >;
 
 /**
+ * Sub-esquema autoritativo de la Campaña Cooperativa por Fases y Puntos de Acceso de Aegis-Hex.
+ * Separado de ArenaRoomState / PlayerSchema para respetar holgadamente el límite de 63 campos de Colyseus.
+ */
+export const StationCampaignSchema = schema(
+  {
+    active: t.boolean().default(false),
+    campaignId: t.string().default('AEGIS_CAMPAIGN_ACT_1'),
+    currentPhaseId: t.string().default('PHASE_1_HANGAR_KEY'),
+    currentPhaseOrder: t.uint8().default(1),
+    hangarKeyGranted: t.boolean().default(false),
+    hangarDoorUnlocked: t.boolean().default(false),
+    hangarLiberated: t.boolean().default(false),
+    phaseProgressCurrent: t.uint16().default(0),
+    phaseProgressTarget: t.uint16().default(3),
+    phasesJson: t.string().default('[]'),
+    accessPointsJson: t.string().default('[]'),
+    lastEventBannerJson: t.string().default(''),
+  },
+  'StationCampaignSchema'
+);
+
+export type StationCampaignSchema = SchemaType<typeof StationCampaignSchema>;
+
+/**
  * Estado autoritativo compartido de una sala cooperativa privada.
  */
 export const ArenaRoomState = schema(
@@ -441,6 +465,7 @@ export const ArenaRoomState = schema(
     stationSystems: StationSystemsSchema,
     invasion: StationInvasionSchema,
     missionsProgression: StationMissionsProgressionSchema,
+    campaign: StationCampaignSchema,
     players: t.map(PlayerSchema),
     polygons: t.map(PolygonSchema),
     enemies: t.map(EnemySchema),

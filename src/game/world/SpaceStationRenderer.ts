@@ -29,6 +29,10 @@ import {
   type InvasionPhase,
   type InvasionSabotageDeviceSnapshot,
 } from '../../../shared/config/StationInvasionConfig';
+import {
+  CAMPAIGN_HANGAR_DOOR_IDS,
+  type CampaignAccessPointSnapshot,
+} from '../../../shared/config/StationCampaignConfig';
 
 export interface StationBayVisualStatus {
   readonly bayIndex: number;
@@ -68,6 +72,8 @@ export interface StationRenderUpdateState {
   readonly sabotageDevices?: readonly InvasionSabotageDeviceSnapshot[];
   readonly damagedSystems?: readonly InvasionDamagedSystemSnapshot[];
   readonly lightingBlackoutActive?: boolean;
+  readonly campaignAccessPoints?: readonly CampaignAccessPointSnapshot[];
+  readonly campaignHangarUnlocked?: boolean;
 }
 
 export interface MinimapRectPercent {
@@ -198,15 +204,37 @@ export class SpaceStationRenderer {
   private readonly blackoutOverlayGraphics: Phaser.GameObjects.Graphics;
   private readonly labels: Phaser.GameObjects.Text[] = [];
   private readonly bayOwnerLabels = new Map<number, Phaser.GameObjects.Text>();
+  private readonly bayOwnerLabelCache = new Map<
+    number,
+    { text: string; color: string; visible: boolean }
+  >();
+  private readonly statusByBayBuf = new Map<number, StationBayVisualStatus>();
+  private readonly trainingTargetMapBuf = new Map<
+    string,
+    TrainingTargetRuntimeSnapshot
+  >();
+  private readonly quadPts: Phaser.Math.Vector2[] = [
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+  ];
+  private readonly triPts: Phaser.Math.Vector2[] = [
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+  ];
   private readonly doorOpenProgress = new Map<string, number>();
+  private invasionOverlayHasContent = false;
+  private blackoutRenderedActive = false;
   private destroyed = false;
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
 
-    // Capas de profundidad ordenadas bajo/sobre naves y pilotos sin interferir con el HUD
-    this.staticFloorGraphics = scene.add.graphics().setDepth(-4);
-    this.dynamicBayGraphics = scene.add.graphics().setDepth(-2);
+    // Capas de profundidad ordenadas sobre el fondo base del mapa (0) y bajo muros (4), piloto (11) y enemigos terrestres (18.5)
+    this.staticFloorGraphics = scene.add.graphics().setDepth(1);
+    this.dynamicBayGraphics = scene.add.graphics().setDepth(2);
     this.staticWallGraphics = scene.add.graphics().setDepth(4);
     this.dynamicDoorShieldGraphics = scene.add.graphics().setDepth(6);
     this.invasionOverlayGraphics = scene.add.graphics().setDepth(7);
@@ -598,7 +626,7 @@ export class SpaceStationRenderer {
         })
         .setOrigin(0.5)
         .setAlpha(0.76)
-        .setDepth(-1);
+        .setDepth(2.5);
       this.labels.push(title);
 
       if (room.isRestricted) {
@@ -612,7 +640,7 @@ export class SpaceStationRenderer {
           })
           .setOrigin(0.5)
           .setAlpha(0.72)
-          .setDepth(-1);
+          .setDepth(2.5);
         this.labels.push(sub);
       }
     }
@@ -630,7 +658,7 @@ export class SpaceStationRenderer {
         })
         .setOrigin(0.5)
         .setAlpha(0.88)
-        .setDepth(-1);
+        .setDepth(2.5);
       this.labels.push(bayCode);
 
       const ownerLabel = this.scene.add
@@ -642,7 +670,7 @@ export class SpaceStationRenderer {
           strokeThickness: 3,
         })
         .setOrigin(0.5)
-        .setDepth(-1)
+        .setDepth(2.5)
         .setVisible(false);
       this.labels.push(ownerLabel);
       this.bayOwnerLabels.set(bay.index, ownerLabel);
@@ -782,12 +810,47 @@ export class SpaceStationRenderer {
     const dtSec = Math.max(0.001, Math.min(0.1, state.deltaMs / 1000));
     const pulse = 0.5 + 0.5 * Math.sin(state.timeMs * 0.006);
 
+    // Frustum culling basado en la cámara principal (con margen generoso para anillos/conos)
+    const camView = this.scene.cameras?.main?.worldView;
+    const hasCullRect =
+      Boolean(camView) &&
+      Number.isFinite(camView.width) &&
+      Number.isFinite(camView.height) &&
+      camView.width > 0 &&
+      camView.height > 0;
+    const viewLeft = hasCullRect ? camView.left : -1e9;
+    const viewRight = hasCullRect ? camView.right : 1e9;
+    const viewTop = hasCullRect ? camView.top : -1e9;
+    const viewBottom = hasCullRect ? camView.bottom : 1e9;
+
+    const isCircleVisible = (x: number, y: number, pad: number): boolean =>
+      !hasCullRect ||
+      (x + pad >= viewLeft &&
+        x - pad <= viewRight &&
+        y + pad >= viewTop &&
+        y - pad <= viewBottom);
+
+    const isRectVisible = (
+      minX: number,
+      maxX: number,
+      minY: number,
+      maxY: number,
+      pad: number
+    ): boolean =>
+      !hasCullRect ||
+      (maxX + pad >= viewLeft &&
+        minX - pad <= viewRight &&
+        maxY + pad >= viewTop &&
+        minY - pad <= viewBottom);
+
     // 1. Bahías dinámicas (dueños, resaltado local, arco de reparación pasiva)
     const bayG = this.dynamicBayGraphics;
     bayG.clear();
 
-    const statusByBay = new Map<number, StationBayVisualStatus>();
-    for (const status of state.bayStatuses) {
+    const statusByBay = this.statusByBayBuf;
+    statusByBay.clear();
+    for (let i = 0; i < state.bayStatuses.length; i += 1) {
+      const status = state.bayStatuses[i];
       statusByBay.set(status.bayIndex, status);
     }
 
@@ -796,7 +859,53 @@ export class SpaceStationRenderer {
       const ownerLabel = this.bayOwnerLabels.get(bay.index);
 
       if (!status) {
-        if (ownerLabel) ownerLabel.setVisible(false);
+        if (ownerLabel) {
+          const cached = this.bayOwnerLabelCache.get(bay.index);
+          if (!cached || cached.visible) {
+            ownerLabel.setVisible(false);
+            this.bayOwnerLabelCache.set(bay.index, {
+              text: cached?.text ?? '',
+              color: cached?.color ?? '#cbd5e1',
+              visible: false,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (ownerLabel) {
+        const suffix = status.isShipDocked
+          ? status.isRepairing
+            ? ' · REP'
+            : ' · ATRACADA'
+          : '';
+        const nextText = `${status.ownerName ?? bay.code}${suffix}`;
+        const nextColor = status.isLocalBay ? '#34d399' : '#cbd5e1';
+        const cached = this.bayOwnerLabelCache.get(bay.index);
+        if (!cached || cached.text !== nextText) {
+          ownerLabel.setText(nextText);
+        }
+        if (!cached || cached.color !== nextColor) {
+          ownerLabel.setColor(nextColor);
+        }
+        if (!cached || !cached.visible) {
+          ownerLabel.setVisible(true);
+        }
+        if (
+          !cached ||
+          cached.text !== nextText ||
+          cached.color !== nextColor ||
+          !cached.visible
+        ) {
+          this.bayOwnerLabelCache.set(bay.index, {
+            text: nextText,
+            color: nextColor,
+            visible: true,
+          });
+        }
+      }
+
+      if (!isCircleVisible(bay.shipX, bay.shipY, bay.bayRadiusPx + 90)) {
         continue;
       }
 
@@ -847,22 +956,13 @@ export class SpaceStationRenderer {
         );
         bayG.strokePath();
       }
-
-      if (ownerLabel) {
-        const suffix = status.isShipDocked
-          ? status.isRepairing
-            ? ' · REP'
-            : ' · ATRACADA'
-          : '';
-        ownerLabel
-          .setText(`${status.ownerName ?? bay.code}${suffix}`)
-          .setColor(status.isLocalBay ? '#34d399' : '#cbd5e1')
-          .setVisible(true);
-      }
     }
 
-    // 1b. Resaltado dinámico de las terminales funcionales de Hangar y Taller
+    // 1b. Resaltado dinámico de las terminales visibles en cámara
     for (const term of STATION_TERMINAL_LIST) {
+      if (!isCircleVisible(term.x, term.y, term.shipInteractionRadiusPx + 30)) {
+        continue;
+      }
       const isNearby = state.nearbyTerminalId === term.id;
       const isActive = state.activeTerminalId === term.id;
       const ringRadius =
@@ -891,24 +991,30 @@ export class SpaceStationRenderer {
       }
     }
 
-    // 1c. Anillo térmico del Reactor Central (2480, 2500) y sistemas de Seguridad (Cámaras y Torretas)
-    const reactorColor =
-      state.reactorStatus === 'CRITICAL'
-        ? 0xef4444
-        : state.reactorStatus === 'OVERDRIVE'
-          ? 0xf59e0b
-          : state.reactorStatus === 'SAFE_MODE'
-            ? 0x38bdf8
-            : state.reactorStatus === 'ELEVATED'
-              ? 0xfbbf24
-              : 0x10b981;
-    bayG.lineStyle(2.5, reactorColor, 0.35 + pulse * 0.35);
-    bayG.strokeCircle(2480, 2500, 74 + pulse * 6);
-    bayG.lineStyle(1.5, reactorColor, 0.2 + pulse * 0.18);
-    bayG.strokeCircle(2480, 2500, 108);
+    // 1c. Anillo térmico del Reactor Central (2480, 2500) solo si está en cámara
+    if (isCircleVisible(2480, 2500, 140)) {
+      const reactorColor =
+        state.reactorStatus === 'CRITICAL'
+          ? 0xef4444
+          : state.reactorStatus === 'OVERDRIVE'
+            ? 0xf59e0b
+            : state.reactorStatus === 'SAFE_MODE'
+              ? 0x38bdf8
+              : state.reactorStatus === 'ELEVATED'
+                ? 0xfbbf24
+                : 0x10b981;
+      bayG.lineStyle(2.5, reactorColor, 0.35 + pulse * 0.35);
+      bayG.strokeCircle(2480, 2500, 74 + pulse * 6);
+      bayG.lineStyle(1.5, reactorColor, 0.2 + pulse * 0.18);
+      bayG.strokeCircle(2480, 2500, 108);
+    }
 
-    // Conos de visión geométricos de las 6 Cámaras de Vigilancia
+    // Conos de visión geométricos de las 6 Cámaras de Vigilancia visibles en cámara
     for (const cam of STATION_SECURITY_CAMERAS) {
+      const coneRange = cam.rangePx * 0.65;
+      if (!isCircleVisible(cam.x, cam.y, coneRange + 24)) {
+        continue;
+      }
       const isCamActive = state.activeCameraIds
         ? state.activeCameraIds.has(cam.id)
         : true;
@@ -925,14 +1031,14 @@ export class SpaceStationRenderer {
         bayG.fillStyle(coneColor, 0.06 + pulse * 0.03);
         bayG.beginPath();
         bayG.moveTo(cam.x, cam.y);
-        bayG.arc(cam.x, cam.y, cam.rangePx * 0.65, startA, endA, false);
+        bayG.arc(cam.x, cam.y, coneRange, startA, endA, false);
         bayG.closePath();
         bayG.fillPath();
 
         bayG.lineStyle(1.2, coneColor, 0.28);
         bayG.beginPath();
         bayG.moveTo(cam.x, cam.y);
-        bayG.arc(cam.x, cam.y, cam.rangePx * 0.65, startA, endA, false);
+        bayG.arc(cam.x, cam.y, coneRange, startA, endA, false);
         bayG.closePath();
         bayG.strokePath();
       }
@@ -943,8 +1049,11 @@ export class SpaceStationRenderer {
       bayG.strokeCircle(cam.x, cam.y, 7);
     }
 
-    // 4 Torretas Interiores de Defensa (TUR-1..TUR-4)
+    // 4 Torretas Interiores de Defensa (TUR-1..TUR-4) visibles en cámara
     for (const turret of STATION_INTERIOR_TURRETS) {
+      if (!isCircleVisible(turret.x, turret.y, 72)) {
+        continue;
+      }
       const tState =
         state.turretStatesById?.[turret.id] ?? turret.defaultState;
       const tColor =
@@ -979,8 +1088,11 @@ export class SpaceStationRenderer {
       bayG.strokePath();
     }
 
-    // 1d. 4 Cápsulas Médicas en Enfermería (MED-1..MED-4)
+    // 1d. 4 Cápsulas Médicas en Enfermería (MED-1..MED-4) visibles en cámara
     for (const pod of STATION_MEDICAL_PODS) {
+      if (!isCircleVisible(pod.x, pod.y, pod.radiusPx + 32)) {
+        continue;
+      }
       const podSnap = state.medicalPodsById?.[pod.id];
       const podStatus = podSnap?.status ?? 'AVAILABLE';
       const podColor =
@@ -1002,7 +1114,6 @@ export class SpaceStationRenderer {
       bayG.lineStyle(2.5, podColor, 0.85 + pulse * 0.15);
       bayG.strokeCircle(pod.x, pod.y, pod.radiusPx);
 
-      // Símbolo de cruz interior de la cápsula
       bayG.fillStyle(podColor, 0.9);
       bayG.fillRect(pod.x - 8, pod.y - 2.5, 16, 5);
       bayG.fillRect(pod.x - 2.5, pod.y - 8, 5, 16);
@@ -1013,15 +1124,20 @@ export class SpaceStationRenderer {
       }
     }
 
-    // 1e. 3 Drones Holográficos del Simulador del Arsenal (HOLO-DRONE-1..3) con estado de daño y reconstrucción en tiempo real
-    const trainingTargetMap = new Map<string, TrainingTargetRuntimeSnapshot>();
+    // 1e. 3 Drones Holográficos del Simulador del Arsenal (reutilizando Map)
+    const trainingTargetMap = this.trainingTargetMapBuf;
+    trainingTargetMap.clear();
     if (state.trainingTargets) {
-      for (const target of state.trainingTargets) {
+      for (let i = 0; i < state.trainingTargets.length; i += 1) {
+        const target = state.trainingTargets[i];
         trainingTargetMap.set(target.id, target);
       }
     }
 
     for (const holo of ARSENAL_HOLO_TARGETS) {
+      if (!isCircleVisible(holo.worldX, holo.worldY, 48)) {
+        continue;
+      }
       const targetSnap = trainingTargetMap.get(holo.id);
       const isReconstructing = targetSnap?.status === 'RECONSTRUCTING';
       const isStunned = targetSnap?.status === 'STUNNED';
@@ -1050,7 +1166,6 @@ export class SpaceStationRenderer {
       );
       bayG.strokeCircle(holo.worldX, holo.worldY, 15 + pulse * 3);
 
-      // Silueta geométrica de dron holográfico (rombo táctico)
       bayG.lineStyle(2, droneFillColor, isReconstructing ? 0.32 : 0.9);
       bayG.beginPath();
       for (let i = 0; i < 4; i++) {
@@ -1066,7 +1181,6 @@ export class SpaceStationRenderer {
       bayG.closePath();
       bayG.strokePath();
 
-      // Barra de integridad [PRUEBA] sobre el objetivo de entrenamiento
       const barW = 34;
       const barH = 4;
       const barX = holo.worldX - barW / 2;
@@ -1087,7 +1201,7 @@ export class SpaceStationRenderer {
       }
     }
 
-    // 2. Animación de las 30 puertas interiores + Escudo Magnético Sur
+    // 2. Animación de las 30 puertas interiores + Escudo Magnético Sur (avanza estado siempre; solo dibuja las visibles)
     const dsG = this.dynamicDoorShieldGraphics;
     dsG.clear();
 
@@ -1101,16 +1215,21 @@ export class SpaceStationRenderer {
       const nextOpen =
         prevOpen + (targetOpen - prevOpen) * Math.min(1, dtSec * doorAnimRate);
       const clampedOpen = Math.abs(targetOpen - nextOpen) < 0.01 ? targetOpen : nextOpen;
-      this.doorOpenProgress.set(door.id, clampedOpen);
+      if (clampedOpen !== prevOpen) {
+        this.doorOpenProgress.set(door.id, clampedOpen);
+      }
+
+      const { minX, maxX, minY, maxY } = door.leafRect;
+      if (!isRectVisible(minX, maxX, minY, maxY, 32)) {
+        continue;
+      }
 
       const accent = isLocked
         ? 0xef4444
         : isForcedOpen
           ? 0x10b981
           : getDoorAccentColor(door.kind);
-      const { minX, maxX, minY, maxY } = door.leafRect;
 
-      // Indicador luminoso de umbral cuando la puerta está abierta
       if (clampedOpen > 0.15) {
         dsG.lineStyle(1.5, accent, 0.25 * clampedOpen);
         if (door.orientation === 'HORIZONTAL') {
@@ -1126,7 +1245,6 @@ export class SpaceStationRenderer {
         }
       }
 
-      // Hojas correderas dobles que se retraen hacia los marcos laterales
       const closedFraction = 1 - clampedOpen;
       if (closedFraction > 0.04) {
         const halfSpan = (door.widthPx / 2) * closedFraction;
@@ -1136,65 +1254,66 @@ export class SpaceStationRenderer {
         if (door.orientation === 'HORIZONTAL') {
           const leafH = maxY - minY - 4;
           const leafY = minY + 2;
-          // Hoja izquierda
           dsG.fillRect(minX, leafY, halfSpan, leafH);
           dsG.strokeRect(minX, leafY, halfSpan, leafH);
-          // Hoja derecha
           dsG.fillRect(maxX - halfSpan, leafY, halfSpan, leafH);
           dsG.strokeRect(maxX - halfSpan, leafY, halfSpan, leafH);
         } else {
           const leafW = maxX - minX - 4;
           const leafX = minX + 2;
-          // Hoja superior
           dsG.fillRect(leafX, minY, leafW, halfSpan);
           dsG.strokeRect(leafX, minY, leafW, halfSpan);
-          // Hoja inferior
           dsG.fillRect(leafX, maxY - halfSpan, leafW, halfSpan);
           dsG.strokeRect(leafX, maxY - halfSpan, leafW, halfSpan);
         }
       }
     }
 
-    // 3. Campo energético animado del Escudo Magnético Sur (`D-SHIELD-SUR`)
+    // 3. Campo energético animado del Escudo Magnético Sur (`D-SHIELD-SUR`) si está en cámara
     const sr = STATION_SOUTH_MAGNETIC_SHIELD.leafRect;
-    const sw = sr.maxX - sr.minX;
-    const sh = sr.maxY - sr.minY;
+    if (isRectVisible(sr.minX, sr.maxX, sr.minY, sr.maxY, 48)) {
+      const sw = sr.maxX - sr.minX;
+      const sh = sr.maxY - sr.minY;
 
-    dsG.fillStyle(0x0ea5e9, 0.16 + pulse * 0.14);
-    dsG.fillRect(sr.minX, sr.minY, sw, sh);
+      dsG.fillStyle(0x0ea5e9, 0.16 + pulse * 0.14);
+      dsG.fillRect(sr.minX, sr.minY, sw, sh);
 
-    dsG.lineStyle(2.5, 0x38bdf8, 0.65 + pulse * 0.3);
-    dsG.beginPath();
-    dsG.moveTo(sr.minX, sr.minY + 4);
-    dsG.lineTo(sr.maxX, sr.minY + 4);
-    dsG.moveTo(sr.minX, sr.maxY - 4);
-    dsG.lineTo(sr.maxX, sr.maxY - 4);
-    dsG.strokePath();
+      dsG.lineStyle(2.5, 0x38bdf8, 0.65 + pulse * 0.3);
+      dsG.beginPath();
+      dsG.moveTo(sr.minX, sr.minY + 4);
+      dsG.lineTo(sr.maxX, sr.minY + 4);
+      dsG.moveTo(sr.minX, sr.maxY - 4);
+      dsG.lineTo(sr.maxX, sr.maxY - 4);
+      dsG.strokePath();
 
-    // Onda sinusoidal de plasma recorriendo la barrera
-    dsG.lineStyle(2, 0xbae6fd, 0.72);
-    dsG.beginPath();
-    const waveMidY = (sr.minY + sr.maxY) / 2;
-    const phase = state.timeMs * 0.008;
-    for (let x = sr.minX; x <= sr.maxX; x += 20) {
-      const y = waveMidY + Math.sin((x - sr.minX) * 0.035 + phase) * 5;
-      if (x === sr.minX) {
-        dsG.moveTo(x, y);
-      } else {
-        dsG.lineTo(x, y);
+      dsG.lineStyle(2, 0xbae6fd, 0.72);
+      dsG.beginPath();
+      const waveMidY = (sr.minY + sr.maxY) / 2;
+      const phase = state.timeMs * 0.008;
+      for (let x = sr.minX; x <= sr.maxX; x += 20) {
+        const y = waveMidY + Math.sin((x - sr.minX) * 0.035 + phase) * 5;
+        if (x === sr.minX) {
+          dsG.moveTo(x, y);
+        } else {
+          dsG.lineTo(x, y);
+        }
       }
+      dsG.strokePath();
     }
-    dsG.strokePath();
 
-    // 4. Etapa 5.2 — Barreras energéticas temporales desplegadas por Ingenieros de Apoyo
+    // 4. Etapa 5.2 — Barreras energéticas temporales desplegadas por Ingenieros de Apoyo (sin asignaciones)
     if (state.groundBarriers && state.groundBarriers.length > 0) {
-      for (const barrier of state.groundBarriers) {
+      const q = this.quadPts;
+      for (let i = 0; i < state.groundBarriers.length; i += 1) {
+        const barrier = state.groundBarriers[i];
         if (barrier.hp <= 0 || barrier.remainingMs <= 0) continue;
+        const halfW = barrier.widthPx * 0.5;
+        if (!isCircleVisible(barrier.x, barrier.y, halfW + 24)) continue;
+
         const cosA = Math.cos(barrier.angleRad);
         const sinA = Math.sin(barrier.angleRad);
         const perpX = -sinA;
         const perpY = cosA;
-        const halfW = barrier.widthPx * 0.5;
         const halfT = barrier.thicknessPx * 0.5;
         const hpRatio = Phaser.Math.Clamp(
           barrier.hp / Math.max(1, barrier.maxHp),
@@ -1202,29 +1321,28 @@ export class SpaceStationRenderer {
           1
         );
 
-        const p1 = new Phaser.Math.Vector2(
+        q[0].set(
           barrier.x - cosA * halfT - perpX * halfW,
           barrier.y - sinA * halfT - perpY * halfW
         );
-        const p2 = new Phaser.Math.Vector2(
+        q[1].set(
           barrier.x + cosA * halfT - perpX * halfW,
           barrier.y + sinA * halfT - perpY * halfW
         );
-        const p3 = new Phaser.Math.Vector2(
+        q[2].set(
           barrier.x + cosA * halfT + perpX * halfW,
           barrier.y + sinA * halfT + perpY * halfW
         );
-        const p4 = new Phaser.Math.Vector2(
+        q[3].set(
           barrier.x - cosA * halfT + perpX * halfW,
           barrier.y - sinA * halfT + perpY * halfW
         );
 
         dsG.fillStyle(0x14b8a6, (0.28 + pulse * 0.18) * hpRatio);
-        dsG.fillPoints([p1, p2, p3, p4], true);
+        dsG.fillPoints(q, true);
         dsG.lineStyle(2.4, 0x2dd4bf, 0.88);
-        dsG.strokePoints([p1, p2, p3, p4], true);
+        dsG.strokePoints(q, true);
 
-        // Nodos emisores en ambos extremos de la barrera
         dsG.fillStyle(0x99f6e4, 0.95);
         dsG.fillCircle(
           barrier.x - perpX * halfW,
@@ -1239,90 +1357,212 @@ export class SpaceStationRenderer {
       }
     }
 
-    // 5. Etapa 5.3 — Brechas activas, dispositivos de sabotaje, sistemas dañados y apagón parcial
+    // 5. Etapa 5.3 + Campaña Fase 3 — Brechas, sabotajes, sistemas dañados y puntos de acceso
+    const hasBreaches = Boolean(state.breaches && state.breaches.length > 0);
+    const hasSabotage = Boolean(
+      state.sabotageDevices && state.sabotageDevices.length > 0
+    );
+    const hasDamaged = Boolean(
+      state.damagedSystems && state.damagedSystems.length > 0
+    );
+    const hasCampaignAccessPoints = Boolean(
+      state.campaignAccessPoints && state.campaignAccessPoints.length > 0
+    );
+    const hasCampaignHangarLock = state.campaignHangarUnlocked === false;
     const invG = this.invasionOverlayGraphics;
-    invG.clear();
 
-    if (state.breaches && state.breaches.length > 0) {
-      for (const breach of state.breaches) {
-        if (breach.status === 'SEALED') continue;
-        const isOpen = breach.status === 'OPEN';
-        const baseColor = isOpen ? 0xef4444 : 0xf59e0b;
-        const accentColor = isOpen ? 0xfb923c : 0xfde047;
-        const radius = isOpen ? 52 + pulse * 10 : 40 + pulse * 8;
+    if (
+      hasBreaches ||
+      hasSabotage ||
+      hasDamaged ||
+      hasCampaignAccessPoints ||
+      hasCampaignHangarLock
+    ) {
+      invG.clear();
+      let drewAnyInvasion = false;
 
-        invG.fillStyle(baseColor, isOpen ? 0.22 + pulse * 0.14 : 0.14 + pulse * 0.1);
-        invG.fillCircle(breach.x, breach.y, radius);
-        invG.lineStyle(isOpen ? 3 : 2.2, accentColor, 0.75 + pulse * 0.25);
-        invG.strokeCircle(breach.x, breach.y, radius);
-
-        if (isOpen) {
-          // Grieta energética en X + núcleo pulsante
-          invG.lineStyle(2.5, 0xfef08a, 0.9);
+      // Sello táctico visible sobre las compuertas del Hangar mientras la llave no haya sido obtenida
+      if (hasCampaignHangarLock) {
+        for (let i = 0; i < STATION_INTERIOR_DOORS.length; i += 1) {
+          const door = STATION_INTERIOR_DOORS[i];
+          if (!CAMPAIGN_HANGAR_DOOR_IDS.includes(door.id)) continue;
+          const r = door.leafRect;
+          if (!isRectVisible(r.minX, r.maxX, r.minY, r.maxY, 42)) continue;
+          drewAnyInvasion = true;
+          const cx = (r.minX + r.maxX) * 0.5;
+          const cy = (r.minY + r.maxY) * 0.5;
+          invG.fillStyle(0xf59e0b, 0.16 + pulse * 0.14);
+          invG.fillRect(r.minX - 4, r.minY - 4, r.maxX - r.minX + 8, r.maxY - r.minY + 8);
+          invG.lineStyle(2.2, 0xf59e0b, 0.8 + pulse * 0.2);
+          invG.strokeRect(r.minX - 4, r.minY - 4, r.maxX - r.minX + 8, r.maxY - r.minY + 8);
+          invG.lineStyle(2, 0xfef08a, 0.9);
           invG.beginPath();
-          invG.moveTo(breach.x - 24, breach.y - 18);
-          invG.lineTo(breach.x + 24, breach.y + 18);
-          invG.moveTo(breach.x + 22, breach.y - 20);
-          invG.lineTo(breach.x - 22, breach.y + 20);
+          invG.moveTo(cx - 10, cy - 8);
+          invG.lineTo(cx + 10, cy + 8);
+          invG.moveTo(cx + 10, cy - 8);
+          invG.lineTo(cx - 10, cy + 8);
           invG.strokePath();
-          invG.fillStyle(0xfef08a, 0.85);
-          invG.fillCircle(breach.x, breach.y, 8 + pulse * 3);
-        } else {
-          // Triángulo de advertencia previa a brecha
-          const triR = 22;
-          const pTop = new Phaser.Math.Vector2(breach.x, breach.y - triR);
-          const pLeft = new Phaser.Math.Vector2(breach.x - triR * 0.9, breach.y + triR * 0.75);
-          const pRight = new Phaser.Math.Vector2(breach.x + triR * 0.9, breach.y + triR * 0.75);
-          invG.lineStyle(2.4, 0xfde047, 0.92);
-          invG.strokePoints([pTop, pLeft, pRight], true);
         }
       }
-    }
 
-    if (state.sabotageDevices && state.sabotageDevices.length > 0) {
-      for (const dev of state.sabotageDevices) {
-        if (!dev.active) continue;
-        // Anillo de interacción [F]
-        invG.lineStyle(1.6, 0xfacc15, 0.35 + pulse * 0.3);
-        invG.strokeCircle(dev.x, dev.y, 115);
+      // Puntos de acceso e infiltración de Campaña (Fase 3)
+      if (hasCampaignAccessPoints && state.campaignAccessPoints) {
+        for (let i = 0; i < state.campaignAccessPoints.length; i += 1) {
+          const ap = state.campaignAccessPoints[i];
+          if (!isCircleVisible(ap.x, ap.y, 88)) continue;
+          drewAnyInvasion = true;
 
-        // Rombo de dispositivo saboteador pulsante
-        const dR = 16 + pulse * 3;
-        const pts = [
-          new Phaser.Math.Vector2(dev.x, dev.y - dR),
-          new Phaser.Math.Vector2(dev.x + dR, dev.y),
-          new Phaser.Math.Vector2(dev.x, dev.y + dR),
-          new Phaser.Math.Vector2(dev.x - dR, dev.y),
-        ];
-        invG.fillStyle(0x7f1d1d, 0.92);
-        invG.fillPoints(pts, true);
-        invG.lineStyle(2.5, 0xfacc15, 0.95);
-        invG.strokePoints(pts, true);
-        invG.fillStyle(0xef4444, 0.7 + pulse * 0.3);
-        invG.fillCircle(dev.x, dev.y, 5);
+          const isBroken = ap.state === 'BROKEN';
+          const isRepairing = ap.state === 'REPAIRING';
+          const isUpgraded = ap.state === 'UPGRADED';
+          const isDamaged = ap.state === 'DAMAGED';
+
+          const accentColor = isBroken
+            ? 0xef4444
+            : ap.underAttack
+              ? 0xf97316
+              : isRepairing
+                ? 0x38bdf8
+                : isUpgraded
+                  ? 0x22d3ee
+                  : isDamaged
+                    ? 0xf59e0b
+                    : 0x34d399;
+
+          if (isBroken && ap.kind !== 'SECURITY_DOOR') {
+            // Apertura física visible de brecha/conducto roto
+            const r = 38 + pulse * 8;
+            invG.fillStyle(0xef4444, 0.22 + pulse * 0.12);
+            invG.fillCircle(ap.x, ap.y, r);
+            invG.lineStyle(2.6, 0xfb7185, 0.85 + pulse * 0.15);
+            invG.strokeCircle(ap.x, ap.y, r);
+            invG.lineStyle(2, 0xfef08a, 0.9);
+            invG.beginPath();
+            invG.moveTo(ap.x - 16, ap.y - 12);
+            invG.lineTo(ap.x + 16, ap.y + 12);
+            invG.moveTo(ap.x + 16, ap.y - 12);
+            invG.lineTo(ap.x - 16, ap.y + 12);
+            invG.strokePath();
+          } else if (ap.underAttack || isBroken || isRepairing || isUpgraded) {
+            const ringR = isBroken || ap.underAttack ? 34 + pulse * 8 : 26 + pulse * 4;
+            invG.lineStyle(
+              ap.underAttack || isBroken ? 2.6 : 1.8,
+              accentColor,
+              ap.underAttack || isBroken ? 0.78 + pulse * 0.2 : 0.55 + pulse * 0.2
+            );
+            invG.strokeCircle(ap.x, ap.y, ringR);
+          }
+
+          // Barra compacta de integridad del punto de acceso sobre la posición
+          const barW = 46;
+          const barH = 5;
+          const bx = ap.x - barW * 0.5;
+          const by = ap.y - 44;
+          const ratio = Phaser.Math.Clamp(
+            isRepairing ? ap.repairProgressPct / 100 : ap.integrityPct / 100,
+            0,
+            1
+          );
+          invG.fillStyle(0x020617, 0.82);
+          invG.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
+          invG.fillStyle(accentColor, 0.92);
+          invG.fillRect(bx, by, Math.max(0, barW * ratio), barH);
+          invG.lineStyle(1, 0x94a3b8, 0.45);
+          invG.strokeRect(bx - 1, by - 1, barW + 2, barH + 2);
+        }
       }
-    }
 
-    if (state.damagedSystems && state.damagedSystems.length > 0) {
-      const sparkPhase = Math.sin(state.timeMs * 0.025);
-      for (const dmg of state.damagedSystems) {
-        if (dmg.integrityPct >= 100) continue;
-        invG.lineStyle(2, 0xf97316, 0.65 + Math.abs(sparkPhase) * 0.3);
-        invG.strokeCircle(dmg.x, dmg.y, 26 + pulse * 6);
-        invG.lineStyle(1.8, 0xfef08a, 0.85);
-        invG.beginPath();
-        invG.moveTo(dmg.x - 10, dmg.y - 10);
-        invG.lineTo(dmg.x + 10, dmg.y + 10);
-        invG.moveTo(dmg.x + 10, dmg.y - 10);
-        invG.lineTo(dmg.x - 10, dmg.y + 10);
-        invG.strokePath();
+      if (hasBreaches && state.breaches) {
+        const tri = this.triPts;
+        for (let i = 0; i < state.breaches.length; i += 1) {
+          const breach = state.breaches[i];
+          if (breach.status === 'SEALED') continue;
+          if (!isCircleVisible(breach.x, breach.y, 75)) continue;
+          drewAnyInvasion = true;
+          const isOpen = breach.status === 'OPEN';
+          const baseColor = isOpen ? 0xef4444 : 0xf59e0b;
+          const accentColor = isOpen ? 0xfb923c : 0xfde047;
+          const radius = isOpen ? 52 + pulse * 10 : 40 + pulse * 8;
+
+          invG.fillStyle(baseColor, isOpen ? 0.22 + pulse * 0.14 : 0.14 + pulse * 0.1);
+          invG.fillCircle(breach.x, breach.y, radius);
+          invG.lineStyle(isOpen ? 3 : 2.2, accentColor, 0.75 + pulse * 0.25);
+          invG.strokeCircle(breach.x, breach.y, radius);
+
+          if (isOpen) {
+            invG.lineStyle(2.5, 0xfef08a, 0.9);
+            invG.beginPath();
+            invG.moveTo(breach.x - 24, breach.y - 18);
+            invG.lineTo(breach.x + 24, breach.y + 18);
+            invG.moveTo(breach.x + 22, breach.y - 20);
+            invG.lineTo(breach.x - 22, breach.y + 20);
+            invG.strokePath();
+            invG.fillStyle(0xfef08a, 0.85);
+            invG.fillCircle(breach.x, breach.y, 8 + pulse * 3);
+          } else {
+            const triR = 22;
+            tri[0].set(breach.x, breach.y - triR);
+            tri[1].set(breach.x - triR * 0.9, breach.y + triR * 0.75);
+            tri[2].set(breach.x + triR * 0.9, breach.y + triR * 0.75);
+            invG.lineStyle(2.4, 0xfde047, 0.92);
+            invG.strokePoints(tri, true);
+          }
+        }
       }
+
+      if (hasSabotage && state.sabotageDevices) {
+        const q = this.quadPts;
+        for (let i = 0; i < state.sabotageDevices.length; i += 1) {
+          const dev = state.sabotageDevices[i];
+          if (!dev.active) continue;
+          if (!isCircleVisible(dev.x, dev.y, 130)) continue;
+          drewAnyInvasion = true;
+          invG.lineStyle(1.6, 0xfacc15, 0.35 + pulse * 0.3);
+          invG.strokeCircle(dev.x, dev.y, 115);
+
+          const dR = 16 + pulse * 3;
+          q[0].set(dev.x, dev.y - dR);
+          q[1].set(dev.x + dR, dev.y);
+          q[2].set(dev.x, dev.y + dR);
+          q[3].set(dev.x - dR, dev.y);
+          invG.fillStyle(0x7f1d1d, 0.92);
+          invG.fillPoints(q, true);
+          invG.lineStyle(2.5, 0xfacc15, 0.95);
+          invG.strokePoints(q, true);
+          invG.fillStyle(0xef4444, 0.7 + pulse * 0.3);
+          invG.fillCircle(dev.x, dev.y, 5);
+        }
+      }
+
+      if (hasDamaged && state.damagedSystems) {
+        const sparkPhase = Math.sin(state.timeMs * 0.025);
+        for (let i = 0; i < state.damagedSystems.length; i += 1) {
+          const dmg = state.damagedSystems[i];
+          if (dmg.integrityPct >= 100) continue;
+          if (!isCircleVisible(dmg.x, dmg.y, 48)) continue;
+          drewAnyInvasion = true;
+          invG.lineStyle(2, 0xf97316, 0.65 + Math.abs(sparkPhase) * 0.3);
+          invG.strokeCircle(dmg.x, dmg.y, 26 + pulse * 6);
+          invG.lineStyle(1.8, 0xfef08a, 0.85);
+          invG.beginPath();
+          invG.moveTo(dmg.x - 10, dmg.y - 10);
+          invG.lineTo(dmg.x + 10, dmg.y + 10);
+          invG.moveTo(dmg.x + 10, dmg.y - 10);
+          invG.lineTo(dmg.x - 10, dmg.y + 10);
+          invG.strokePath();
+        }
+      }
+
+      this.invasionOverlayHasContent = drewAnyInvasion;
+    } else if (this.invasionOverlayHasContent) {
+      invG.clear();
+      this.invasionOverlayHasContent = false;
     }
 
     // 6. Iluminación de emergencia por apagón parcial (`LIGHTING_BLACKOUT`)
     const blkG = this.blackoutOverlayGraphics;
-    blkG.clear();
     if (state.lightingBlackoutActive) {
+      blkG.clear();
       const hullW = STATION_HULL_RECT.maxX - STATION_HULL_RECT.minX;
       const hullH = STATION_HULL_RECT.maxY - STATION_HULL_RECT.minY;
       blkG.fillStyle(0x02040a, 0.36);
@@ -1339,6 +1579,10 @@ export class SpaceStationRenderer {
         hullW - 12,
         hullH - 12
       );
+      this.blackoutRenderedActive = true;
+    } else if (this.blackoutRenderedActive) {
+      blkG.clear();
+      this.blackoutRenderedActive = false;
     }
   }
 

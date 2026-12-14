@@ -23,6 +23,11 @@ export class MovementSystem {
   private speedMultiplier: number = 1;
   private auxiliarySpeedMultiplier: number = 1;
   private readonly maxCombinedSpeedMultiplier: number = 1.78;
+  private kineticBurstOverride: {
+    dirX: number;
+    dirY: number;
+    speedPxPerSec: number;
+  } | null = null;
 
   constructor(
     movementConfig: MovementStatsConfig,
@@ -97,6 +102,25 @@ export class MovementSystem {
     const effectiveMaxSpeed = maxSpeed * combinedMult;
     const effectiveAcceleration = acceleration * combinedMult;
 
+    if (this.kineticBurstOverride) {
+      const { dirX, dirY, speedPxPerSec } = this.kineticBurstOverride;
+      const burstCap = Math.max(effectiveMaxSpeed, speedPxPerSec);
+      body.setMaxVelocity(burstCap, burstCap);
+      body.setDrag(0, 0);
+      body.setAcceleration(0, 0);
+      body.setVelocity(dirX * speedPxPerSec, dirY * speedPxPerSec);
+
+      const targetAngle = Math.atan2(dirY, dirX);
+      const nextHullAngle = rotateTo(
+        player.getHullRotation(),
+        targetAngle,
+        Math.min(1, hullTurnLerp * 2.2)
+      );
+      player.setHullRotation(nextHullAngle);
+      this.clampEntityWithinArenaBounds(player);
+      return;
+    }
+
     // Configurar parámetros dinámicos del motor físico
     body.setMaxVelocity(effectiveMaxSpeed, effectiveMaxSpeed);
     body.setDrag(drag, drag);
@@ -154,6 +178,40 @@ export class MovementSystem {
     if (cappedVel.x !== body.velocity.x || cappedVel.y !== body.velocity.y) {
       body.setVelocity(cappedVel.x, cappedVel.y);
     }
+  }
+
+  /**
+   * Activa una ráfaga direccional controlada para Impulso Cinético sin truncar
+   * su velocidad punta durante la ventana de impulso y manteniendo límites del mapa.
+   */
+  public setKineticBurstOverride(
+    dirX: number,
+    dirY: number,
+    speedPxPerSec: number,
+    player?: PlayerEntity
+  ): void {
+    const mag = Math.hypot(dirX, dirY);
+    const nx = mag > 0.001 ? dirX / mag : 1;
+    const ny = mag > 0.001 ? dirY / mag : 0;
+    this.kineticBurstOverride = {
+      dirX: nx,
+      dirY: ny,
+      speedPxPerSec: Math.max(100, speedPxPerSec),
+    };
+    if (player) {
+      const body = player.getPhysicsBody();
+      const burstCap = Math.max(this.getEffectiveMaxSpeed(), speedPxPerSec);
+      body.setMaxVelocity(burstCap, burstCap);
+      body.setDrag(0, 0);
+      body.setAcceleration(0, 0);
+      body.setVelocity(nx * speedPxPerSec, ny * speedPxPerSec);
+    }
+  }
+
+  public clearKineticBurstOverride(player?: PlayerEntity): void {
+    if (!this.kineticBurstOverride) return;
+    this.kineticBurstOverride = null;
+    this.syncPhysicsLimits(player);
   }
 
   /**

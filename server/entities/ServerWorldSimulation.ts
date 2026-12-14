@@ -1058,6 +1058,123 @@ export class ServerWorldSimulation {
     });
   }
 
+  /**
+   * Resuelve el impacto cinético de `Impulso Cinético` (vanguard-hex-mk1):
+   *  - Desplaza de forma controlada a enemigos ligeros y polígonos respetando límites, Zona Segura y casco.
+   *  - Enemigos pesados (`COLOSO_BLINDADO`, `SOVEREIGN_CORE`) resisten el desplazamiento y NO salen despedidos.
+   */
+  public applyKineticImpulseCollisionSweep(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    dirX: number,
+    dirY: number,
+    knockbackForcePxPerSec: number,
+    collisionDamage: number,
+    alreadyHitIds: Set<string>,
+    progression: ServerPlayerProgression
+  ): void {
+    if (player.controlMode !== 'SHIP' || player.isDefeated) return;
+    if (isPlayerProtectedFromExteriorThreat(state, player)) return;
+
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const shipRadius = evo.hull.radius;
+    const pushDistance = Math.min(125, Math.max(52, knockbackForcePxPerSec * 0.2));
+
+    // Polígonos cercanos en la trayectoria del impulso
+    state.polygons.forEach((poly, id) => {
+      if (alreadyHitIds.has(id)) return;
+      const motion = this.polygonMotion.get(id);
+      const polyRadius = motion?.radius ?? 22;
+      const dist = distanceBetween(player.x, player.y, poly.x, poly.y);
+      if (dist > shipRadius + polyRadius + 16) return;
+
+      alreadyHitIds.add(id);
+      const pushed = clampCircleWithinRect(
+        poly.x + dirX * pushDistance,
+        poly.y + dirY * pushDistance,
+        40,
+        worldWidth,
+        worldHeight
+      );
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        pushed.x,
+        pushed.y,
+        polyRadius,
+        24,
+        24
+      );
+      poly.x = Math.round(exclusion.position.x * 10) / 10;
+      poly.y = Math.round(exclusion.position.y * 10) / 10;
+      if (collisionDamage > 0) {
+        this.damagePolygon(state, id, poly, collisionDamage, player, progression);
+      }
+    });
+
+    // Enemigos IA: ligeros desplazados de forma controlada; pesados resisten el empuje
+    state.enemies.forEach((enemy, id) => {
+      if (alreadyHitIds.has(id)) return;
+      const ai = this.enemyAI.get(id);
+      const radius = ai?.radius ?? 26;
+      const dist = distanceBetween(player.x, player.y, enemy.x, enemy.y);
+      if (dist > shipRadius + radius + 18) return;
+
+      alreadyHitIds.add(id);
+      const isHeavyEnemy =
+        enemy.archetypeId === 'COLOSO_BLINDADO' ||
+        enemy.archetypeId === 'SOVEREIGN_CORE';
+
+      if (!isHeavyEnemy) {
+        const pushed = clampCircleWithinRect(
+          enemy.x + dirX * pushDistance,
+          enemy.y + dirY * pushDistance,
+          radius + 24,
+          worldWidth,
+          worldHeight
+        );
+        const exclusion = enforceExteriorEntityBoundaries(
+          state,
+          pushed.x,
+          pushed.y,
+          radius,
+          SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+          STATION_PILOT_CONFIG.enemyHullRepelMarginPx
+        );
+        enemy.x = Math.round(exclusion.position.x * 10) / 10;
+        enemy.y = Math.round(exclusion.position.y * 10) / 10;
+        if (ai) {
+          ai.vx = dirX * Math.min(320, knockbackForcePxPerSec * 0.6);
+          ai.vy = dirY * Math.min(320, knockbackForcePxPerSec * 0.6);
+        }
+      }
+
+      if (collisionDamage > 0) {
+        this.damageEnemy(
+          state,
+          id,
+          enemy,
+          isHeavyEnemy ? Math.max(4, Math.round(collisionDamage * 0.5)) : collisionDamage,
+          player,
+          progression
+        );
+      }
+
+      progression.emitCombatEvent({
+        kind: 'PROJECTILE_IMPACT',
+        sessionId: player.sessionId,
+        enemyId: id,
+        x: enemy.x,
+        y: enemy.y,
+        radiusPx: isHeavyEnemy ? 16 : 24,
+        amount: collisionDamage,
+        colorHex: isHeavyEnemy ? '#94a3b8' : '#38bdf8',
+        targetKind: 'ENEMY',
+        label: isHeavyEnemy ? 'RESISTENCIA PESADA' : 'IMPULSO CINÉTICO',
+      });
+    });
+  }
+
   public clear(): void {
     this.polygonMotion.clear();
     this.enemyAI.clear();

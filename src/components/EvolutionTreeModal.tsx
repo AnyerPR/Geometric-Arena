@@ -1007,9 +1007,9 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
                   </div>
                 ) : (
                   <div className="flex items-center gap-3 p-2.5 rounded-xl bg-[#041014]/80 border border-teal-950">
-                    <SkillArtIcon locked size={38} />
+                    <SkillArtIcon size={38} />
                     <p className="text-xs text-teal-200/70 leading-relaxed">
-                      El chasis inicial no posee habilidad activa de ESPACIO. Evoluciona al alcanzar el Nivel 5 para desbloquear Sobrecarga Cinética, Cañón Devastador o Escudo de Energía.
+                      Sin habilidad especial asignada a este chasis.
                     </p>
                   </div>
                 )}

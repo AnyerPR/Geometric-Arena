@@ -100,6 +100,58 @@ export function isPointInsideStationHull(
 }
 
 /**
+ * Banda perimetral exterior inmediata alrededor del casco de Aegis-Hex (Oeste, Norte y Este)
+ * donde los enemigos terrestres invasores se agrupan, presionan el casco y avanzan hacia
+ * brechas abiertas antes de infiltrarse en el interior.
+ * Nunca invade la zona de maniobra del Escudo Magnético Sur ni el Hangar Principal.
+ */
+export const STATION_EXTERIOR_ASSAULT_BAND_PX = 380;
+
+export const STATION_GROUND_COMBAT_BOUNDS_RECT: AxisAlignedRect = {
+  minX: STATION_HULL_RECT.minX - STATION_EXTERIOR_ASSAULT_BAND_PX,
+  maxX: STATION_HULL_RECT.maxX + STATION_EXTERIOR_ASSAULT_BAND_PX,
+  minY: STATION_HULL_RECT.minY - STATION_EXTERIOR_ASSAULT_BAND_PX,
+  maxY: STATION_HULL_RECT.maxY,
+};
+
+export function isPointInsideGroundCombatBounds(
+  x: number,
+  y: number
+): boolean {
+  if (!isPointInsideRect(x, y, STATION_GROUND_COMBAT_BOUNDS_RECT, 0)) {
+    return false;
+  }
+  // Nunca permitir actividad terrestre en el corredor del Escudo Magnético Sur exterior
+  if (y > STATION_HULL_RECT.maxY - 36 && x >= 2780 && x <= 3620) {
+    return false;
+  }
+  return true;
+}
+
+export function isPointInsideAnyBreachPassage(
+  x: number,
+  y: number,
+  openBreachPassages?: readonly AxisAlignedRect[],
+  insetPx: number = 0
+): boolean {
+  if (!openBreachPassages || openBreachPassages.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < openBreachPassages.length; i += 1) {
+    const r = openBreachPassages[i];
+    if (
+      x >= r.minX + insetPx &&
+      x <= r.maxX - insetPx &&
+      y >= r.minY + insetPx &&
+      y <= r.maxY - insetPx
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Distancia firmada desde un punto (x, y) al perímetro exacto de `STATION_HULL_RECT`
  * (incluyendo sus 4 paredes y 4 esquinas):
  *  - > 0: distancia euclidiana fuera del rectángulo.
@@ -386,7 +438,8 @@ export function resolvePilotStationCollisions(
   pilotRadius: number = PILOT_RADIUS_PX,
   openDoorIds: ReadonlySet<string> = new Set(),
   vx: number = 0,
-  vy: number = 0
+  vy: number = 0,
+  openBreachPassages?: readonly AxisAlignedRect[]
 ): StationCollisionResolutionResult {
   const totalDx = targetX - prevX;
   const totalDy = targetY - prevY;
@@ -420,9 +473,16 @@ export function resolvePilotStationCollisions(
     // 3 iteraciones por sub-paso resuelven limpiamente esquinas cóncavas y cruces en T
     for (let iter = 0; iter < 3; iter++) {
       let resolvedThisIter = false;
+      const inOpenBreachPassage =
+        openBreachPassages && openBreachPassages.length > 0
+          ? isPointInsideAnyBreachPassage(curX, curY, openBreachPassages, 0)
+          : false;
 
       // 1. Segmentos físicos de pared (casco exterior, mamparos y tabiques interiores)
       for (const wall of STATION_WALLS) {
+        if (inOpenBreachPassage && wall.kind === 'OUTER_HULL') {
+          continue;
+        }
         const res = resolveCircleAgainstRect(curX, curY, pilotRadius, wall.rect);
         if (res.collided) {
           curX = res.x;

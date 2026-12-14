@@ -13,6 +13,7 @@
 import {
   buildColyseusEndpointsFromUrl,
   DEFAULT_PRODUCTION_COLYSEUS_URL,
+  isHostedProductionFrontendHostname,
 } from '../../shared/protocol/GameProtocol';
 import {
   type AccountProgressDocument,
@@ -43,6 +44,8 @@ export interface AccountActionResult {
 
 export interface AccountClientSnapshot {
   readonly initialized: boolean;
+  readonly serverReachable: boolean;
+  readonly statusError: string | null;
   readonly isAuthenticated: boolean;
   readonly isBusy: boolean;
   readonly storageMode: AccountStorageMode;
@@ -58,14 +61,56 @@ export interface AccountClientSnapshot {
   readonly latestVerificationPreviewCode: string | null;
   readonly latestResetPreviewCode: string | null;
   readonly apiBaseUrl: string;
+  readonly backendHostLabel: string;
 }
 
 type AccountSnapshotListener = (snapshot: AccountClientSnapshot) => void;
 
-function createInitialSnapshot(): AccountClientSnapshot {
-  const endpoints = resolveColyseusEndpoints();
+export interface AccountClientOptions {
+  readonly baseUrlOverride?: string;
+  readonly hostnameOverride?: string;
+  readonly requestTimeoutMs?: number;
+  readonly retryDelayMs?: number;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
+const DEFAULT_SAFE_RETRY_DELAY_MS = 850;
+const MAX_SAFE_GET_RETRIES = 1;
+
+export function extractBackendHostLabel(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    return parsed.host || baseUrl;
+  } catch {
+    return baseUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  }
+}
+
+function getRuntimeHostname(override?: string): string {
+  if (typeof override === 'string') return override.trim();
+  const browserWindow = (
+    globalThis as unknown as {
+      window?: { location?: { hostname?: string } };
+    }
+  ).window;
+  return browserWindow?.location?.hostname?.trim() ?? '';
+}
+
+function buildPersistenceNoteForMode(
+  mode: AccountStorageMode,
+  hostLabel: string
+): string {
+  if (mode === 'FIRESTORE_ACTIVE') {
+    return `Conectado a Firebase Firestore vía ${hostLabel}. Progreso permanente activo.`;
+  }
+  return `El servidor activo (${hostLabel}) opera en memoria temporal (sin credenciales de Firebase Firestore).`;
+}
+
+function createInitialSnapshot(baseUrl: string): AccountClientSnapshot {
   return {
     initialized: false,
+    serverReachable: false,
+    statusError: null,
     isAuthenticated: false,
     isBusy: false,
     storageMode: 'MEMORY_FALLBACK',
@@ -75,13 +120,14 @@ function createInitialSnapshot(): AccountClientSnapshot {
       'Conectando con el servidor de cuentas de Geometric Arena...',
     account: null,
     progress: null,
-    syncState: 'LOCAL_ONLY',
+    syncState: 'IDLE',
     lastSavedAtMs: null,
     lastSyncMessage: null,
     pendingGuestMigration: null,
     latestVerificationPreviewCode: null,
     latestResetPreviewCode: null,
-    apiBaseUrl: endpoints.httpBaseUrl,
+    apiBaseUrl: baseUrl,
+    backendHostLabel: extractBackendHostLabel(baseUrl),
   };
 }
 
@@ -96,8 +142,12 @@ function generateClientMigrationId(): string {
   return `mig_${Date.now().toString(36)}_${rand}`;
 }
 
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class AccountClientService {
-  private snapshot: AccountClientSnapshot = createInitialSnapshot();
+  private snapshot: AccountClientSnapshot;
   private readonly listeners = new Set<AccountSnapshotListener>();
 
   // Tokens estrictamente en memoria (nunca localStorage/sessionStorage)
@@ -106,9 +156,29 @@ export class AccountClientService {
   private refreshToken: string | null = null;
   private refreshTokenExpiresAtMs = 0;
 
-  private activeBaseUrl: string = resolveColyseusEndpoints().httpBaseUrl;
+  private activeBaseUrl: string;
+  private readonly hostnameOverride?: string;
+  private readonly requestTimeoutMs: number;
+  private readonly retryDelayMs: number;
   private refreshPromise: Promise<boolean> | null = null;
+  private inFlightStatusPromise: Promise<void> | null = null;
   private autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(options?: AccountClientOptions) {
+    const resolvedBase = options?.baseUrlOverride
+      ? buildColyseusEndpointsFromUrl(options.baseUrlOverride).httpBaseUrl
+      : resolveColyseusEndpoints().httpBaseUrl;
+    this.activeBaseUrl = resolvedBase;
+    this.hostnameOverride = options?.hostnameOverride;
+    this.requestTimeoutMs =
+      options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.retryDelayMs = options?.retryDelayMs ?? DEFAULT_SAFE_RETRY_DELAY_MS;
+    this.snapshot = createInitialSnapshot(resolvedBase);
+  }
+
+  public getActiveBaseUrl(): string {
+    return this.activeBaseUrl;
+  }
 
   public getSnapshot(): AccountClientSnapshot {
     return this.snapshot;
@@ -171,30 +241,75 @@ export class AccountClientService {
     this.refreshTokenExpiresAtMs = session.refreshTokenExpiresAtMs;
     this.scheduleAutoRefresh();
 
-    const syncState: AccountSyncState =
-      session.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY';
+    const isFirestore = session.storageMode === 'FIRESTORE_ACTIVE';
+    const hostLabel = extractBackendHostLabel(this.activeBaseUrl);
+    const syncState: AccountSyncState = isFirestore ? 'SAVED' : 'LOCAL_ONLY';
 
     this.updateSnapshot({
       initialized: true,
+      serverReachable: true,
+      statusError: null,
       isAuthenticated: true,
       isBusy: false,
       storageMode: session.storageMode,
       emailDeliveryMode: session.emailDeliveryMode,
-      firestoreConfigured: session.storageMode === 'FIRESTORE_ACTIVE',
+      firestoreConfigured: isFirestore,
+      persistenceNote: buildPersistenceNoteForMode(
+        session.storageMode,
+        hostLabel
+      ),
       account: session.account,
       progress: session.progress,
       syncState,
       lastSavedAtMs: session.progress.updatedAtMs,
       lastSyncMessage:
         syncMessage ??
-        (session.storageMode === 'FIRESTORE_ACTIVE'
+        (isFirestore
           ? 'Progreso sincronizado con Firebase Firestore.'
-          : 'Sesión activa en memoria del servidor (configura credenciales de Firebase para guardado permanente).'),
+          : 'Sesión activa en memoria temporal del servidor.'),
       latestVerificationPreviewCode:
         session.verificationPreviewCode ??
         this.snapshot.latestVerificationPreviewCode,
       apiBaseUrl: this.activeBaseUrl,
+      backendHostLabel: hostLabel,
     });
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit
+  ): Promise<Response> {
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller
+      ? setTimeout(() => controller.abort(), this.requestTimeoutMs)
+      : null;
+
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: controller?.signal,
+      });
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  private shouldUseRenderFallback(): boolean {
+    // Nunca cambiar de servidor automáticamente durante una sesión autenticada
+    if (this.snapshot.isAuthenticated || this.accessToken !== null) {
+      return false;
+    }
+    const hostname = getRuntimeHostname(this.hostnameOverride);
+    const renderBaseUrl = buildColyseusEndpointsFromUrl(
+      DEFAULT_PRODUCTION_COLYSEUS_URL
+    ).httpBaseUrl;
+    return (
+      isHostedProductionFrontendHostname(hostname) &&
+      this.activeBaseUrl !== renderBaseUrl
+    );
   }
 
   private async requestJson<T>(
@@ -204,6 +319,7 @@ export class AccountClientService {
       body?: unknown;
       requireAuth?: boolean;
       retryOnUnauthorized?: boolean;
+      allowSafeRetry?: boolean;
     } = {}
   ): Promise<{ ok: true; data: T } | { ok: false; error: ParsedApiError }> {
     const method = init.method ?? 'GET';
@@ -228,116 +344,216 @@ export class AccountClientService {
       headers.Authorization = `Bearer ${token}`;
     }
 
-    const executeFetch = async (baseUrl: string): Promise<Response> =>
-      fetch(`${baseUrl}${path}`, {
-        method,
-        headers,
-        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      });
+    const requestInit: RequestInit = {
+      method,
+      headers,
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    };
 
-    try {
-      let response = await executeFetch(this.activeBaseUrl);
+    const maxRetries =
+      method === 'GET' && init.allowSafeRetry !== false
+        ? MAX_SAFE_GET_RETRIES
+        : 0;
 
-      // Fallback automático a Render si el entorno local no expone /api/auth/*
-      const renderBaseUrl = buildColyseusEndpointsFromUrl(
-        DEFAULT_PRODUCTION_COLYSEUS_URL
-      ).httpBaseUrl;
-      if (
-        response.status === 404 &&
-        this.activeBaseUrl !== renderBaseUrl &&
-        path.startsWith('/api/auth/')
-      ) {
-        try {
-          const fallback = await executeFetch(renderBaseUrl);
-          if (fallback.status !== 404) {
-            response = fallback;
-            this.activeBaseUrl = renderBaseUrl;
-            this.updateSnapshot({ apiBaseUrl: renderBaseUrl });
-          }
-        } catch {
-          // Conservar respuesta original
+    let response: Response | null = null;
+    let lastNetworkError: unknown = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await this.fetchWithTimeout(
+          `${this.activeBaseUrl}${path}`,
+          requestInit
+        );
+        const isTransientGateway =
+          res.status === 502 || res.status === 503 || res.status === 504;
+        if (isTransientGateway && attempt < maxRetries) {
+          await waitMs(this.retryDelayMs);
+          continue;
+        }
+        response = res;
+        break;
+      } catch (err) {
+        lastNetworkError = err;
+        if (attempt < maxRetries) {
+          await waitMs(this.retryDelayMs);
+          continue;
         }
       }
+    }
 
-      if (
-        response.status === 401 &&
-        init.requireAuth &&
-        init.retryOnUnauthorized !== false &&
-        this.refreshToken
-      ) {
-        const refreshed = await this.tryRefreshAccessToken();
-        if (refreshed) {
-          return this.requestJson<T>(path, {
-            ...init,
-            retryOnUnauthorized: false,
+    // Fallback seguro a Render únicamente en entornos alojados (.run.app / .github.io)
+    // y nunca durante una sesión autenticada ni en localhost/127.0.0.1.
+    const renderBaseUrl = buildColyseusEndpointsFromUrl(
+      DEFAULT_PRODUCTION_COLYSEUS_URL
+    ).httpBaseUrl;
+    if (
+      this.shouldUseRenderFallback() &&
+      path.startsWith('/api/auth/') &&
+      (!response || response.status === 404)
+    ) {
+      try {
+        const fallback = await this.fetchWithTimeout(
+          `${renderBaseUrl}${path}`,
+          requestInit
+        );
+        if (fallback.status !== 404) {
+          response = fallback;
+          this.activeBaseUrl = renderBaseUrl;
+          this.updateSnapshot({
+            apiBaseUrl: renderBaseUrl,
+            backendHostLabel: extractBackendHostLabel(renderBaseUrl),
           });
         }
-      }
-
-      let jsonBody: Record<string, unknown> | null = null;
-      try {
-        jsonBody = (await response.json()) as Record<string, unknown>;
       } catch {
-        jsonBody = null;
+        // Conservar respuesta/error original
       }
+    }
 
-      if (!response.ok) {
-        const code =
-          typeof jsonBody?.code === 'string'
-            ? jsonBody.code
-            : response.status === 429
-              ? 'RATE_LIMITED'
-              : 'INTERNAL_ERROR';
-        const message =
-          typeof jsonBody?.message === 'string' && jsonBody.message.trim()
-            ? jsonBody.message.trim()
-            : `Error de servidor (HTTP ${response.status}).`;
-        return {
-          ok: false,
-          error: { code, message, status: response.status },
-        };
-      }
-
-      return { ok: true, data: jsonBody as unknown as T };
-    } catch {
+    if (!response) {
+      const isAbort =
+        lastNetworkError instanceof Error &&
+        lastNetworkError.name === 'AbortError';
+      const hostLabel = extractBackendHostLabel(this.activeBaseUrl);
       return {
         ok: false,
         error: {
           code: 'INTERNAL_ERROR',
-          message:
-            'No se pudo contactar con el servidor de cuentas. Si estás en modo offline, puedes continuar jugando como invitado.',
+          message: isAbort
+            ? `El servidor (${hostLabel}) tardó demasiado en responder. Si Render estaba inactivo, espera unos segundos y pulsa Reintentar.`
+            : `No se pudo contactar con el servidor de cuentas (${hostLabel}). Si estás en modo offline, puedes continuar jugando como invitado.`,
           status: 0,
         },
       };
     }
+
+    if (
+      response.status === 401 &&
+      init.requireAuth &&
+      init.retryOnUnauthorized !== false &&
+      this.refreshToken
+    ) {
+      const refreshed = await this.tryRefreshAccessToken();
+      if (refreshed) {
+        return this.requestJson<T>(path, {
+          ...init,
+          retryOnUnauthorized: false,
+        });
+      }
+    }
+
+    let jsonBody: Record<string, unknown> | null = null;
+    try {
+      jsonBody = (await response.json()) as Record<string, unknown>;
+    } catch {
+      jsonBody = null;
+    }
+
+    if (!response.ok) {
+      const code =
+        typeof jsonBody?.code === 'string'
+          ? jsonBody.code
+          : response.status === 429
+            ? 'RATE_LIMITED'
+            : 'INTERNAL_ERROR';
+      const hostLabel = extractBackendHostLabel(this.activeBaseUrl);
+      const message =
+        typeof jsonBody?.message === 'string' && jsonBody.message.trim()
+          ? jsonBody.message.trim()
+          : response.status === 502 ||
+              response.status === 503 ||
+              response.status === 504
+            ? `El servidor (${hostLabel}) está iniciando o temporalmente ocupado (HTTP ${response.status}). Inténtalo de nuevo en unos segundos.`
+            : `Error de servidor (HTTP ${response.status}).`;
+      return {
+        ok: false,
+        error: { code, message, status: response.status },
+      };
+    }
+
+    return { ok: true, data: jsonBody as unknown as T };
   }
 
   public async fetchServiceStatus(): Promise<void> {
-    const res = await this.requestJson<AuthServiceStatusResponse>(
-      '/api/auth/status'
-    );
-    if (!res.ok) {
-      this.updateSnapshot({
-        initialized: true,
-        persistenceNote:
-          'Servidor de cuentas no disponible en este momento. Puedes jugar en modo Solo o Invitado.',
-      });
-      return;
+    if (this.inFlightStatusPromise) {
+      return this.inFlightStatusPromise;
     }
 
-    const status = res.data;
-    this.updateSnapshot({
-      initialized: true,
-      storageMode: status.storageMode,
-      emailDeliveryMode: status.emailDeliveryMode,
-      firestoreConfigured: status.firestoreConfigured,
-      persistenceNote: status.persistenceNote,
-      syncState: this.snapshot.isAuthenticated
-        ? status.storageMode === 'FIRESTORE_ACTIVE'
-          ? 'SAVED'
-          : 'LOCAL_ONLY'
-        : 'LOCAL_ONLY',
+    this.inFlightStatusPromise = (async () => {
+      const res = await this.requestJson<AuthServiceStatusResponse>(
+        '/api/auth/status',
+        { allowSafeRetry: true }
+      );
+      if (!res.ok) {
+        this.updateSnapshot({
+          initialized: true,
+          serverReachable: false,
+          statusError: res.error.message,
+          persistenceNote: res.error.message,
+        });
+        return;
+      }
+
+      let status = res.data;
+
+      // Defensa adicional: si un entorno alojado (.run.app / .github.io) sin sesión activa
+      // recibió HTTP 200 MEMORY_FALLBACK de un host intermedio distinto de Render,
+      // comprobar Render una sola vez y conmutar si Render tiene Firestore activo.
+      if (
+        !status.firestoreConfigured &&
+        status.storageMode === 'MEMORY_FALLBACK' &&
+        this.shouldUseRenderFallback()
+      ) {
+        const renderBaseUrl = buildColyseusEndpointsFromUrl(
+          DEFAULT_PRODUCTION_COLYSEUS_URL
+        ).httpBaseUrl;
+        try {
+          const probe = await this.fetchWithTimeout(
+            `${renderBaseUrl}/api/auth/status`,
+            {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+            }
+          );
+          if (probe.ok) {
+            const probeJson =
+              (await probe.json()) as Partial<AuthServiceStatusResponse>;
+            if (probeJson.ok && probeJson.firestoreConfigured) {
+              this.activeBaseUrl = renderBaseUrl;
+              status = probeJson as AuthServiceStatusResponse;
+            }
+          }
+        } catch {
+          // Mantener el estado ya recibido sin bucle de reintentos
+        }
+      }
+
+      const isFirestore =
+        status.firestoreConfigured && status.storageMode === 'FIRESTORE_ACTIVE';
+      const hostLabel = extractBackendHostLabel(this.activeBaseUrl);
+
+      this.updateSnapshot({
+        initialized: true,
+        serverReachable: true,
+        statusError: null,
+        apiBaseUrl: this.activeBaseUrl,
+        backendHostLabel: hostLabel,
+        storageMode: status.storageMode,
+        emailDeliveryMode: status.emailDeliveryMode,
+        firestoreConfigured: isFirestore,
+        persistenceNote:
+          status.persistenceNote ||
+          buildPersistenceNoteForMode(status.storageMode, hostLabel),
+        syncState: this.snapshot.isAuthenticated
+          ? isFirestore
+            ? 'SAVED'
+            : 'LOCAL_ONLY'
+          : 'IDLE',
+      });
+    })().finally(() => {
+      this.inFlightStatusPromise = null;
     });
+
+    return this.inFlightStatusPromise;
   }
 
   public async getValidAccessToken(): Promise<string | null> {
@@ -371,7 +587,7 @@ export class AccountClientService {
           isAuthenticated: false,
           account: null,
           progress: null,
-          syncState: 'LOCAL_ONLY',
+          syncState: 'IDLE',
           lastSyncMessage:
             'Tu sesión expiró. Inicia sesión nuevamente para guardar progreso en tu cuenta.',
         });
@@ -482,7 +698,7 @@ export class AccountClientService {
       isAuthenticated: false,
       account: null,
       progress: null,
-      syncState: 'LOCAL_ONLY',
+      syncState: 'IDLE',
       lastSyncMessage: 'Sesión cerrada. Ahora juegas en modo Invitado.',
       latestVerificationPreviewCode: null,
       latestResetPreviewCode: null,
@@ -513,14 +729,21 @@ export class AccountClientService {
       return { ok: false, code: res.error.code, message: res.error.message };
     }
 
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    const hostLabel = extractBackendHostLabel(this.activeBaseUrl);
     this.updateSnapshot({
+      serverReachable: true,
+      statusError: null,
       storageMode: res.data.storageMode,
       emailDeliveryMode: res.data.emailDeliveryMode,
-      firestoreConfigured: res.data.storageMode === 'FIRESTORE_ACTIVE',
+      firestoreConfigured: isFirestore,
+      persistenceNote: buildPersistenceNoteForMode(
+        res.data.storageMode,
+        hostLabel
+      ),
       account: res.data.account,
       progress: res.data.progress,
-      syncState:
-        res.data.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY',
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
       lastSavedAtMs: res.data.progress.updatedAtMs,
       lastSyncMessage: 'Perfil y progreso actualizados.',
     });
@@ -694,7 +917,10 @@ export class AccountClientService {
     }
 
     this.updateSnapshot({
+      serverReachable: true,
+      statusError: null,
       storageMode: res.data.storageMode,
+      firestoreConfigured: res.data.storageMode === 'FIRESTORE_ACTIVE',
       progress: res.data.progress,
       syncState:
         res.data.storageMode === 'FIRESTORE_ACTIVE' ? 'SAVED' : 'LOCAL_ONLY',
@@ -822,7 +1048,10 @@ export class AccountClientService {
     // Solo limpiar el progreso temporal tras confirmación explícita del servidor
     this.updateSnapshot({
       isBusy: false,
+      serverReachable: true,
+      statusError: null,
       storageMode: res.data.storageMode,
+      firestoreConfigured: res.data.storageMode === 'FIRESTORE_ACTIVE',
       progress: res.data.progress,
       pendingGuestMigration: null,
       syncState:

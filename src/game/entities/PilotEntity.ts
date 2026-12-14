@@ -80,6 +80,11 @@ export class PilotEntity {
   private recoveryRemainingMs = 0;
   private slotSwitchAnimProgress = 1;
   private attackSwingPhase = 0;
+  private lastDrawnStrideOffset = Number.NaN;
+  private lastDrawnAttackSwing = Number.NaN;
+  private lastDrawnSlotSwitch = Number.NaN;
+  private lastDrawnRecoveryBucket = 0;
+  private lastRingAnimKey = '';
 
   constructor(scene: Phaser.Scene, config: PilotEntityConfig) {
     this.scene = scene;
@@ -91,7 +96,7 @@ export class PilotEntity {
     this.bodyGraphics = scene.add.graphics();
 
     this.container.add([this.localRingGraphics, this.bodyGraphics]);
-    this.redraw();
+    this.redraw(true);
   }
 
   public setPosition(x: number, y: number): void {
@@ -122,17 +127,27 @@ export class PilotEntity {
 
     this.idleBreathPhase = (this.idleBreathPhase + dtSec * 3.2) % (Math.PI * 2);
 
+    let needsBodyRedraw = false;
+    let needsRingRedraw = false;
+
     if (this.slotSwitchAnimProgress < 1) {
       this.slotSwitchAnimProgress = Math.min(
         1,
         this.slotSwitchAnimProgress + dtSec * 8
       );
+      if (Math.abs(this.slotSwitchAnimProgress - this.lastDrawnSlotSwitch) > 0.04 || this.slotSwitchAnimProgress >= 1) {
+        needsBodyRedraw = true;
+      }
     }
 
     if (this.animState === 'ATTACK') {
       this.attackSwingPhase = Math.min(1, this.attackSwingPhase + dtSec * 7.5);
-    } else {
+      if (Math.abs(this.attackSwingPhase - this.lastDrawnAttackSwing) > 0.03) {
+        needsBodyRedraw = true;
+      }
+    } else if (this.attackSwingPhase !== 0) {
       this.attackSwingPhase = 0;
+      needsBodyRedraw = true;
     }
 
     if (nextRatio > 0.05) {
@@ -142,11 +157,49 @@ export class PilotEntity {
       this.walkSpeedRatio = 0;
       this.walkPhase = 0;
     }
-    this.redraw();
+
+    const strideOffset =
+      Math.sin(this.walkPhase) * 4.5 * Math.min(1.15, this.walkSpeedRatio);
+    if (
+      !Number.isFinite(this.lastDrawnStrideOffset) ||
+      Math.abs(strideOffset - this.lastDrawnStrideOffset) > 0.35 ||
+      (strideOffset === 0 && this.lastDrawnStrideOffset !== 0)
+    ) {
+      needsBodyRedraw = true;
+    }
+
+    if (this.isIncapacitated || this.animState === 'INCAPACITATED') {
+      needsRingRedraw = true;
+    }
+
+    // Respiración EVA sutil vía escala GPU sin limpiar ni reteselar Graphics cada frame
+    const breathScale = 1 + Math.sin(this.idleBreathPhase) * 0.022;
+    this.bodyGraphics.setScale(breathScale);
+
+    if (needsBodyRedraw || needsRingRedraw) {
+      this.redraw(needsRingRedraw);
+    }
   }
 
   public setCombatVisualState(state: PilotCombatVisualState): void {
     if (this.destroyed) return;
+    const recoveryBucket = Math.round(state.recoveryRemainingMs / 80);
+    const unchanged =
+      this.animState === state.animState &&
+      this.activeSlot === state.activeSlot &&
+      this.equippedWeaponId === state.equippedWeaponId &&
+      this.equippedMeleeId === state.equippedMeleeId &&
+      this.activeAttackId === state.activeAttackId &&
+      this.comboStep === state.comboStep &&
+      this.isBlocking === state.isBlocking &&
+      this.isIncapacitated === state.isIncapacitated &&
+      recoveryBucket === this.lastDrawnRecoveryBucket;
+
+    if (unchanged) {
+      this.recoveryRemainingMs = state.recoveryRemainingMs;
+      return;
+    }
+
     const slotChanged = this.activeSlot !== state.activeSlot;
     const attackStarted =
       state.animState === 'ATTACK' && this.animState !== 'ATTACK';
@@ -160,6 +213,7 @@ export class PilotEntity {
     this.isBlocking = state.isBlocking;
     this.isIncapacitated = state.isIncapacitated;
     this.recoveryRemainingMs = state.recoveryRemainingMs;
+    this.lastDrawnRecoveryBucket = recoveryBucket;
 
     if (slotChanged) {
       this.slotSwitchAnimProgress = 0;
@@ -170,19 +224,19 @@ export class PilotEntity {
     if (state.animState === 'HIT' && !this.isDamagedFlash) {
       this.triggerDamageFlash();
     }
-    this.redraw();
+    this.redraw(true);
   }
 
   public triggerDamageFlash(): void {
     if (this.destroyed) return;
     this.isDamagedFlash = true;
-    this.redraw();
+    this.redraw(false);
 
     this.flashTimer?.remove(false);
     this.flashTimer = this.scene.time.delayedCall(120, () => {
       if (this.destroyed) return;
       this.isDamagedFlash = false;
-      this.redraw();
+      this.redraw(false);
     });
   }
 
@@ -194,7 +248,9 @@ export class PilotEntity {
 
   public setVisible(visible: boolean): void {
     if (this.destroyed) return;
-    this.container.setVisible(visible);
+    if (this.container.visible !== visible) {
+      this.container.setVisible(visible);
+    }
   }
 
   public isVisible(): boolean {
@@ -206,61 +262,68 @@ export class PilotEntity {
     return this.container;
   }
 
-  private redraw(): void {
+  private redraw(forceRingRedraw: boolean = true): void {
     const r = PILOT_RADIUS_PX; // 16 px
 
-    // 1. Anillo sutil bajo el piloto (sin rotar) + indicadores de incapacitación o parry
-    this.localRingGraphics.clear();
-    this.localRingGraphics.fillStyle(0x020617, 0.45);
-    this.localRingGraphics.fillCircle(0, 2, r + 1);
+    // 1. Anillo sutil bajo el piloto (sin rotar) solo si cambió estado visual
+    const ringAnimKey = `${this.isIncapacitated ? 1 : 0}|${this.animState}|${this.isIncapacitated ? Math.round(this.recoveryRemainingMs / 80) : 0}`;
+    if (forceRingRedraw || ringAnimKey !== this.lastRingAnimKey || this.isIncapacitated) {
+      this.lastRingAnimKey = ringAnimKey;
+      this.localRingGraphics.clear();
+      this.localRingGraphics.fillStyle(0x020617, 0.45);
+      this.localRingGraphics.fillCircle(0, 2, r + 1);
 
-    if (this.isIncapacitated || this.animState === 'INCAPACITATED') {
-      const pulse = 0.5 + 0.5 * Math.sin(this.idleBreathPhase * 2.5);
-      this.localRingGraphics.lineStyle(2.5, 0xef4444, 0.6 + pulse * 0.35);
-      this.localRingGraphics.strokeCircle(0, 0, r + 8);
+      if (this.isIncapacitated || this.animState === 'INCAPACITATED') {
+        const pulse = 0.5 + 0.5 * Math.sin(this.idleBreathPhase * 2.5);
+        this.localRingGraphics.lineStyle(2.5, 0xef4444, 0.6 + pulse * 0.35);
+        this.localRingGraphics.strokeCircle(0, 0, r + 8);
 
-      const totalRec = PILOT_MOVEMENT_COMBAT_CONFIG.incapacitatedRecoveryDurationMs;
-      const progress = Math.max(
-        0.04,
-        Math.min(1, 1 - this.recoveryRemainingMs / Math.max(1, totalRec))
-      );
-      this.localRingGraphics.lineStyle(3.2, 0x34d399, 0.92);
-      this.localRingGraphics.beginPath();
-      this.localRingGraphics.arc(
-        0,
-        0,
-        r + 11,
-        -Math.PI / 2,
-        -Math.PI / 2 + Math.PI * 2 * progress,
-        false
-      );
-      this.localRingGraphics.strokePath();
-    } else if (this.isLocalPlayer) {
-      const ringColor =
-        this.animState === 'PARRY'
-          ? 0x38bdf8
-          : this.animState === 'DODGE'
-            ? 0x22d3ee
-            : this.suitColor;
-      this.localRingGraphics.lineStyle(1.6, ringColor, 0.58);
-      this.localRingGraphics.strokeCircle(0, 0, r + 5);
-    }
+        const totalRec = PILOT_MOVEMENT_COMBAT_CONFIG.incapacitatedRecoveryDurationMs;
+        const progress = Math.max(
+          0.04,
+          Math.min(1, 1 - this.recoveryRemainingMs / Math.max(1, totalRec))
+        );
+        this.localRingGraphics.lineStyle(3.2, 0x34d399, 0.92);
+        this.localRingGraphics.beginPath();
+        this.localRingGraphics.arc(
+          0,
+          0,
+          r + 11,
+          -Math.PI / 2,
+          -Math.PI / 2 + Math.PI * 2 * progress,
+          false
+        );
+        this.localRingGraphics.strokePath();
+      } else if (this.isLocalPlayer) {
+        const ringColor =
+          this.animState === 'PARRY'
+            ? 0x38bdf8
+            : this.animState === 'DODGE'
+              ? 0x22d3ee
+              : this.suitColor;
+        this.localRingGraphics.lineStyle(1.6, ringColor, 0.58);
+        this.localRingGraphics.strokeCircle(0, 0, r + 5);
+      }
 
-    if (this.animState === 'PARRY') {
-      this.localRingGraphics.lineStyle(2.6, 0x7dd3fc, 0.92);
-      this.localRingGraphics.strokeCircle(0, 0, r + 10);
-      this.localRingGraphics.lineStyle(1.4, 0xe0f2fe, 0.65);
-      this.localRingGraphics.strokeCircle(0, 0, r + 15);
+      if (this.animState === 'PARRY') {
+        this.localRingGraphics.lineStyle(2.6, 0x7dd3fc, 0.92);
+        this.localRingGraphics.strokeCircle(0, 0, r + 10);
+        this.localRingGraphics.lineStyle(1.4, 0xe0f2fe, 0.65);
+        this.localRingGraphics.strokeCircle(0, 0, r + 15);
+      }
     }
 
     // 2. Avatar EVA visto desde arriba orientado hacia +X (rotado por aimAngle)
     const g = this.bodyGraphics;
     g.clear();
 
-    const breathScale = 1 + Math.sin(this.idleBreathPhase) * 0.025;
+    const breathScale = 1;
     const isDodging = this.animState === 'DODGE';
     const strideOffset =
       Math.sin(this.walkPhase) * 4.5 * Math.min(1.15, this.walkSpeedRatio);
+    this.lastDrawnStrideOffset = strideOffset;
+    this.lastDrawnAttackSwing = this.attackSwingPhase;
+    this.lastDrawnSlotSwitch = this.slotSwitchAnimProgress;
     const primaryFill = this.isDamagedFlash
       ? 0xf87171
       : this.isIncapacitated

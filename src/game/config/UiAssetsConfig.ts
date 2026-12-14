@@ -138,6 +138,11 @@ export interface SkillIconVisualSpec {
 export const SPECIAL_ABILITY_ICON_MAP: Readonly<
   Record<SpecialAbilityKind, SkillIconVisualSpec>
 > = {
+  KINETIC_IMPULSE: {
+    url: 'assets/aistudio/42_Icon_de7116d5.png',
+    filter: 'hue-rotate(180deg) saturate(1.3) brightness(1.12)',
+    ringColor: 'rgba(56, 189, 248, 0.78)',
+  },
   KINETIC_OVERDRIVE: {
     url: 'assets/aistudio/43_Icon_d93188f6.png',
     filter: 'hue-rotate(165deg) saturate(1.25) brightness(1.08)',

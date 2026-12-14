@@ -2,6 +2,60 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var target = window;
+          var desc = Object.getOwnPropertyDescriptor(target, 'fetch');
+          if (!desc) {
+            var proto = Object.getPrototypeOf(target);
+            while (proto && !desc) {
+              desc = Object.getOwnPropertyDescriptor(proto, 'fetch');
+              proto = Object.getPrototypeOf(proto);
+            }
+          }
+          if (desc && !desc.writable && !desc.set) {
+            var ownDesc = Object.getOwnPropertyDescriptor(target, 'fetch');
+            if (!ownDesc || ownDesc.configurable) {
+              var currentFetch = target.fetch;
+              Object.defineProperty(target, 'fetch', {
+                configurable: true,
+                enumerable: true,
+                get: function () {
+                  return currentFetch;
+                },
+                set: function (nextFetch) {
+                  currentFetch = nextFetch;
+                },
+              });
+            }
+          }
+        } catch (_e) {}
+
+        try {
+          window.addEventListener(
+            'error',
+            function (event) {
+              var filename = typeof event.filename === 'string' ? event.filename : '';
+              var stack =
+                event.error && typeof event.error.stack === 'string'
+                  ? event.error.stack
+                  : '';
+              if (
+                filename.indexOf('chrome-extension://') === 0 ||
+                filename.indexOf('moz-extension://') === 0 ||
+                (stack.indexOf('chrome-extension://') !== -1 &&
+                  stack.indexOf(window.location.origin) === -1)
+              ) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }
+            },
+            true
+          );
+        } catch (_e) {}
+      })();
+    </script>
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
@@ -10,26 +64,6 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>Geometric Arena</title>
-    <script>
-      (function () {
-        try {
-          var desc = Object.getOwnPropertyDescriptor(window, 'fetch');
-          if (desc && !desc.writable && !desc.set && desc.configurable) {
-            var currentFetch = window.fetch;
-            Object.defineProperty(window, 'fetch', {
-              configurable: true,
-              enumerable: true,
-              get: function () {
-                return currentFetch;
-              },
-              set: function (fn) {
-                currentFetch = fn;
-              },
-            });
-          }
-        } catch (_e) {}
-      })();
-    </script>
     <meta name="description" content="Un videojuego de combate geométrico 2D con cámara superior, construido con Phaser 3 y TypeScript bajo una arquitectura modular preparada para servidor autoritativo." />
     <meta property="og:title" content="Geometric Arena" />
     <meta property="og:description" content="Un videojuego de combate geométrico 2D con cámara superior, construido con Phaser 3 y TypeScript bajo una arquitectura modular preparada para servidor autoritativo." />

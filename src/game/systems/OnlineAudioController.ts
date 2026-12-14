@@ -25,6 +25,7 @@ export class OnlineAudioController {
   private lastImpactSoundAtMs: number = -Infinity;
   private lastDestroySoundAtMs: number = -Infinity;
   private unlockListenersBound: boolean = false;
+  private destroyed: boolean = false;
 
   constructor(scene: Phaser.Scene, initialMuted: boolean = false) {
     this.scene = scene;
@@ -45,8 +46,13 @@ export class OnlineAudioController {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
-    if (this.scene.sound) {
+    if (this.destroyed || !this.scene.sound) {
+      return;
+    }
+    try {
       this.scene.sound.mute = muted;
+    } catch {
+      // Ignorar si el SoundManager ya fue desmontado
     }
   }
 
@@ -55,19 +61,22 @@ export class OnlineAudioController {
   }
 
   public unlockAudioIfNeeded(): void {
-    const soundMgr = this.scene.sound as Phaser.Sound.BaseSoundManager & {
-      locked?: boolean;
-      unlock?: () => void;
-      context?: AudioContext;
-    };
+    if (this.destroyed) return;
+    const soundMgr = this.scene.sound as
+      | (Phaser.Sound.BaseSoundManager & {
+          locked?: boolean;
+          context?: AudioContext | null;
+        })
+      | undefined;
     if (!soundMgr) return;
 
     try {
-      if (soundMgr.locked && typeof soundMgr.unlock === 'function') {
-        soundMgr.unlock();
+      const ctx = soundMgr.context;
+      if (!ctx || ctx.state === 'closed') {
+        return;
       }
-      if (soundMgr.context && soundMgr.context.state === 'suspended') {
-        void soundMgr.context.resume().catch(() => {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {
           // El navegador puede requerir otra interacción explícita
         });
       }
@@ -101,7 +110,14 @@ export class OnlineAudioController {
       event.kind === 'INVASION_OBJECTIVE_COMPLETED' ||
       event.kind === 'INVASION_REWARD_GRANTED' ||
       event.kind === 'OPERATION_PHASE_COMPLETED' ||
-      event.kind === 'OPERATION_COMPLETED';
+      event.kind === 'OPERATION_COMPLETED' ||
+      event.kind === 'CAMPAIGN_KEY_OBTAINED' ||
+      event.kind === 'CAMPAIGN_DOOR_UNLOCKED' ||
+      event.kind === 'CAMPAIGN_PHASE_COMPLETED' ||
+      event.kind === 'CAMPAIGN_ACCESS_UNDER_ATTACK' ||
+      event.kind === 'CAMPAIGN_ACCESS_BROKEN' ||
+      event.kind === 'CAMPAIGN_ACCESS_REPAIRED' ||
+      event.kind === 'CAMPAIGN_ACCESS_UPGRADED';
 
     const isLocal = Boolean(localSessionId) && event.sessionId === localSessionId;
     const spatialGain =
@@ -351,6 +367,13 @@ export class OnlineAudioController {
           });
           return;
         }
+        if (event.abilityKind === 'KINETIC_IMPULSE') {
+          this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.44 * scale,
+            detune: 680,
+          });
+          return;
+        }
         const profile = resolveTankAudioProfile(event.branch ?? 'BASE');
         this.tryPlayKey(profile.abilityActivateKey, {
           volume: profile.abilityActivateVolume * scale,
@@ -560,6 +583,41 @@ export class OnlineAudioController {
         });
         return;
       }
+
+      case 'CAMPAIGN_KEY_OBTAINED':
+      case 'CAMPAIGN_DOOR_UNLOCKED': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+          volume: 0.74,
+          detune: 320,
+        });
+        return;
+      }
+
+      case 'CAMPAIGN_PHASE_COMPLETED': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+          volume: 0.85,
+          detune: 140,
+        });
+        return;
+      }
+
+      case 'CAMPAIGN_ACCESS_UNDER_ATTACK':
+      case 'CAMPAIGN_ACCESS_BROKEN': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_FAILED.key, {
+          volume: event.kind === 'CAMPAIGN_ACCESS_BROKEN' ? 0.68 : 0.45,
+          detune: event.kind === 'CAMPAIGN_ACCESS_BROKEN' ? -240 : -80,
+        });
+        return;
+      }
+
+      case 'CAMPAIGN_ACCESS_REPAIRED':
+      case 'CAMPAIGN_ACCESS_UPGRADED': {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.56,
+          detune: event.kind === 'CAMPAIGN_ACCESS_UPGRADED' ? 420 : 240,
+        });
+        return;
+      }
     }
   }
 
@@ -567,7 +625,13 @@ export class OnlineAudioController {
     key: string,
     config?: Phaser.Types.Sound.SoundConfig
   ): boolean {
-    if (!this.scene.cache?.audio?.exists(key)) {
+    if (this.destroyed || !this.scene.sound || !this.scene.cache?.audio?.exists(key)) {
+      return false;
+    }
+    const soundMgr = this.scene.sound as Phaser.Sound.BaseSoundManager & {
+      context?: AudioContext | null;
+    };
+    if (soundMgr.context && soundMgr.context.state === 'closed') {
       return false;
     }
     try {
@@ -609,6 +673,7 @@ export class OnlineAudioController {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     if (this.unlockListenersBound && typeof window !== 'undefined') {
       window.removeEventListener('pointerdown', this.handleUserGestureUnlock);
       window.removeEventListener('keydown', this.handleUserGestureUnlock);

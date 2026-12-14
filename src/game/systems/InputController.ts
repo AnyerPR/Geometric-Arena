@@ -151,6 +151,8 @@ export class InputController {
   };
 
   private prevPrimaryFireDown: boolean = false;
+  private keyboardSpaceDown: boolean = false;
+  private queuedKeyboardSpaceJustDown: boolean = false;
   private readonly queuedTouchActions: Set<TouchOneShotAction> = new Set();
 
   private prevGamepadButtons: GamepadPreviousButtonsState = {
@@ -166,12 +168,72 @@ export class InputController {
   };
 
   private readonly handleWindowPointerMove: (event: PointerEvent) => void;
+  private readonly handleWindowKeyDown: (event: KeyboardEvent) => void;
+  private readonly handleWindowKeyUp: (event: KeyboardEvent) => void;
+  private readonly handleWindowBlur: () => void;
   private readonly handleGamepadConnected: (event: GamepadEvent) => void;
   private readonly handleGamepadDisconnected: () => void;
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
     this.initializeKeyboard();
+
+    const isSpaceKeyEvent = (event: KeyboardEvent): boolean =>
+      event.code === 'Space' ||
+      event.key === ' ' ||
+      event.key === 'Spacebar' ||
+      event.keyCode === 32;
+
+    const isTextEditableTarget = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null;
+      if (!el || typeof el.tagName !== 'string') return false;
+      const tag = el.tagName.toUpperCase();
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(el.isContentEditable)
+      );
+    };
+
+    this.handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (!isSpaceKeyEvent(event)) return;
+      if (isTextEditableTarget(event.target) || this.isGameplayInputBlocked()) {
+        return;
+      }
+
+      // Evita scroll de página o activación accidental de un <button> del HUD enfocado
+      event.preventDefault();
+      if (typeof document !== 'undefined') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          (activeEl.tagName === 'BUTTON' || activeEl.tagName === 'A') &&
+          typeof activeEl.blur === 'function'
+        ) {
+          activeEl.blur();
+        }
+      }
+
+      if (!event.repeat && !this.keyboardSpaceDown) {
+        this.keyboardSpaceDown = true;
+        this.queuedKeyboardSpaceJustDown = true;
+        this.activeInputMode = 'KEYBOARD_MOUSE';
+      }
+    };
+
+    this.handleWindowKeyUp = (event: KeyboardEvent) => {
+      if (!isSpaceKeyEvent(event)) return;
+      this.keyboardSpaceDown = false;
+      if (!isTextEditableTarget(event.target) && !this.isGameplayInputBlocked()) {
+        event.preventDefault();
+      }
+    };
+
+    this.handleWindowBlur = () => {
+      this.keyboardSpaceDown = false;
+      this.queuedKeyboardSpaceJustDown = false;
+    };
 
     this.handleWindowPointerMove = (event: PointerEvent) => {
       if (event.pointerType === 'mouse') {
@@ -199,6 +261,13 @@ export class InputController {
       window.addEventListener('pointermove', this.handleWindowPointerMove, {
         passive: true,
       });
+      window.addEventListener('keydown', this.handleWindowKeyDown, {
+        capture: true,
+      });
+      window.addEventListener('keyup', this.handleWindowKeyUp, {
+        capture: true,
+      });
+      window.addEventListener('blur', this.handleWindowBlur);
       window.addEventListener('gamepadconnected', this.handleGamepadConnected);
       window.addEventListener(
         'gamepaddisconnected',
@@ -260,6 +329,8 @@ export class InputController {
   }
 
   public resetKeyboardKeys(): void {
+    this.keyboardSpaceDown = false;
+    this.queuedKeyboardSpaceJustDown = false;
     if (!this.keys) return;
     const keyList = Object.values(this.keys) as Phaser.Input.Keyboard.Key[];
     for (const key of keyList) {
@@ -702,9 +773,12 @@ export class InputController {
     const touchKickTriggered = this.queuedTouchActions.delete('KICK');
     const touchReloadTriggered = this.queuedTouchActions.delete('RELOAD');
 
-    const spaceJustDown = this.keys
+    const windowSpaceJustDown = this.queuedKeyboardSpaceJustDown;
+    this.queuedKeyboardSpaceJustDown = false;
+    const phaserSpaceJustDown = this.keys
       ? Phaser.Input.Keyboard.JustDown(this.keys.SPACE)
       : false;
+    const spaceJustDown = windowSpaceJustDown || phaserSpaceJustDown;
     const qJustDown = this.keys
       ? Phaser.Input.Keyboard.JustDown(this.keys.Q)
       : false;
@@ -726,6 +800,7 @@ export class InputController {
       : false;
 
     const isSpecialAbilityPressed =
+      this.keyboardSpaceDown ||
       (this.keys ? this.keys.SPACE.isDown : false) ||
       gamepadAbilityPressed ||
       touchAbilityTriggered;
@@ -801,6 +876,13 @@ export class InputController {
   public destroy(): void {
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointermove', this.handleWindowPointerMove);
+      window.removeEventListener('keydown', this.handleWindowKeyDown, {
+        capture: true,
+      });
+      window.removeEventListener('keyup', this.handleWindowKeyUp, {
+        capture: true,
+      });
+      window.removeEventListener('blur', this.handleWindowBlur);
       window.removeEventListener(
         'gamepadconnected',
         this.handleGamepadConnected
@@ -810,6 +892,8 @@ export class InputController {
         this.handleGamepadDisconnected
       );
     }
+    this.keyboardSpaceDown = false;
+    this.queuedKeyboardSpaceJustDown = false;
     if (this.scene.input.keyboard && this.keys) {
       this.scene.input.keyboard.removeAllKeys(true);
     }

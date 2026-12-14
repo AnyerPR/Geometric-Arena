@@ -19,6 +19,7 @@ import {
   type GroundEnemyClassSpec,
 } from './GroundEnemyConfig';
 import {
+  type AxisAlignedRect,
   type StationCorridorId,
   type StationRoomId,
   type StationTerminalId,
@@ -356,6 +357,11 @@ export function isSpecialInvasionUnitClass(
 // PUNTOS VÁLIDOS DE INFILTRACIÓN / BRECHA EN AEGIS-HEX
 // ============================================================================
 
+export type InvasionDeploymentRole =
+  | 'EXTERIOR_HOLD'
+  | 'BREACH_INFILTRATOR'
+  | 'SPECIAL_FLANKER';
+
 export interface StationInfiltrationPointSpec {
   readonly id: string;
   readonly code: string;
@@ -364,18 +370,34 @@ export interface StationInfiltrationPointSpec {
   readonly targetRoomId: StationRoomId;
   readonly targetTerminalId: StationTerminalId;
   readonly linkedDoorId: string;
+  /** Coordenadas de la brecha en el borde interior del casco (para UI, alertas y sellado). */
   readonly breachX: number;
   readonly breachY: number;
+  /** Umbral interior transitable inmediatamente después de cruzar la brecha abierta. */
   readonly spawnX: number;
   readonly spawnY: number;
+  /** Punto principal de despliegue exterior fuera del casco de Aegis-Hex. */
+  readonly exteriorStagingX: number;
+  readonly exteriorStagingY: number;
+  /** Punto exterior alineado con el eje central de la abertura de brecha para cruzar limpiamente. */
+  readonly exteriorEntryX: number;
+  readonly exteriorEntryY: number;
+  /** Posiciones tácticas exteriores de presión/cobertura para unidades que sostienen el cerco fuera. */
+  readonly exteriorHoldPoints: readonly { readonly x: number; readonly y: number }[];
+  /** Pasaje físico temporal que se habilita en el casco exterior cuando la brecha está OPEN. */
+  readonly hullOpeningRect: AxisAlignedRect;
   readonly entryAngleRad: number;
+  /** Ruta interior alineada 100% con corredores abiertos (sin atravesar muros sólidos). */
   readonly patrolRoute: readonly { readonly x: number; readonly y: number }[];
 }
 
 /**
- * 8 puntos de brecha reales y transitables en los pasillos perimetrales y mamparos
- * de expansión (EXP-NO, EXP-NE, EXP-SO, EXP-SE y accesos perimetrales).
- * Todos están estrictamente fuera de HANGAR_MAIN y dentro del casco transitable.
+ * 8 puntos de brecha reales y transitables en el perímetro exterior de Aegis-Hex.
+ * Cada punto define:
+ *  - Zona de despliegue y presión EXTERIOR fuera de STATION_HULL_RECT
+ *  - Pasaje físico temporal (`hullOpeningRect`) a través del casco exterior cuando la brecha abre
+ *  - Umbral interior (`spawnX, spawnY`) en pasillos perimetrales (fuera de HANGAR_MAIN)
+ *  - Ruta interior por corredores abiertos hacia salas, instalaciones y zonas de combate
  */
 export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[] =
   [
@@ -391,11 +413,23 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       breachY: 2180,
       spawnX: 2115,
       spawnY: 2180,
+      exteriorStagingX: 1865,
+      exteriorStagingY: 2180,
+      exteriorEntryX: 1965,
+      exteriorEntryY: 2180,
+      exteriorHoldPoints: [
+        { x: 1835, y: 2130 },
+        { x: 1815, y: 2245 },
+        { x: 1905, y: 2180 },
+      ],
+      hullOpeningRect: { minX: 1964, maxX: 2060, minY: 2134, maxY: 2226 },
       entryAngleRad: 0,
       patrolRoute: [
         { x: 2480, y: 2180 },
-        { x: 2480, y: 2450 },
+        { x: 2815, y: 2180 },
         { x: 2815, y: 2620 },
+        { x: 2815, y: 3160 },
+        { x: 3120, y: 3220 },
       ],
     },
     {
@@ -410,11 +444,23 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       breachY: 2180,
       spawnX: 4285,
       spawnY: 2180,
+      exteriorStagingX: 4535,
+      exteriorStagingY: 2180,
+      exteriorEntryX: 4435,
+      exteriorEntryY: 2180,
+      exteriorHoldPoints: [
+        { x: 4565, y: 2130 },
+        { x: 4585, y: 2245 },
+        { x: 4495, y: 2180 },
+      ],
+      hullOpeningRect: { minX: 4340, maxX: 4436, minY: 2134, maxY: 2226 },
       entryAngleRad: Math.PI,
       patrolRoute: [
         { x: 3920, y: 2180 },
-        { x: 3920, y: 2450 },
+        { x: 3585, y: 2180 },
         { x: 3585, y: 2620 },
+        { x: 3585, y: 3160 },
+        { x: 3280, y: 3220 },
       ],
     },
     {
@@ -425,15 +471,26 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       targetRoomId: 'ARSENAL',
       targetTerminalId: 'ARSENAL_CONSOLE',
       linkedDoorId: 'D-ARS-O',
-      breachX: 2110,
-      breachY: 4045,
+      breachX: 2046,
+      breachY: 3955,
       spawnX: 2110,
       spawnY: 3955,
-      entryAngleRad: -Math.PI / 2,
+      exteriorStagingX: 1865,
+      exteriorStagingY: 3955,
+      exteriorEntryX: 1965,
+      exteriorEntryY: 3955,
+      exteriorHoldPoints: [
+        { x: 1825, y: 3890 },
+        { x: 1840, y: 4020 },
+        { x: 1905, y: 3955 },
+      ],
+      hullOpeningRect: { minX: 1964, maxX: 2060, minY: 3910, maxY: 4002 },
+      entryAngleRad: 0,
       patrolRoute: [
         { x: 2110, y: 3555 },
-        { x: 2480, y: 3555 },
-        { x: 2950, y: 3555 },
+        { x: 2110, y: 3270 },
+        { x: 2480, y: 3270 },
+        { x: 2950, y: 3270 },
       ],
     },
     {
@@ -444,15 +501,26 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       targetRoomId: 'WORKSHOP',
       targetTerminalId: 'WORKSHOP_CONSOLE',
       linkedDoorId: 'D-TAL-E',
-      breachX: 4290,
-      breachY: 4045,
+      breachX: 4354,
+      breachY: 3955,
       spawnX: 4290,
       spawnY: 3955,
-      entryAngleRad: -Math.PI / 2,
+      exteriorStagingX: 4535,
+      exteriorStagingY: 3955,
+      exteriorEntryX: 4435,
+      exteriorEntryY: 3955,
+      exteriorHoldPoints: [
+        { x: 4575, y: 3890 },
+        { x: 4560, y: 4020 },
+        { x: 4495, y: 3955 },
+      ],
+      hullOpeningRect: { minX: 4340, maxX: 4436, minY: 3910, maxY: 4002 },
+      entryAngleRad: Math.PI,
       patrolRoute: [
         { x: 4290, y: 3555 },
-        { x: 3920, y: 3555 },
-        { x: 3450, y: 3555 },
+        { x: 4290, y: 3270 },
+        { x: 3920, y: 3270 },
+        { x: 3450, y: 3270 },
       ],
     },
     {
@@ -467,11 +535,22 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       breachY: 2960,
       spawnX: 2115,
       spawnY: 2960,
+      exteriorStagingX: 1865,
+      exteriorStagingY: 2960,
+      exteriorEntryX: 1965,
+      exteriorEntryY: 2960,
+      exteriorHoldPoints: [
+        { x: 1820, y: 2885 },
+        { x: 1820, y: 3040 },
+        { x: 1905, y: 2960 },
+      ],
+      hullOpeningRect: { minX: 1964, maxX: 2060, minY: 2914, maxY: 3006 },
       entryAngleRad: 0,
       patrolRoute: [
-        { x: 2480, y: 2960 },
+        { x: 2115, y: 3270 },
+        { x: 2520, y: 3270 },
+        { x: 2815, y: 3220 },
         { x: 2815, y: 2880 },
-        { x: 3200, y: 2880 },
       ],
     },
     {
@@ -486,11 +565,22 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       breachY: 2960,
       spawnX: 4285,
       spawnY: 2960,
+      exteriorStagingX: 4535,
+      exteriorStagingY: 2960,
+      exteriorEntryX: 4435,
+      exteriorEntryY: 2960,
+      exteriorHoldPoints: [
+        { x: 4580, y: 2885 },
+        { x: 4580, y: 3040 },
+        { x: 4495, y: 2960 },
+      ],
+      hullOpeningRect: { minX: 4340, maxX: 4436, minY: 2914, maxY: 3006 },
       entryAngleRad: Math.PI,
       patrolRoute: [
-        { x: 3920, y: 2960 },
+        { x: 4285, y: 3270 },
+        { x: 3880, y: 3270 },
+        { x: 3585, y: 3220 },
         { x: 3585, y: 2880 },
-        { x: 3200, y: 2880 },
       ],
     },
     {
@@ -505,11 +595,22 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       breachY: 2145,
       spawnX: 2770,
       spawnY: 2190,
-      entryAngleRad: 0,
+      exteriorStagingX: 2770,
+      exteriorStagingY: 1945,
+      exteriorEntryX: 2770,
+      exteriorEntryY: 2060,
+      exteriorHoldPoints: [
+        { x: 2685, y: 1915 },
+        { x: 2845, y: 1915 },
+        { x: 2770, y: 1985 },
+      ],
+      hullOpeningRect: { minX: 2724, maxX: 2816, minY: 2064, maxY: 2160 },
+      entryAngleRad: Math.PI / 2,
       patrolRoute: [
-        { x: 3200, y: 2300 },
-        { x: 3200, y: 2550 },
-        { x: 3200, y: 2840 },
+        { x: 2815, y: 2240 },
+        { x: 2815, y: 2550 },
+        { x: 2815, y: 2880 },
+        { x: 2815, y: 3160 },
       ],
     },
     {
@@ -524,11 +625,22 @@ export const STATION_INFILTRATION_POINTS: readonly StationInfiltrationPointSpec[
       breachY: 2145,
       spawnX: 3630,
       spawnY: 2190,
-      entryAngleRad: Math.PI,
+      exteriorStagingX: 3630,
+      exteriorStagingY: 1945,
+      exteriorEntryX: 3630,
+      exteriorEntryY: 2060,
+      exteriorHoldPoints: [
+        { x: 3555, y: 1915 },
+        { x: 3715, y: 1915 },
+        { x: 3630, y: 1985 },
+      ],
+      hullOpeningRect: { minX: 3584, maxX: 3676, minY: 2064, maxY: 2160 },
+      entryAngleRad: Math.PI / 2,
       patrolRoute: [
-        { x: 3200, y: 2300 },
-        { x: 3200, y: 2550 },
-        { x: 3200, y: 2840 },
+        { x: 3585, y: 2240 },
+        { x: 3585, y: 2550 },
+        { x: 3585, y: 2880 },
+        { x: 3585, y: 3160 },
       ],
     },
   ];

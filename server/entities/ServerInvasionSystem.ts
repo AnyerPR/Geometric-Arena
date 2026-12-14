@@ -32,6 +32,7 @@ import {
   type DamagedSystemKind,
   type InvasionBreachSnapshot,
   type InvasionDamagedSystemSnapshot,
+  type InvasionDeploymentRole,
   type InvasionHistoryEntry,
   type InvasionIntensity,
   type InvasionObjectiveSnapshot,
@@ -44,6 +45,7 @@ import {
   type StationInfiltrationPointSpec,
 } from '../../shared/config/StationInvasionConfig';
 import {
+  type AxisAlignedRect,
   STATION_INTERIOR_DOORS,
   STATION_INTERIOR_TURRETS,
   STATION_MEDICAL_PODS,
@@ -60,6 +62,7 @@ import {
 import { distanceBetween } from '../../shared/math/GeometryMath';
 import {
   canLockDoorWhilePreservingEvacuation,
+  isPointInsideGroundCombatBounds,
   isPointInsideStationHull,
   verifyStationEvacuationConnectivity,
 } from '../../shared/math/StationCollisionMath';
@@ -75,6 +78,7 @@ import {
 } from '../schema/ArenaRoomState';
 import {
   isPilotInGroundProtectedZone,
+  type ActiveOpenBreachAccess,
   type ServerGroundEnemySystem,
 } from './ServerGroundEnemySystem';
 
@@ -119,6 +123,7 @@ export interface ServerInvasionHooks {
     facilitiesIntact: boolean,
     participantPlayerIds: ReadonlySet<string>
   ) => void;
+  readonly shouldPauseAutomaticInvasions?: () => boolean;
 }
 
 interface MutableBreach {
@@ -249,9 +254,12 @@ export class ServerInvasionSystem {
   private totalWavesPlanned = 2;
   private nextWaveTimerMs = 0;
   private nextSabotageTimerMs = 0;
+  private stagedVanguardCount = 0;
   private dirtySync = true;
 
   private readonly breaches = new Map<string, MutableBreach>();
+  private readonly cachedOpenBreachAccesses: ActiveOpenBreachAccess[] = [];
+  private readonly cachedOpenBreachPassages: AxisAlignedRect[] = [];
   private readonly sabotages = new Map<string, MutableSabotage>();
   private readonly damagedSystems = new Map<string, MutableDamagedSystem>();
   private readonly objectives = new Map<string, MutableObjective>();
@@ -266,6 +274,39 @@ export class ServerInvasionSystem {
 
   public attachGroundEnemySystem(system: ServerGroundEnemySystem): void {
     this.groundEnemySystem = system;
+    system.setOpenBreachAccessProvider(() => this.getOpenBreachAccesses());
+  }
+
+  public getOpenBreachAccesses(): readonly ActiveOpenBreachAccess[] {
+    return this.cachedOpenBreachAccesses;
+  }
+
+  public getOpenBreachPassages(): readonly AxisAlignedRect[] {
+    return this.cachedOpenBreachPassages;
+  }
+
+  private rebuildOpenBreachCaches(): void {
+    this.cachedOpenBreachAccesses.length = 0;
+    this.cachedOpenBreachPassages.length = 0;
+    this.breaches.forEach((b) => {
+      if (b.status !== 'OPEN') return;
+      const pt = STATION_INFILTRATION_POINT_BY_ID[b.pointId];
+      if (!pt) return;
+      this.cachedOpenBreachAccesses.push({
+        breachId: b.id,
+        pointId: b.pointId,
+        hullOpeningRect: pt.hullOpeningRect,
+        exteriorEntryX: pt.exteriorEntryX,
+        exteriorEntryY: pt.exteriorEntryY,
+        interiorEntryX: pt.spawnX,
+        interiorEntryY: pt.spawnY,
+        exteriorStagingX: pt.exteriorStagingX,
+        exteriorStagingY: pt.exteriorStagingY,
+        entryAngleRad: pt.entryAngleRad,
+        patrolRoute: pt.patrolRoute,
+      });
+      this.cachedOpenBreachPassages.push(pt.hullOpeningRect);
+    });
   }
 
   public getPhase(): InvasionPhase {
@@ -328,7 +369,9 @@ export class ServerInvasionSystem {
     this.wavesSpawned = 0;
     this.nextWaveTimerMs = 0;
     this.nextSabotageTimerMs = 0;
+    this.stagedVanguardCount = 0;
     this.breaches.clear();
+    this.rebuildOpenBreachCaches();
     this.sabotages.clear();
     this.damagedSystems.clear();
     this.objectives.clear();
@@ -372,7 +415,9 @@ export class ServerInvasionSystem {
     this.invasionId = `INV-${this.invasionCounter}`;
     this.invasionElapsedMs = 0;
     this.wavesSpawned = 0;
+    this.stagedVanguardCount = 0;
     this.breaches.clear();
+    this.rebuildOpenBreachCaches();
     this.sabotages.clear();
     this.damagedSystems.clear();
     this.objectives.clear();
@@ -452,6 +497,13 @@ export class ServerInvasionSystem {
 
     // 1. Estado STANDBY: cuenta atrás variable para siguiente invasión automática
     if (this.phase === 'STANDBY') {
+      if (this.hooks.shouldPauseAutomaticInvasions?.()) {
+        state.invasion.nextInvasionCooldownMs = Math.max(
+          0,
+          Math.round(this.nextInvasionCooldownMs)
+        );
+        return;
+      }
       if (this.nextInvasionCooldownMs > deltaTimeMs) {
         this.nextInvasionCooldownMs -= deltaTimeMs;
       } else {
@@ -502,6 +554,8 @@ export class ServerInvasionSystem {
         this.transitionPhase(state, 'BREACH', cfg.breachWarningDurationMs);
         state.stationSystems.securityAlarmLevel = 'RED_ALERT';
         this.emitBreachWarnings(state);
+        // Desplegar vanguardia exterior fuera del casco preparándose para asaltar las brechas
+        this.spawnExteriorBreachStagingSquad(state);
       }
     } else if (this.phase === 'BREACH') {
       this.updateBreachWarningTimers(deltaTimeMs);
@@ -1338,6 +1392,7 @@ export class ServerInvasionSystem {
     breach.status = 'SEALED';
     breach.integrityPct = 100;
     breach.warningRemainingMs = 0;
+    this.rebuildOpenBreachCaches();
 
     const part = this.ensureParticipation(player);
     part.repairsCompleted += 1;
@@ -1609,8 +1664,73 @@ export class ServerInvasionSystem {
         });
       }
     });
+    this.rebuildOpenBreachCaches();
     this.dirtySync = true;
     void state;
+  }
+
+  /**
+   * Despliega la vanguardia de asedio estrictamente en el EXTERIOR de Aegis-Hex durante la fase BREACH
+   * (mientras las brechas están en WARNING) para que el ataque se perciba desde fuera del casco.
+   * Estas unidades se descuentan de la Oleada 1 para no inflar el total de enemigos simultáneos.
+   */
+  private spawnExteriorBreachStagingSquad(state: ArenaRoomState): void {
+    if (!this.groundEnemySystem) return;
+    const warningBreaches = Array.from(this.breaches.values()).filter(
+      (b) => b.status === 'WARNING'
+    );
+    if (warningBreaches.length === 0) return;
+
+    const diff = this.computeCurrentDifficulty(state);
+    const stagingCount = Math.min(
+      Math.max(1, Math.min(2, diff.invadersPerWave - 1)),
+      warningBreaches.length
+    );
+
+    for (let i = 0; i < stagingCount; i += 1) {
+      const breach = warningBreaches[i % warningBreaches.length];
+      const pt = STATION_INFILTRATION_POINT_BY_ID[breach.pointId];
+      if (!pt) continue;
+
+      const safeSpawn = this.findSafeExteriorSpawnNearPoint(state, pt, i);
+      if (!safeSpawn) continue;
+
+      const classId: AnyGroundEnemyClassId =
+        i === 0 ? 'ASSAULTER' : diff.compositionPool.includes('RIFLEMAN') ? 'RIFLEMAN' : 'SHOTGUNNER';
+      const holdPt = pt.exteriorHoldPoints[i % pt.exteriorHoldPoints.length] ?? safeSpawn;
+      const enemyId = `INVU-${this.invasionCounter}-STG-${this.entitySeq++}`;
+
+      const spawned = this.groundEnemySystem.spawnInvasionGroundEnemy(state, {
+        id: enemyId,
+        invasionId: this.invasionId,
+        classId,
+        name:
+          classId === 'ASSAULTER'
+            ? `Vanguardia de Asalto #${this.entitySeq}`
+            : `Vanguardia Exterior #${this.entitySeq}`,
+        spawnX: safeSpawn.x,
+        spawnY: safeSpawn.y,
+        entryAngleRad: pt.entryAngleRad,
+        patrolWaypoints: pt.patrolRoute,
+        hpMultiplier: diff.hpMultiplier,
+        damageMultiplier: diff.damageMultiplier,
+        deploymentRole: i === 0 ? 'BREACH_INFILTRATOR' : 'EXTERIOR_HOLD',
+        assignedBreachId: breach.id,
+        assignedPointId: pt.id,
+        exteriorHoldX: holdPt.x,
+        exteriorHoldY: holdPt.y,
+        infiltrationDelayMs: i === 0 ? 350 : 900,
+      });
+
+      if (spawned) {
+        this.stagedVanguardCount += 1;
+        breach.spawnedCount += 1;
+        state.invasion.invadersSpawnedTotal += 1;
+      }
+    }
+
+    this.dirtySync = true;
+    this.syncSchema(state);
   }
 
   private spawnNextInvasionWave(state: ArenaRoomState): void {
@@ -1621,12 +1741,16 @@ export class ServerInvasionSystem {
     if (openBreaches.length === 0) return;
 
     const diff = this.computeCurrentDifficulty(state);
+    const isFirstWave = this.wavesSpawned === 0;
     this.wavesSpawned += 1;
     this.nextWaveTimerMs = 15000;
 
     const aliveNow = this.groundEnemySystem.getActiveInvasionEnemyCount(state);
     const slotsAvailable = Math.max(0, diff.maxConcurrentInvaders - aliveNow);
-    const toSpawnCount = Math.min(diff.invadersPerWave, slotsAvailable);
+    const plannedWaveBudget = isFirstWave
+      ? Math.max(1, diff.invadersPerWave - this.stagedVanguardCount)
+      : diff.invadersPerWave;
+    const toSpawnCount = Math.min(plannedWaveBudget, slotsAvailable);
 
     const terminalTargets: StationTerminalId[] = [
       'REACTOR_CONSOLE',
@@ -1642,11 +1766,26 @@ export class ServerInvasionSystem {
       const pt = STATION_INFILTRATION_POINT_BY_ID[breach.pointId];
       if (!pt) continue;
 
-      // Garantizar que no aparezcan justo encima de un jugador
-      const safeSpawn = this.findSafeSpawnOffsetNearPoint(state, pt, i);
+      // Desplegar SIEMPRE en zona exterior justificada fuera del casco y lejos de jugadores
+      const safeSpawn = this.findSafeExteriorSpawnNearPoint(
+        state,
+        pt,
+        i + this.stagedVanguardCount
+      );
       if (!safeSpawn) continue;
 
-      const classId = this.pickInvaderClassForIndex(diff.compositionPool, i, this.wavesSpawned);
+      const classId = this.pickInvaderClassForIndex(
+        diff.compositionPool,
+        i + (isFirstWave ? this.stagedVanguardCount : 0),
+        this.wavesSpawned
+      );
+      const deploymentRole = this.pickDeploymentRoleForInvader(
+        classId,
+        i + this.stagedVanguardCount
+      );
+      const holdPt =
+        pt.exteriorHoldPoints[(i + this.wavesSpawned) % pt.exteriorHoldPoints.length] ??
+        safeSpawn;
       const enemyId = `INVU-${this.invasionCounter}-W${this.wavesSpawned}-${this.entitySeq++}`;
       const labelByClass: Record<AnyGroundEnemyClassId, string> = {
         ASSAULTER: 'Asaltante Invasor',
@@ -1672,12 +1811,20 @@ export class ServerInvasionSystem {
         damageMultiplier: diff.damageMultiplier,
         assignedTerminalId:
           classId === 'SABOTEUR'
-            ? terminalTargets[(this.entitySeq + i) % terminalTargets.length]
+            ? pt.targetTerminalId ||
+              terminalTargets[(this.entitySeq + i) % terminalTargets.length]
             : undefined,
         assignedDoorId:
           classId === 'DEMOLITION'
             ? pt.linkedDoorId || doorTargets[i % doorTargets.length]
             : undefined,
+        deploymentRole,
+        assignedBreachId: breach.id,
+        assignedPointId: pt.id,
+        exteriorHoldX: holdPt.x,
+        exteriorHoldY: holdPt.y,
+        infiltrationDelayMs:
+          deploymentRole === 'EXTERIOR_HOLD' ? 0 : 400 + (i % 4) * 350,
       });
 
       if (spawned) {
@@ -1688,6 +1835,20 @@ export class ServerInvasionSystem {
 
     this.dirtySync = true;
     this.syncSchema(state);
+  }
+
+  private pickDeploymentRoleForInvader(
+    classId: AnyGroundEnemyClassId,
+    slotIndex: number
+  ): InvasionDeploymentRole {
+    if (classId === 'SABOTEUR' || classId === 'DEMOLITION') {
+      return 'SPECIAL_FLANKER';
+    }
+    if (classId === 'SNIPER' || classId === 'SUPPORT_ENGINEER') {
+      return 'EXTERIOR_HOLD';
+    }
+    // Alternar asaltantes e infiltradores con reservas exteriores (~55% infiltración / ~45% cerco exterior)
+    return slotIndex % 2 === 0 ? 'BREACH_INFILTRATOR' : 'EXTERIOR_HOLD';
   }
 
   private pickInvaderClassForIndex(
@@ -1708,50 +1869,53 @@ export class ServerInvasionSystem {
     return pool[(index + waveNumber * 2) % pool.length] ?? 'RIFLEMAN';
   }
 
-  private findSafeSpawnOffsetNearPoint(
+  /**
+   * Encuentra una coordenada EXTERIOR válida fuera del casco de Aegis-Hex asociada
+   * a la brecha, garantizando distancia segura respecto a cualquier piloto.
+   */
+  private findSafeExteriorSpawnNearPoint(
     state: ArenaRoomState,
     pt: StationInfiltrationPointSpec,
     slotIndex: number
   ): { x: number; y: number } | null {
-    const offsets = [
-      { dx: 0, dy: 0 },
-      { dx: 26, dy: 0 },
-      { dx: -26, dy: 0 },
-      { dx: 0, dy: 26 },
-      { dx: 0, dy: -26 },
+    const candidates: Array<{ x: number; y: number }> = [
+      { x: pt.exteriorStagingX, y: pt.exteriorStagingY },
+      ...pt.exteriorHoldPoints,
     ];
-    const baseOffset = offsets[slotIndex % offsets.length];
-    const candidateX = pt.spawnX + baseOffset.dx;
-    const candidateY = pt.spawnY + baseOffset.dy;
 
-    if (
-      !isPointInsideStationHull(candidateX, candidateY) ||
-      this.isTooCloseToAnyPilot(
-        state,
-        candidateX,
-        candidateY,
-        INVASION_SAFETY_RULES.minSpawnDistanceFromPlayerPx
-      )
-    ) {
-      // Buscar punto de brecha alternativo seguro
-      for (const alt of STATION_INFILTRATION_POINTS) {
-        if (
-          isPointInsideStationHull(alt.spawnX, alt.spawnY) &&
-          !this.isTooCloseToAnyPilot(
-            state,
-            alt.spawnX,
-            alt.spawnY,
-            INVASION_SAFETY_RULES.minSpawnDistanceFromPlayerPx
-          )
-        ) {
-          return { x: alt.spawnX, y: alt.spawnY };
-        }
+    for (let attempt = 0; attempt < candidates.length; attempt += 1) {
+      const base = candidates[(slotIndex + attempt) % candidates.length];
+      if (
+        !isPointInsideStationHull(base.x, base.y) &&
+        isPointInsideGroundCombatBounds(base.x, base.y) &&
+        !this.isTooCloseToAnyPilot(
+          state,
+          base.x,
+          base.y,
+          INVASION_SAFETY_RULES.minSpawnDistanceFromPlayerPx
+        )
+      ) {
+        return { x: base.x, y: base.y };
       }
-      // Último recurso: respetar siempre el punto perimetral válido si todos los corredores tienen jugadores
-      return { x: pt.spawnX, y: pt.spawnY };
     }
 
-    return { x: candidateX, y: candidateY };
+    // Buscar punto exterior alternativo seguro si algún piloto estuviera pegado al casco
+    for (const alt of STATION_INFILTRATION_POINTS) {
+      if (
+        !isPointInsideStationHull(alt.exteriorStagingX, alt.exteriorStagingY) &&
+        isPointInsideGroundCombatBounds(alt.exteriorStagingX, alt.exteriorStagingY) &&
+        !this.isTooCloseToAnyPilot(
+          state,
+          alt.exteriorStagingX,
+          alt.exteriorStagingY,
+          INVASION_SAFETY_RULES.minSpawnDistanceFromPlayerPx
+        )
+      ) {
+        return { x: alt.exteriorStagingX, y: alt.exteriorStagingY };
+      }
+    }
+
+    return { x: pt.exteriorStagingX, y: pt.exteriorStagingY };
   }
 
   private selectSafeInfiltrationPoints(
@@ -2025,6 +2189,7 @@ export class ServerInvasionSystem {
         b.integrityPct = 100;
       }
     });
+    this.rebuildOpenBreachCaches();
     this.sabotageDevices.clear();
 
     this.transitionPhase(state, 'RECOVERY', cfg.recoveryDurationMs);
@@ -2154,6 +2319,7 @@ export class ServerInvasionSystem {
     this.phaseRemainingMs = 0;
     this.nextInvasionCooldownMs = cfg.cooldownMinMs + jitter;
     this.breaches.clear();
+    this.rebuildOpenBreachCaches();
     this.sabotages.clear();
     this.damagedSystems.clear();
     this.objectives.clear();

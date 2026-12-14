@@ -383,24 +383,38 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     setFeedback({ kind: 'info', text: result.message });
   };
 
-  const storageLabel = snapshot.firestoreConfigured
-    ? 'Firebase Firestore (Spark)'
-    : 'Memoria temporal del servidor';
+  const isConnectingStatus = !snapshot.initialized;
+  const isUnreachable = snapshot.initialized && !snapshot.serverReachable;
+  const isFirestoreActive =
+    snapshot.serverReachable &&
+    snapshot.firestoreConfigured &&
+    snapshot.storageMode === 'FIRESTORE_ACTIVE';
 
-  const syncLabel = (() => {
+  const persistenceStatusLabel = isConnectingStatus
+    ? 'Conectando con backend...'
+    : isUnreachable
+      ? 'Sin conexión con backend'
+      : isFirestoreActive
+        ? 'Firebase Firestore conectado'
+        : 'Memoria temporal (servidor local)';
+
+  const sessionStatusLabel = (() => {
+    if (!snapshot.isAuthenticated) {
+      return 'Sesión: Invitado (inicia sesión para guardar progreso)';
+    }
     switch (snapshot.syncState) {
       case 'SYNCING':
-        return 'Sincronizando...';
+        return 'Sesión: Sincronizando progreso...';
       case 'SAVED':
-        return 'Guardado en Firestore';
+        return 'Sesión: Guardado permanente en Firestore';
       case 'QUOTA_LIMIT':
-        return 'Límite diario Spark alcanzado';
+        return 'Sesión: Límite diario Spark alcanzado';
       case 'ERROR':
-        return 'Error de sincronización';
+        return 'Sesión: Error al sincronizar progreso';
       default:
-        return snapshot.isAuthenticated
-          ? 'Guardado en sesión del servidor'
-          : 'Modo Invitado (solo sesión)';
+        return isFirestoreActive
+          ? 'Sesión: Conectada a Firestore'
+          : 'Sesión: Guardado temporal en servidor';
     }
   })();
 
@@ -442,8 +456,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                   ? 'Perfil de Piloto y Progreso'
                   : 'Acceso de Piloto'}
               </h2>
-              <p className="mt-0.5 text-xs text-teal-200/75 font-mono-tabular">
-                {storageLabel} · {syncLabel}
+              <p className="mt-0.5 text-xs text-teal-200/80 font-mono-tabular">
+                Backend: {snapshot.backendHostLabel} · {persistenceStatusLabel}
+              </p>
+              <p className="text-[11px] text-cyan-200/75 font-mono-tabular">
+                {sessionStatusLabel}
               </p>
             </div>
           </div>
@@ -458,27 +475,61 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           </button>
         </div>
 
-        {/* Estado honesto de almacenamiento */}
+        {/* Estado honesto de almacenamiento y conexión con el backend */}
         <div
-          className={`mt-3 flex items-start gap-2.5 rounded-xl border px-3.5 py-2 text-xs ${
-            snapshot.firestoreConfigured
-              ? 'border-emerald-400/40 bg-emerald-950/35 text-emerald-100'
-              : 'border-amber-400/40 bg-amber-950/35 text-amber-100'
+          className={`mt-3 flex items-start justify-between gap-2.5 rounded-xl border px-3.5 py-2 text-xs ${
+            isConnectingStatus
+              ? 'border-cyan-400/35 bg-cyan-950/30 text-cyan-100'
+              : isUnreachable
+                ? 'border-rose-400/50 bg-rose-950/45 text-rose-100'
+                : isFirestoreActive
+                  ? 'border-emerald-400/45 bg-emerald-950/35 text-emerald-100'
+                  : 'border-amber-400/40 bg-amber-950/35 text-amber-100'
           }`}
         >
-          {snapshot.firestoreConfigured ? (
-            <Cloud className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
-          ) : (
-            <CloudOff className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-          )}
-          <div className="min-w-0 leading-relaxed">
-            <span>{snapshot.persistenceNote}</span>
-            {snapshot.lastSyncMessage && (
-              <span className="block text-[11px] opacity-85 mt-0.5 font-mono-tabular">
-                {snapshot.lastSyncMessage}
-              </span>
+          <div className="flex items-start gap-2.5 min-w-0">
+            {isFirestoreActive ? (
+              <Cloud className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+            ) : isConnectingStatus ? (
+              <RefreshCw className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
+            ) : (
+              <CloudOff
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  isUnreachable ? 'text-rose-300' : 'text-amber-300'
+                }`}
+              />
             )}
+            <div className="min-w-0 leading-relaxed">
+              <span className="block font-semibold">
+                {isConnectingStatus
+                  ? `Verificando conexión con ${snapshot.backendHostLabel}...`
+                  : isUnreachable
+                    ? `No se pudo conectar con ${snapshot.backendHostLabel}`
+                    : isFirestoreActive
+                      ? `Firebase Firestore activo en ${snapshot.backendHostLabel}`
+                      : `Persistencia temporal en ${snapshot.backendHostLabel}`}
+              </span>
+              <span className="block text-[11px] opacity-90 mt-0.5">
+                {snapshot.persistenceNote}
+              </span>
+              {snapshot.lastSyncMessage && (
+                <span className="block text-[11px] opacity-80 mt-0.5 font-mono-tabular">
+                  {snapshot.lastSyncMessage}
+                </span>
+              )}
+            </div>
           </div>
+          {isUnreachable && (
+            <button
+              type="button"
+              onClick={() => {
+                void accountClient.fetchServiceStatus();
+              }}
+              className="shrink-0 rounded-lg border border-rose-300/50 bg-rose-900/40 px-2.5 py-1 text-[11px] font-mono-tabular font-semibold text-rose-100 hover:bg-rose-800/50 cursor-pointer"
+            >
+              Reintentar
+            </button>
+          )}
         </div>
 
         {/* Mensajes de error o confirmación */}

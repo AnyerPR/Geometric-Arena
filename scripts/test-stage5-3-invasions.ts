@@ -50,6 +50,7 @@ import {
   type SabotageEmergencyType,
 } from '../shared/config/StationInvasionConfig';
 import {
+  isPointInsideGroundCombatBounds,
   isPointInsideStationHull,
   resolveStationSpaceAtPosition,
 } from '../shared/math/StationCollisionMath';
@@ -420,12 +421,16 @@ async function runTests(): Promise<void> {
       if (h.groundSystem.getActiveInvasionEnemyCount(h.state) >= 2) break;
     }
     let spawnedCount = 0;
+    let exteriorSpawnedCount = 0;
     let allSpawnsSafe = true;
     h.state.groundEnemies.forEach((ge) => {
       if (!ge.isInvasionUnit) return;
       spawnedCount += 1;
+      if (!isPointInsideStationHull(ge.x, ge.y)) {
+        exteriorSpawnedCount += 1;
+      }
       if (
-        !isPointInsideStationHull(ge.x, ge.y) ||
+        !isPointInsideGroundCombatBounds(ge.x, ge.y) ||
         isPointInGroundProtectedZone(ge.x, ge.y) ||
         Math.hypot(ge.x - p1.x, ge.y - p1.y) < 120
       ) {
@@ -433,9 +438,9 @@ async function runTests(): Promise<void> {
       }
     });
     assert(
-      spawnedCount >= 2 && allSpawnsSafe,
-      'Prueba 3b: Enemigos de invasión aparecen en accesos válidos lejos del piloto y fuera del Hangar',
-      `spawned=${spawnedCount}, allSafe=${allSpawnsSafe}`
+      spawnedCount >= 2 && exteriorSpawnedCount >= 1 && allSpawnsSafe,
+      'Prueba 3b: Enemigos de invasión aparecen en perímetro exterior válido lejos del piloto y fuera del Hangar',
+      `spawned=${spawnedCount}, exterior=${exteriorSpawnedCount}, allSafe=${allSpawnsSafe}`
     );
   }
 

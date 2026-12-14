@@ -15,6 +15,7 @@ import {
   isPilotNearAssignedBay,
   isShipInDisembarkRangeOfBay,
 } from '../../shared/math/StationCollisionMath';
+import { getCampaignOutsideHangarSpawn } from '../../shared/config/StationCampaignConfig';
 import {
   ONLINE_PLAYER_COLOR_PRESETS,
   PHASE1_MESSAGE_TYPES,
@@ -53,8 +54,10 @@ import {
 } from '../schema/ArenaRoomState';
 import {
   SlidingWindowRateLimiter,
+  validateActivateAbilityPayload,
   validateActivateAuxSkillPayload,
   validateArsenalActionPayload,
+  validateCampaignActionPayload,
   validateCommunicationsActionPayload,
   validateEquipAuxSkillPayload,
   validateHangarRealignShipPayload,
@@ -233,6 +236,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           : 'SESSION_MEMORY_ONLY'
       );
       this.progression.missionProgressionSystem.initializeForStation(state);
+      this.progression.campaignSystem.initializeForStation(state);
     }
 
     this.worldSimulation.initializeWorldOnce(state);
@@ -456,6 +460,17 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     if (this.state.phase === 'WAITING') {
       this.rebalanceWaitingSpawnPositions();
     } else {
+      // Si se une o reconecta durante una campaña con el Hangar aún sin liberar, situarlo fuera del Hangar como PILOTO
+      if (
+        this.state.stationLayoutActive &&
+        this.progression.campaignSystem.isActive() &&
+        !this.progression.campaignSystem.isHangarLiberated()
+      ) {
+        this.placePlayerOutsideHangarForCampaign(
+          player,
+          Math.max(0, this.nextPlayerOrder - 1)
+        );
+      }
       client.send(PHASE1_MESSAGE_TYPES.MATCH_STARTED, {
         roomCode: this.state.roomCode,
         startedAtMs: Date.now(),
@@ -572,7 +587,16 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         }
 
         this.state.phase = 'IN_GAME';
-        this.rebalanceWaitingSpawnPositions();
+        if (this.state.stationLayoutActive) {
+          this.progression.campaignSystem.startCampaignForStation(this.state);
+          let spawnIdx = 0;
+          this.state.players.forEach((p) => {
+            this.placePlayerOutsideHangarForCampaign(p, spawnIdx);
+            spawnIdx += 1;
+          });
+        } else {
+          this.rebalanceWaitingSpawnPositions();
+        }
         // No bloquear la sala al iniciar: se permite la entrada de nuevos jugadores
         // durante la partida mientras haya menos de maxPlayers (8 jugadores).
         await this.syncRoomMetadata();
@@ -638,12 +662,23 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       }
     });
 
-    this.onMessage(PHASE1_MESSAGE_TYPES.ACTIVATE_ABILITY, (client: Client) => {
-      if (this.state.phase !== 'IN_GAME') return;
-      const player = this.state.players.get(client.sessionId);
-      if (!player || !player.connected) return;
-      this.progression.activateSpecialAbility(this.state, player);
-    });
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.ACTIVATE_ABILITY,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+        const validated = validateActivateAbilityPayload(rawMessage);
+        if (!validated.ok || !validated.data) return;
+        const input = this.simulation.getInputState(client.sessionId);
+        const hintMoveX = validated.data.moveX ?? input?.moveX ?? 0;
+        const hintMoveY = validated.data.moveY ?? input?.moveY ?? 0;
+        this.progression.activateSpecialAbility(this.state, player, {
+          moveX: hintMoveX,
+          moveY: hintMoveY,
+        });
+      }
+    );
 
     this.onMessage(
       PHASE1_MESSAGE_TYPES.ACTIVATE_AUX_SKILL,
@@ -1136,6 +1171,65 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         );
       }
     );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.CAMPAIGN_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateCampaignActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de acción de campaña inválida.',
+          });
+          return;
+        }
+
+        this.progression.executeCampaignAction(
+          this.state,
+          player,
+          validated.data
+        );
+      }
+    );
+  }
+
+  /**
+   * Sitúa a un jugador a pie (`PILOT`) en una zona válida de la estación fuera del Hangar
+   * con su nave acoplada en su bahía asignada para el inicio de la campaña cooperativa.
+   */
+  private placePlayerOutsideHangarForCampaign(
+    player: PlayerSchema,
+    slotIndex: number
+  ): void {
+    const bay = getHangarBayByIndex(player.assignedBayIndex);
+    const outsideSpawn = getCampaignOutsideHangarSpawn(slotIndex);
+
+    player.shipX = bay.shipX;
+    player.shipY = bay.shipY;
+    player.shipRotation = bay.shipRotationRad;
+    player.isShipDocked = true;
+    player.controlMode = 'PILOT';
+    player.x = outsideSpawn.x;
+    player.y = outsideSpawn.y;
+    player.vx = 0;
+    player.vy = 0;
+    player.hullRotation = outsideSpawn.initialAngle;
+    player.aimAngle = outsideSpawn.initialAngle;
+    if (player.economy) {
+      player.economy.pilotIsBlocking = false;
+      player.economy.pilotDodgeRemainingMs = 0;
+      player.economy.pilotComboStep = 0;
+      player.economy.pilotComboWindowRemainingMs = 0;
+      player.economy.pilotAnimState = 'IDLE';
+    }
+    this.simulation.clearInput(player.sessionId);
+    syncActiveHealthToHud(player);
   }
 
   private handlePlayerToggleEmbark(client: Client, rawMessage: unknown): void {
@@ -1357,30 +1451,39 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     });
     const groundEnemyPositions =
       this.progression.groundEnemySystem.getActiveGroundEnemyPositions(this.state);
-    const forcedOpenDoorIds = this.state.stationSystems.forcedOpenDoorsCsv
-      ? this.state.stationSystems.forcedOpenDoorsCsv
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-    const lockedDoorIds = this.state.stationSystems.lockedDoorsCsv
-      ? this.state.stationSystems.lockedDoorsCsv
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
+    const forcedOpenSet = new Set<string>(
+      this.state.stationSystems.forcedOpenDoorsCsv
+        ? this.state.stationSystems.forcedOpenDoorsCsv
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+    );
+    const lockedSet = new Set<string>(
+      this.state.stationSystems.lockedDoorsCsv
+        ? this.state.stationSystems.lockedDoorsCsv
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+    );
+    // Integrar puertas bloqueadas / rotas autoritativamente por la Campaña
+    for (const lockedDoorId of this.progression.campaignSystem.getCampaignLockedDoorIds()) {
+      lockedSet.add(lockedDoorId);
+      forcedOpenSet.delete(lockedDoorId);
+    }
+    for (const brokenDoorId of this.progression.campaignSystem.getCampaignForcedOpenDoorIds()) {
+      forcedOpenSet.add(brokenDoorId);
+      lockedSet.delete(brokenDoorId);
+    }
+    const forcedOpenDoorIds = Array.from(forcedOpenSet);
+    const lockedDoorIds = Array.from(lockedSet);
     const openDoorIds = getAutoOpenedDoorIdsForPilots(
       [...pilotPositions, ...groundEnemyPositions],
       undefined,
       forcedOpenDoorIds,
       lockedDoorIds
     );
-    const stepContext = {
-      worldWidth: this.state.worldWidth,
-      worldHeight: this.state.worldHeight,
-      stationLayoutActive: this.state.stationLayoutActive,
-      openDoorIds,
-    };
 
     this.state.players.forEach((player) => {
       const inputState = this.simulation.getInputState(player.sessionId);
@@ -1407,7 +1510,34 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         );
         this.simulation.consumeOneShotFlags(player.sessionId);
       }
-      this.simulation.stepPlayer(player, deltaTimeMs, stepContext);
+      const activeKinetic = this.progression.getActiveKineticImpulse(
+        player.sessionId
+      );
+      this.simulation.stepPlayer(player, deltaTimeMs, {
+        worldWidth: this.state.worldWidth,
+        worldHeight: this.state.worldHeight,
+        stationLayoutActive: this.state.stationLayoutActive,
+        openDoorIds,
+        kineticBurst: activeKinetic
+          ? {
+              dirX: activeKinetic.dirX,
+              dirY: activeKinetic.dirY,
+              speedPxPerSec: activeKinetic.speedPxPerSec,
+            }
+          : null,
+      });
+      if (activeKinetic && player.controlMode === 'SHIP') {
+        this.worldSimulation.applyKineticImpulseCollisionSweep(
+          this.state,
+          player,
+          activeKinetic.dirX,
+          activeKinetic.dirY,
+          activeKinetic.knockbackForcePxPerSec,
+          activeKinetic.collisionDamage,
+          activeKinetic.hitEntityIds,
+          this.progression
+        );
+      }
       this.progression.stepPlayerProgression(
         this.state,
         player,
@@ -1416,20 +1546,35 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       );
     });
 
+    // Pasajes de brechas abiertas (invasiones + puntos de acceso rotos en Fase 3)
+    const openBreachAccesses = [
+      ...this.progression.invasionSystem.getOpenBreachAccesses(),
+      ...this.progression.campaignSystem.getBrokenHullAccesses(),
+    ];
+    const openBreachPassages = [
+      ...this.progression.invasionSystem.getOpenBreachPassages(),
+      ...this.progression.campaignSystem.getBrokenHullPassages(),
+    ];
+
     // Proyectiles interiores de pilotos y objetivos de entrenamiento controlados a 20 Hz
     this.progression.pilotCombatSystem.stepPilotProjectilesAndTrainingTargets(
       this.state,
       deltaTimeMs,
-      openDoorIds
+      openDoorIds,
+      openBreachPassages
     );
 
-    // Enemigos terrestres interiores (Etapa 5.2) + invasores (Etapa 5.3) a 20 Hz
+    // Enemigos terrestres (perímetro exterior + infiltrados) e invasores (Etapa 5.3) a 20 Hz
     this.progression.groundEnemySystem.stepGroundEnemies(
       this.state,
       this.progression.pilotCombatSystem,
       deltaTimeMs,
-      openDoorIds
+      openDoorIds,
+      openBreachAccesses
     );
+
+    // Campaña cooperativa online (Fase 1 -> Fase 2 -> Fase 3 y puntos de acceso)
+    this.progression.campaignSystem.stepCampaign(this.state, deltaTimeMs);
 
     // Sistema dinámico de invasiones, emergencias, sabotajes y objetivos cooperativos (Etapa 5.3)
     this.progression.invasionSystem.stepInvasion(this.state, deltaTimeMs);

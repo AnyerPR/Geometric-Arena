@@ -215,6 +215,7 @@ export type EvolutionBranch = 'BASE' | 'ASSAULT' | 'ARTILLERY' | 'DEFENSE';
 export type SelectableEvolutionBranch = Exclude<EvolutionBranch, 'BASE'>;
 
 export type SpecialAbilityKind =
+  | 'KINETIC_IMPULSE'
   | 'KINETIC_OVERDRIVE'
   | 'DEVASTATOR_CANNON'
   | 'ENERGY_SHIELD';
@@ -243,6 +244,11 @@ export interface EvolutionAbilitySpec {
   readonly fireRateMultiplier?: number;
   readonly projectileSpec?: ProjectileConfigSpec;
   readonly shieldCapacity?: number;
+  /** Parámetros de impulso direccional corto y desplazamiento controlado (Impulso Cinético). */
+  readonly impulseSpeedPxPerSec?: number;
+  readonly impulseBurstMs?: number;
+  readonly knockbackForcePxPerSec?: number;
+  readonly collisionDamage?: number;
 }
 
 /**

@@ -191,9 +191,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 
   const isParryReady = parry.status === 'READY';
   const isParryWindow = parry.status === 'WINDOW_ACTIVE';
-  const isAbilityReady = ability.status === 'READY';
+  const isAbilityReady =
+    ability.status === 'READY' ||
+    (ability.equipped && ability.status === 'LOCKED');
   const isAbilityActive = ability.status === 'ACTIVE';
-  const isAbilityLocked = ability.status === 'LOCKED';
+  const isAbilityLocked = !ability.equipped;
 
   const isSlot1Ready = slot1State.status === 'READY';
   const isSlot1Active = slot1State.status === 'ACTIVE';
@@ -342,23 +344,25 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </span>
         </button>
 
-        {/* Botón Habilidad de Evolución [ESPACIO] con icono artístico 64x64 */}
+        {/* Botón Habilidad Activa [ESPACIO] con icono artístico 64x64 */}
         <button
           type="button"
           disabled={isAbilityLocked}
           onPointerDown={(e) => {
             e.stopPropagation();
-            onTriggerAction('ABILITY');
+            if (!isAbilityLocked) {
+              onTriggerAction('ABILITY');
+            }
           }}
           className={`pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-45 ${
             isAbilityActive
-              ? 'bg-teal-400/25 border-teal-200 shadow-lg'
+              ? 'bg-sky-400/25 border-sky-200 shadow-lg ring-2 ring-sky-300/60'
               : isAbilityReady
-                ? 'bg-[#05181c]/90 border-teal-400/85 text-teal-100'
+                ? 'bg-[#05181c]/90 border-sky-400/85 text-sky-100'
                 : 'bg-[#041013]/70 border-teal-900/70 text-slate-400'
           }`}
           style={{ touchAction: 'none' }}
-          aria-label="Habilidad Especial"
+          aria-label={ability.equipped ? ability.name : 'Habilidad Especial'}
         >
           <SkillArtIcon
             abilityKind={ability.kind}
@@ -369,13 +373,13 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             className="rounded-full"
           />
           <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">
-            {isAbilityLocked
-              ? 'Nv5'
-              : ability.status === 'COOLDOWN'
-                ? formatShortSec(ability.cooldownRemainingMs)
-                : isAbilityActive
-                  ? formatShortSec(ability.activeRemainingMs)
-                  : 'HAB'}
+            {ability.status === 'COOLDOWN'
+              ? formatShortSec(ability.cooldownRemainingMs)
+              : isAbilityActive
+                ? formatShortSec(ability.activeRemainingMs)
+                : isAbilityReady
+                  ? 'READY'
+                  : '—'}
           </span>
         </button>
 

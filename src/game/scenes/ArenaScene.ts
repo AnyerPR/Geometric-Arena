@@ -184,6 +184,8 @@ export class ArenaScene extends Phaser.Scene {
 
   private unsubscribeLevelUp?: () => void;
   private telemetryListener?: TelemetryListener;
+  private lastMoveVectorX: number = 0;
+  private lastMoveVectorY: number = 0;
   private onToggleMinimapFromGamepad?: () => void;
   private onToggleHudFromGamepad?: () => void;
   private onToggleEvolutionTreeFromGamepad?: () => void;
@@ -331,6 +333,7 @@ export class ArenaScene extends Phaser.Scene {
 
     // 5. Inicializar controlador de entradas (WASD + Ratón + ESPACIO habilidad + E parry)
     this.inputController = new InputController(this);
+    this.inputController.setGameplayInputBlocked(this.isEvolutionTreeOpen);
 
     // 6. Inicializar sistema de movimiento y límites
     this.movementSystem = new MovementSystem(
@@ -809,7 +812,25 @@ export class ArenaScene extends Phaser.Scene {
       : inputSnapshot;
 
     if (!isPlayerDefeated) {
-      // 2. Actualizar movimiento físico y colisión con límites
+      this.lastMoveVectorX = effectiveInputSnapshot.moveX;
+      this.lastMoveVectorY = effectiveInputSnapshot.moveY;
+
+      // 2a. Evaluar activación de habilidad especial (ESPACIO) ANTES del movimiento
+      // para que Impulso Cinético aplique su ráfaga sin drag en este mismo frame
+      if (effectiveInputSnapshot.isSpecialAbilityJustPressed) {
+        this.abilitySystem.tryActivate(
+          this.player,
+          time,
+          false,
+          false,
+          {
+            x: effectiveInputSnapshot.moveX,
+            y: effectiveInputSnapshot.moveY,
+          }
+        );
+      }
+
+      // 2b. Actualizar movimiento físico y colisión con límites
       this.movementSystem.update(this.player, effectiveInputSnapshot, delta);
 
       // 3. Actualizar apuntado hacia coordenadas del mundo del ratón
@@ -862,10 +883,7 @@ export class ArenaScene extends Phaser.Scene {
         this.player.getHullRadius()
       );
 
-      // 7. Evaluar activación de habilidad especial (ESPACIO) y actualizar duración/enfriamiento/VFX
-      if (effectiveInputSnapshot.isSpecialAbilityJustPressed) {
-        this.abilitySystem.tryActivate(this.player, time, false, false);
-      }
+      // 7. Actualizar duración/enfriamiento/VFX de la habilidad especial
       this.abilitySystem.update(
         this.player,
         effectiveInputSnapshot,
@@ -874,6 +892,58 @@ export class ArenaScene extends Phaser.Scene {
         false,
         false
       );
+      const kineticBurst = this.abilitySystem.getActiveKineticImpulseBurst();
+      if (
+        kineticBurst &&
+        !this.safeZoneSystem.isPointInside(this.player.getPosition())
+      ) {
+        const playerPos = this.player.getPosition();
+        const playerRadius = this.player.getHullRadius();
+        this.enemySystem.applyKineticImpulseCollisionSweep(
+          playerPos,
+          playerRadius,
+          kineticBurst.dirX,
+          kineticBurst.dirY,
+          kineticBurst.knockbackForcePxPerSec,
+          kineticBurst.collisionDamage,
+          kineticBurst.hitEnemyIds,
+          time
+        );
+        // Jefes: resistentes al empuje de Impulso Cinético (0 desplazamiento, daño reducido de contacto)
+        const activeBoss = this.bossSystem?.getActiveBoss();
+        if (
+          activeBoss &&
+          activeBoss.isAlive() &&
+          !kineticBurst.hitEnemyIds.has(activeBoss.id)
+        ) {
+          const bossPos = activeBoss.getPosition();
+          const distToBoss = Math.hypot(
+            bossPos.x - playerPos.x,
+            bossPos.y - playerPos.y
+          );
+          if (distToBoss <= playerRadius + activeBoss.getRadius() + 18) {
+            kineticBurst.hitEnemyIds.add(activeBoss.id);
+            const reducedDmg = Math.max(
+              4,
+              Math.round(kineticBurst.collisionDamage * 0.5)
+            );
+            const hitAngle = Math.atan2(kineticBurst.dirY, kineticBurst.dirX);
+            const dmgRes = activeBoss.applyDamage(
+              reducedDmg,
+              this.player.id,
+              hitAngle,
+              time
+            );
+            if (dmgRes.destroyed) {
+              this.bossSystem.handleBossDefeated(
+                activeBoss.id,
+                dmgRes.xpReward,
+                time
+              );
+            }
+          }
+        }
+      }
 
       // 8. Actualizar ventana/enfriamiento/VFX de Parry
       this.parrySystem.update(this.player, time, delta, false, false);
@@ -995,7 +1065,8 @@ export class ArenaScene extends Phaser.Scene {
       this.player,
       this.currentFrameTimeMs,
       isPaused,
-      isDefeated
+      isDefeated,
+      { x: this.lastMoveVectorX, y: this.lastMoveVectorY }
     );
     this.emitTelemetry(this.currentFrameTimeMs);
     return result;
@@ -2572,6 +2643,18 @@ export class ArenaScene extends Phaser.Scene {
       ) {
         this.sound.play(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
           volume: 0.48,
+        });
+      }
+      return;
+    }
+
+    if (spec.kind === 'KINETIC_IMPULSE') {
+      if (
+        this.cache.audio.exists(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key)
+      ) {
+        this.sound.play(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+          volume: 0.42,
+          detune: 680,
         });
       }
       return;

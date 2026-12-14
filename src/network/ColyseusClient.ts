@@ -102,6 +102,15 @@ import {
   type RoomOperationRuntimeSnapshot,
 } from '../../shared/config/StationMissionProgressionConfig';
 import {
+  CAMPAIGN_ID_ACT_1,
+  INITIAL_CAMPAIGN_HUD_STATE,
+  type CampaignAccessPointSnapshot,
+  type CampaignBannerSnapshot,
+  type CampaignHudStateSnapshot,
+  type CampaignPhaseId,
+  type CampaignPhaseSnapshot,
+} from '../../shared/config/StationCampaignConfig';
+import {
   ARENA_ROOM_NAME,
   buildColyseusEndpointsFromUrl,
   DEFAULT_PRODUCTION_COLYSEUS_URL,
@@ -109,8 +118,10 @@ import {
   MAX_ROOM_PLAYERS,
   normalizeRoomCode,
   PHASE1_MESSAGE_TYPES,
+  resolveColyseusEndpointsForContext,
   sanitizePlayerName,
   type ArsenalActionPayload,
+  type CampaignActionPayload,
   type CommunicationsActionPayload,
   type EmbarkResultPayload,
   type EvolutionResultPayload,
@@ -485,6 +496,7 @@ export interface OnlineSessionSnapshot {
   readonly stationSystems: OnlineStationSystemsSnapshot;
   readonly invasion: OnlineInvasionSnapshot;
   readonly missionsProgression: OnlineMissionProgressionSnapshot;
+  readonly campaign: CampaignHudStateSnapshot;
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
   readonly enemies: readonly OnlineEnemySnapshot[];
@@ -771,6 +783,21 @@ interface RawColyseusMissionsProgressionState {
   playersProgressionJson?: string;
 }
 
+interface RawColyseusCampaignState {
+  active?: boolean;
+  campaignId?: string;
+  currentPhaseId?: string;
+  currentPhaseOrder?: number;
+  hangarKeyGranted?: boolean;
+  hangarDoorUnlocked?: boolean;
+  hangarLiberated?: boolean;
+  phaseProgressCurrent?: number;
+  phaseProgressTarget?: number;
+  phasesJson?: string;
+  accessPointsJson?: string;
+  lastEventBannerJson?: string;
+}
+
 interface RawColyseusArenaState {
   roomCode?: string;
   phase?: string;
@@ -785,6 +812,7 @@ interface RawColyseusArenaState {
   stationSystems?: RawColyseusStationSystemsState;
   invasion?: RawColyseusInvasionState;
   missionsProgression?: RawColyseusMissionsProgressionState;
+  campaign?: RawColyseusCampaignState;
   players?: {
     forEach: (cb: (value: RawColyseusPlayerState, key: string) => void) => void;
     size?: number;
@@ -864,7 +892,7 @@ function parseAbilityStatus(raw: string | undefined): SpecialAbilityStatus {
   ) {
     return raw;
   }
-  return 'LOCKED';
+  return 'READY';
 }
 
 function parseAuxSlotStatus(
@@ -898,14 +926,10 @@ export function resolveColyseusEndpoints(): ResolvedColyseusEndpoints {
     typeof import.meta !== 'undefined'
       ? (import.meta as unknown as { env?: Record<string, unknown> }).env
       : undefined;
-  const configuredRaw =
+  const configuredUrl =
     metaEnv && typeof metaEnv.VITE_COLYSEUS_URL === 'string'
       ? metaEnv.VITE_COLYSEUS_URL.trim()
       : '';
-
-  if (configuredRaw.length > 0) {
-    return buildColyseusEndpointsFromUrl(configuredRaw);
-  }
 
   const browserWindow = (
     globalThis as unknown as {
@@ -913,20 +937,11 @@ export function resolveColyseusEndpoints(): ResolvedColyseusEndpoints {
     }
   ).window;
 
-  if (browserWindow?.location) {
-    const hostname = browserWindow.location.hostname || '';
-    if (
-      hostname === 'anyerpr.github.io' ||
-      hostname.endsWith('.github.io')
-    ) {
-      return buildColyseusEndpointsFromUrl(DEFAULT_PRODUCTION_COLYSEUS_URL);
-    }
-    if (browserWindow.location.origin) {
-      return buildColyseusEndpointsFromUrl(browserWindow.location.origin);
-    }
-  }
-
-  return buildColyseusEndpointsFromUrl('http://localhost:3000');
+  return resolveColyseusEndpointsForContext({
+    configuredUrl,
+    hostname: browserWindow?.location?.hostname,
+    origin: browserWindow?.location?.origin,
+  });
 }
 
 function parseCircuitLevel(raw: number | undefined, fallback: ReactorCircuitLevel = 2): ReactorCircuitLevel {
@@ -1031,14 +1046,82 @@ export function createInitialStationSystemsSnapshot(): OnlineStationSystemsSnaps
   };
 }
 
+const JSON_ARRAY_MEMO_MAX = 48;
+const jsonArrayMemoCache = new Map<string, unknown[]>();
+const EMPTY_ARRAY_FROZEN: never[] = [];
+
 function parseJsonArraySafe<T>(raw: string | undefined): T[] {
-  if (typeof raw !== 'string' || raw.length === 0) return [];
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') {
+    return EMPTY_ARRAY_FROZEN as T[];
+  }
+  const cached = jsonArrayMemoCache.get(raw);
+  if (cached !== undefined) {
+    return cached as T[];
+  }
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    const result = Array.isArray(parsed) ? (parsed as T[]) : [];
+    if (jsonArrayMemoCache.size >= JSON_ARRAY_MEMO_MAX) {
+      const oldestKey = jsonArrayMemoCache.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        jsonArrayMemoCache.delete(oldestKey);
+      }
+    }
+    jsonArrayMemoCache.set(raw, result);
+    return result;
   } catch {
-    return [];
+    return EMPTY_ARRAY_FROZEN as T[];
   }
+}
+
+const JSON_OBJECT_MEMO_MAX = 48;
+const jsonObjectMemoCache = new Map<string, Record<string, unknown>>();
+const EMPTY_OBJECT_FROZEN: Record<string, never> = {};
+
+function parseJsonObjectSafe<T extends Record<string, unknown>>(
+  raw: string | undefined
+): T {
+  if (typeof raw !== 'string' || raw.length === 0 || raw === '{}') {
+    return EMPTY_OBJECT_FROZEN as unknown as T;
+  }
+  const cached = jsonObjectMemoCache.get(raw);
+  if (cached !== undefined) {
+    return cached as T;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      if (jsonObjectMemoCache.size >= JSON_OBJECT_MEMO_MAX) {
+        const oldestKey = jsonObjectMemoCache.keys().next().value;
+        if (typeof oldestKey === 'string') {
+          jsonObjectMemoCache.delete(oldestKey);
+        }
+      }
+      jsonObjectMemoCache.set(raw, parsed as Record<string, unknown>);
+      return parsed as T;
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return EMPTY_OBJECT_FROZEN as unknown as T;
+}
+
+let lastActiveOpRawJson = '';
+let lastActiveOpParsed: RoomOperationRuntimeSnapshot | null = null;
+let lastPlayersProgCacheKey = '';
+let lastPlayersProgHydrated: Record<string, PlayerProgressionSummarySnapshot> = {};
+let lastCampaignBannerRawJson = '';
+let lastCampaignBannerParsed: CampaignBannerSnapshot | null = null;
+
+function parseCampaignPhaseId(raw: string | undefined): CampaignPhaseId {
+  if (
+    raw === 'PHASE_1_HANGAR_KEY' ||
+    raw === 'PHASE_2_LIBERATE_HANGAR' ||
+    raw === 'PHASE_3_ACCESS_DEFENSE'
+  ) {
+    return raw;
+  }
+  return 'PHASE_1_HANGAR_KEY';
 }
 
 function extractStationSystemsSnapshot(
@@ -1382,21 +1465,29 @@ function extractMissionProgressionSnapshot(
 
   let activeOperation: RoomOperationRuntimeSnapshot | null = null;
   if (typeof raw.activeOperationJson === 'string' && raw.activeOperationJson !== 'null') {
-    try {
-      const parsed = JSON.parse(raw.activeOperationJson);
-      if (parsed && typeof parsed === 'object') {
-        activeOperation = parsed as RoomOperationRuntimeSnapshot;
+    if (raw.activeOperationJson === lastActiveOpRawJson) {
+      activeOperation = lastActiveOpParsed;
+    } else {
+      try {
+        const parsed = JSON.parse(raw.activeOperationJson);
+        if (parsed && typeof parsed === 'object') {
+          activeOperation = parsed as RoomOperationRuntimeSnapshot;
+        }
+      } catch {
+        activeOperation = null;
       }
-    } catch {
-      activeOperation = null;
+      lastActiveOpRawJson = raw.activeOperationJson;
+      lastActiveOpParsed = activeOperation;
     }
+  } else {
+    lastActiveOpRawJson = '';
+    lastActiveOpParsed = null;
   }
 
   const serverClockMs =
     typeof raw.serverClockMs === 'number' && raw.serverClockMs > 0
       ? raw.serverClockMs
       : Date.now();
-  const cycleInfo = computeServerContractCycleInfo(serverClockMs);
   const invPhase = rawState?.invasion?.phase;
   const emergencyActive =
     invPhase === 'ALERT' ||
@@ -1406,25 +1497,37 @@ function extractMissionProgressionSnapshot(
     invPhase === 'CONTAINMENT' ||
     invPhase === 'RECOVERY';
 
-  const playersByPlayerId: Record<string, PlayerProgressionSummarySnapshot> = {};
-  if (typeof raw.playersProgressionJson === 'string') {
-    try {
-      const parsed = JSON.parse(raw.playersProgressionJson);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [pid, rawEntry] of Object.entries(parsed)) {
-          if (rawEntry && typeof rawEntry === 'object') {
-            playersByPlayerId[pid] = hydratePlayerProgressionFromWire(
-              rawEntry as
-                | CompactPlayerProgressionWire
-                | PlayerProgressionSummarySnapshot,
-              cycleInfo,
-              emergencyActive
-            );
+  let playersByPlayerId: Record<string, PlayerProgressionSummarySnapshot> = {};
+  if (typeof raw.playersProgressionJson === 'string' && raw.playersProgressionJson.length > 0) {
+    const dailyId = typeof raw.dailyCycleId === 'string' ? raw.dailyCycleId : 'DAY-0';
+    const weeklyId = typeof raw.weeklyCycleId === 'string' ? raw.weeklyCycleId : 'WEEK-0';
+    const cacheKey = `${dailyId}|${weeklyId}|${emergencyActive ? 1 : 0}|${raw.playersProgressionJson}`;
+    if (cacheKey === lastPlayersProgCacheKey) {
+      playersByPlayerId = lastPlayersProgHydrated;
+    } else {
+      const cycleInfo = computeServerContractCycleInfo(serverClockMs);
+      try {
+        const parsed = JSON.parse(raw.playersProgressionJson);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const hydrated: Record<string, PlayerProgressionSummarySnapshot> = {};
+          for (const [pid, rawEntry] of Object.entries(parsed)) {
+            if (rawEntry && typeof rawEntry === 'object') {
+              hydrated[pid] = hydratePlayerProgressionFromWire(
+                rawEntry as
+                  | CompactPlayerProgressionWire
+                  | PlayerProgressionSummarySnapshot,
+                cycleInfo,
+                emergencyActive
+              );
+            }
           }
+          playersByPlayerId = hydrated;
         }
+      } catch {
+        // ignore malformed JSON
       }
-    } catch {
-      // ignore malformed JSON
+      lastPlayersProgCacheKey = cacheKey;
+      lastPlayersProgHydrated = playersByPlayerId;
     }
   }
 
@@ -1461,6 +1564,69 @@ function extractMissionProgressionSnapshot(
   };
 }
 
+function extractCampaignSnapshot(
+  rawState: RawColyseusArenaState | undefined
+): CampaignHudStateSnapshot {
+  const raw = rawState?.campaign;
+  if (!raw) {
+    return INITIAL_CAMPAIGN_HUD_STATE;
+  }
+
+  let lastBanner: CampaignBannerSnapshot | null = null;
+  if (
+    typeof raw.lastEventBannerJson === 'string' &&
+    raw.lastEventBannerJson.length > 0 &&
+    raw.lastEventBannerJson !== 'null'
+  ) {
+    if (raw.lastEventBannerJson === lastCampaignBannerRawJson) {
+      lastBanner = lastCampaignBannerParsed;
+    } else {
+      try {
+        const parsed = JSON.parse(raw.lastEventBannerJson);
+        if (parsed && typeof parsed === 'object') {
+          lastBanner = parsed as CampaignBannerSnapshot;
+        }
+      } catch {
+        lastBanner = null;
+      }
+      lastCampaignBannerRawJson = raw.lastEventBannerJson;
+      lastCampaignBannerParsed = lastBanner;
+    }
+  } else {
+    lastCampaignBannerRawJson = '';
+    lastCampaignBannerParsed = null;
+  }
+
+  return {
+    active: Boolean(raw.active),
+    campaignId:
+      typeof raw.campaignId === 'string' && raw.campaignId.length > 0
+        ? raw.campaignId
+        : CAMPAIGN_ID_ACT_1,
+    currentPhaseId: parseCampaignPhaseId(raw.currentPhaseId),
+    currentPhaseOrder:
+      typeof raw.currentPhaseOrder === 'number' && raw.currentPhaseOrder >= 1
+        ? raw.currentPhaseOrder
+        : 1,
+    hangarKeyGranted: Boolean(raw.hangarKeyGranted),
+    hangarDoorUnlocked: Boolean(raw.hangarDoorUnlocked),
+    hangarLiberated: Boolean(raw.hangarLiberated),
+    phaseProgressCurrent:
+      typeof raw.phaseProgressCurrent === 'number'
+        ? Math.max(0, Math.round(raw.phaseProgressCurrent))
+        : 0,
+    phaseProgressTarget:
+      typeof raw.phaseProgressTarget === 'number' && raw.phaseProgressTarget >= 1
+        ? Math.round(raw.phaseProgressTarget)
+        : 3,
+    phases: parseJsonArraySafe<CampaignPhaseSnapshot>(raw.phasesJson),
+    accessPoints: parseJsonArraySafe<CampaignAccessPointSnapshot>(
+      raw.accessPointsJson
+    ),
+    lastBanner,
+  };
+}
+
 function createInitialSnapshot(): OnlineSessionSnapshot {
   const endpoints = resolveColyseusEndpoints();
   return {
@@ -1481,6 +1647,7 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     stationSystems: createInitialStationSystemsSnapshot(),
     invasion: createInitialInvasionSnapshot(),
     missionsProgression: createInitialMissionProgressionSnapshot(),
+    campaign: INITIAL_CAMPAIGN_HUD_STATE,
     players: [],
     polygons: [],
     enemies: [],
@@ -1803,25 +1970,9 @@ function extractPlayersList(
       )
         ? player.economy.activeLoadoutSlotId
         : 'ALPHA',
-      savedLoadoutProfiles: (() => {
-        const rawJson = player.economy?.savedLoadoutProfilesJson;
-        if (!rawJson) return {};
-        try {
-          const parsed = JSON.parse(rawJson);
-          if (
-            typeof parsed === 'object' &&
-            parsed !== null &&
-            !Array.isArray(parsed)
-          ) {
-            return parsed as Partial<
-              Record<PilotLoadoutProfileSlotId, PilotSavedLoadoutProfile>
-            >;
-          }
-        } catch {
-          // ignore
-        }
-        return {};
-      })(),
+      savedLoadoutProfiles: parseJsonObjectSafe<
+        Partial<Record<PilotLoadoutProfileSlotId, PilotSavedLoadoutProfile>>
+      >(player.economy?.savedLoadoutProfilesJson),
       availableLabSampleIds: parseCsvIds(
         player.economy?.availableLabSamplesCsv,
         DEFAULT_AVAILABLE_LAB_SAMPLE_IDS
@@ -1842,23 +1993,9 @@ function extractPlayersList(
       activeIndividualMissionIds: parseCsvIds(
         player.economy?.activeIndividualMissionIdsCsv
       ).filter((id): id is StationMissionId => isValidStationMissionId(id)),
-      individualMissionProgressById: (() => {
-        const rawJson = player.economy?.individualMissionProgressJson;
-        if (!rawJson) return {};
-        try {
-          const parsed = JSON.parse(rawJson);
-          if (
-            typeof parsed === 'object' &&
-            parsed !== null &&
-            !Array.isArray(parsed)
-          ) {
-            return parsed as Record<string, number>;
-          }
-        } catch {
-          // ignore
-        }
-        return {};
-      })(),
+      individualMissionProgressById: parseJsonObjectSafe<Record<string, number>>(
+        player.economy?.individualMissionProgressJson
+      ),
       claimedMissionRewardIds: parseCsvIds(
         player.economy?.claimedMissionRewardIdsCsv
       ).filter((id): id is StationMissionId => isValidStationMissionId(id)),
@@ -2531,8 +2668,20 @@ export class OnlineRoomService {
     this.sendInGameMessage(PHASE1_MESSAGE_TYPES.ACTIVATE_PARRY, {});
   }
 
-  public activateSpecialAbility(): void {
-    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.ACTIVATE_ABILITY, {});
+  public activateSpecialAbility(movementHint?: {
+    moveX: number;
+    moveY: number;
+  }): void {
+    const payload =
+      movementHint &&
+      Number.isFinite(movementHint.moveX) &&
+      Number.isFinite(movementHint.moveY)
+        ? {
+            moveX: Math.max(-1, Math.min(1, movementHint.moveX)),
+            moveY: Math.max(-1, Math.min(1, movementHint.moveY)),
+          }
+        : {};
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.ACTIVATE_ABILITY, payload);
   }
 
   public activateAuxiliarySkill(slotKey: AuxiliarySkillSlotKey): void {
@@ -2668,6 +2817,14 @@ export class OnlineRoomService {
     this.requestMissionProgressionAction(payload);
   }
 
+  public requestCampaignAction(payload: CampaignActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.CAMPAIGN_ACTION, payload);
+  }
+
+  public sendCampaignAction(payload: CampaignActionPayload): void {
+    this.requestCampaignAction(payload);
+  }
+
   public async leaveRoom(): Promise<void> {
     await this.leaveRoomInternal(true);
     this.updateSnapshot({
@@ -2722,6 +2879,7 @@ export class OnlineRoomService {
       const stationSystems = extractStationSystemsSnapshot(rawState);
       const invasion = extractInvasionSnapshot(rawState);
       const missionsProgression = extractMissionProgressionSnapshot(rawState);
+      const campaign = extractCampaignSnapshot(rawState);
       const hostSessionId = rawState?.hostSessionId || '';
       const phase: OnlineRoomPhase =
         rawState?.phase === 'IN_GAME' ||
@@ -2768,6 +2926,7 @@ export class OnlineRoomService {
         stationSystems,
         invasion,
         missionsProgression,
+        campaign,
         players,
         polygons,
         enemies,

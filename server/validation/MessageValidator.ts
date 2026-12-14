@@ -47,6 +47,8 @@ import {
 } from '../../shared/config/SpaceStationConfig';
 import {
   type ArsenalActionPayload,
+  type CampaignActionKind,
+  type CampaignActionPayload,
   type CommunicationsActionPayload,
   type InfirmaryActionPayload,
   type InvasionActionKind,
@@ -61,6 +63,7 @@ import {
   type ReactorControlActionType,
   sanitizePlayerName,
 } from '../../shared/protocol/GameProtocol';
+import { CAMPAIGN_ACCESS_POINT_BY_ID } from '../../shared/config/StationCampaignConfig';
 import {
   isValidInvasionIntensity,
 } from '../../shared/config/StationInvasionConfig';
@@ -373,6 +376,40 @@ export function validateActivateAuxSkillPayload(
     return { ok: false, reason: 'Ranura auxiliar inválida' };
   }
   return { ok: true, data: { slotKey } };
+}
+
+export function validateActivateAbilityPayload(
+  rawPayload: unknown
+): ValidationResult<{ moveX?: number; moveY?: number }> {
+  if (rawPayload === undefined || rawPayload === null) {
+    return { ok: true, data: {} };
+  }
+  if (typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    return { ok: false, reason: 'Payload de habilidad inválido' };
+  }
+  const record = rawPayload as Record<string, unknown>;
+  if (hasForbiddenTamperKeys(record)) {
+    return { ok: false, reason: 'Campos no autorizados en payload de habilidad' };
+  }
+  const keys = Object.keys(record);
+  if (!keys.every((k) => k === 'moveX' || k === 'moveY')) {
+    return { ok: false, reason: 'Propiedades desconocidas en solicitud de habilidad' };
+  }
+  let moveX: number | undefined;
+  let moveY: number | undefined;
+  if (record.moveX !== undefined) {
+    if (typeof record.moveX !== 'number' || !Number.isFinite(record.moveX)) {
+      return { ok: false, reason: 'Dirección moveX inválida' };
+    }
+    moveX = Math.max(-1, Math.min(1, record.moveX));
+  }
+  if (record.moveY !== undefined) {
+    if (typeof record.moveY !== 'number' || !Number.isFinite(record.moveY)) {
+      return { ok: false, reason: 'Dirección moveY inválida' };
+    }
+    moveY = Math.max(-1, Math.min(1, record.moveY));
+  }
+  return { ok: true, data: { moveX, moveY } };
 }
 
 export function validateStationRepairPayload(
@@ -1516,6 +1553,79 @@ export function validateMissionProgressionActionPayload(
   return {
     ok: true,
     data: { action: 'REFRESH_CONTRACTS' },
+  };
+}
+
+const VALID_CAMPAIGN_ACTIONS = new Set<CampaignActionKind>([
+  'OPEN_HANGAR_DOOR',
+  'REPAIR_ACCESS_POINT',
+  'UPGRADE_ACCESS_POINT',
+]);
+
+/**
+ * Valida estrictamente solicitudes de campaña online (abrir puerta del hangar con llave,
+ * reparar o mejorar puntos de acceso). Rechaza cualquier campo manipulado (llaves, fases, bajas).
+ */
+export function validateCampaignActionPayload(
+  rawPayload: unknown
+): ValidationResult<CampaignActionPayload> {
+  if (
+    typeof rawPayload !== 'object' ||
+    rawPayload === null ||
+    Array.isArray(rawPayload)
+  ) {
+    return { ok: false, reason: 'Payload de campaña inválido' };
+  }
+
+  const record = rawPayload as Record<string, unknown>;
+  if (hasForbiddenTamperKeys(record)) {
+    return {
+      ok: false,
+      reason: 'Campos no autorizados en solicitud de campaña',
+    };
+  }
+
+  const allowedKeys = Object.keys(record).every(
+    (k) => k === 'action' || k === 'accessPointId'
+  );
+  if (!allowedKeys) {
+    return {
+      ok: false,
+      reason: 'Propiedades no permitidas en solicitud de campaña',
+    };
+  }
+
+  const action = record.action;
+  if (
+    typeof action !== 'string' ||
+    !VALID_CAMPAIGN_ACTIONS.has(action as CampaignActionKind)
+  ) {
+    return { ok: false, reason: 'Acción de campaña desconocida' };
+  }
+
+  if (action === 'OPEN_HANGAR_DOOR') {
+    if (record.accessPointId !== undefined) {
+      return { ok: false, reason: 'Propiedad innecesaria en OPEN_HANGAR_DOOR' };
+    }
+    return { ok: true, data: { action: 'OPEN_HANGAR_DOOR' } };
+  }
+
+  if (
+    typeof record.accessPointId !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(
+      CAMPAIGN_ACCESS_POINT_BY_ID,
+      record.accessPointId
+    )
+  ) {
+    return { ok: false, reason: 'Punto de acceso de campaña desconocido' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      action: action as CampaignActionKind,
+      accessPointId: record.accessPointId,
+    },
   };
 }
 

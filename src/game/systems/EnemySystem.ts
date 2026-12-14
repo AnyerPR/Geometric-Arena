@@ -317,6 +317,83 @@ export class EnemySystem {
   }
 
   /**
+   * Impulso Cinético (tanque base): desplaza de forma controlada a enemigos ligeros en contacto,
+   * respetando límites de arena y Zona Segura, sin lanzar lejos a enemigos pesados (`COLOSO_BLINDADO`).
+   */
+  public applyKineticImpulseCollisionSweep(
+    playerPos: Vector2D,
+    playerRadius: number,
+    dirX: number,
+    dirY: number,
+    knockbackForcePxPerSec: number,
+    collisionDamage: number,
+    alreadyHitIds: Set<string>,
+    currentTimeMs: number
+  ): number {
+    let impactedCount = 0;
+
+    for (const enemy of this.activeEnemies.values()) {
+      if (!enemy.isAlive() || enemy.isDestroyed()) continue;
+      if (alreadyHitIds.has(enemy.id)) continue;
+
+      const enemyPos = enemy.getPosition();
+      const dist = Math.hypot(enemyPos.x - playerPos.x, enemyPos.y - playerPos.y);
+      if (dist > playerRadius + enemy.getRadius() + 18) continue;
+
+      alreadyHitIds.add(enemy.id);
+      impactedCount += 1;
+
+      const isHeavyEnemy =
+        enemy.config.id === 'COLOSO_BLINDADO' ||
+        enemy.config.hullShape === 'COLOSSUS_OCTAGON';
+
+      if (!isHeavyEnemy) {
+        const body = enemy.getPhysicsBody();
+        if (body && body.enable) {
+          body.setVelocity(
+            dirX * Math.min(340, knockbackForcePxPerSec * 0.72),
+            dirY * Math.min(340, knockbackForcePxPerSec * 0.72)
+          );
+        }
+
+        const nudge = 48;
+        const candidateX = Phaser.Math.Clamp(
+          enemyPos.x + dirX * nudge,
+          enemy.getRadius() + 8,
+          this.arenaConfig.worldWidth - enemy.getRadius() - 8
+        );
+        const candidateY = Phaser.Math.Clamp(
+          enemyPos.y + dirY * nudge,
+          enemy.getRadius() + 8,
+          this.arenaConfig.worldHeight - enemy.getRadius() - 8
+        );
+        if (
+          !this.safeZoneSystem.isCircleInsideOrTouching(
+            { x: candidateX, y: candidateY },
+            enemy.getRadius(),
+            4
+          )
+        ) {
+          enemy.setPosition(candidateX, candidateY);
+        }
+      }
+
+      if (collisionDamage > 0) {
+        const dmg = isHeavyEnemy
+          ? Math.max(4, Math.round(collisionDamage * 0.5))
+          : collisionDamage;
+        const hitAngle = Math.atan2(dirY, dirX);
+        const dmgRes = enemy.applyDamage(dmg, 'player-local', hitAngle, currentTimeMs);
+        if (dmgRes.destroyed) {
+          this.removeEnemyById(enemy.id, currentTimeMs, true, dmgRes.xpReward);
+        }
+      }
+    }
+
+    return impactedCount;
+  }
+
+  /**
    * Utilidad controlada para el panel de pruebas: invoca una variante concreta cerca del jugador,
    * respetando siempre la exclusión estricta de la Zona Segura (si el jugador está dentro, aparece justo afuera).
    */

@@ -97,6 +97,7 @@ import {
 } from '../../shared/math/StationCollisionMath';
 import {
   type ArsenalActionPayload,
+  type CampaignActionPayload,
   type CommunicationsActionPayload,
   type InfirmaryActionPayload,
   type InvasionActionPayload,
@@ -135,6 +136,7 @@ import { ServerPilotCombatSystem } from './ServerPilotCombatSystem';
 import { ServerGroundEnemySystem } from './ServerGroundEnemySystem';
 import { ServerInvasionSystem } from './ServerInvasionSystem';
 import { ServerMissionProgressionSystem } from './ServerMissionProgressionSystem';
+import { ServerCampaignSystem } from './ServerCampaignSystem';
 import type { AnyGroundEnemyClassId } from '../../shared/config/StationInvasionConfig';
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
@@ -173,6 +175,14 @@ interface PlayerCombatRuntime {
   sameArchetypeKillStreak: number;
   shipHpPrecise: number;
   pilotHpPrecise: number;
+  // Impulso Cinético (tanque inicial vanguard-hex-mk1)
+  kineticBurstRemainingMs: number;
+  kineticBurstDirX: number;
+  kineticBurstDirY: number;
+  kineticBurstSpeedPxPerSec: number;
+  kineticKnockbackForcePxPerSec: number;
+  kineticCollisionDamage: number;
+  kineticHitEntityIds: Set<string>;
   slot1: PlayerAuxSlotRuntime;
   slot2: PlayerAuxSlotRuntime;
 }
@@ -324,6 +334,7 @@ export class ServerPlayerProgression {
   public readonly groundEnemySystem: ServerGroundEnemySystem;
   public readonly invasionSystem: ServerInvasionSystem;
   public readonly missionProgressionSystem: ServerMissionProgressionSystem;
+  public readonly campaignSystem: ServerCampaignSystem;
 
   constructor(hooks: ServerProgressionHooks) {
     this.hooks = hooks;
@@ -401,6 +412,8 @@ export class ServerPlayerProgression {
           participantPlayerIds
         );
       },
+      shouldPauseAutomaticInvasions: () =>
+        this.campaignSystem.shouldPauseAutomaticInvasions(),
     });
     this.groundEnemySystem = new ServerGroundEnemySystem({
       onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
@@ -414,7 +427,13 @@ export class ServerPlayerProgression {
           enemyName
         );
       },
-      onGroundEnemyDefeated: (state, enemy, attacker, isInvasionUnit) => {
+      onGroundEnemyDefeated: (
+        state,
+        enemy,
+        attacker,
+        isInvasionUnit,
+        deathToken
+      ) => {
         this.invasionSystem.onGroundEnemyDefeated(
           state,
           enemy,
@@ -428,6 +447,12 @@ export class ServerPlayerProgression {
             enemy.classId as AnyGroundEnemyClassId
           );
         }
+        this.campaignSystem.onGroundEnemyDefeated(
+          state,
+          enemy,
+          attacker,
+          deathToken ?? `${enemy.id}:${Date.now()}`
+        );
       },
       onSaboteurCompletedSabotage: (state, enemy, terminalId) => {
         this.invasionSystem.onSaboteurCompletedSabotage(
@@ -445,6 +470,44 @@ export class ServerPlayerProgression {
         );
       },
     });
+    this.campaignSystem = new ServerCampaignSystem(this.groundEnemySystem, {
+      onCombatEvent: (payload) => this.hooks.onCombatEvent(payload),
+      onActionFeedback: (sessionId, payload) =>
+        this.hooks.onActionFeedback(sessionId, payload),
+      isPlayerNearStationTerminal: (player, terminalId) =>
+        this.isPlayerNearStationTerminal(player, terminalId),
+      grantCampaignRewardToPlayer: (state, player, reward) => {
+        if (reward.xp > 0) {
+          this.grantXp(player, reward.xp);
+        }
+        if (reward.modules > 0 || reward.parts > 0) {
+          this.grantResources(
+            player,
+            reward.modules,
+            reward.parts,
+            reward.label
+          );
+        }
+        if (reward.reputation > 0) {
+          this.missionProgressionSystem.grantCampaignReputation(
+            state,
+            player,
+            reward.reputation
+          );
+        }
+      },
+    });
+    this.groundEnemySystem.setCampaignAccessPointHooks(
+      () => this.campaignSystem.getAttackableAccessPointsForAI(),
+      (state, accessPointId, damage, attackerId) => {
+        this.campaignSystem.damageAccessPoint(
+          state,
+          accessPointId,
+          damage,
+          attackerId
+        );
+      }
+    );
     this.pilotCombatSystem.attachGroundEnemySystem(this.groundEnemySystem);
     this.invasionSystem.attachGroundEnemySystem(this.groundEnemySystem);
   }
@@ -506,6 +569,14 @@ export class ServerPlayerProgression {
     }
     syncActiveHealthToHud(player);
 
+    const evoOnRegister = getEvolutionDefinition(player.currentEvolutionId);
+    if (
+      evoOnRegister.specialAbilities.length > 0 &&
+      player.abilityStatus === 'LOCKED'
+    ) {
+      player.abilityStatus = 'READY';
+    }
+
     this.runtimeBySession.set(player.sessionId, {
       fireCooldownRemainingMs: 0,
       contactDamageCooldownMs: 0,
@@ -515,6 +586,13 @@ export class ServerPlayerProgression {
       sameArchetypeKillStreak: 0,
       shipHpPrecise: player.shipCurrentHp,
       pilotHpPrecise: player.pilotCurrentHp,
+      kineticBurstRemainingMs: 0,
+      kineticBurstDirX: 1,
+      kineticBurstDirY: 0,
+      kineticBurstSpeedPxPerSec: 0,
+      kineticKnockbackForcePxPerSec: 0,
+      kineticCollisionDamage: 0,
+      kineticHitEntityIds: new Set<string>(),
       slot1: {
         activeDurationMs: 0,
         cooldownDurationMs: 0,
@@ -853,7 +931,8 @@ export class ServerPlayerProgression {
 
   public activateSpecialAbility(
     state: ArenaRoomState,
-    player: PlayerSchema
+    player: PlayerSchema,
+    movementHint?: { moveX: number; moveY: number }
   ): void {
     const rt = this.runtimeBySession.get(player.sessionId);
     if (!rt) return;
@@ -872,11 +951,14 @@ export class ServerPlayerProgression {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'ABILITY',
         accepted: false,
-        message: 'Sin habilidad activa: evoluciona en Nivel 5.',
+        message: 'Este chasis no dispone de habilidad activa.',
       });
       return;
     }
 
+    if (player.abilityStatus === 'LOCKED') {
+      player.abilityStatus = 'READY';
+    }
     if (player.abilityStatus === 'ACTIVE') {
       return;
     }
@@ -892,7 +974,46 @@ export class ServerPlayerProgression {
     player.abilityCooldownRemainingMs = 0;
     player.abilityActivationsCount += 1;
 
-    if (ability.kind === 'KINETIC_OVERDRIVE') {
+    if (ability.kind === 'KINETIC_IMPULSE') {
+      // Dirección real de movimiento (o velocidad actual / orientación válida del tanque si está detenido)
+      let dirX = movementHint?.moveX ?? 0;
+      let dirY = movementHint?.moveY ?? 0;
+      const moveMag = Math.hypot(dirX, dirY);
+      if (moveMag > 0.05) {
+        dirX /= moveMag;
+        dirY /= moveMag;
+      } else {
+        const velMag = Math.hypot(player.vx, player.vy);
+        if (velMag > 12) {
+          dirX = player.vx / velMag;
+          dirY = player.vy / velMag;
+        } else {
+          const validAngle = Number.isFinite(player.hullRotation)
+            ? player.hullRotation
+            : Number.isFinite(player.aimAngle)
+              ? player.aimAngle
+              : 0;
+          dirX = Math.cos(validAngle);
+          dirY = Math.sin(validAngle);
+        }
+      }
+      const normMag = Math.hypot(dirX, dirY);
+      if (normMag < 0.001) {
+        dirX = 1;
+        dirY = 0;
+      } else {
+        dirX /= normMag;
+        dirY /= normMag;
+      }
+      player.effectiveSpeedMultiplier = ability.speedMultiplier ?? 1.38;
+      rt.kineticBurstRemainingMs = ability.impulseBurstMs ?? 280;
+      rt.kineticBurstDirX = dirX;
+      rt.kineticBurstDirY = dirY;
+      rt.kineticBurstSpeedPxPerSec = ability.impulseSpeedPxPerSec ?? 620;
+      rt.kineticKnockbackForcePxPerSec = ability.knockbackForcePxPerSec ?? 460;
+      rt.kineticCollisionDamage = ability.collisionDamage ?? 12;
+      rt.kineticHitEntityIds.clear();
+    } else if (ability.kind === 'KINETIC_OVERDRIVE') {
       player.effectiveSpeedMultiplier = ability.speedMultiplier ?? 1.32;
       player.effectiveFireRateMultiplier = ability.fireRateMultiplier ?? 1.55;
     } else if (ability.kind === 'ENERGY_SHIELD') {
@@ -913,11 +1034,37 @@ export class ServerPlayerProgression {
       sessionId: player.sessionId,
       x: player.x,
       y: player.y,
+      angleRad:
+        ability.kind === 'KINETIC_IMPULSE'
+          ? Math.atan2(rt.kineticBurstDirY, rt.kineticBurstDirX)
+          : player.hullRotation,
       abilityKind: ability.kind,
       branch: evo.branch,
       colorHex: colorNumToHex(evo.hull.strokeColor),
       label: ability.name,
     });
+  }
+
+  public getActiveKineticImpulse(sessionId: string): {
+    dirX: number;
+    dirY: number;
+    speedPxPerSec: number;
+    knockbackForcePxPerSec: number;
+    collisionDamage: number;
+    hitEntityIds: Set<string>;
+  } | null {
+    const rt = this.runtimeBySession.get(sessionId);
+    if (!rt || rt.kineticBurstRemainingMs <= 0) {
+      return null;
+    }
+    return {
+      dirX: rt.kineticBurstDirX,
+      dirY: rt.kineticBurstDirY,
+      speedPxPerSec: rt.kineticBurstSpeedPxPerSec,
+      knockbackForcePxPerSec: rt.kineticKnockbackForcePxPerSec,
+      collisionDamage: rt.kineticCollisionDamage,
+      hitEntityIds: rt.kineticHitEntityIds,
+    };
   }
 
   public activateAuxiliarySkill(
@@ -2498,6 +2645,16 @@ export class ServerPlayerProgression {
       return false;
     }
 
+    if (this.campaignSystem.isDoorLockedByCampaign(doorSpec.id)) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'Compuerta bloqueada por objetivo de campaña: requiere la llave del hangar.',
+      });
+      return false;
+    }
+
     const forcedOpen = new Set(splitCsv(sys.forcedOpenDoorsCsv));
     const locked = new Set(splitCsv(sys.lockedDoorsCsv));
 
@@ -3885,6 +4042,14 @@ export class ServerPlayerProgression {
     return this.missionProgressionSystem.executeAction(state, player, payload);
   }
 
+  public executeCampaignAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: CampaignActionPayload
+  ): boolean {
+    return this.campaignSystem.handleCampaignAction(state, player, payload);
+  }
+
   /**
    * Aplica daño autoritativo a un jugador separando:
    *  - Protección exterior (`STATION_HULL_RECT` + `SAFE_ZONE_CONFIG`) frente a futuras invasiones interiores (`INTERIOR_INVASION`).
@@ -4037,6 +4202,8 @@ export class ServerPlayerProgression {
       player.abilityShieldCurrent = 0;
       if (rt) {
         rt.devastatorChargePending = false;
+        rt.kineticBurstRemainingMs = 0;
+        rt.kineticHitEntityIds.clear();
       }
       this.hooks.onCombatEvent({
         kind: 'PLAYER_DEFEATED',
@@ -4325,8 +4492,23 @@ export class ServerPlayerProgression {
     }
 
     // 5. Temporizador de Habilidad Especial [ESPACIO]
+    if (rt.kineticBurstRemainingMs > 0) {
+      rt.kineticBurstRemainingMs = Math.max(
+        0,
+        rt.kineticBurstRemainingMs - deltaMs
+      );
+      if (rt.kineticBurstRemainingMs <= 0) {
+        rt.kineticHitEntityIds.clear();
+      }
+    }
+
     const primaryAbility = evo.specialAbilities[0];
     if (primaryAbility) {
+      if (player.abilityStatus === 'LOCKED') {
+        player.abilityStatus = 'READY';
+        player.abilityActiveRemainingMs = 0;
+        player.abilityCooldownRemainingMs = 0;
+      }
       if (player.abilityStatus === 'ACTIVE') {
         if (player.abilityActiveRemainingMs > deltaMs) {
           player.abilityActiveRemainingMs = Math.round(
@@ -4346,6 +4528,8 @@ export class ServerPlayerProgression {
           player.effectiveSpeedMultiplier = 1;
           player.effectiveFireRateMultiplier = 1;
           player.abilityShieldCurrent = 0;
+          rt.kineticBurstRemainingMs = 0;
+          rt.kineticHitEntityIds.clear();
         }
       } else if (player.abilityStatus === 'COOLDOWN') {
         if (player.abilityCooldownRemainingMs > deltaMs) {

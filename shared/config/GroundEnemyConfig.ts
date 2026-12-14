@@ -519,6 +519,7 @@ export interface GroundEnemySpawnSlotSpec {
   readonly classId: GroundEnemyClassId;
   readonly name: string;
   readonly sectorLabel: string;
+  readonly deploymentZone?: 'EXTERIOR' | 'INTERIOR';
   readonly spawnX: number;
   readonly spawnY: number;
   readonly guardAngleRad: number;
@@ -527,8 +528,11 @@ export interface GroundEnemySpawnSlotSpec {
 }
 
 /**
- * Despliegue táctico base de las 6 clases en sectores navegables de Aegis-Hex
- * (fuera de la zona protegida del Hangar Principal y de las cápsulas médicas).
+ * Despliegue táctico base equilibrado de las 6 clases en torno a Aegis-Hex:
+ *  - 4 unidades en el perímetro EXTERIOR presionando el casco (Oeste, Noroeste, Norte y Este)
+ *  - 2 unidades de vanguardia ya infiltradas en pasillos centrales (nunca en salas cerradas,
+ *    ni en la zona protegida del Hangar Principal ni en las cápsulas médicas).
+ * De este modo siempre existe mayoría exterior antes y durante las invasiones.
  */
 export const STATION_GROUND_ENEMY_SPAWN_SLOTS: readonly GroundEnemySpawnSlotSpec[] =
   [
@@ -536,7 +540,8 @@ export const STATION_GROUND_ENEMY_SPAWN_SLOTS: readonly GroundEnemySpawnSlotSpec
       id: 'GE-ASSAULT-1',
       classId: 'ASSAULTER',
       name: 'Asaltante Khora',
-      sectorLabel: 'Rotonda Central',
+      sectorLabel: 'Rotonda Central (Vanguardia)',
+      deploymentZone: 'INTERIOR',
       spawnX: 3040,
       spawnY: 3220,
       guardAngleRad: Math.PI / 2,
@@ -555,28 +560,28 @@ export const STATION_GROUND_ENEMY_SPAWN_SLOTS: readonly GroundEnemySpawnSlotSpec
       id: 'GE-RIFLE-1',
       classId: 'RIFLEMAN',
       name: 'Tirador Vex',
-      sectorLabel: 'Avenida Central-Sur',
-      spawnX: 3200,
-      spawnY: 3490,
-      guardAngleRad: Math.PI / 2,
+      sectorLabel: 'Perímetro Exterior Oeste',
+      deploymentZone: 'EXTERIOR',
+      spawnX: 1860,
+      spawnY: 2960,
+      guardAngleRad: 0,
       patrolWaypoints: [
-        { x: 2960, y: 3480 },
-        { x: 3440, y: 3480 },
-        { x: 3440, y: 3610 },
-        { x: 2960, y: 3610 },
+        { x: 1860, y: 2740 },
+        { x: 1860, y: 2960 },
+        { x: 1860, y: 3180 },
+        { x: 1810, y: 2960 },
       ],
       coverPoints: [
-        { x: 2830, y: 3430 },
-        { x: 3570, y: 3430 },
-        { x: 2830, y: 3640 },
-        { x: 3570, y: 3640 },
+        { x: 1765, y: 2840 },
+        { x: 1765, y: 3080 },
       ],
     },
     {
       id: 'GE-SHOTGUN-1',
       classId: 'SHOTGUNNER',
       name: 'Escopetero Krag',
-      sectorLabel: 'Corredor Transversal Oeste',
+      sectorLabel: 'Corredor Transversal Oeste (Vanguardia)',
+      deploymentZone: 'INTERIOR',
       spawnX: 2510,
       spawnY: 3270,
       guardAngleRad: 0,
@@ -594,55 +599,58 @@ export const STATION_GROUND_ENEMY_SPAWN_SLOTS: readonly GroundEnemySpawnSlotSpec
       id: 'GE-HEAVY-1',
       classId: 'HEAVY',
       name: 'Pesado Torv',
-      sectorLabel: 'Galería Central-Oeste',
-      spawnX: 2815,
-      spawnY: 2860,
-      guardAngleRad: Math.PI / 2,
+      sectorLabel: 'Perímetro Exterior Noroeste',
+      deploymentZone: 'EXTERIOR',
+      spawnX: 1855,
+      spawnY: 2220,
+      guardAngleRad: 0,
       patrolWaypoints: [
-        { x: 2815, y: 2620 },
-        { x: 2815, y: 2980 },
-        { x: 2950, y: 3160 },
+        { x: 1855, y: 2140 },
+        { x: 1855, y: 2420 },
+        { x: 1810, y: 2260 },
       ],
       coverPoints: [
-        { x: 2790, y: 2520 },
-        { x: 2830, y: 3020 },
+        { x: 1765, y: 2160 },
+        { x: 1765, y: 2380 },
       ],
     },
     {
       id: 'GE-SNIPER-1',
       classId: 'SNIPER',
       name: 'Francotirador Nyx',
-      sectorLabel: 'Galería Central-Este',
-      spawnX: 3585,
-      spawnY: 2740,
+      sectorLabel: 'Perímetro Exterior Norte',
+      deploymentZone: 'EXTERIOR',
+      spawnX: 3630,
+      spawnY: 1935,
       guardAngleRad: Math.PI / 2,
       patrolWaypoints: [
-        { x: 3585, y: 2480 },
-        { x: 3585, y: 2980 },
-        { x: 3820, y: 3270 },
+        { x: 3530, y: 1935 },
+        { x: 3740, y: 1935 },
+        { x: 3630, y: 1885 },
       ],
       coverPoints: [
-        { x: 3585, y: 2360 },
-        { x: 4040, y: 3270 },
-        { x: 3585, y: 3040 },
+        { x: 3520, y: 1855 },
+        { x: 3760, y: 1855 },
       ],
     },
     {
       id: 'GE-ENGINEER-1',
       classId: 'SUPPORT_ENGINEER',
       name: 'Ingeniero Solis',
-      sectorLabel: 'Vestíbulo Norte / Rotonda',
-      spawnX: 3320,
-      spawnY: 3190,
-      guardAngleRad: Math.PI / 2,
+      sectorLabel: 'Perímetro Exterior Este',
+      deploymentZone: 'EXTERIOR',
+      spawnX: 4540,
+      spawnY: 2960,
+      guardAngleRad: Math.PI,
       patrolWaypoints: [
-        { x: 3340, y: 3190 },
-        { x: 3180, y: 3440 },
-        { x: 3460, y: 3240 },
+        { x: 4540, y: 2740 },
+        { x: 4540, y: 2960 },
+        { x: 4540, y: 3180 },
+        { x: 4590, y: 2960 },
       ],
       coverPoints: [
-        { x: 3540, y: 3150 },
-        { x: 2860, y: 3150 },
+        { x: 4635, y: 2840 },
+        { x: 4635, y: 3080 },
       ],
     },
   ];

@@ -8,6 +8,8 @@ import {
 } from '../../shared/math/PlayerPhysicsMath';
 import {
   getAutoOpenedDoorIdsForPilots,
+  isPointInsideAnyBreachPassage,
+  isPointInsideGroundCombatBounds,
   isPointInsideStationHull,
   resolvePilotStationCollisions,
 } from '../../shared/math/StationCollisionMath';
@@ -116,23 +118,29 @@ export function isSegmentBlockedByStationObstacle(
   y1: number,
   x2: number,
   y2: number,
-  openDoorIds: ReadonlySet<string>
+  openDoorIds: ReadonlySet<string>,
+  openBreachPassages?: readonly AxisAlignedRect[]
 ): boolean {
-  const obstacles: AxisAlignedRect[] = STATION_WALLS.map((w) => w.rect);
-  for (const door of STATION_INTERIOR_DOORS) {
-    if (!openDoorIds.has(door.id)) {
-      obstacles.push(door.leafRect);
-    }
-  }
-  obstacles.push(STATION_SOUTH_MAGNETIC_SHIELD.leafRect);
-
+  const hasBreaches =
+    openBreachPassages !== undefined && openBreachPassages.length > 0;
   const dist = distanceBetween(x1, y1, x2, y2);
   const steps = Math.max(2, Math.ceil(dist / 10));
+  const shieldRect = STATION_SOUTH_MAGNETIC_SHIELD.leafRect;
+
   for (let i = 1; i <= steps; i += 1) {
     const t = i / steps;
     const px = x1 + (x2 - x1) * t;
     const py = y1 + (y2 - y1) * t;
-    for (const rect of obstacles) {
+
+    const inOpenBreach =
+      hasBreaches && isPointInsideAnyBreachPassage(px, py, openBreachPassages, 0);
+
+    for (let wIdx = 0; wIdx < STATION_WALLS.length; wIdx += 1) {
+      const wall = STATION_WALLS[wIdx];
+      if (inOpenBreach && wall.kind === 'OUTER_HULL') {
+        continue;
+      }
+      const rect = wall.rect;
       if (
         px >= rect.minX &&
         px <= rect.maxX &&
@@ -141,6 +149,29 @@ export function isSegmentBlockedByStationObstacle(
       ) {
         return true;
       }
+    }
+
+    for (let dIdx = 0; dIdx < STATION_INTERIOR_DOORS.length; dIdx += 1) {
+      const door = STATION_INTERIOR_DOORS[dIdx];
+      if (openDoorIds.has(door.id)) continue;
+      const rect = door.leafRect;
+      if (
+        px >= rect.minX &&
+        px <= rect.maxX &&
+        py >= rect.minY &&
+        py <= rect.maxY
+      ) {
+        return true;
+      }
+    }
+
+    if (
+      px >= shieldRect.minX &&
+      px <= shieldRect.maxX &&
+      py >= shieldRect.minY &&
+      py <= shieldRect.maxY
+    ) {
+      return true;
     }
   }
   return false;
@@ -1511,7 +1542,8 @@ export class ServerPilotCombatSystem {
   public stepPilotProjectilesAndTrainingTargets(
     state: ArenaRoomState,
     deltaTimeMs: number,
-    openDoorIds?: ReadonlySet<string>
+    openDoorIds?: ReadonlySet<string>,
+    openBreachPassages?: readonly AxisAlignedRect[]
   ): void {
     const dtSec = deltaTimeMs / 1000;
 
@@ -1569,6 +1601,8 @@ export class ServerPilotCombatSystem {
 
     const activeOpenDoors =
       openDoorIds ?? this.computeOpenDoorsForState(state);
+    const activeOpenBreaches =
+      openBreachPassages ?? this.groundEnemySystem?.getActiveOpenBreachPassages();
 
     const toRemove: string[] = [];
     this.pilotProjectiles.forEach((meta, projId) => {
@@ -1585,15 +1619,16 @@ export class ServerPilotCombatSystem {
       const stepDist = distanceBetween(prevX, prevY, nextX, nextY);
       meta.traveledPx += stepDist;
 
-      // Check wall / closed door / station hull boundary collision
+      // Check wall / closed door / station combat perimeter boundary collision
       if (
-        !isPointInsideStationHull(nextX, nextY) ||
+        !isPointInsideGroundCombatBounds(nextX, nextY) ||
         isSegmentBlockedByStationObstacle(
           prevX,
           prevY,
           nextX,
           nextY,
-          activeOpenDoors
+          activeOpenDoors,
+          activeOpenBreaches
         )
       ) {
         this.hooks.onCombatEvent({

@@ -170,6 +170,7 @@ export function resolveAbilityAudioKeyForKind(
     case 'ENERGY_SHIELD':
       return TANK_AUDIO_ASSETS.ABILITY_ENERGY_SHIELD_VOICE.key;
     case 'KINETIC_OVERDRIVE':
+    case 'KINETIC_IMPULSE':
       return TANK_AUDIO_ASSETS.ABILITY_KINETIC_OVERDRIVE_VOICE.key;
   }
 }

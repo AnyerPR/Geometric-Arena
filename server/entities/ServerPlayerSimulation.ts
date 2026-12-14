@@ -43,6 +43,11 @@ export interface ServerPlayerStepContext {
   readonly worldHeight?: number;
   readonly stationLayoutActive?: boolean;
   readonly openDoorIds?: ReadonlySet<string>;
+  readonly kineticBurst?: {
+    readonly dirX: number;
+    readonly dirY: number;
+    readonly speedPxPerSec: number;
+  } | null;
 }
 
 /**
@@ -352,17 +357,69 @@ export class ServerPlayerSimulation {
     let finalVx = next.vx;
     let finalVy = next.vy;
 
-    // En modo estación Aegis-Hex, la nave atraviesa el Escudo Magnético Sur hacia el Hangar
-    // y colisiona limpiamente contra paredes sólidas del casco y los bolardos Y=3890.
-    if (context?.stationLayoutActive) {
+    // Impulso Cinético (tanque base): ráfaga corta en la dirección de movimiento respetando límites y colisiones
+    if (context?.kineticBurst) {
+      const dtSec = Math.max(0, Math.min(deltaMs, 150)) / 1000;
+      const burstVx =
+        context.kineticBurst.dirX * context.kineticBurst.speedPxPerSec;
+      const burstVy =
+        context.kineticBurst.dirY * context.kineticBurst.speedPxPerSec;
+      const minBound = evo.hull.radius + 10;
+      const totalDx = burstVx * dtSec;
+      const totalDy = burstVy * dtSec;
+      const totalDist = Math.hypot(totalDx, totalDy);
+      const maxSubStep = Math.max(8, evo.hull.radius * 0.45);
+      const subSteps = Math.max(1, Math.ceil(totalDist / maxSubStep));
+
+      let curX = player.x;
+      let curY = player.y;
+      let curVx = burstVx;
+      let curVy = burstVy;
+
+      for (let stepIdx = 0; stepIdx < subSteps; stepIdx += 1) {
+        const nextX = Math.max(
+          minBound,
+          Math.min(worldWidth - minBound, curX + totalDx / subSteps)
+        );
+        const nextY = Math.max(
+          minBound,
+          Math.min(worldHeight - minBound, curY + totalDy / subSteps)
+        );
+        if (context.stationLayoutActive) {
+          const shipCollision = resolveShipStationCollisions(
+            curX,
+            curY,
+            nextX,
+            nextY,
+            evo.hull.radius,
+            curVx,
+            curVy
+          );
+          curX = shipCollision.x;
+          curY = shipCollision.y;
+          curVx = shipCollision.vx;
+          curVy = shipCollision.vy;
+        } else {
+          curX = nextX;
+          curY = nextY;
+        }
+      }
+
+      finalX = Math.max(minBound, Math.min(worldWidth - minBound, curX));
+      finalY = Math.max(minBound, Math.min(worldHeight - minBound, curY));
+      finalVx = curVx;
+      finalVy = curVy;
+    } else if (context?.stationLayoutActive) {
+      // En modo estación Aegis-Hex, la nave atraviesa el Escudo Magnético Sur hacia el Hangar
+      // y colisiona limpiamente contra paredes sólidas del casco y los bolardos Y=3890.
       const shipCollision = resolveShipStationCollisions(
         player.x,
         player.y,
-        next.x,
-        next.y,
+        finalX,
+        finalY,
         evo.hull.radius,
-        next.vx,
-        next.vy
+        finalVx,
+        finalVy
       );
       finalX = shipCollision.x;
       finalY = shipCollision.y;

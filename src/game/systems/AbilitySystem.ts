@@ -100,6 +100,13 @@ export class AbilitySystem {
   private lastShieldHitFlashMs: number = -Infinity;
   private lastThrusterSpawnMs: number = -Infinity;
 
+  private kineticBurstRemainingMs: number = 0;
+  private kineticBurstDirX: number = 1;
+  private kineticBurstDirY: number = 0;
+  private kineticKnockbackForcePxPerSec: number = 460;
+  private kineticCollisionDamage: number = 12;
+  private readonly kineticHitEnemyIds = new Set<string>();
+
   private thrusterSparks: ThrusterSpark[] = [];
   private shieldRipples: ShieldHitRipple[] = [];
   private launchFlashes: DevastatorLaunchFlash[] = [];
@@ -187,7 +194,8 @@ export class AbilitySystem {
     player: PlayerEntity,
     currentTimeMs: number,
     isPaused: boolean,
-    isDefeated: boolean
+    isDefeated: boolean,
+    moveVector?: Vector2D
   ): AbilityActivationResult {
     if (isDefeated || this.healthSystem.isDefeated()) {
       this.lastRejectionReason = 'DEFEATED';
@@ -247,6 +255,59 @@ export class AbilitySystem {
     this.lastRejectionReason = null;
 
     switch (this.currentSpec.kind) {
+      case 'KINETIC_IMPULSE': {
+        const speedMult = this.currentSpec.speedMultiplier ?? 1.38;
+        const burstSpeed = this.currentSpec.impulseSpeedPxPerSec ?? 620;
+        const burstMs = this.currentSpec.impulseBurstMs ?? 280;
+        let dirX = moveVector?.x ?? 0;
+        let dirY = moveVector?.y ?? 0;
+        const moveMag = Math.hypot(dirX, dirY);
+        if (moveMag > 0.05) {
+          dirX /= moveMag;
+          dirY /= moveMag;
+        } else {
+          const vel = player.getVelocity();
+          const velMag = Math.hypot(vel.x, vel.y);
+          if (velMag > 16) {
+            dirX = vel.x / velMag;
+            dirY = vel.y / velMag;
+          } else {
+            const hullAngle = player.getHullRotation();
+            const aimAngle = player.getAimAngle();
+            const validAngle = Number.isFinite(hullAngle)
+              ? hullAngle
+              : Number.isFinite(aimAngle)
+                ? aimAngle
+                : 0;
+            dirX = Math.cos(validAngle);
+            dirY = Math.sin(validAngle);
+          }
+        }
+        const normMag = Math.hypot(dirX, dirY);
+        if (normMag < 0.001) {
+          dirX = 1;
+          dirY = 0;
+        } else {
+          dirX /= normMag;
+          dirY /= normMag;
+        }
+        this.kineticBurstDirX = dirX;
+        this.kineticBurstDirY = dirY;
+        this.kineticBurstRemainingMs = burstMs;
+        this.kineticKnockbackForcePxPerSec =
+          this.currentSpec.knockbackForcePxPerSec ?? 460;
+        this.kineticCollisionDamage = this.currentSpec.collisionDamage ?? 12;
+        this.kineticHitEnemyIds.clear();
+        this.movementSystem.setSpeedMultiplier(speedMult, player);
+        this.movementSystem.setKineticBurstOverride(
+          dirX,
+          dirY,
+          burstSpeed,
+          player
+        );
+        this.lastThrusterSpawnMs = currentTimeMs - 100;
+        break;
+      }
       case 'KINETIC_OVERDRIVE': {
         const speedMult = this.currentSpec.speedMultiplier ?? 1.32;
         const fireMult = this.currentSpec.fireRateMultiplier ?? 1.55;
@@ -322,6 +383,17 @@ export class AbilitySystem {
 
     const safeDeltaMs = clampDeltaMs(deltaMs, 100);
 
+    if (this.kineticBurstRemainingMs > 0) {
+      this.kineticBurstRemainingMs = Math.max(
+        0,
+        this.kineticBurstRemainingMs - safeDeltaMs
+      );
+      if (this.kineticBurstRemainingMs <= 0) {
+        this.kineticHitEnemyIds.clear();
+        this.movementSystem.clearKineticBurstOverride(player);
+      }
+    }
+
     if (this.status === 'ACTIVE' && this.currentSpec) {
       this.activeRemainingMs = Math.max(0, this.activeRemainingMs - safeDeltaMs);
 
@@ -347,6 +419,25 @@ export class AbilitySystem {
     }
 
     this.updateAndRenderVisuals(player, currentTimeMs, safeDeltaMs);
+  }
+
+  public getActiveKineticImpulseBurst(): {
+    readonly dirX: number;
+    readonly dirY: number;
+    readonly knockbackForcePxPerSec: number;
+    readonly collisionDamage: number;
+    readonly hitEnemyIds: Set<string>;
+  } | null {
+    if (this.kineticBurstRemainingMs <= 0 || this.status !== 'ACTIVE') {
+      return null;
+    }
+    return {
+      dirX: this.kineticBurstDirX,
+      dirY: this.kineticBurstDirY,
+      knockbackForcePxPerSec: this.kineticKnockbackForcePxPerSec,
+      collisionDamage: this.kineticCollisionDamage,
+      hitEnemyIds: this.kineticHitEnemyIds,
+    };
   }
 
   /**
@@ -417,10 +508,10 @@ export class AbilitySystem {
       equipped: this.currentSpec !== null,
       id: this.currentSpec?.id ?? null,
       kind: this.currentSpec?.kind ?? null,
-      name: this.currentSpec?.name ?? 'Sin habilidad activa (Nivel 5)',
+      name: this.currentSpec?.name ?? 'Sin habilidad activa',
       description:
         this.currentSpec?.description ??
-        'Alcanza el Nivel 5 y elige una rama para desbloquear su habilidad activa.',
+        'Este chasis no dispone de una habilidad activa asignada.',
       tier: this.currentSpec?.tier ?? 0,
       status: this.status,
       durationMs,
@@ -471,10 +562,13 @@ export class AbilitySystem {
 
   private deactivateActiveAbilityEffects(player: PlayerEntity): void {
     // Restaurar exactamente los valores previos en MovementSystem y WeaponSystem
+    this.movementSystem.clearKineticBurstOverride(player);
     this.movementSystem.setSpeedMultiplier(1, player);
     this.weaponSystem.setFireRateMultiplier(1);
     // Desactivar escudo en HealthSystem
     this.healthSystem.deactivateEnergyShield();
+    this.kineticBurstRemainingMs = 0;
+    this.kineticHitEnemyIds.clear();
   }
 
   private fireDevastatorProjectile(
@@ -541,6 +635,7 @@ export class AbilitySystem {
     // 1. Efectos activos según la habilidad en ejecución
     if (this.status === 'ACTIVE' && this.currentSpec) {
       switch (this.currentSpec.kind) {
+        case 'KINETIC_IMPULSE':
         case 'KINETIC_OVERDRIVE':
           this.renderKineticOverdrive(
             player,

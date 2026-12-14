@@ -19,6 +19,7 @@ import {
   STATION_CENTER_X,
   STATION_CENTER_Y,
   STATION_TERMINAL_LIST,
+  type AxisAlignedRect,
   type PilotActiveWeaponSlot,
   type PilotAnimState,
   type PilotMeleeId,
@@ -28,6 +29,10 @@ import {
   type StationTerminalId,
   type StationTerminalSpec,
 } from '../../../shared/config/SpaceStationConfig';
+import {
+  CAMPAIGN_ACCESS_POINTS,
+  CAMPAIGN_HANGAR_DOOR_IDS,
+} from '../../../shared/config/StationCampaignConfig';
 import {
   getAutoOpenedDoorIdsForPilots,
   isPilotNearAssignedBay,
@@ -244,6 +249,28 @@ interface SyncedTankActor {
   serverHullRotation: number;
   serverAimAngle: number;
   serverLastProcessedSeq: number;
+  statusRingHasDrawn: boolean;
+}
+
+export interface GroundEnemyRenderDiagnostics {
+  readonly serverGroundEnemyCount: number;
+  readonly renderedActorCount: number;
+  readonly visibleInCameraCount: number;
+  readonly dyingActorCount: number;
+  readonly stationLayoutActive: boolean;
+  readonly localControlMode: PlayerControlMode;
+  readonly enemyClassCounts: Record<string, number>;
+  readonly cameraBounds: {
+    readonly left: number;
+    readonly top: number;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+  readonly avgFrameMs: number;
+  readonly avgGroundEnemyMs: number;
+  readonly avgStationRenderMs: number;
+  readonly approxFps: number;
+  readonly updatedAtMs: number;
 }
 
 interface SyncedPolygonActor {
@@ -378,6 +405,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   private readonly polygonActors = new Map<string, SyncedPolygonActor>();
   private readonly enemyActors = new Map<string, SyncedEnemyActor>();
   private readonly groundEnemyActors = new Map<string, GroundEnemyEntity>();
+  private readonly dyingGroundEnemyIds = new Set<string>();
   private readonly projectileActors = new Map<string, SyncedProjectileActor>();
   private readonly processedEventIds = new Set<string>();
   private readonly processedEventOrder: string[] = [];
@@ -415,6 +443,10 @@ export class OnlineArenaScene extends Phaser.Scene {
   private lastTelemetryEmitMs: number = 0;
   private hasCenteredCameraOnce: boolean = false;
   private lastEmbarkRequestMs: number = -Infinity;
+  private localKineticBurstUntilMs: number = 0;
+  private localKineticBurstDirX: number = 1;
+  private localKineticBurstDirY: number = 0;
+  private localKineticBurstSpeedPxPerSec: number = 620;
   private lastAppliedControlModeZoom: PlayerControlMode = 'SHIP';
   private localCanToggleEmbark: boolean = false;
   private localEmbarkPromptText: string | null = null;
@@ -423,6 +455,40 @@ export class OnlineArenaScene extends Phaser.Scene {
     readonly message: string;
     readonly expiresAtMs: number;
   } | null = null;
+
+  // Cachés de alto rendimiento para evitar asignaciones y trabajo redundante a 60 Hz
+  private cachedStationSystemsRef: OnlineStationSystemsSnapshot | null = null;
+  private cachedLockedDoorIdsSet: Set<string> = new Set();
+  private cachedForcedOpenDoorIdsSet: Set<string> = new Set();
+  private cachedActiveCameraIdsSet: Set<string> = new Set();
+  private readonly emptyOpenDoorIdsSet: ReadonlySet<string> = new Set();
+  private readonly bayStatusesBuf: StationBayVisualStatus[] = [];
+  private readonly pilotPositionsBuf: Vector2D[] = [];
+  private readonly finishedDyingIdsBuf: string[] = [];
+  private readonly projPoly4: Phaser.Math.Vector2[] = [
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+  ];
+  private readonly projPoly6: Phaser.Math.Vector2[] = [
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+    new Phaser.Math.Vector2(),
+  ];
+  private hasNewServerStateForReconcile: boolean = true;
+  private cachedAuthoritativeTarget: TankKinematicsState | null = null;
+  private reconcileBlendingActive: boolean = false;
+
+  // Diagnóstico ligero de renderizado y rendimiento en tiempo de ejecución (sin UI extra)
+  private diagEmaFrameMs: number = 16.67;
+  private diagEmaGroundEnemyMs: number = 0;
+  private diagEmaStationRenderMs: number = 0;
+  private diagVisibleGroundEnemies: number = 0;
+  private lastDiagPublishMs: number = 0;
 
   // Bloqueo selectivo por modales (solo bloquea a este jugador sin pausar la sala)
   private externalModalBlocked: boolean = false;
@@ -548,6 +614,7 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     // 3. Entrada completa (teclado/ratón + táctil + mando), apuntado y cámara
     this.inputController = new InputController(this);
+    this.inputController.setGameplayInputBlocked(this.externalModalBlocked);
     this.aimSystem = new AimSystem(this, PLAYER_BASE_CONFIG.aimTurnLerp);
     this.cameraSystem = new CameraSystem(
       this,
@@ -598,11 +665,15 @@ export class OnlineArenaScene extends Phaser.Scene {
       return;
     }
 
+    const frameStartMs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
     this.currentFrameTimeMs = timeMs;
 
     if (
-      this.actors.size === 0 &&
-      this.latestSessionSnapshot.players.length > 0
+      (this.actors.size === 0 &&
+        this.latestSessionSnapshot.players.length > 0) ||
+      (this.groundEnemyActors.size === 0 &&
+        this.latestSessionSnapshot.groundEnemies.length > 0)
     ) {
       this.syncWorldFromSnapshot(this.latestSessionSnapshot);
     }
@@ -632,9 +703,9 @@ export class OnlineArenaScene extends Phaser.Scene {
     }
 
     // Calcular puertas interiores abiertas por proximidad de todos los pilotos activos
-    const openDoorIds = this.stationLayoutActive
+    const openDoorIds: ReadonlySet<string> = this.stationLayoutActive
       ? this.collectOpenStationDoorIds()
-      : new Set<string>();
+      : this.emptyOpenDoorIdsSet;
 
     if (localActor && this.localPredicted && localPlayerSnap) {
       const localMode: PlayerControlMode = localActor.controlMode;
@@ -820,7 +891,10 @@ export class OnlineArenaScene extends Phaser.Scene {
             onlineRoomService.activateParry();
           }
           if (rawInput.isSpecialAbilityJustPressed) {
-            onlineRoomService.activateSpecialAbility();
+            this.triggerSpecialAbility({
+              moveX,
+              moveY,
+            });
           }
           if (rawInput.isAuxSlot1JustPressed) {
             onlineRoomService.activateAuxiliarySkill('SLOT_1');
@@ -1069,9 +1143,26 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
     });
 
+    // Rectángulo visible de la cámara principal para frustum culling de entidades y estación
+    const camView = this.cameras?.main?.worldView;
+    const hasCullView =
+      Boolean(camView) &&
+      Number.isFinite(camView.width) &&
+      Number.isFinite(camView.height) &&
+      camView.width > 0 &&
+      camView.height > 0;
+    const cullLeft = hasCullView ? camView.left : -1e9;
+    const cullRight = hasCullView ? camView.right : 1e9;
+    const cullTop = hasCullView ? camView.top : -1e9;
+    const cullBottom = hasCullView ? camView.bottom : 1e9;
+
     // 5b. Actualizar visuales dinámicos de la Estación Aegis-Hex (puertas, bahías, escudo sur)
+    let stationRenderMs = 0;
     if (this.stationLayoutActive && this.spaceStationRenderer) {
-      const bayStatuses: StationBayVisualStatus[] = [];
+      const stationStartMs =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const bayStatuses = this.bayStatusesBuf;
+      bayStatuses.length = 0;
       this.actors.forEach((actor) => {
         const preset =
           ONLINE_PLAYER_COLOR_PRESETS[
@@ -1102,14 +1193,22 @@ export class OnlineArenaScene extends Phaser.Scene {
         : undefined;
 
       const sys = this.latestSessionSnapshot.stationSystems;
+      if (this.cachedStationSystemsRef !== sys) {
+        this.cachedStationSystemsRef = sys;
+        this.cachedLockedDoorIdsSet = new Set(sys.lockedDoorIds);
+        this.cachedForcedOpenDoorIdsSet = new Set(sys.forcedOpenDoorIds);
+        this.cachedActiveCameraIdsSet = new Set(sys.activeCameraIds);
+      }
+
       const inv = this.latestSessionSnapshot.invasion;
+      const campaign = this.latestSessionSnapshot.campaign;
       this.spaceStationRenderer.update({
         timeMs,
         deltaMs: safeDeltaMs,
         openDoorIds,
-        lockedDoorIds: new Set(sys.lockedDoorIds),
-        forcedOpenDoorIds: new Set(sys.forcedOpenDoorIds),
-        activeCameraIds: new Set(sys.activeCameraIds),
+        lockedDoorIds: this.cachedLockedDoorIdsSet,
+        forcedOpenDoorIds: this.cachedForcedOpenDoorIdsSet,
+        activeCameraIds: this.cachedActiveCameraIdsSet,
         turretStatesById: sys.turretStatesById,
         medicalPodsById: sys.medicalPodsById,
         reactorStatus: sys.reactorStatus,
@@ -1128,15 +1227,36 @@ export class OnlineArenaScene extends Phaser.Scene {
         sabotageDevices: inv.sabotageDevices,
         damagedSystems: inv.damagedSystems,
         lightingBlackoutActive: inv.lightingBlackoutActive,
+        campaignAccessPoints: campaign.active ? campaign.accessPoints : undefined,
+        campaignHangarUnlocked: !campaign.active || campaign.hangarDoorUnlocked,
       });
+      stationRenderMs =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) -
+        stationStartMs;
     }
 
-    // 6. Interpolación suave y animación de impacto para polígonos y enemigos autoritativos
+    // 6. Interpolación suave y frustum culling para polígonos y naves enemigas del espacio exterior
     const worldPosAlpha = 1 - Math.exp(-10 * dtSec);
     const worldRotAlpha = 1 - Math.exp(-10 * dtSec);
 
     this.polygonActors.forEach((poly) => {
-      // Actualizar destello de impacto y escala elástica manteniendo la rotación autoritativa del servidor
+      const inCamera =
+        !hasCullView ||
+        (poly.serverX + 220 >= cullLeft &&
+          poly.serverX - 220 <= cullRight &&
+          poly.serverY + 220 >= cullTop &&
+          poly.serverY - 220 <= cullBottom);
+      const container = poly.entity.getContainer();
+      if (!inCamera) {
+        if (container.visible) {
+          container.setVisible(false);
+        }
+        poly.entity.setPosition(poly.serverX, poly.serverY);
+        return;
+      }
+      if (!container.visible) {
+        container.setVisible(true);
+      }
       poly.entity.update(timeMs, safeDeltaMs);
       const curPos = poly.entity.getPosition();
       poly.entity.setPosition(
@@ -1149,6 +1269,23 @@ export class OnlineArenaScene extends Phaser.Scene {
     });
 
     this.enemyActors.forEach((enemy) => {
+      const inCamera =
+        !hasCullView ||
+        (enemy.serverX + 260 >= cullLeft &&
+          enemy.serverX - 260 <= cullRight &&
+          enemy.serverY + 260 >= cullTop &&
+          enemy.serverY - 260 <= cullBottom);
+      const container = enemy.entity.getContainer();
+      if (!inCamera) {
+        if (container.visible) {
+          container.setVisible(false);
+        }
+        enemy.entity.setPosition(enemy.serverX, enemy.serverY);
+        return;
+      }
+      if (!container.visible) {
+        container.setVisible(true);
+      }
       const curPos = enemy.entity.getPosition();
       const distSq =
         (enemy.serverX - curPos.x) * (enemy.serverX - curPos.x) +
@@ -1178,19 +1315,131 @@ export class OnlineArenaScene extends Phaser.Scene {
       enemy.entity.updateVisuals(timeMs, safeDeltaMs);
     });
 
-    this.groundEnemyActors.forEach((groundEnemy) => {
-      groundEnemy.updateVisual(safeDeltaMs, this.stationLayoutActive);
+    // 6b. Enemigos terrestres dentro de Aegis-Hex (con frustum culling y limpieza garantizada al morir)
+    const groundStartMs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const finishedDyingIds = this.finishedDyingIdsBuf;
+    finishedDyingIds.length = 0;
+    let visibleGroundCount = 0;
+
+    this.groundEnemyActors.forEach((groundEnemy, id) => {
+      const pos = groundEnemy.getPosition();
+      const inCamera =
+        !hasCullView ||
+        (pos.x + 190 >= cullLeft &&
+          pos.x - 190 <= cullRight &&
+          pos.y + 190 >= cullTop &&
+          pos.y - 190 <= cullBottom);
+      groundEnemy.updateVisual(safeDeltaMs, this.stationLayoutActive, inCamera);
+      if (groundEnemy.isCurrentlyRendered()) {
+        visibleGroundCount += 1;
+      }
+      if (
+        this.dyingGroundEnemyIds.has(id) &&
+        groundEnemy.isDeathAnimationFinished()
+      ) {
+        finishedDyingIds.push(id);
+      }
     });
+    for (let i = 0; i < finishedDyingIds.length; i += 1) {
+      const deadId = finishedDyingIds[i];
+      const deadActor = this.groundEnemyActors.get(deadId);
+      deadActor?.destroy();
+      this.groundEnemyActors.delete(deadId);
+      this.dyingGroundEnemyIds.delete(deadId);
+    }
+    const groundEnemyMs =
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) -
+      groundStartMs;
 
     // 7. Renderizar proyectiles geométricos + barras de vida de mundo + sistema VFX completo
-    this.stepAndRenderProjectiles(dtSec);
-    this.renderWorldHealthBarsAndEffects();
+    this.stepAndRenderProjectiles(
+      dtSec,
+      hasCullView,
+      cullLeft,
+      cullRight,
+      cullTop,
+      cullBottom
+    );
+    this.renderWorldHealthBarsAndEffects(
+      hasCullView,
+      cullLeft,
+      cullRight,
+      cullTop,
+      cullBottom
+    );
     this.vfxSystem?.finishFrame(timeMs, safeDeltaMs);
+
+    // Actualizar métricas internas de diagnóstico (sin impacto en UI)
+    const frameElapsedMs =
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) -
+      frameStartMs;
+    this.diagEmaFrameMs = this.diagEmaFrameMs * 0.9 + frameElapsedMs * 0.1;
+    this.diagEmaGroundEnemyMs =
+      this.diagEmaGroundEnemyMs * 0.9 + groundEnemyMs * 0.1;
+    this.diagEmaStationRenderMs =
+      this.diagEmaStationRenderMs * 0.9 + stationRenderMs * 0.1;
+    this.diagVisibleGroundEnemies = visibleGroundCount;
+
+    if (timeMs - this.lastDiagPublishMs >= 250) {
+      this.lastDiagPublishMs = timeMs;
+      this.publishRuntimeDiagnostics(timeMs);
+    }
 
     if (timeMs - this.lastTelemetryEmitMs >= TELEMETRY_INTERVAL_MS) {
       this.lastTelemetryEmitMs = timeMs;
       this.emitTelemetry(timeMs);
     }
+  }
+
+  public getGroundEnemyRenderDiagnostics(): GroundEnemyRenderDiagnostics {
+    const classCounts: Record<string, number> = {};
+    this.groundEnemyActors.forEach((actor) => {
+      const cid = actor.getClassId();
+      classCounts[cid] = (classCounts[cid] ?? 0) + 1;
+    });
+    const camView = this.cameras?.main?.worldView;
+    const localSessionId = this.latestSessionSnapshot.localSessionId;
+    const localActor = localSessionId
+      ? this.actors.get(localSessionId)
+      : undefined;
+    const approxFps =
+      this.game?.loop?.actualFps && this.game.loop.actualFps > 0
+        ? Math.round(this.game.loop.actualFps)
+        : Math.round(1000 / Math.max(1, this.diagEmaFrameMs));
+
+    return {
+      serverGroundEnemyCount: this.latestSessionSnapshot.groundEnemies.length,
+      renderedActorCount: this.groundEnemyActors.size,
+      visibleInCameraCount: this.diagVisibleGroundEnemies,
+      dyingActorCount: this.dyingGroundEnemyIds.size,
+      stationLayoutActive: this.stationLayoutActive,
+      localControlMode: localActor?.controlMode ?? 'SHIP',
+      enemyClassCounts: classCounts,
+      cameraBounds:
+        camView && Number.isFinite(camView.width)
+          ? {
+              left: Math.round(camView.left),
+              top: Math.round(camView.top),
+              width: Math.round(camView.width),
+              height: Math.round(camView.height),
+            }
+          : null,
+      avgFrameMs: Math.round(this.diagEmaFrameMs * 100) / 100,
+      avgGroundEnemyMs: Math.round(this.diagEmaGroundEnemyMs * 100) / 100,
+      avgStationRenderMs: Math.round(this.diagEmaStationRenderMs * 100) / 100,
+      approxFps,
+      updatedAtMs: Math.round(this.currentFrameTimeMs),
+    };
+  }
+
+  private publishRuntimeDiagnostics(_timeMs: number): void {
+    if (typeof window === 'undefined') return;
+    (
+      window as unknown as {
+        __AEGIS_GROUND_DIAG__?: GroundEnemyRenderDiagnostics;
+      }
+    ).__AEGIS_GROUND_DIAG__ = this.getGroundEnemyRenderDiagnostics();
   }
 
   /**
@@ -1290,6 +1539,27 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.inputController?.queueTouchAction(action);
   }
 
+  public triggerSpecialAbility(movementHint?: {
+    moveX: number;
+    moveY: number;
+  }): void {
+    if (
+      this.externalModalBlocked ||
+      this.activeStationModal !== null ||
+      this.activeStationTerminal !== null
+    ) {
+      return;
+    }
+    const localPlayer = this.getLocalPlayerSnapshot();
+    if (!localPlayer || localPlayer.isDefeated || localPlayer.controlMode === 'PILOT') {
+      return;
+    }
+    onlineRoomService.activateSpecialAbility({
+      moveX: movementHint ? movementHint.moveX : this.lastSentMoveX,
+      moveY: movementHint ? movementHint.moveY : this.lastSentMoveY,
+    });
+  }
+
   public setTouchBlockPressed(isBlocking: boolean): void {
     this.inputController?.setTouchBlockPressed(isBlocking);
   }
@@ -1386,7 +1656,8 @@ export class OnlineArenaScene extends Phaser.Scene {
   }
 
   private collectOpenStationDoorIds(): Set<string> {
-    const pilotPositions: Vector2D[] = [];
+    const pilotPositions = this.pilotPositionsBuf;
+    pilotPositions.length = 0;
     this.actors.forEach((actor) => {
       if (!actor.connected || actor.isDefeated || actor.controlMode !== 'PILOT') {
         return;
@@ -1400,18 +1671,58 @@ export class OnlineArenaScene extends Phaser.Scene {
         pilotPositions.push(actor.pilotEntity.getPosition());
       }
     });
-    for (const enemy of this.latestSessionSnapshot.groundEnemies) {
+    const groundEnemies = this.latestSessionSnapshot.groundEnemies;
+    for (let i = 0; i < groundEnemies.length; i += 1) {
+      const enemy = groundEnemies[i];
       if (enemy.hp > 0) {
         pilotPositions.push({ x: enemy.x, y: enemy.y });
       }
     }
     const sys = this.latestSessionSnapshot.stationSystems;
+    const campaign = this.latestSessionSnapshot.campaign;
+    const lockedIds: string[] = [...sys.lockedDoorIds];
+    if (campaign.active && !campaign.hangarDoorUnlocked) {
+      for (const hangarDoorId of CAMPAIGN_HANGAR_DOOR_IDS) {
+        if (!lockedIds.includes(hangarDoorId)) {
+          lockedIds.push(hangarDoorId);
+        }
+      }
+    }
+    const forcedOpenIds: string[] = [...sys.forcedOpenDoorIds];
+    if (campaign.active && campaign.accessPoints.length > 0) {
+      for (const ap of campaign.accessPoints) {
+        if (ap.kind === 'SECURITY_DOOR' && ap.state === 'BROKEN') {
+          const spec = CAMPAIGN_ACCESS_POINTS.find((c) => c.id === ap.id);
+          if (spec?.doorId && !forcedOpenIds.includes(spec.doorId)) {
+            forcedOpenIds.push(spec.doorId);
+          }
+        }
+      }
+    }
     return getAutoOpenedDoorIdsForPilots(
       pilotPositions,
       undefined,
-      sys.forcedOpenDoorIds,
-      sys.lockedDoorIds
+      forcedOpenIds,
+      lockedIds
     );
+  }
+
+  private getOpenCampaignBreachPassages(): readonly AxisAlignedRect[] | undefined {
+    const campaign = this.latestSessionSnapshot.campaign;
+    if (!campaign.active || campaign.accessPoints.length === 0) {
+      return undefined;
+    }
+    let rects: AxisAlignedRect[] | undefined;
+    for (let i = 0; i < campaign.accessPoints.length; i += 1) {
+      const ap = campaign.accessPoints[i];
+      if (ap.state !== 'BROKEN' || ap.kind === 'SECURITY_DOOR') continue;
+      const spec = CAMPAIGN_ACCESS_POINTS.find((c) => c.id === ap.id);
+      if (spec?.hullOpeningRect) {
+        if (!rects) rects = [];
+        rects.push(spec.hullOpeningRect);
+      }
+    }
+    return rects;
   }
 
   private updateLocalEmbarkPrompt(
@@ -1487,6 +1798,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         };
       }
 
+      const openBreachPassages = this.getOpenCampaignBreachPassages();
       if (actor && actor.pilotDodgeRemainingMs > 0) {
         const targetX = state.x + state.vx * dtSec;
         const targetY = state.y + state.vy * dtSec;
@@ -1498,7 +1810,8 @@ export class OnlineArenaScene extends Phaser.Scene {
           PILOT_RADIUS_PX,
           openDoorIds,
           state.vx,
-          state.vy
+          state.vy,
+          openBreachPassages
         );
         return {
           x: Phaser.Math.Clamp(
@@ -1562,7 +1875,8 @@ export class OnlineArenaScene extends Phaser.Scene {
         PILOT_RADIUS_PX,
         openDoorIds,
         nextVx,
-        nextVy
+        nextVy,
+        openBreachPassages
       );
       const clampedX = Phaser.Math.Clamp(
         resolved.x,
@@ -1584,7 +1898,31 @@ export class OnlineArenaScene extends Phaser.Scene {
       };
     }
 
-    const stepped = stepTankMovement(state, input, dtMs, physicsParams);
+    let stepped = stepTankMovement(state, input, dtMs, physicsParams);
+    if (this.currentFrameTimeMs < this.localKineticBurstUntilMs) {
+      const dtSec = Math.max(0, Math.min(dtMs, 150)) / 1000;
+      const burstVx =
+        this.localKineticBurstDirX * this.localKineticBurstSpeedPxPerSec;
+      const burstVy =
+        this.localKineticBurstDirY * this.localKineticBurstSpeedPxPerSec;
+      const minBound = physicsParams.hullRadius + 10;
+      stepped = {
+        ...stepped,
+        x: Phaser.Math.Clamp(
+          state.x + burstVx * dtSec,
+          minBound,
+          this.worldWidth - minBound
+        ),
+        y: Phaser.Math.Clamp(
+          state.y + burstVy * dtSec,
+          minBound,
+          this.worldHeight - minBound
+        ),
+        vx: burstVx,
+        vy: burstVy,
+      };
+    }
+
     if (!this.stationLayoutActive) {
       return stepped;
     }
@@ -1717,6 +2055,22 @@ export class OnlineArenaScene extends Phaser.Scene {
         return `[F] Sellar ${br.label}`;
       }
     }
+    const campaign = this.latestSessionSnapshot.campaign;
+    if (campaign.active && campaign.accessPoints.length > 0) {
+      for (const ap of campaign.accessPoints) {
+        if (Math.hypot(pos.x - ap.x, pos.y - ap.y) <= 140) {
+          if (ap.state === 'DAMAGED' || ap.state === 'BROKEN') {
+            return `[F] Reparar ${ap.name} (${ap.integrityPct}%)`;
+          }
+          if (ap.state === 'REPAIRING') {
+            return `Reparando ${ap.name} (${ap.repairProgressPct}%)`;
+          }
+          if (ap.upgradeLevel < ap.maxUpgradeLevel) {
+            return `[F] Mejorar ${ap.name} (${ap.upgradeModulesCost}M/${ap.upgradePartsCost}P)`;
+          }
+        }
+      }
+    }
     return null;
   }
 
@@ -1759,6 +2113,30 @@ export class OnlineArenaScene extends Phaser.Scene {
           useResources: true,
         });
         return true;
+      }
+    }
+    const campaign = this.latestSessionSnapshot.campaign;
+    if (campaign.active && campaign.accessPoints.length > 0) {
+      for (const ap of campaign.accessPoints) {
+        if (Math.hypot(pos.x - ap.x, pos.y - ap.y) <= 140) {
+          if (ap.state === 'DAMAGED' || ap.state === 'BROKEN') {
+            onlineRoomService.sendCampaignAction({
+              action: 'REPAIR_ACCESS_POINT',
+              accessPointId: ap.id,
+            });
+            return true;
+          }
+          if (
+            ap.state !== 'REPAIRING' &&
+            ap.upgradeLevel < ap.maxUpgradeLevel
+          ) {
+            onlineRoomService.sendCampaignAction({
+              action: 'UPGRADE_ACCESS_POINT',
+              accessPointId: ap.id,
+            });
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -1826,6 +2204,22 @@ export class OnlineArenaScene extends Phaser.Scene {
         rejectionReason: null,
         message: payload.message,
       };
+    } else if (payload.scope === 'ABILITY' && !payload.accepted && payload.message) {
+      const localId = this.latestSessionSnapshot.localSessionId;
+      const localActor = localId ? this.actors.get(localId) : undefined;
+      if (localActor) {
+        const pos = localActor.entity.getPosition();
+        this.vfxSystem?.spawnFloatingLabel(
+          pos.x,
+          pos.y - 44,
+          payload.message,
+          '#fbbf24',
+          '11px',
+          22,
+          1200,
+          now
+        );
+      }
     }
     this.emitTelemetry(now);
   }
@@ -2088,6 +2482,31 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
 
       case 'ABILITY_ACTIVATED': {
+        if (isLocal && event.abilityKind === 'KINETIC_IMPULSE') {
+          const angle =
+            typeof event.angleRad === 'number' && Number.isFinite(event.angleRad)
+              ? event.angleRad
+              : this.localPredicted?.hullRotation ?? 0;
+          const burstSpec = EVOLUTION_DEFINITIONS.find(
+            (def) => def.id === INITIAL_EVOLUTION_ID
+          )?.specialAbilities[0];
+          const dirX = Math.cos(angle);
+          const dirY = Math.sin(angle);
+          const burstSpeed = burstSpec?.impulseSpeedPxPerSec ?? 620;
+          this.localKineticBurstDirX = dirX;
+          this.localKineticBurstDirY = dirY;
+          this.localKineticBurstSpeedPxPerSec = burstSpeed;
+          this.localKineticBurstUntilMs =
+            this.currentFrameTimeMs + (burstSpec?.impulseBurstMs ?? 280);
+          if (this.localPredicted) {
+            this.localPredicted = {
+              ...this.localPredicted,
+              vx: dirX * burstSpeed,
+              vy: dirY * burstSpeed,
+            };
+          }
+          this.hasNewServerStateForReconcile = true;
+        }
         this.vfxSystem?.spawnShockwave(
           event.x,
           event.y,
@@ -2445,6 +2864,158 @@ export class OnlineArenaScene extends Phaser.Scene {
         return;
       }
 
+      case 'GROUND_ENEMY_ATTACK_TELEGRAPH': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          Math.min(54, Math.max(24, (event.radiusPx ?? 48) * 0.45)),
+          eventColor,
+          240,
+          now
+        );
+        return;
+      }
+
+      case 'GROUND_ENEMY_SHOT_FIRED': {
+        const groundActor = event.enemyId
+          ? this.groundEnemyActors.get(event.enemyId)
+          : undefined;
+        groundActor?.triggerFireVisual();
+        const muzzle = groundActor?.getMuzzleWorldPosition();
+        this.vfxSystem?.spawnMuzzleFlash(
+          muzzle ? muzzle.x : event.x,
+          muzzle ? muzzle.y : event.y,
+          muzzle ? muzzle.angleRad : event.angleRad ?? 0,
+          eventColor,
+          now
+        );
+        return;
+      }
+
+      case 'GROUND_ENEMY_MELEE_SWING': {
+        const groundActor = event.enemyId
+          ? this.groundEnemyActors.get(event.enemyId)
+          : undefined;
+        groundActor?.triggerSwingVisual();
+        const angle = event.angleRad ?? 0;
+        const reach = Math.min(72, Math.max(36, (event.radiusPx ?? 64) * 0.72));
+        this.vfxSystem?.spawnShockwave(
+          event.x + Math.cos(angle) * 20,
+          event.y + Math.sin(angle) * 20,
+          reach,
+          eventColor,
+          230,
+          now
+        );
+        return;
+      }
+
+      case 'GROUND_ENEMY_HIT': {
+        const groundActor = event.enemyId
+          ? this.groundEnemyActors.get(event.enemyId)
+          : undefined;
+        groundActor?.triggerHitFlashVisual(event.angleRad);
+        this.vfxSystem?.spawnProjectileImpact(
+          event.x,
+          event.y,
+          10,
+          eventColor,
+          now
+        );
+        if ((event.amount ?? 0) > 0 && isLocal) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 26,
+            `-${event.amount}`,
+            event.colorHex ?? '#fde68a',
+            '11px',
+            22,
+            620,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'GROUND_ENEMY_DEFEATED': {
+        const groundActor = event.enemyId
+          ? this.groundEnemyActors.get(event.enemyId)
+          : undefined;
+        const spec = groundActor?.getClassSpec();
+        groundActor?.startDeathAnimation();
+        const blastRadius =
+          spec && (spec.id === 'HEAVY' || spec.id === 'DEMOLITION') ? 54 : 38;
+        this.vfxSystem?.spawnGeometricExplosion(
+          event.x,
+          event.y,
+          blastRadius,
+          eventColor,
+          spec
+            ? cssHexToColorNumber(spec.accentColorHex, 0xfda4af)
+            : 0xfda4af,
+          now
+        );
+        if (isLocal && (event.amount ?? 0) > 0) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 34,
+            `+${event.amount} XP`,
+            '#fde68a',
+            '11px',
+            26,
+            820,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'GROUND_ENEMY_STUNNED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          44,
+          0xfbbf24,
+          300,
+          now
+        );
+        this.vfxSystem?.spawnFloatingLabel(
+          event.x,
+          event.y - 30,
+          'ATURDIDO',
+          '#fbbf24',
+          '10px',
+          20,
+          700,
+          now
+        );
+        return;
+      }
+
+      case 'GROUND_ENEMY_BARRIER_DEPLOYED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          Math.max(46, (event.radiusPx ?? 72) * 0.75),
+          0x2dd4bf,
+          340,
+          now
+        );
+        return;
+      }
+
+      case 'GROUND_ENEMY_BUFF_APPLIED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          42,
+          0x2dd4bf,
+          320,
+          now
+        );
+        return;
+      }
+
       case 'INVASION_BREACH_WARNING': {
         this.vfxSystem?.spawnShockwave(
           event.x,
@@ -2579,6 +3150,114 @@ export class OnlineArenaScene extends Phaser.Scene {
         }
         return;
       }
+
+      case 'CAMPAIGN_KEY_OBTAINED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          120,
+          0xfbbf24,
+          560,
+          now
+        );
+        this.vfxSystem?.spawnFloatingLabel(
+          event.x,
+          event.y - 46,
+          event.label ?? 'Llave de acceso al hangar obtenida',
+          event.colorHex ?? '#fbbf24',
+          '13px',
+          28,
+          1500,
+          now
+        );
+        return;
+      }
+
+      case 'CAMPAIGN_DOOR_UNLOCKED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          110,
+          0x34d399,
+          520,
+          now
+        );
+        if (event.label) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 40,
+            event.label,
+            event.colorHex ?? '#34d399',
+            '13px',
+            26,
+            1300,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'CAMPAIGN_PHASE_COMPLETED': {
+        this.vfxSystem?.spawnShockwave(
+          listenerPos.x,
+          listenerPos.y,
+          160,
+          0x10b981,
+          680,
+          now
+        );
+        return;
+      }
+
+      case 'CAMPAIGN_ACCESS_UNDER_ATTACK':
+      case 'CAMPAIGN_ACCESS_BROKEN': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          event.kind === 'CAMPAIGN_ACCESS_BROKEN' ? 120 : 84,
+          event.kind === 'CAMPAIGN_ACCESS_BROKEN' ? 0xef4444 : 0xf97316,
+          460,
+          now
+        );
+        if (event.label) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 40,
+            event.label,
+            event.colorHex ?? '#fb7185',
+            '12px',
+            24,
+            1250,
+            now
+          );
+        }
+        return;
+      }
+
+      case 'CAMPAIGN_ACCESS_REPAIRED':
+      case 'CAMPAIGN_ACCESS_UPGRADED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          96,
+          event.kind === 'CAMPAIGN_ACCESS_UPGRADED' ? 0x22d3ee : 0x34d399,
+          440,
+          now
+        );
+        if (event.label) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 38,
+            event.label,
+            event.colorHex ?? '#67e8f9',
+            '12px',
+            24,
+            1200,
+            now
+          );
+        }
+        return;
+      }
     }
   }
 
@@ -2590,41 +3269,51 @@ export class OnlineArenaScene extends Phaser.Scene {
   ): void {
     if (!this.localPredicted) return;
 
-    while (
-      this.pendingInputs.length > 0 &&
-      this.pendingInputs[0].seq <= localActor.serverLastProcessedSeq
-    ) {
-      this.pendingInputs.shift();
+    if (!this.hasNewServerStateForReconcile && !this.reconcileBlendingActive) {
+      return;
     }
 
-    let authoritativeTarget: TankKinematicsState = {
-      x: localActor.serverX,
-      y: localActor.serverY,
-      vx: localActor.serverVx,
-      vy: localActor.serverVy,
-      hullRotation: localActor.serverHullRotation,
-      aimAngle: localActor.serverAimAngle,
-    };
-
-    for (const pending of this.pendingInputs) {
-      if (pending.mode !== localActor.controlMode) {
-        continue;
+    if (this.hasNewServerStateForReconcile || !this.cachedAuthoritativeTarget) {
+      this.hasNewServerStateForReconcile = false;
+      while (
+        this.pendingInputs.length > 0 &&
+        this.pendingInputs[0].seq <= localActor.serverLastProcessedSeq
+      ) {
+        this.pendingInputs.shift();
       }
-      authoritativeTarget = this.stepLocalPrediction(
-        authoritativeTarget,
-        {
-          moveX: pending.moveX,
-          moveY: pending.moveY,
-          aimAngle: pending.aimAngle,
-        },
-        pending.dtMs,
-        physicsParams,
-        localActor.controlMode,
-        openDoorIds,
-        localActor
-      );
+
+      let authoritativeTarget: TankKinematicsState = {
+        x: localActor.serverX,
+        y: localActor.serverY,
+        vx: localActor.serverVx,
+        vy: localActor.serverVy,
+        hullRotation: localActor.serverHullRotation,
+        aimAngle: localActor.serverAimAngle,
+      };
+
+      for (let i = 0; i < this.pendingInputs.length; i += 1) {
+        const pending = this.pendingInputs[i];
+        if (pending.mode !== localActor.controlMode) {
+          continue;
+        }
+        authoritativeTarget = this.stepLocalPrediction(
+          authoritativeTarget,
+          {
+            moveX: pending.moveX,
+            moveY: pending.moveY,
+            aimAngle: pending.aimAngle,
+          },
+          pending.dtMs,
+          physicsParams,
+          localActor.controlMode,
+          openDoorIds,
+          localActor
+        );
+      }
+      this.cachedAuthoritativeTarget = authoritativeTarget;
     }
 
+    const authoritativeTarget = this.cachedAuthoritativeTarget;
     const dx = authoritativeTarget.x - this.localPredicted.x;
     const dy = authoritativeTarget.y - this.localPredicted.y;
     const errorDist = Math.hypot(dx, dy);
@@ -2638,6 +3327,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         vx: authoritativeTarget.vx,
         vy: authoritativeTarget.vy,
       };
+      this.reconcileBlendingActive = false;
     } else if (errorDist > 2.5) {
       const blend = 1 - Math.exp(-10 * dtSec);
       this.localPredicted = {
@@ -2651,6 +3341,9 @@ export class OnlineArenaScene extends Phaser.Scene {
           this.localPredicted.vy +
           (authoritativeTarget.vy - this.localPredicted.vy) * blend * 0.5,
       };
+      this.reconcileBlendingActive = true;
+    } else {
+      this.reconcileBlendingActive = false;
     }
   }
 
@@ -2704,6 +3397,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.syncPlayersFromSnapshot(snapshot);
     this.syncPolygonsFromSnapshot(snapshot.polygons);
     this.syncEnemiesFromSnapshot(snapshot.enemies);
+    this.syncGroundEnemiesFromSnapshot(snapshot.groundEnemies);
     this.syncProjectilesFromSnapshot(snapshot.projectiles);
   }
 
@@ -2740,6 +3434,15 @@ export class OnlineArenaScene extends Phaser.Scene {
         }
       } else {
         const prevMode = existing.controlMode;
+        if (
+          isLocal &&
+          (existing.serverX !== player.x ||
+            existing.serverY !== player.y ||
+            existing.serverLastProcessedSeq !== player.lastProcessedSeq ||
+            prevMode !== player.controlMode)
+        ) {
+          this.hasNewServerStateForReconcile = true;
+        }
         existing.serverX = player.x;
         existing.serverY = player.y;
         existing.serverVx = player.vx;
@@ -3024,8 +3727,12 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     for (const enemy of groundEnemies) {
       activeIds.add(enemy.id);
+      this.dyingGroundEnemyIds.delete(enemy.id);
       const existing = this.groundEnemyActors.get(enemy.id);
       if (!existing) {
+        if (enemy.hp <= 0 || enemy.animState === 'DEATH') {
+          continue;
+        }
         const entity = new GroundEnemyEntity(this, enemy);
         this.groundEnemyActors.set(enemy.id, entity);
       } else {
@@ -3035,8 +3742,10 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     this.groundEnemyActors.forEach((actor, id) => {
       if (!activeIds.has(id)) {
-        actor.destroy();
-        this.groundEnemyActors.delete(id);
+        if (!actor.isInDeathAnimation()) {
+          actor.startDeathAnimation();
+        }
+        this.dyingGroundEnemyIds.add(id);
       }
     });
   }
@@ -3049,7 +3758,9 @@ export class OnlineArenaScene extends Phaser.Scene {
     for (const proj of projectiles) {
       activeIds.add(proj.id);
       const existing = this.projectileActors.get(proj.id);
-      const fallbackColor = proj.faction === 'ENEMY' ? 0xf43f5e : 0x38bdf8;
+      const isHostile =
+        proj.faction === 'ENEMY' || proj.faction === 'GROUND_ENEMY';
+      const fallbackColor = isHostile ? 0xf43f5e : 0x38bdf8;
       const colorNum = cssHexToColorNumber(proj.colorHex, fallbackColor);
       const ownerActor =
         proj.faction === 'PLAYER'
@@ -3100,20 +3811,40 @@ export class OnlineArenaScene extends Phaser.Scene {
     });
   }
 
-  private stepAndRenderProjectiles(dtSec: number): void {
+  private stepAndRenderProjectiles(
+    dtSec: number,
+    hasCullView: boolean = false,
+    cullLeft: number = -1e9,
+    cullRight: number = 1e9,
+    cullTop: number = -1e9,
+    cullBottom: number = 1e9
+  ): void {
     if (!this.projectilesGraphics) return;
     this.projectilesGraphics.clear();
+
+    const p4 = this.projPoly4;
+    const p6 = this.projPoly6;
 
     this.projectileActors.forEach((proj) => {
       proj.x += proj.vx * dtSec;
       proj.y += proj.vy * dtSec;
+
+      if (
+        hasCullView &&
+        (proj.x + 90 < cullLeft ||
+          proj.x - 90 > cullRight ||
+          proj.y + 90 < cullTop ||
+          proj.y - 90 > cullBottom)
+      ) {
+        return;
+      }
 
       const angle = Math.atan2(proj.vy, proj.vx);
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
       const r = proj.radius;
 
-      // 1. Estela direccional cónica de energía (idéntica a ProjectileEntity OFFLINE)
+      // 1. Estela direccional cónica de energía
       const tailLen = proj.trailLength;
       const tailTipX = proj.x - cos * tailLen;
       const tailTipY = proj.y - sin * tailLen;
@@ -3133,63 +3864,63 @@ export class OnlineArenaScene extends Phaser.Scene {
         tailTipY
       );
 
-      // 2. Halo exterior
+      // 2. Halo exterior de contraste
+      const isHostileProjectile =
+        proj.faction === 'ENEMY' || proj.faction === 'GROUND_ENEMY';
       if (proj.isDevastator) {
         this.projectilesGraphics.fillStyle(0xf97316, 0.28);
         this.projectilesGraphics.fillCircle(proj.x, proj.y, r + 7);
         this.projectilesGraphics.lineStyle(2.4, 0xfef08a, 0.9);
         this.projectilesGraphics.strokeCircle(proj.x, proj.y, r + 2);
+      } else if (proj.faction === 'GROUND_ENEMY') {
+        this.projectilesGraphics.fillStyle(0x020617, 0.65);
+        this.projectilesGraphics.fillCircle(proj.x, proj.y, r + 3.2);
+        this.projectilesGraphics.fillStyle(proj.colorNum, 0.34);
+        this.projectilesGraphics.fillCircle(proj.x, proj.y, r + 5.2);
       } else {
         this.projectilesGraphics.fillStyle(proj.colorNum, 0.22);
         this.projectilesGraphics.fillCircle(proj.x, proj.y, r + 3.5);
       }
 
-      // 3. Geometría fiel al proyectil (CIRCLE / DIAMOND / HEXAGON / BOLT) diferenciando aliados vs enemigos
-      const strokeCol = proj.faction === 'ENEMY' ? 0xffe4e6 : 0xe0f2fe;
-      this.projectilesGraphics.fillStyle(proj.colorNum, 0.96);
+      // 3. Geometría fiel al proyectil usando buffers reutilizables (0 asignaciones Vector2)
+      const strokeCol = isHostileProjectile ? 0xffe4e6 : 0xe0f2fe;
+      this.projectilesGraphics.fillStyle(proj.colorNum, 0.98);
       this.projectilesGraphics.lineStyle(
-        proj.faction === 'ENEMY' ? 2 : 1.6,
+        isHostileProjectile ? 2 : 1.6,
         strokeCol,
-        0.95
+        0.96
       );
 
       if (proj.shape === 'DIAMOND') {
-        const pts = [
-          new Phaser.Math.Vector2(proj.x + cos * (r * 1.45), proj.y + sin * (r * 1.45)),
-          new Phaser.Math.Vector2(proj.x - sin * (r * 0.85), proj.y + cos * (r * 0.85)),
-          new Phaser.Math.Vector2(proj.x - cos * (r * 1.2), proj.y - sin * (r * 1.2)),
-          new Phaser.Math.Vector2(proj.x + sin * (r * 0.85), proj.y - cos * (r * 0.85)),
-        ];
-        this.projectilesGraphics.fillPoints(pts, true);
-        this.projectilesGraphics.strokePoints(pts, true);
+        p4[0].set(proj.x + cos * (r * 1.45), proj.y + sin * (r * 1.45));
+        p4[1].set(proj.x - sin * (r * 0.85), proj.y + cos * (r * 0.85));
+        p4[2].set(proj.x - cos * (r * 1.2), proj.y - sin * (r * 1.2));
+        p4[3].set(proj.x + sin * (r * 0.85), proj.y - cos * (r * 0.85));
+        this.projectilesGraphics.fillPoints(p4, true);
+        this.projectilesGraphics.strokePoints(p4, true);
       } else if (proj.shape === 'HEXAGON') {
-        const pts: Phaser.Math.Vector2[] = [];
         for (let i = 0; i < 6; i++) {
           const a = angle + (i * Math.PI) / 3;
-          pts.push(
-            new Phaser.Math.Vector2(
-              proj.x + Math.cos(a) * (r * 1.15),
-              proj.y + Math.sin(a) * (r * 1.15)
-            )
+          p6[i].set(
+            proj.x + Math.cos(a) * (r * 1.15),
+            proj.y + Math.sin(a) * (r * 1.15)
           );
         }
-        this.projectilesGraphics.fillPoints(pts, true);
-        this.projectilesGraphics.strokePoints(pts, true);
+        this.projectilesGraphics.fillPoints(p6, true);
+        this.projectilesGraphics.strokePoints(p6, true);
       } else if (proj.shape === 'BOLT') {
-        const pts = [
-          new Phaser.Math.Vector2(proj.x + cos * (r * 1.75), proj.y + sin * (r * 1.75)),
-          new Phaser.Math.Vector2(
-            proj.x + cos * (r * 0.2) - sin * (r * 0.58),
-            proj.y + sin * (r * 0.2) + cos * (r * 0.58)
-          ),
-          new Phaser.Math.Vector2(proj.x - cos * (r * 1.5), proj.y - sin * (r * 1.5)),
-          new Phaser.Math.Vector2(
-            proj.x + cos * (r * 0.2) + sin * (r * 0.58),
-            proj.y + sin * (r * 0.2) - cos * (r * 0.58)
-          ),
-        ];
-        this.projectilesGraphics.fillPoints(pts, true);
-        this.projectilesGraphics.strokePoints(pts, true);
+        p4[0].set(proj.x + cos * (r * 1.75), proj.y + sin * (r * 1.75));
+        p4[1].set(
+          proj.x + cos * (r * 0.2) - sin * (r * 0.58),
+          proj.y + sin * (r * 0.2) + cos * (r * 0.58)
+        );
+        p4[2].set(proj.x - cos * (r * 1.5), proj.y - sin * (r * 1.5));
+        p4[3].set(
+          proj.x + cos * (r * 0.2) + sin * (r * 0.58),
+          proj.y + sin * (r * 0.2) - cos * (r * 0.58)
+        );
+        this.projectilesGraphics.fillPoints(p4, true);
+        this.projectilesGraphics.strokePoints(p4, true);
       } else {
         this.projectilesGraphics.fillCircle(proj.x, proj.y, r);
         this.projectilesGraphics.strokeCircle(proj.x, proj.y, r);
@@ -3205,14 +3936,29 @@ export class OnlineArenaScene extends Phaser.Scene {
     });
   }
 
-  private renderWorldHealthBarsAndEffects(): void {
+  private renderWorldHealthBarsAndEffects(
+    hasCullView: boolean = false,
+    cullLeft: number = -1e9,
+    cullRight: number = 1e9,
+    cullTop: number = -1e9,
+    cullBottom: number = 1e9
+  ): void {
     if (!this.worldEffectsGraphics) return;
     this.worldEffectsGraphics.clear();
 
-    // 1. Barras de vida de polígonos dañados
+    // 1. Barras de vida de polígonos dañados (solo visibles en cámara)
     this.polygonActors.forEach((poly) => {
       if (poly.hp >= poly.maxHp || poly.maxHp <= 0) return;
       const pos = poly.entity.getPosition();
+      if (
+        hasCullView &&
+        (pos.x + 80 < cullLeft ||
+          pos.x - 80 > cullRight ||
+          pos.y + 80 < cullTop ||
+          pos.y - 80 > cullBottom)
+      ) {
+        return;
+      }
       const ratio = Math.max(0, Math.min(1, poly.hp / poly.maxHp));
       const w = Math.max(30, poly.entity.getRadius() * 1.55);
       const h = 5;
@@ -3224,10 +3970,19 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
     });
 
-    // 2. Barras de vida de enemigos dañados
+    // 2. Barras de vida de enemigos dañados (solo visibles en cámara)
     this.enemyActors.forEach((enemy) => {
       if (enemy.hp >= enemy.maxHp || enemy.maxHp <= 0) return;
       const pos = enemy.entity.getPosition();
+      if (
+        hasCullView &&
+        (pos.x + 90 < cullLeft ||
+          pos.x - 90 > cullRight ||
+          pos.y + 90 < cullTop ||
+          pos.y - 90 > cullBottom)
+      ) {
+        return;
+      }
       const ratio = Math.max(0, Math.min(1, enemy.hp / enemy.maxHp));
       const w = Math.max(38, enemy.entity.getRadius() * 1.75);
       const h = 6;
@@ -3244,6 +3999,15 @@ export class OnlineArenaScene extends Phaser.Scene {
       if (actor.isLocal || actor.isDefeated || actor.maxHp <= 0) return;
       if (actor.currentHp >= actor.maxHp) return;
       const pos = actor.entity.getPosition();
+      if (
+        hasCullView &&
+        (pos.x + 80 < cullLeft ||
+          pos.x - 80 > cullRight ||
+          pos.y + 80 < cullTop ||
+          pos.y - 80 > cullBottom)
+      ) {
+        return;
+      }
       const ratio = Math.max(0, Math.min(1, actor.currentHp / actor.maxHp));
       const w = 44;
       const h = 5;
@@ -3483,6 +4247,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       serverHullRotation: player.hullRotation,
       serverAimAngle: player.aimAngle,
       serverLastProcessedSeq: player.lastProcessedSeq,
+      statusRingHasDrawn: false,
     };
 
     actor.pilotEntity.setCombatVisualState({
@@ -3525,20 +4290,26 @@ export class OnlineArenaScene extends Phaser.Scene {
     const hullR = isPilot ? PILOT_RADIUS_PX : actor.entity.getHullRadius();
     actor.labelText.setPosition(pos.x, pos.y - hullR - 14);
 
+    if (isPilot) {
+      if (!actor.connected) {
+        actor.statusRing.clear();
+        actor.statusRing.lineStyle(1.5, 0xf43f5e, 0.5);
+        actor.statusRing.strokeCircle(pos.x, pos.y, PILOT_RADIUS_PX + 7);
+        actor.statusRingHasDrawn = true;
+      } else if (actor.statusRingHasDrawn) {
+        actor.statusRing.clear();
+        actor.statusRingHasDrawn = false;
+      }
+      return;
+    }
+
     const preset =
       ONLINE_PLAYER_COLOR_PRESETS[
         actor.colorIndex % ONLINE_PLAYER_COLOR_PRESETS.length
       ] ?? ONLINE_PLAYER_COLOR_PRESETS[0];
 
     actor.statusRing.clear();
-
-    if (isPilot) {
-      if (!actor.connected) {
-        actor.statusRing.lineStyle(1.5, 0xf43f5e, 0.5);
-        actor.statusRing.strokeCircle(pos.x, pos.y, PILOT_RADIUS_PX + 7);
-      }
-      return;
-    }
+    actor.statusRingHasDrawn = true;
 
     // Anillo identificador de jugador aliado / desconectado
     if (actor.isLocal) {
@@ -3596,7 +4367,10 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     // 2. Habilidad Especial de rama [ESPACIO]
     if (actor.abilityStatus === 'ACTIVE' && primaryAbility) {
-      if (primaryAbility.kind === 'KINETIC_OVERDRIVE') {
+      if (
+        primaryAbility.kind === 'KINETIC_OVERDRIVE' ||
+        primaryAbility.kind === 'KINETIC_IMPULSE'
+      ) {
         this.vfxSystem.drawTankKineticOverdrive(
           pos,
           velocity,
@@ -3753,7 +4527,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         kind: null,
         name: 'Sin Habilidad Especial',
         description:
-          'Desbloquea tu primera evolución al nivel 5 para equipar una habilidad activa de rama.',
+          'Este chasis no dispone de una habilidad especial equipada.',
         tier: 0,
         status: 'LOCKED',
         durationMs: 0,
@@ -3773,16 +4547,21 @@ export class OnlineArenaScene extends Phaser.Scene {
       };
     }
 
+    const resolvedStatus: PlayerAbilityState['status'] =
+      player.abilityStatus === 'LOCKED' ? 'READY' : player.abilityStatus;
+
     const activeProgressPercent =
       spec.durationMs > 0
         ? Math.round((player.abilityActiveRemainingMs / spec.durationMs) * 100)
         : 0;
     const cooldownProgressPercent =
-      spec.cooldownMs > 0
-        ? Math.round(
-            (1 - player.abilityCooldownRemainingMs / spec.cooldownMs) * 100
-          )
-        : 100;
+      resolvedStatus === 'READY'
+        ? 100
+        : spec.cooldownMs > 0
+          ? Math.round(
+              (1 - player.abilityCooldownRemainingMs / spec.cooldownMs) * 100
+            )
+          : 100;
 
     return {
       equipped: true,
@@ -3791,7 +4570,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       name: spec.name,
       description: spec.description,
       tier: spec.tier,
-      status: player.abilityStatus,
+      status: resolvedStatus,
       durationMs: spec.durationMs,
       activeRemainingMs: player.abilityActiveRemainingMs,
       cooldownMs: spec.cooldownMs,
@@ -4116,7 +4895,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       parryWindowRemainingMs: 0,
       parryCooldownRemainingMs: 0,
       parryPerfectCount: 0,
-      abilityStatus: 'LOCKED',
+      abilityStatus: 'READY',
       abilityActiveRemainingMs: 0,
       abilityCooldownRemainingMs: 0,
       abilityShieldCurrent: 0,
@@ -4503,6 +5282,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       groundEnemy.destroy();
     });
     this.groundEnemyActors.clear();
+    this.dyingGroundEnemyIds.clear();
 
     this.projectileActors.clear();
     this.processedEventIds.clear();
@@ -4531,5 +5311,12 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.safeZoneSystem?.destroy();
     this.safeZoneSystem = undefined;
     this.mapBuilder?.destroy();
+    if (typeof window !== 'undefined') {
+      delete (
+        window as unknown as {
+          __AEGIS_GROUND_DIAG__?: GroundEnemyRenderDiagnostics;
+        }
+      ).__AEGIS_GROUND_DIAG__;
+    }
   }
 }

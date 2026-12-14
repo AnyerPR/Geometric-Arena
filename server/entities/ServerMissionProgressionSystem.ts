@@ -1946,6 +1946,28 @@ export class ServerMissionProgressionSystem {
     void state;
   }
 
+  public grantCampaignReputation(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    reputationDelta: number
+  ): void {
+    const cleanDelta = Math.max(0, Math.round(reputationDelta));
+    if (cleanDelta <= 0) {
+      return;
+    }
+    let profile = this.profilesByPlayerId.get(player.playerId);
+    if (!profile) {
+      this.registerPlayer(state, player);
+      profile = this.profilesByPlayerId.get(player.playerId);
+    }
+    if (!profile) {
+      return;
+    }
+    this.addReputationAndStationXp(state, player, profile, cleanDelta, cleanDelta);
+    this.dirty = true;
+    this.syncToSchema(state);
+  }
+
   private grantRankUnlocksUpTo(
     profile: MutablePlayerProgression,
     targetRankIndex: number

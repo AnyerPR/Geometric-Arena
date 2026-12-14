@@ -47,10 +47,12 @@ import { MainMenuScreen } from './components/MainMenuScreen';
 import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
+import { CampaignHudOverlay } from './components/CampaignHudOverlay';
 import {
   type PilotWeaponSlotId,
 } from '../shared/config/PilotCombatConfig';
 import {
+  type CampaignActionPayload,
   type InvasionActionPayload,
   type MissionProgressionActionPayload,
   type PilotCombatActionKind,
@@ -98,6 +100,7 @@ import {
 } from './game/config/EnemyConfig';
 import {
   EVOLUTION_BRANCH_LABELS,
+  EVOLUTION_DEFINITIONS,
   EVOLUTION_MILESTONE_LEVELS,
   INITIAL_EVOLUTION_ID,
 } from './game/config/EvolutionConfig';
@@ -194,30 +197,57 @@ const INITIAL_EVOLUTION_STATE: PlayerEvolutionState = {
   nextEvolutionLevel: EVOLUTION_MILESTONE_LEVELS[0],
 };
 
-const INITIAL_ABILITY_STATE: PlayerAbilityState = {
-  equipped: false,
-  id: null,
-  kind: null,
-  name: 'Sin habilidad activa (Nivel 5)',
-  description:
-    'Alcanza el Nivel 5 y elige una rama para desbloquear su habilidad activa.',
-  tier: 0,
-  status: 'LOCKED',
-  durationMs: 0,
-  activeRemainingMs: 0,
-  cooldownMs: 0,
-  cooldownRemainingMs: 0,
-  activeProgressPercent: 0,
-  cooldownProgressPercent: 0,
-  activationsCount: 0,
-  devastatorShotsFired: 0,
-  shieldCurrent: 0,
-  shieldMax: 0,
-  totalDamageBlockedByShield: 0,
-  effectiveSpeedMultiplier: 1,
-  effectiveFireRateMultiplier: 1,
-  lastRejectionReason: null,
-};
+const INITIAL_STARTER_ABILITY =
+  EVOLUTION_DEFINITIONS.find((def) => def.id === INITIAL_EVOLUTION_ID)
+    ?.specialAbilities[0] ?? null;
+
+const INITIAL_ABILITY_STATE: PlayerAbilityState = INITIAL_STARTER_ABILITY
+  ? {
+      equipped: true,
+      id: INITIAL_STARTER_ABILITY.id,
+      kind: INITIAL_STARTER_ABILITY.kind,
+      name: INITIAL_STARTER_ABILITY.name,
+      description: INITIAL_STARTER_ABILITY.description,
+      tier: INITIAL_STARTER_ABILITY.tier,
+      status: 'READY',
+      durationMs: INITIAL_STARTER_ABILITY.durationMs,
+      activeRemainingMs: 0,
+      cooldownMs: INITIAL_STARTER_ABILITY.cooldownMs,
+      cooldownRemainingMs: 0,
+      activeProgressPercent: 0,
+      cooldownProgressPercent: 100,
+      activationsCount: 0,
+      devastatorShotsFired: 0,
+      shieldCurrent: 0,
+      shieldMax: 0,
+      totalDamageBlockedByShield: 0,
+      effectiveSpeedMultiplier: 1,
+      effectiveFireRateMultiplier: 1,
+      lastRejectionReason: null,
+    }
+  : {
+      equipped: false,
+      id: null,
+      kind: null,
+      name: 'Sin habilidad activa',
+      description: 'Este chasis no dispone de una habilidad activa asignada.',
+      tier: 0,
+      status: 'LOCKED',
+      durationMs: 0,
+      activeRemainingMs: 0,
+      cooldownMs: 0,
+      cooldownRemainingMs: 0,
+      activeProgressPercent: 0,
+      cooldownProgressPercent: 0,
+      activationsCount: 0,
+      devastatorShotsFired: 0,
+      shieldCurrent: 0,
+      shieldMax: 0,
+      totalDamageBlockedByShield: 0,
+      effectiveSpeedMultiplier: 1,
+      effectiveFireRateMultiplier: 1,
+      lastRejectionReason: null,
+    };
 
 const INITIAL_PARRY_STATE: PlayerParryState = {
   status: 'READY',
@@ -527,6 +557,13 @@ function getAbilityTheme(kind: SpecialAbilityKind | null): {
   borderReady: string;
 } {
   switch (kind) {
+    case 'KINETIC_IMPULSE':
+      return {
+        text: 'text-sky-300',
+        barActive: 'bg-sky-300',
+        barReady: 'bg-sky-400',
+        borderReady: 'border-sky-400/70',
+      };
     case 'KINETIC_OVERDRIVE':
       return {
         text: 'text-cyan-400',
@@ -563,6 +600,10 @@ function formatSeconds(ms: number): string {
 }
 
 function formatAbilitySummary(spec: EvolutionAbilitySpec): string {
+  if (spec.kind === 'KINETIC_IMPULSE') {
+    const spd = Math.round(((spec.speedMultiplier ?? 1.38) - 1) * 100);
+    return `Impulso +${spd}% vel · empuje ligero · ${formatSeconds(spec.durationMs)} · CD ${formatSeconds(spec.cooldownMs)}`;
+  }
   if (spec.kind === 'KINETIC_OVERDRIVE') {
     const spd = Math.round(((spec.speedMultiplier ?? 1) - 1) * 100);
     const fire = Math.round(((spec.fireRateMultiplier ?? 1) - 1) * 100);
@@ -579,7 +620,7 @@ function formatAbilitySummary(spec: EvolutionAbilitySpec): string {
 function formatRejectionLabel(reason: SpecialAbilityRejectionReason): string {
   switch (reason) {
     case 'NO_ABILITY':
-      return 'Sin habilidad desbloqueada (requiere Nivel 5)';
+      return 'Sin habilidad equipada en este chasis';
     case 'ALREADY_ACTIVE':
       return 'Rechazado: habilidad ya en ejecución (evita duplicados)';
     case 'ON_COOLDOWN':
@@ -926,11 +967,83 @@ export default function App() {
 
   // Suscripción reactiva al servicio Colyseus y resultados autoritativos de evolución
   useEffect(() => {
-    const unsubscribe = onlineRoomService.subscribe((nextSession) => {
+    let lastReactSessionFlushMs = 0;
+    let pendingSessionSnapshot: OnlineSessionSnapshot | null = null;
+    let pendingFlushTimer: number | null = null;
+    let lastUrgentKey = '';
+
+    const computeUrgentSessionKey = (s: OnlineSessionSnapshot): string => {
+      const lp = s.localSessionId
+        ? s.players.find((p) => p.sessionId === s.localSessionId)
+        : undefined;
+      return [
+        s.connectionState,
+        s.phase,
+        s.roomCode,
+        s.players.length,
+        s.errorMessage ?? '',
+        lp?.controlMode ?? '',
+        lp?.activePilotWeaponSlot ?? '',
+        lp?.pilotMagAmmo ?? 0,
+        lp?.configuredAmmoReserve ?? 0,
+        Math.round(lp?.pilotCurrentHp ?? 0),
+        Math.round(lp?.currentHp ?? 0),
+        lp?.isDefeated ? 1 : 0,
+        lp?.pilotIncapacitated ? 1 : 0,
+        lp?.pilotReloadRemainingMs && lp.pilotReloadRemainingMs > 0 ? 1 : 0,
+        s.invasion.phase,
+        s.invasion.invadersRemaining,
+        s.stationSystems.securityAlarmLevel,
+        s.missionsProgression.activeOperationId,
+        s.campaign.active ? 1 : 0,
+        s.campaign.currentPhaseId,
+        s.campaign.phaseProgressCurrent,
+        s.campaign.hangarKeyGranted ? 1 : 0,
+        s.campaign.hangarDoorUnlocked ? 1 : 0,
+        s.campaign.hangarLiberated ? 1 : 0,
+        s.campaign.lastBanner?.seq ?? 0,
+      ].join('|');
+    };
+
+    const flushSessionToReact = (nextSession: OnlineSessionSnapshot): void => {
+      lastReactSessionFlushMs =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      pendingSessionSnapshot = null;
+      if (pendingFlushTimer !== null) {
+        window.clearTimeout(pendingFlushTimer);
+        pendingFlushTimer = null;
+      }
       setOnlineSession(nextSession);
+    };
+
+    const unsubscribe = onlineRoomService.subscribe((nextSession) => {
       const isNowInOnlineGame =
         nextSession.connectionState === 'CONNECTED' &&
         nextSession.phase === 'IN_GAME';
+
+      const urgentKey = computeUrgentSessionKey(nextSession);
+      const isUrgent =
+        !isNowInOnlineGame ||
+        !wasInOnlineGameRef.current ||
+        urgentKey !== lastUrgentKey;
+      lastUrgentKey = urgentKey;
+
+      const nowMs =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (isUrgent || nowMs - lastReactSessionFlushMs >= 110) {
+        flushSessionToReact(nextSession);
+      } else {
+        pendingSessionSnapshot = nextSession;
+        if (pendingFlushTimer === null) {
+          const waitMs = Math.max(16, 110 - (nowMs - lastReactSessionFlushMs));
+          pendingFlushTimer = window.setTimeout(() => {
+            pendingFlushTimer = null;
+            if (pendingSessionSnapshot) {
+              flushSessionToReact(pendingSessionSnapshot);
+            }
+          }, waitMs);
+        }
+      }
 
       if (isNowInOnlineGame && !wasInOnlineGameRef.current) {
         // Ejecutar cierre de modales de sala ÚNICAMENTE en la transición inicial a IN_GAME
@@ -974,6 +1087,11 @@ export default function App() {
     );
 
     return () => {
+      if (pendingFlushTimer !== null) {
+        window.clearTimeout(pendingFlushTimer);
+        pendingFlushTimer = null;
+      }
+      pendingSessionSnapshot = null;
       unsubscribe();
       unsubscribeEvo();
     };
@@ -1145,6 +1263,16 @@ export default function App() {
       onlineExtras.activeStationTerminal !== null;
     sceneRef.current?.setEvolutionTreeOpen(shouldLockCombat);
     onlineSceneRef.current?.setCombatBlocked(shouldLockCombat);
+    if (!shouldLockCombat && typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'BUTTON' || activeEl.tagName === 'A') &&
+        typeof activeEl.blur === 'function'
+      ) {
+        activeEl.blur();
+      }
+    }
   }, [
     isInMainMenu,
     showReturnToMainMenuConfirm,
@@ -1329,6 +1457,12 @@ export default function App() {
     setShowArchitecturePanel(false);
     setSessionMode('OFFLINE');
     setIsInMainMenu(false);
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && typeof activeEl.blur === 'function') {
+        activeEl.blur();
+      }
+    }
   }, []);
 
   const handleSelectOnlineCoopFromMainMenu = useCallback(() => {
@@ -1479,6 +1613,12 @@ export default function App() {
     setEnemyDefeatTestResult(null);
     setSafeZoneBlockTestResult(null);
     sceneRef.current?.restartMatch();
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && typeof activeEl.blur === 'function') {
+        activeEl.blur();
+      }
+    }
   };
 
   const handleOpenNearbyStation = () => {
@@ -1518,6 +1658,14 @@ export default function App() {
       onlineRoomService.requestEquipAuxiliarySkill(slotKey, skillId);
     } else {
       sceneRef.current?.equipAuxiliarySkillToSlot(slotKey, skillId);
+    }
+  };
+
+  const handleActivateSpecialAbility = () => {
+    if (sessionMode === 'ONLINE_COOP') {
+      onlineSceneRef.current?.triggerSpecialAbility();
+    } else {
+      sceneRef.current?.tryActivateSpecialAbility();
     }
   };
 
@@ -1837,6 +1985,15 @@ export default function App() {
     [sessionMode]
   );
 
+  const handleExecuteCampaignAction = useCallback(
+    (payload: CampaignActionPayload) => {
+      if (sessionMode === 'ONLINE_COOP') {
+        onlineRoomService.sendCampaignAction(payload);
+      }
+    },
+    [sessionMode]
+  );
+
   const isOnlineStationActive =
     sessionMode === 'ONLINE_COOP' && onlineExtras.stationLayoutActive;
   const localOnlinePlayerSnapshot = useMemo(
@@ -1923,37 +2080,40 @@ export default function App() {
 
   const abilityTheme = getAbilityTheme(ability.kind);
 
+  const effectiveAbilityStatus: PlayerAbilityState['status'] =
+    ability.equipped && ability.status === 'LOCKED' ? 'READY' : ability.status;
+
   const abilityStatusText =
-    ability.status === 'LOCKED'
-      ? 'Nv.5'
-      : ability.status === 'READY'
-        ? 'LISTA'
-        : ability.status === 'ACTIVE'
+    !ability.equipped
+      ? '—'
+      : effectiveAbilityStatus === 'READY'
+        ? 'READY'
+        : effectiveAbilityStatus === 'ACTIVE'
           ? ability.kind === 'DEVASTATOR_CANNON'
             ? `CARGA ${formatSeconds(ability.activeRemainingMs)}`
             : `ACTIVA ${formatSeconds(ability.activeRemainingMs)}`
           : `${formatSeconds(ability.cooldownRemainingMs)}`;
 
   const abilityBarPercent =
-    ability.status === 'LOCKED'
+    !ability.equipped
       ? 0
-      : ability.status === 'READY'
+      : effectiveAbilityStatus === 'READY'
         ? 100
-        : ability.status === 'ACTIVE'
+        : effectiveAbilityStatus === 'ACTIVE'
           ? ability.kind === 'DEVASTATOR_CANNON'
             ? 100 - ability.activeProgressPercent
             : ability.activeProgressPercent
           : ability.cooldownProgressPercent;
 
   const abilityBarColor =
-    ability.status === 'ACTIVE'
+    effectiveAbilityStatus === 'ACTIVE'
       ? abilityTheme.barActive
-      : ability.status === 'READY'
+      : effectiveAbilityStatus === 'READY'
         ? abilityTheme.barReady
         : 'bg-slate-500';
 
   const abilityCardBorder =
-    ability.status === 'ACTIVE' || ability.status === 'READY'
+    effectiveAbilityStatus === 'ACTIVE' || effectiveAbilityStatus === 'READY'
       ? abilityTheme.borderReady
       : 'border-slate-800/80';
 
@@ -2644,8 +2804,8 @@ export default function App() {
       {/* HUD Superior Central: Barra del Jefe y avisos discretos transitorios (sin ventanas permanentes) */}
       {!telemetry.isDefeated && !isEvolutionModalVisible && (
         <div className="pointer-events-none fixed top-11 sm:top-12 left-1/2 -translate-x-1/2 z-20 w-full max-w-[calc(100vw-1rem)] sm:max-w-xl px-1 sm:px-4 flex flex-col items-center gap-1 sm:gap-1.5">
-          {/* Notificación discreta de Evolución Manual Disponible */}
-          {evolution.hasAvailableEvolution && (
+          {/* Notificación discreta de Evolución Manual Disponible (solo modo Nave) */}
+          {!isOnlinePilotMode && evolution.hasAvailableEvolution && (
             <SciFiButton
               size="sm"
               tone="amber"
@@ -2881,97 +3041,7 @@ export default function App() {
               </div>
             )}
 
-          {/* Indicador compacto no intrusivo de Misión Activa, Operación y Rango Aegis-Hex (Etapa 5.4) */}
-          {isOnlineStationActive &&
-            !telemetry.isDefeated &&
-            !onlineExtras.activeStationTerminal &&
-            localMissionProfile &&
-            (() => {
-              const trackedRt = localMissionProfile.trackedMissionId
-                ? localMissionProfile.missions.find(
-                    (m) => m.missionId === localMissionProfile.trackedMissionId
-                  )
-                : localMissionProfile.missions.find(
-                    (m) => m.state === 'ACTIVE' || m.state === 'COMPLETED'
-                  );
-              const trackedDef = trackedRt
-                ? STATION_MISSION_BY_ID[trackedRt.missionId]
-                : null;
-              const activeOp = onlineSession.missionsProgression.activeOperation;
-              const readyCount =
-                localMissionProfile.missions.filter(
-                  (m) => m.state === 'COMPLETED'
-                ).length +
-                localMissionProfile.contracts.filter(
-                  (c) => c.state === 'COMPLETED'
-                ).length +
-                (activeOp &&
-                activeOp.status === 'COMPLETED' &&
-                activeOp.participantContributions[localMissionProfile.playerId]
-                  ?.contributionPoints > 0 &&
-                !activeOp.participantContributions[localMissionProfile.playerId]
-                  ?.rewardClaimed
-                  ? 1
-                  : 0);
-
-              return (
-                <div className="pointer-events-auto max-w-xs w-full px-3 py-1.5 rounded-xl bg-slate-950/82 border border-cyan-500/40 shadow-lg backdrop-blur-md text-[11px] font-mono-tabular">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-cyan-200 font-bold truncate">
-                      {localMissionProfile.rankIndex}.{' '}
-                      {localMissionProfile.rankName} ·{' '}
-                      {localMissionProfile.reputation} rep
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setIsMissionHudCollapsed((v) => !v)}
-                      className="text-[10px] text-teal-200/80 hover:text-cyan-200 cursor-pointer whitespace-nowrap"
-                    >
-                      {isMissionHudCollapsed ? 'Objetivos +' : 'Ocultar'}
-                    </button>
-                  </div>
-                  {!isMissionHudCollapsed && (
-                    <div className="mt-1 space-y-1 border-t border-cyan-500/20 pt-1">
-                      {activeOp && activeOp.status === 'ACTIVE' && (
-                        <div className="text-[10px] text-amber-200 truncate">
-                          Op: {activeOp.name.replace('Operación ', '')} · F
-                          {activeOp.currentPhaseIndex}/{activeOp.totalPhases}
-                        </div>
-                      )}
-                      {trackedDef && trackedRt && (
-                        <div className="space-y-0.5">
-                          <div className="flex items-center justify-between gap-2 text-[10px]">
-                            <span className="text-teal-100 truncate">
-                              {trackedDef.name}
-                            </span>
-                            <span className="text-cyan-300 font-bold tabular-nums whitespace-nowrap">
-                              {trackedRt.state === 'COMPLETED'
-                                ? 'LISTA'
-                                : `${trackedRt.objectives[0]?.current ?? 0}/${trackedRt.objectives[0]?.target ?? 1}`}
-                            </span>
-                          </div>
-                          <div className="h-1 rounded-full bg-slate-900 overflow-hidden">
-                            <div
-                              className={`h-full transition-all ${
-                                trackedRt.state === 'COMPLETED'
-                                  ? 'bg-emerald-400'
-                                  : 'bg-cyan-400'
-                              }`}
-                              style={{ width: `${trackedRt.progressPct}%` }}
-                            />
-                          </div>
-                        </div>
-                      )}
-                      {readyCount > 0 && (
-                        <div className="text-[10px] text-emerald-300 font-semibold">
-                          {readyCount} recompensa(s) lista(s) en Operaciones
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+          {/* (El rastreador de Misiones Aegis-Hex se ubica en la esquina superior derecha para mantener el centro despejado) */}
 
           {/* Indicación de interacción directa con dispositivo de sabotaje / brecha / sistema dañado */}
           {isOnlineStationActive &&
@@ -3154,7 +3224,7 @@ export default function App() {
               </span>
             </div>
           )}
-          {weaponHeat.isOverheated && (
+          {!isOnlinePilotMode && weaponHeat.isOverheated && (
             <div className="px-3 py-1 rounded-lg bg-rose-950/92 border border-rose-500/90 shadow-lg flex items-center gap-1.5 animate-pulse">
               <UiIcon name="ALERT" size={14} />
               <span className="text-[11px] font-mono-tabular font-bold tracking-wide text-rose-100">
@@ -3164,6 +3234,128 @@ export default function App() {
           )}
         </div>
       )}
+
+      {/* Panel discreto de Campaña Online Cooperativa y banner temporal de completado */}
+      {isOnlineStationActive &&
+        onlineSession.phase === 'IN_GAME' &&
+        onlineSession.campaign.active &&
+        !telemetry.isDefeated && (
+          <CampaignHudOverlay
+            campaign={onlineSession.campaign}
+            playerModules={economy.modules}
+            playerParts={economy.parts}
+            isCompactViewport={isCompactViewport}
+            showCombatHud={showCombatHud}
+            isAnyOverlayModalOpen={
+              isAnyOverlayModalOpen || onlineExtras.activeStationTerminal !== null
+            }
+            onCampaignAction={handleExecuteCampaignAction}
+          />
+        )}
+
+      {/* Rastreador periférico de Misión Activa, Operación y Rango Aegis-Hex (esquina superior derecha, sin invadir el centro ni los controles táctiles) */}
+      {isOnlineStationActive &&
+        showCombatHud &&
+        !telemetry.isDefeated &&
+        !isAnyOverlayModalOpen &&
+        !onlineExtras.activeStationTerminal &&
+        !isTouchControlsVisible &&
+        localMissionProfile &&
+        (() => {
+          const trackedRt = localMissionProfile.trackedMissionId
+            ? localMissionProfile.missions.find(
+                (m) => m.missionId === localMissionProfile.trackedMissionId
+              )
+            : localMissionProfile.missions.find(
+                (m) => m.state === 'ACTIVE' || m.state === 'COMPLETED'
+              );
+          const trackedDef = trackedRt
+            ? STATION_MISSION_BY_ID[trackedRt.missionId]
+            : null;
+          const activeOp = onlineSession.missionsProgression.activeOperation;
+          const readyCount =
+            localMissionProfile.missions.filter(
+              (m) => m.state === 'COMPLETED'
+            ).length +
+            localMissionProfile.contracts.filter(
+              (c) => c.state === 'COMPLETED'
+            ).length +
+            (activeOp &&
+            activeOp.status === 'COMPLETED' &&
+            activeOp.participantContributions[localMissionProfile.playerId]
+              ?.contributionPoints > 0 &&
+            !activeOp.participantContributions[localMissionProfile.playerId]
+              ?.rewardClaimed
+              ? 1
+              : 0);
+
+          return (
+            <aside
+              aria-label="Misión activa y rango Aegis-Hex"
+              className={`pointer-events-auto fixed z-15 rounded-lg bg-slate-950/86 border border-slate-700/75 px-2.5 py-2 shadow-lg backdrop-blur-md text-[11px] font-mono-tabular ${
+                isCompactViewport
+                  ? showMinimap
+                    ? 'top-[9.25rem] right-2 w-48'
+                    : 'top-11 right-2 w-48'
+                  : 'top-12 right-3 w-60'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-cyan-200 font-semibold truncate text-[10px]">
+                  {localMissionProfile.rankIndex}.{' '}
+                  {localMissionProfile.rankName} ·{' '}
+                  {localMissionProfile.reputation} rep
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsMissionHudCollapsed((v) => !v)}
+                  className="text-[10px] text-slate-400 hover:text-cyan-200 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {isMissionHudCollapsed ? 'Objetivos +' : 'Ocultar'}
+                </button>
+              </div>
+              {!isMissionHudCollapsed && (
+                <div className="mt-1.5 space-y-1 border-t border-slate-800/90 pt-1.5">
+                  {activeOp && activeOp.status === 'ACTIVE' && (
+                    <div className="text-[10px] text-amber-200 truncate">
+                      Op: {activeOp.name.replace('Operación ', '')} · F
+                      {activeOp.currentPhaseIndex}/{activeOp.totalPhases}
+                    </div>
+                  )}
+                  {trackedDef && trackedRt && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-slate-100 truncate">
+                          {trackedDef.name}
+                        </span>
+                        <span className="text-cyan-300 font-semibold tabular-nums whitespace-nowrap">
+                          {trackedRt.state === 'COMPLETED'
+                            ? 'LISTA'
+                            : `${trackedRt.objectives[0]?.current ?? 0}/${trackedRt.objectives[0]?.target ?? 1}`}
+                        </span>
+                      </div>
+                      <div className="h-1 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${
+                            trackedRt.state === 'COMPLETED'
+                              ? 'bg-emerald-400'
+                              : 'bg-cyan-400'
+                          }`}
+                          style={{ width: `${trackedRt.progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {readyCount > 0 && (
+                    <div className="text-[10px] text-emerald-300 font-semibold">
+                      {readyCount} recompensa(s) lista(s)
+                    </div>
+                  )}
+                </div>
+              )}
+            </aside>
+          );
+        })()}
 
       {/* Árbol Visual de Evoluciones estilo Diep.io */}
       <EvolutionTreeModal
@@ -4214,8 +4406,11 @@ export default function App() {
           </section>
         )}
 
-      {/* Micro-HUD ultra-discreto para móviles (esquina superior izquierda) */}
-      {showCombatHud && isCompactViewport && !isAnyOverlayModalOpen && (
+      {/* Micro-HUD ultra-discreto de NAVE para móviles (esquina superior izquierda; exclusivo de modo SHIP) */}
+      {showCombatHud &&
+        isCompactViewport &&
+        !isOnlinePilotMode &&
+        !isAnyOverlayModalOpen && (
         <aside
           aria-label="Indicadores compactos de Vida y Nivel"
           className="pointer-events-none fixed top-11 left-2 z-10 w-38 sm:w-44"
@@ -4276,9 +4471,10 @@ export default function App() {
         </aside>
       )}
 
-      {/* Tira inferior ultra-compacta de habilidades cuando se juega en móvil con Mando físico */}
+      {/* Tira inferior ultra-compacta de habilidades de NAVE cuando se juega en móvil con Mando físico (exclusivo modo SHIP) */}
       {showCombatHud &&
         isCompactViewport &&
+        !isOnlinePilotMode &&
         !isTouchControlsVisible &&
         !isAnyOverlayModalOpen && (
           <SciFiPanel
@@ -4289,7 +4485,8 @@ export default function App() {
             <span className="text-teal-800">|</span>
             <span
               className={
-                ability.status === 'READY' || ability.status === 'ACTIVE'
+                effectiveAbilityStatus === 'READY' ||
+                effectiveAbilityStatus === 'ACTIVE'
                   ? abilityTheme.text
                   : 'text-slate-400'
               }
@@ -4311,8 +4508,8 @@ export default function App() {
           </SciFiPanel>
         )}
 
-      {/* HUD de Combate en el borde inferior izquierdo (Escritorio): Marco Card_X3 + Iconos 64x64 reales */}
-      {showCombatHud && !isCompactViewport && (
+      {/* HUD de Combate de NAVE en el borde inferior izquierdo (Escritorio; exclusivo de modo SHIP) */}
+      {showCombatHud && !isCompactViewport && !isOnlinePilotMode && (
         <aside
           aria-label="Panel de combate: Vida, Nivel, Parry y Habilidades (Tecla V para mostrar u ocultar)"
           className="pointer-events-none fixed bottom-3 left-3 z-10 w-72 sm:w-80 flex flex-col gap-1.5"
@@ -4456,7 +4653,7 @@ export default function App() {
                     size={16}
                   />
                   <span className="text-[10px] font-bold text-teal-50 truncate">
-                    {isOnlinePilotMode ? 'PILOTO' : 'VIDA'}
+                    VIDA
                   </span>
                   <TacticalPips
                     filled={
@@ -4487,26 +4684,6 @@ export default function App() {
                 fillClassName={healthBarColorClass}
                 segmented
               />
-              {isOnlinePilotMode && (
-                <div className="mt-1.5 flex items-center justify-between gap-2 text-[9px] font-mono-tabular text-cyan-200/85 bg-[#041418]/90 border border-cyan-500/30 rounded px-2 py-1">
-                  <span>
-                    Nave {onlineExtras.assignedBayCode}:{' '}
-                    {Math.round(onlineExtras.shipCurrentHp)}/
-                    {Math.round(onlineExtras.shipMaxHp)} HP
-                  </span>
-                  <span
-                    className={
-                      onlineExtras.isShipPassivelyRepairing
-                        ? 'text-emerald-300 font-bold'
-                        : 'text-cyan-300/75'
-                    }
-                  >
-                    {onlineExtras.isShipPassivelyRepairing
-                      ? 'REP +1.5%/s'
-                      : 'ATRACADA'}
-                  </span>
-                </div>
-              )}
             </div>
 
             {/* Nivel y Experiencia */}
@@ -4588,24 +4765,46 @@ export default function App() {
               />
             </div>
 
-            {/* Habilidad Original de Evolución [ESPACIO] con icono 64x64 real */}
-            <div className={`pt-1.5 border-t ${abilityCardBorder}`}>
+            {/* Habilidad Activa del Tanque [ESPACIO] — disponible desde Nivel 1 y activable por clic/ESPACIO/Mando/Móvil */}
+            <button
+              type="button"
+              disabled={!ability.equipped}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleActivateSpecialAbility();
+              }}
+              className={`pointer-events-auto w-full text-left pt-2 px-2 pb-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
+                effectiveAbilityStatus === 'ACTIVE'
+                  ? 'bg-sky-950/60 border-sky-300/80 shadow-[0_0_12px_rgba(56,189,248,0.28)]'
+                  : effectiveAbilityStatus === 'READY'
+                    ? `bg-[#05161c]/90 hover:bg-[#08222b] ${abilityCardBorder}`
+                    : 'bg-[#041014]/80 border-slate-800/80'
+              }`}
+              title={
+                ability.equipped
+                  ? `${ability.name} [ESPACIO] · ${abilityStatusText}`
+                  : 'Sin habilidad activa equipada'
+              }
+            >
               <div className="flex items-center gap-2.5">
                 <SkillArtIcon
                   abilityKind={ability.kind}
-                  locked={ability.status === 'LOCKED'}
-                  active={ability.status === 'ACTIVE'}
-                  dimmed={ability.status === 'COOLDOWN'}
+                  locked={!ability.equipped}
+                  active={effectiveAbilityStatus === 'ACTIVE'}
+                  dimmed={effectiveAbilityStatus === 'COOLDOWN'}
                   size={34}
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1.5 mb-1">
                     <span className="text-[10px] font-bold text-teal-50 truncate">
-                      {ability.equipped ? ability.name : 'HABILIDAD [ESPACIO]'}
+                      {ability.equipped
+                        ? `${ability.name} [ESPACIO]`
+                        : 'HABILIDAD [ESPACIO]'}
                     </span>
                     <span
                       className={`text-[10px] font-mono-tabular font-semibold shrink-0 ${
-                        ability.status === 'ACTIVE' || ability.status === 'READY'
+                        effectiveAbilityStatus === 'ACTIVE' ||
+                        effectiveAbilityStatus === 'READY'
                           ? abilityTheme.text
                           : 'text-slate-400'
                       }`}
@@ -4619,7 +4818,7 @@ export default function App() {
                     fillClassName={abilityBarColor}
                     segmented
                   />
-                  {ability.status === 'ACTIVE' &&
+                  {effectiveAbilityStatus === 'ACTIVE' &&
                     ability.kind === 'ENERGY_SHIELD' && (
                       <div className="mt-1 text-[10px] font-mono-tabular text-emerald-300">
                         Escudo: {ability.shieldCurrent}/{ability.shieldMax} HP
@@ -4627,7 +4826,7 @@ export default function App() {
                     )}
                 </div>
               </div>
-            </div>
+            </button>
 
             {/* Ranuras Auxiliares / Únicas de Jefes: [1] y [2] con iconos 64x64 reales */}
             <div className="pt-1.5 border-t border-teal-500/20 grid grid-cols-2 gap-1.5">
@@ -4954,7 +5153,7 @@ export default function App() {
         </aside>
       )}
 
-      {/* HUD Contextual de Combate Terrestre del Piloto (Etapa 5.1) */}
+      {/* HUD Contextual de Combate Terrestre del Piloto (exclusivo de modo PILOT) */}
       {isOnlineStationActive &&
         isOnlinePilotMode &&
         showCombatHud &&
@@ -4965,12 +5164,18 @@ export default function App() {
                 (p) => p.sessionId === onlineSession.localSessionId
               ) ?? null
             }
+            assignedBayCode={onlineExtras.assignedBayCode}
+            currentSpaceLabel={onlineExtras.currentSpaceLabel}
+            isShipPassivelyRepairing={onlineExtras.isShipPassivelyRepairing}
+            isCompactViewport={isCompactViewport}
+            isTouchControlsVisible={isTouchControlsVisible}
             onCombatAction={handlePilotCombatAction}
             onOpenArsenal={
               onlineExtras.nearbyStationTerminal === 'ARSENAL_CONSOLE'
                 ? handleOpenNearbyStation
                 : undefined
             }
+            onHideHud={() => setShowCombatHud(false)}
           />
         )}
 

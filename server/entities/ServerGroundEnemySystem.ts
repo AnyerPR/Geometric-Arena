@@ -7,6 +7,8 @@ import {
   shortestAngleDeltaRad,
 } from '../../shared/math/PlayerPhysicsMath';
 import {
+  isPointInsideAnyBreachPassage,
+  isPointInsideGroundCombatBounds,
   isPointInsideStationHull,
   resolvePilotStationCollisions,
 } from '../../shared/math/StationCollisionMath';
@@ -27,10 +29,15 @@ import {
 } from '../../shared/config/GroundEnemyConfig';
 import {
   getAnyGroundEnemyClassSpec,
+  INVASION_SAFETY_RULES,
+  STATION_INFILTRATION_POINT_BY_ID,
   type AnyGroundEnemyClassId,
+  type InvasionDeploymentRole,
   type InvasionUnitClassSpec,
 } from '../../shared/config/StationInvasionConfig';
 import {
+  type AxisAlignedRect,
+  STATION_HULL_RECT,
   STATION_INTERIOR_DOORS,
   STATION_INTERIOR_TURRETS,
   STATION_TERMINALS,
@@ -62,6 +69,26 @@ export interface GroundEnemyAttackCycleState {
   nextBurstShotAtElapsedMs: number;
   comboStep: number;
 }
+
+export interface ActiveOpenBreachAccess {
+  readonly breachId: string;
+  readonly pointId: string;
+  readonly hullOpeningRect: AxisAlignedRect;
+  readonly exteriorEntryX: number;
+  readonly exteriorEntryY: number;
+  readonly interiorEntryX: number;
+  readonly interiorEntryY: number;
+  readonly exteriorStagingX: number;
+  readonly exteriorStagingY: number;
+  readonly entryAngleRad: number;
+  readonly patrolRoute: readonly { readonly x: number; readonly y: number }[];
+}
+
+export type GroundEnemyInfiltrationPhase =
+  | 'EXTERIOR_STAGING'
+  | 'ENTERING_BREACH'
+  | 'INTERIOR_ADVANCE'
+  | 'EXTERIOR_HOLD';
 
 export interface GroundEnemyServerRuntime {
   id: string;
@@ -103,6 +130,19 @@ export interface GroundEnemyServerRuntime {
   assignedDoorId?: string;
   specialChannelElapsedMs: number;
   specialCooldownRemainingMs: number;
+  // Progresión espacial exterior -> brecha abierta -> interior
+  deploymentRole: InvasionDeploymentRole | 'INTERIOR_PATROL';
+  infiltrationPhase: GroundEnemyInfiltrationPhase;
+  assignedBreachId: string;
+  assignedPointId: string;
+  exteriorHoldX: number;
+  exteriorHoldY: number;
+  infiltrationDelayMs: number;
+  activePatrolWaypoints: readonly { readonly x: number; readonly y: number }[];
+  // Campaña cooperativa online (Fase 1, Fase 2 Hangar, Fase 3 Puntos de acceso)
+  isCampaignUnit?: boolean;
+  allowInsideHangar?: boolean;
+  accessPointAttackCooldownMs?: number;
 }
 
 export interface GroundEnemyProjectileMeta {
@@ -129,7 +169,8 @@ export interface ServerGroundEnemyHooks {
     state: ArenaRoomState,
     enemy: GroundEnemySchema,
     attacker: PlayerSchema | undefined,
-    isInvasionUnit: boolean
+    isInvasionUnit: boolean,
+    deathToken?: string
   ) => void;
   onSaboteurCompletedSabotage?: (
     state: ArenaRoomState,
@@ -144,6 +185,18 @@ export interface ServerGroundEnemyHooks {
   ) => void;
 }
 
+export interface GroundEnemyAccessPointTarget {
+  readonly id: string;
+  readonly code: string;
+  readonly x: number;
+  readonly y: number;
+  readonly exteriorApproachX: number;
+  readonly exteriorApproachY: number;
+  readonly interiorEntryX: number;
+  readonly interiorEntryY: number;
+  readonly isExteriorHullAccess: boolean;
+}
+
 /**
  * Comprueba si un piloto se encuentra dentro de una zona protegida frente a enemigos terrestres:
  *  - Modo nave (`controlMode !== 'PILOT'`) o jugador derrotado / incapacitado
@@ -151,7 +204,8 @@ export interface ServerGroundEnemyHooks {
  *  - Ocupando una cápsula médica activa en Enfermería
  */
 export function isPilotInGroundProtectedZone(
-  player: PlayerSchema
+  player: PlayerSchema,
+  allowHangarCombat: boolean = false
 ): boolean {
   if (
     !player.connected ||
@@ -165,6 +219,9 @@ export function isPilotInGroundProtectedZone(
     player.economy.activeMedicalPodId.trim().length > 0
   ) {
     return true;
+  }
+  if (allowHangarCombat) {
+    return false;
   }
   return isPointInGroundProtectedZone(player.x, player.y);
 }
@@ -215,10 +272,73 @@ export class ServerGroundEnemySystem {
   private readonly turretCooldownById = new Map<string, number>();
   private nextProjSeq = 1;
   private nextBarrierSeq = 1;
+  private nextDeathSeq = 1;
   private lastScaledPlayerCount = 1;
+  private campaignHangarCombatActive = false;
+  private openBreachAccessProvider:
+    | (() => readonly ActiveOpenBreachAccess[])
+    | null = null;
+  private campaignAccessPointProvider:
+    | (() => readonly GroundEnemyAccessPointTarget[])
+    | null = null;
+  private onAttackCampaignAccessPoint:
+    | ((
+        state: ArenaRoomState,
+        accessPointId: string,
+        damage: number,
+        attackerId: string
+      ) => void)
+    | null = null;
+  private activeOpenBreachAccesses: readonly ActiveOpenBreachAccess[] = [];
+  private activeOpenBreachPassages: AxisAlignedRect[] = [];
 
   constructor(hooks: ServerGroundEnemyHooks) {
     this.hooks = hooks;
+  }
+
+  public setCampaignHangarCombatActive(active: boolean): void {
+    this.campaignHangarCombatActive = active;
+  }
+
+  public isCampaignHangarCombatActive(): boolean {
+    return this.campaignHangarCombatActive;
+  }
+
+  public setCampaignAccessPointHooks(
+    provider: () => readonly GroundEnemyAccessPointTarget[],
+    onAttack: (
+      state: ArenaRoomState,
+      accessPointId: string,
+      damage: number,
+      attackerId: string
+    ) => void
+  ): void {
+    this.campaignAccessPointProvider = provider;
+    this.onAttackCampaignAccessPoint = onAttack;
+  }
+
+  public setOpenBreachAccessProvider(
+    provider: () => readonly ActiveOpenBreachAccess[]
+  ): void {
+    this.openBreachAccessProvider = provider;
+  }
+
+  public getActiveOpenBreachPassages(): readonly AxisAlignedRect[] {
+    if (this.openBreachAccessProvider) {
+      const latest = this.openBreachAccessProvider();
+      this.syncActiveBreachPassagesCache(latest);
+    }
+    return this.activeOpenBreachPassages;
+  }
+
+  private syncActiveBreachPassagesCache(
+    accesses: readonly ActiveOpenBreachAccess[]
+  ): void {
+    this.activeOpenBreachAccesses = accesses;
+    this.activeOpenBreachPassages.length = 0;
+    for (let i = 0; i < accesses.length; i += 1) {
+      this.activeOpenBreachPassages.push(accesses[i].hullOpeningRect);
+    }
   }
 
   public getEnemyRuntimes(): ReadonlyMap<string, GroundEnemyServerRuntime> {
@@ -301,6 +421,7 @@ export class ServerGroundEnemySystem {
 
     state.groundEnemies.set(slot.id, schemaEnemy);
 
+    const isExteriorSlot = !isPointInsideStationHull(slot.spawnX, slot.spawnY);
     const runtime: GroundEnemyServerRuntime = {
       id: slot.id,
       slot,
@@ -350,6 +471,14 @@ export class ServerGroundEnemySystem {
       damageMultiplier: 1,
       specialChannelElapsedMs: 0,
       specialCooldownRemainingMs: 0,
+      deploymentRole: isExteriorSlot ? 'EXTERIOR_HOLD' : 'INTERIOR_PATROL',
+      infiltrationPhase: isExteriorSlot ? 'EXTERIOR_HOLD' : 'INTERIOR_ADVANCE',
+      assignedBreachId: '',
+      assignedPointId: '',
+      exteriorHoldX: slot.spawnX,
+      exteriorHoldY: slot.spawnY,
+      infiltrationDelayMs: 0,
+      activePatrolWaypoints: slot.patrolWaypoints,
     };
 
     this.enemies.set(slot.id, runtime);
@@ -375,13 +504,19 @@ export class ServerGroundEnemySystem {
       readonly damageMultiplier: number;
       readonly assignedTerminalId?: StationTerminalId;
       readonly assignedDoorId?: string;
+      readonly deploymentRole?: InvasionDeploymentRole;
+      readonly assignedBreachId?: string;
+      readonly assignedPointId?: string;
+      readonly exteriorHoldX?: number;
+      readonly exteriorHoldY?: number;
+      readonly infiltrationDelayMs?: number;
     }
   ): GroundEnemySchema | null {
     if (this.enemies.has(options.id) || state.groundEnemies.has(options.id)) {
       return null;
     }
     if (
-      !isPointInsideStationHull(options.spawnX, options.spawnY) ||
+      !isPointInsideGroundCombatBounds(options.spawnX, options.spawnY) ||
       isPointInGroundProtectedZone(options.spawnX, options.spawnY)
     ) {
       return null;
@@ -421,6 +556,18 @@ export class ServerGroundEnemySystem {
 
     state.groundEnemies.set(options.id, schemaEnemy);
 
+    const startsInsideHull = isPointInsideStationHull(options.spawnX, options.spawnY);
+    const deploymentRole: InvasionDeploymentRole =
+      options.deploymentRole ??
+      (options.classId === 'SABOTEUR' || options.classId === 'DEMOLITION'
+        ? 'SPECIAL_FLANKER'
+        : 'BREACH_INFILTRATOR');
+    const initialPhase: GroundEnemyInfiltrationPhase = startsInsideHull
+      ? 'INTERIOR_ADVANCE'
+      : deploymentRole === 'EXTERIOR_HOLD'
+        ? 'EXTERIOR_HOLD'
+        : 'EXTERIOR_STAGING';
+
     const slot: GroundEnemySpawnSlotSpec = {
       id: options.id,
       classId:
@@ -428,7 +575,8 @@ export class ServerGroundEnemySystem {
           ? 'RIFLEMAN'
           : options.classId,
       name: options.name,
-      sectorLabel: 'Invasión',
+      sectorLabel: startsInsideHull ? 'Invasión Interior' : 'Asedio Exterior',
+      deploymentZone: startsInsideHull ? 'INTERIOR' : 'EXTERIOR',
       spawnX: options.spawnX,
       spawnY: options.spawnY,
       guardAngleRad: options.entryAngleRad,
@@ -486,6 +634,164 @@ export class ServerGroundEnemySystem {
       assignedDoorId: options.assignedDoorId,
       specialChannelElapsedMs: 0,
       specialCooldownRemainingMs: 1200,
+      deploymentRole,
+      infiltrationPhase: initialPhase,
+      assignedBreachId: options.assignedBreachId ?? '',
+      assignedPointId: options.assignedPointId ?? '',
+      exteriorHoldX: options.exteriorHoldX ?? options.spawnX,
+      exteriorHoldY: options.exteriorHoldY ?? options.spawnY,
+      infiltrationDelayMs: Math.max(0, options.infiltrationDelayMs ?? 0),
+      activePatrolWaypoints: options.patrolWaypoints,
+    };
+
+    this.enemies.set(options.id, runtime);
+    return schemaEnemy;
+  }
+
+  /**
+   * Despliega un enemigo terrestre de campaña autoritativo (Fase 1 patrulla exterior al Hangar
+   * o Fase 2 intrusos finitos dentro de HANGAR_MAIN). No reaparecen automáticamente.
+   */
+  public spawnCampaignGroundEnemy(
+    state: ArenaRoomState,
+    options: {
+      readonly id: string;
+      readonly classId: GroundEnemyClassId;
+      readonly name: string;
+      readonly spawnX: number;
+      readonly spawnY: number;
+      readonly facingAngleRad?: number;
+      readonly patrolWaypoints?: readonly { readonly x: number; readonly y: number }[];
+      readonly allowInsideHangar: boolean;
+    }
+  ): GroundEnemySchema | null {
+    if (this.enemies.has(options.id) || state.groundEnemies.has(options.id)) {
+      return null;
+    }
+    if (!isPointInsideGroundCombatBounds(options.spawnX, options.spawnY)) {
+      return null;
+    }
+    if (
+      !options.allowInsideHangar &&
+      isPointInGroundProtectedZone(options.spawnX, options.spawnY)
+    ) {
+      return null;
+    }
+    if (options.allowInsideHangar && !this.campaignHangarCombatActive) {
+      return null;
+    }
+
+    const connectedPlayerCount = Math.max(1, this.countConnectedPlayers(state));
+    const spec = getAnyGroundEnemyClassSpec(options.classId);
+    const scaledMaxHp = computeScaledGroundEnemyMaxHp(
+      spec.baseMaxHp,
+      connectedPlayerCount
+    );
+    const facingAngleRad = options.facingAngleRad ?? 0;
+    const patrolWaypoints = options.patrolWaypoints ?? [];
+
+    const schemaEnemy = new GroundEnemySchema();
+    schemaEnemy.id = options.id;
+    schemaEnemy.classId = options.classId;
+    schemaEnemy.name = options.name;
+    schemaEnemy.x = Math.round(options.spawnX * 100) / 100;
+    schemaEnemy.y = Math.round(options.spawnY * 100) / 100;
+    schemaEnemy.vx = 0;
+    schemaEnemy.vy = 0;
+    schemaEnemy.facingAngle = facingAngleRad;
+    schemaEnemy.aimAngle = facingAngleRad;
+    schemaEnemy.hp = scaledMaxHp;
+    schemaEnemy.maxHp = scaledMaxHp;
+    schemaEnemy.shieldHp = 0;
+    schemaEnemy.aiState = 'PATROL';
+    schemaEnemy.animState = 'IDLE';
+    schemaEnemy.weaponId = spec.weapon.id;
+    schemaEnemy.magAmmo = spec.weapon.magSize;
+    schemaEnemy.maxMagAmmo = spec.weapon.magSize;
+    schemaEnemy.telegraphActive = false;
+    schemaEnemy.telegraphKind = 'NONE';
+    schemaEnemy.telegraphProgress = 0;
+    schemaEnemy.telegraphAngle = facingAngleRad;
+    schemaEnemy.telegraphRangePx = spec.weapon.rangePx;
+    schemaEnemy.hasDefensiveBuff = false;
+    schemaEnemy.isInvasionUnit = false;
+
+    state.groundEnemies.set(options.id, schemaEnemy);
+
+    const slot: GroundEnemySpawnSlotSpec = {
+      id: options.id,
+      classId: options.classId,
+      name: options.name,
+      sectorLabel: options.allowInsideHangar
+        ? 'Hangar Principal (Ocupado)'
+        : 'Corredor Central',
+      deploymentZone: 'INTERIOR',
+      spawnX: options.spawnX,
+      spawnY: options.spawnY,
+      guardAngleRad: facingAngleRad,
+      patrolWaypoints,
+      coverPoints: patrolWaypoints.slice(0, 2),
+    };
+
+    const runtime: GroundEnemyServerRuntime = {
+      id: options.id,
+      slot,
+      spec,
+      aiState: 'PATROL',
+      animState: 'IDLE',
+      targetSessionId: '',
+      lastKnownTargetX: options.spawnX,
+      lastKnownTargetY: options.spawnY,
+      hasLastKnownTarget: false,
+      investigateRemainingMs: 0,
+      patrolWaypointIndex: 0,
+      guardPauseRemainingMs: 0,
+      attackCooldownRemainingMs: 250,
+      reloadRemainingMs: 0,
+      stunRemainingMs: 0,
+      hitFlashRemainingMs: 0,
+      retreatRemainingMs: 0,
+      dodgeCooldownRemainingMs: 900,
+      dodgeActiveRemainingMs: 0,
+      dodgeVelX: 0,
+      dodgeVelY: 0,
+      barrierCooldownRemainingMs: 1400,
+      buffCooldownRemainingMs: 900,
+      defensiveBuffRemainingMs: 0,
+      respawnRemainingMs: -1,
+      stuckTimerMs: 0,
+      lastProgressX: options.spawnX,
+      lastProgressY: options.spawnY,
+      strafeSign: this.enemies.size % 2 === 0 ? 1 : -1,
+      attackCycle: {
+        phase: 'NONE',
+        elapsedMs: 0,
+        startupMs: spec.weapon.startupMs,
+        activeWindowMs: spec.weapon.activeWindowMs,
+        recoveryMs: spec.weapon.recoveryMs,
+        lockedAimAngleRad: facingAngleRad,
+        damageAppliedInWindow: false,
+        burstShotsFired: 0,
+        nextBurstShotAtElapsedMs: 0,
+        comboStep: 0,
+      },
+      isInvasionUnit: false,
+      invasionId: '',
+      hpMultiplier: 1,
+      damageMultiplier: 1,
+      specialChannelElapsedMs: 0,
+      specialCooldownRemainingMs: 0,
+      deploymentRole: 'INTERIOR_PATROL',
+      infiltrationPhase: 'INTERIOR_ADVANCE',
+      assignedBreachId: '',
+      assignedPointId: '',
+      exteriorHoldX: options.spawnX,
+      exteriorHoldY: options.spawnY,
+      infiltrationDelayMs: 0,
+      activePatrolWaypoints: patrolWaypoints,
+      isCampaignUnit: true,
+      allowInsideHangar: options.allowInsideHangar,
+      accessPointAttackCooldownMs: 0,
     };
 
     this.enemies.set(options.id, runtime);
@@ -571,11 +877,56 @@ export class ServerGroundEnemySystem {
    * Paso principal de simulación autoritativa (20 Hz) de enemigos terrestres,
    * barreras de ingeniero, proyectiles terrestres y torretas interiores de seguridad.
    */
+  public getGroundEnemyDistributionCounts(state: ArenaRoomState): {
+    totalAlive: number;
+    exteriorAlive: number;
+    interiorAlive: number;
+    invasionTotalAlive: number;
+    invasionExteriorAlive: number;
+    invasionInteriorAlive: number;
+  } {
+    let totalAlive = 0;
+    let exteriorAlive = 0;
+    let interiorAlive = 0;
+    let invasionTotalAlive = 0;
+    let invasionExteriorAlive = 0;
+    let invasionInteriorAlive = 0;
+
+    state.groundEnemies.forEach((enemy) => {
+      if (enemy.hp <= 0) return;
+      totalAlive += 1;
+      const inside = isPointInsideStationHull(enemy.x, enemy.y);
+      if (inside) {
+        interiorAlive += 1;
+      } else {
+        exteriorAlive += 1;
+      }
+      if (enemy.isInvasionUnit) {
+        invasionTotalAlive += 1;
+        if (inside) {
+          invasionInteriorAlive += 1;
+        } else {
+          invasionExteriorAlive += 1;
+        }
+      }
+    });
+
+    return {
+      totalAlive,
+      exteriorAlive,
+      interiorAlive,
+      invasionTotalAlive,
+      invasionExteriorAlive,
+      invasionInteriorAlive,
+    };
+  }
+
   public stepGroundEnemies(
     state: ArenaRoomState,
     pilotCombatSystem: ServerPilotCombatSystem,
     deltaTimeMs: number,
-    openDoorIds: ReadonlySet<string>
+    openDoorIds: ReadonlySet<string>,
+    openBreachAccesses?: readonly ActiveOpenBreachAccess[]
   ): void {
     if (!state.stationLayoutActive) {
       return;
@@ -584,6 +935,15 @@ export class ServerGroundEnemySystem {
     if (this.enemies.size === 0) {
       this.initializeStationGroundEnemies(state);
     }
+
+    // 0. Actualizar pasajes físicos de brechas abiertas (sin asignaciones innecesarias)
+    const resolvedBreaches =
+      openBreachAccesses ?? this.openBreachAccessProvider?.() ?? [];
+    this.syncActiveBreachPassagesCache(resolvedBreaches);
+
+    // 0b. Equilibrio dinámico exterior/interior: promover reservas exteriores cuando haya brechas abiertas
+    //     y disminuya la presión interior (manteniendo siempre presencia defensiva/cerco exterior).
+    this.rebalanceExteriorAndInteriorInvaders(state, resolvedBreaches);
 
     // 1. Escalado dinámico suave de salud máxima si cambia el número de jugadores conectados
     const connectedPlayers = Math.max(1, this.countConnectedPlayers(state));
@@ -602,13 +962,13 @@ export class ServerGroundEnemySystem {
       const enemy = state.groundEnemies.get(rt.id);
       if (!enemy) return;
 
-      // Si fue derrotado, procesar temporizador de reaparición controlada (solo unidades base, no invasoras)
+      // Si fue derrotado, procesar temporizador de reaparición controlada (solo unidades base, no invasoras ni de campaña)
       if (enemy.hp <= 0) {
         enemy.animState = 'DEATH';
         enemy.telegraphActive = false;
         enemy.vx = 0;
         enemy.vy = 0;
-        if (rt.isInvasionUnit) {
+        if (rt.isInvasionUnit || rt.isCampaignUnit) {
           return;
         }
         if (rt.respawnRemainingMs > deltaTimeMs) {
@@ -789,6 +1149,25 @@ export class ServerGroundEnemySystem {
       openDoorIds
     );
 
+    // 5a. Progresión espacial exterior -> brecha abierta -> interior para unidades invasoras
+    if (
+      rt.isInvasionUnit &&
+      rt.infiltrationPhase !== 'INTERIOR_ADVANCE'
+    ) {
+      if (
+        this.stepExteriorInvasionProgression(
+          rt,
+          enemy,
+          targetInfo,
+          deltaTimeMs,
+          dtSec,
+          openDoorIds
+        )
+      ) {
+        return;
+      }
+    }
+
     // 5b. Comportamiento dedicado del Saboteador (Etapa 5.3)
     if (rt.spec.id === 'SABOTEUR') {
       if (
@@ -831,8 +1210,20 @@ export class ServerGroundEnemySystem {
       }
     }
 
-    // 7. Si no hay piloto visible en este tick: evaluar INVESTIGATE, GUARD o PATROL
+    // 7. Si no hay piloto visible en este tick: evaluar ataque a puntos de acceso (Fase 3), INVESTIGATE, GUARD o PATROL
     if (!targetInfo) {
+      if (
+        this.stepCampaignAccessPointAttackBehavior(
+          state,
+          rt,
+          enemy,
+          deltaTimeMs,
+          dtSec,
+          openDoorIds
+        )
+      ) {
+        return;
+      }
       if (rt.hasLastKnownTarget && rt.investigateRemainingMs > 0) {
         rt.investigateRemainingMs = Math.max(
           0,
@@ -1117,9 +1508,12 @@ export class ServerGroundEnemySystem {
       // Francotirador sigue suavemente al objetivo durante la primera mitad del apuntado
       if (rt.spec.id === 'SNIPER' && rt.targetSessionId) {
         const target = state.players.get(rt.targetSessionId);
+        const allowHangar = Boolean(
+          this.campaignHangarCombatActive && rt.allowInsideHangar
+        );
         if (
           target &&
-          !isPilotInGroundProtectedZone(target) &&
+          !isPilotInGroundProtectedZone(target, allowHangar) &&
           cycle.elapsedMs < cycle.startupMs * 0.65
         ) {
           const desiredAngle = Math.atan2(
@@ -1196,9 +1590,12 @@ export class ServerGroundEnemySystem {
           rt.targetSessionId
         ) {
           const target = state.players.get(rt.targetSessionId);
+          const allowHangar = Boolean(
+            this.campaignHangarCombatActive && rt.allowInsideHangar
+          );
           if (
             target &&
-            !isPilotInGroundProtectedZone(target) &&
+            !isPilotInGroundProtectedZone(target, allowHangar) &&
             distanceBetween(enemy.x, enemy.y, target.x, target.y) <=
               w.rangePx + 18
           ) {
@@ -1257,8 +1654,11 @@ export class ServerGroundEnemySystem {
       label: w.name,
     });
 
+    const allowHangar = Boolean(
+      this.campaignHangarCombatActive && rt.allowInsideHangar
+    );
     state.players.forEach((player) => {
-      if (isPilotInGroundProtectedZone(player)) {
+      if (isPilotInGroundProtectedZone(player, allowHangar)) {
         return;
       }
 
@@ -1281,7 +1681,8 @@ export class ServerGroundEnemySystem {
           enemy.y,
           player.x,
           player.y,
-          openDoorIds
+          openDoorIds,
+          this.activeOpenBreachPassages
         )
       ) {
         return;
@@ -1354,13 +1755,14 @@ export class ServerGroundEnemySystem {
     const spawnY = enemy.y + Math.sin(baseAngle) * muzzleDist;
 
     if (
-      !isPointInsideStationHull(spawnX, spawnY) ||
+      !isPointInsideGroundCombatBounds(spawnX, spawnY) ||
       isSegmentBlockedByStationObstacle(
         enemy.x,
         enemy.y,
         spawnX,
         spawnY,
-        openDoorIds
+        openDoorIds,
+        this.activeOpenBreachPassages
       )
     ) {
       return;
@@ -1458,16 +1860,22 @@ export class ServerGroundEnemySystem {
       const stepDist = distanceBetween(prevX, prevY, nextX, nextY);
       meta.traveledPx += stepDist;
 
+      const shooterRtForZone = this.enemies.get(meta.ownerEnemyId);
+      const allowHangarProjectile = Boolean(
+        this.campaignHangarCombatActive && shooterRtForZone?.allowInsideHangar
+      );
+
       // No permitir que proyectiles enemigos entren en zonas protegidas ni atraviesen paredes/puertas cerradas
       if (
-        !isPointInsideStationHull(nextX, nextY) ||
-        isPointInGroundProtectedZone(nextX, nextY) ||
+        !isPointInsideGroundCombatBounds(nextX, nextY) ||
+        (!allowHangarProjectile && isPointInGroundProtectedZone(nextX, nextY)) ||
         isSegmentBlockedByStationObstacle(
           prevX,
           prevY,
           nextX,
           nextY,
-          openDoorIds
+          openDoorIds,
+          this.activeOpenBreachPassages
         )
       ) {
         this.hooks.onCombatEvent({
@@ -1487,7 +1895,10 @@ export class ServerGroundEnemySystem {
 
       let hitPilot = false;
       state.players.forEach((player) => {
-        if (hitPilot || isPilotInGroundProtectedZone(player)) {
+        if (
+          hitPilot ||
+          isPilotInGroundProtectedZone(player, allowHangarProjectile)
+        ) {
           return;
         }
         const dist = distanceBetween(proj.x, proj.y, player.x, player.y);
@@ -1631,14 +2042,15 @@ export class ServerGroundEnemySystem {
           enemy.y + Math.sin(targetInfo.angleToTarget) * deployDist;
 
         if (
-          isPointInsideStationHull(bx, by) &&
+          isPointInsideGroundCombatBounds(bx, by) &&
           !isPointInGroundProtectedZone(bx, by) &&
           !isSegmentBlockedByStationObstacle(
             enemy.x,
             enemy.y,
             bx,
             by,
-            openDoorIds
+            openDoorIds,
+            this.activeOpenBreachPassages
           )
         ) {
           rt.barrierCooldownRemainingMs =
@@ -1802,7 +2214,10 @@ export class ServerGroundEnemySystem {
     const attacker = attackerSessionId
       ? state.players.get(attackerSessionId)
       : undefined;
-    if (attacker && !isPilotInGroundProtectedZone(attacker)) {
+    const allowHangar = Boolean(
+      this.campaignHangarCombatActive && rt.allowInsideHangar
+    );
+    if (attacker && !isPilotInGroundProtectedZone(attacker, allowHangar)) {
       rt.targetSessionId = attacker.sessionId;
       rt.lastKnownTargetX = attacker.x;
       rt.lastKnownTargetY = attacker.y;
@@ -1823,7 +2238,17 @@ export class ServerGroundEnemySystem {
         knockbackPx * Math.max(0.1, 1 - rt.spec.knockbackResistance);
       const nextX = enemy.x + Math.cos(hitAngleRad) * effectiveKb;
       const nextY = enemy.y + Math.sin(hitAngleRad) * effectiveKb;
-      this.applyValidatedEnemyPosition(enemy, nextX, nextY, openDoorIds);
+      this.applyValidatedEnemyPosition(
+        enemy,
+        nextX,
+        nextY,
+        openDoorIds,
+        0,
+        0,
+        rt.spec.radiusPx,
+        false,
+        allowHangar
+      );
     }
 
     this.hooks.onCombatEvent({
@@ -1844,9 +2269,10 @@ export class ServerGroundEnemySystem {
       enemy.animState = 'DEATH';
       enemy.vx = 0;
       enemy.vy = 0;
-      rt.respawnRemainingMs = rt.isInvasionUnit
-        ? -1
-        : GROUND_ENEMY_AI_CONFIG.defaultRespawnDelayMs;
+      rt.respawnRemainingMs =
+        rt.isInvasionUnit || rt.isCampaignUnit
+          ? -1
+          : GROUND_ENEMY_AI_CONFIG.defaultRespawnDelayMs;
 
       if (attacker && this.hooks.onEnemyDefeatedReward) {
         this.hooks.onEnemyDefeatedReward(
@@ -1858,11 +2284,13 @@ export class ServerGroundEnemySystem {
         );
       }
 
+      const deathToken = `${enemy.id}:death-${this.nextDeathSeq++}`;
       this.hooks.onGroundEnemyDefeated?.(
         state,
         enemy,
         attacker,
-        rt.isInvasionUnit
+        rt.isInvasionUnit,
+        deathToken
       );
 
       this.hooks.onCombatEvent({
@@ -1967,8 +2395,11 @@ export class ServerGroundEnemySystem {
       score: number;
     } | null = null;
 
+    const allowHangar = Boolean(
+      this.campaignHangarCombatActive && rt.allowInsideHangar
+    );
     state.players.forEach((player) => {
-      if (isPilotInGroundProtectedZone(player)) {
+      if (isPilotInGroundProtectedZone(player, allowHangar)) {
         return;
       }
       if (player.economy.pilotIncapacitated) {
@@ -1990,7 +2421,8 @@ export class ServerGroundEnemySystem {
         enemy.y,
         player.x,
         player.y,
-        openDoorIds
+        openDoorIds,
+        this.activeOpenBreachPassages
       );
       const hasLineOfSight = !blockedByWallOrDoor;
 
@@ -2041,13 +2473,311 @@ export class ServerGroundEnemySystem {
     return bestPt;
   }
 
+  private rebalanceExteriorAndInteriorInvaders(
+    state: ArenaRoomState,
+    openBreaches: readonly ActiveOpenBreachAccess[]
+  ): void {
+    if (openBreaches.length === 0) return;
+
+    let totalInvaders = 0;
+    let committedInfiltrators = 0;
+    const exteriorHoldCandidates: GroundEnemyServerRuntime[] = [];
+
+    this.enemies.forEach((rt) => {
+      if (!rt.isInvasionUnit) return;
+      const enemy = state.groundEnemies.get(rt.id);
+      if (!enemy || enemy.hp <= 0) return;
+      totalInvaders += 1;
+      const isAlreadyAssignedToInfiltrate =
+        rt.infiltrationPhase === 'INTERIOR_ADVANCE' ||
+        rt.infiltrationPhase === 'ENTERING_BREACH' ||
+        (rt.infiltrationPhase === 'EXTERIOR_STAGING' &&
+          rt.deploymentRole !== 'EXTERIOR_HOLD') ||
+        isPointInsideStationHull(enemy.x, enemy.y);
+
+      if (isAlreadyAssignedToInfiltrate) {
+        committedInfiltrators += 1;
+      } else {
+        exteriorHoldCandidates.push(rt);
+      }
+    });
+
+    if (totalInvaders === 0 || exteriorHoldCandidates.length === 0) return;
+
+    // Equilibrio dinámico: ~55% infiltra hacia el interior y ~45% mantiene presión exterior
+    const targetInfiltrators =
+      totalInvaders <= 1
+        ? totalInvaders
+        : Math.max(1, Math.min(totalInvaders - 1, Math.round(totalInvaders * 0.55)));
+
+    let needed = targetInfiltrators - committedInfiltrators;
+    if (needed <= 0) return;
+
+    // Priorizar unidades especiales y de asalto para cruzar primero; dejar Sniper/Soporte en cerco exterior
+    exteriorHoldCandidates.sort((a, b) => {
+      const score = (r: GroundEnemyServerRuntime): number => {
+        if (r.deploymentRole === 'SPECIAL_FLANKER') return 0;
+        if (r.deploymentRole === 'BREACH_INFILTRATOR') return 1;
+        if (r.spec.id === 'ASSAULTER' || r.spec.id === 'SHOTGUNNER' || r.spec.id === 'HEAVY') return 2;
+        if (r.spec.id === 'RIFLEMAN') return 3;
+        return 4;
+      };
+      return score(a) - score(b);
+    });
+
+    for (const candidate of exteriorHoldCandidates) {
+      if (needed <= 0) break;
+      if (candidate.infiltrationDelayMs > 0 && candidate.infiltrationPhase === 'EXTERIOR_STAGING') {
+        continue;
+      }
+      candidate.infiltrationPhase = 'ENTERING_BREACH';
+      if (candidate.deploymentRole === 'EXTERIOR_HOLD') {
+        candidate.deploymentRole = 'BREACH_INFILTRATOR';
+      }
+      needed -= 1;
+    }
+  }
+
+  /**
+   * Calcula un punto intermedio exterior seguro alrededor de las esquinas NO / NE del casco
+   * para que las unidades exteriores se desplacen entre brechas sin atascarse en las aristas.
+   */
+  private computeExteriorPerimeterWaypoint(
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number
+  ): { x: number; y: number } {
+    const westEdge = STATION_HULL_RECT.minX - 20;
+    const eastEdge = STATION_HULL_RECT.maxX + 20;
+    const northEdge = STATION_HULL_RECT.minY - 20;
+
+    const fromSide =
+      fromX < westEdge ? 'W' : fromX > eastEdge ? 'E' : fromY < northEdge ? 'N' : 'C';
+    const toSide =
+      toX < westEdge ? 'W' : toX > eastEdge ? 'E' : toY < northEdge ? 'N' : 'C';
+
+    if (fromSide === toSide || fromSide === 'C' || toSide === 'C') {
+      return { x: toX, y: toY };
+    }
+    const nwCorner = { x: STATION_HULL_RECT.minX - 135, y: STATION_HULL_RECT.minY - 145 };
+    const neCorner = { x: STATION_HULL_RECT.maxX + 135, y: STATION_HULL_RECT.minY - 145 };
+
+    if ((fromSide === 'W' && toSide === 'N') || (fromSide === 'N' && toSide === 'W')) {
+      if (distanceBetween(fromX, fromY, nwCorner.x, nwCorner.y) > 42) {
+        return nwCorner;
+      }
+      return { x: toX, y: toY };
+    }
+    if ((fromSide === 'E' && toSide === 'N') || (fromSide === 'N' && toSide === 'E')) {
+      if (distanceBetween(fromX, fromY, neCorner.x, neCorner.y) > 42) {
+        return neCorner;
+      }
+      return { x: toX, y: toY };
+    }
+    // Oeste <-> Este siempre rodea por el perímetro Norte (nunca por el Escudo Sur/Hangar)
+    if (fromSide === 'W' && toSide === 'E') {
+      return distanceBetween(fromX, fromY, nwCorner.x, nwCorner.y) > 45
+        ? nwCorner
+        : neCorner;
+    }
+    if (fromSide === 'E' && toSide === 'W') {
+      return distanceBetween(fromX, fromY, neCorner.x, neCorner.y) > 45
+        ? neCorner
+        : nwCorner;
+    }
+    return { x: toX, y: toY };
+  }
+
+  /**
+   * Gestiona la progresión espacial autoritativa de un invasor mientras se encuentra
+   * en el exterior de Aegis-Hex o cruzando una brecha abierta:
+   *  - EXTERIOR_STAGING: espera aviso de brecha / escalonamiento fuera del casco
+   *  - ENTERING_BREACH: se alinea con la abertura física de una brecha OPEN y la cruza
+   *  - EXTERIOR_HOLD: sostiene presión táctica fuera del casco y dispara por brechas si tiene LOS
+   */
+  private stepExteriorInvasionProgression(
+    rt: GroundEnemyServerRuntime,
+    enemy: GroundEnemySchema,
+    targetInfo: {
+      player: PlayerSchema;
+      distancePx: number;
+      hasLineOfSight: boolean;
+      angleToTarget: number;
+    } | null,
+    deltaTimeMs: number,
+    dtSec: number,
+    openDoorIds: ReadonlySet<string>
+  ): boolean {
+    if (rt.infiltrationDelayMs > 0) {
+      rt.infiltrationDelayMs = Math.max(0, rt.infiltrationDelayMs - deltaTimeMs);
+    }
+
+    // Si ya cruzó limpiamente el espesor del casco exterior (24px) al pasillo interior -> INTERIOR_ADVANCE
+    const cleanlyInsideHull =
+      enemy.x >= STATION_HULL_RECT.minX + 46 &&
+      enemy.x <= STATION_HULL_RECT.maxX - 46 &&
+      enemy.y >= STATION_HULL_RECT.minY + 46 &&
+      enemy.y <= STATION_HULL_RECT.maxY - 46;
+
+    if (cleanlyInsideHull) {
+      rt.infiltrationPhase = 'INTERIOR_ADVANCE';
+      rt.patrolWaypointIndex = 0;
+      rt.stuckTimerMs = 0;
+      return false;
+    }
+
+    // Buscar la brecha abierta asignada (o reasignar a otra brecha OPEN si fue sellada por jugadores)
+    let activeBreach = this.activeOpenBreachAccesses.find(
+      (b) =>
+        (rt.assignedBreachId && b.breachId === rt.assignedBreachId) ||
+        (rt.assignedPointId && b.pointId === rt.assignedPointId)
+    );
+
+    if (!activeBreach && this.activeOpenBreachAccesses.length > 0) {
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const candidate of this.activeOpenBreachAccesses) {
+        const d = distanceBetween(
+          enemy.x,
+          enemy.y,
+          candidate.exteriorEntryX,
+          candidate.exteriorEntryY
+        );
+        if (d < bestDist) {
+          bestDist = d;
+          activeBreach = candidate;
+        }
+      }
+      if (activeBreach) {
+        rt.assignedBreachId = activeBreach.breachId;
+        rt.assignedPointId = activeBreach.pointId;
+        rt.activePatrolWaypoints = activeBreach.patrolRoute;
+      }
+    }
+
+    // Si el rol es EXTERIOR_HOLD y tiene LOS válida dentro de su alcance óptimo, permitir fuego de supresión
+    if (
+      rt.infiltrationPhase === 'EXTERIOR_HOLD' &&
+      targetInfo &&
+      targetInfo.hasLineOfSight &&
+      targetInfo.distancePx <= rt.spec.preferredMaxRangePx
+    ) {
+      return false;
+    }
+
+    // Transición desde staging a cruce cuando su brecha abre y termina su escalonamiento
+    if (
+      rt.infiltrationPhase === 'EXTERIOR_STAGING' &&
+      activeBreach &&
+      rt.infiltrationDelayMs <= 0 &&
+      rt.deploymentRole !== 'EXTERIOR_HOLD'
+    ) {
+      rt.infiltrationPhase = 'ENTERING_BREACH';
+    }
+
+    // Si está cruzando la brecha abierta
+    if (rt.infiltrationPhase === 'ENTERING_BREACH') {
+      if (!activeBreach) {
+        // Todas las brechas han sido selladas: mantener presión exterior sin atravesar el casco
+        rt.infiltrationPhase = 'EXTERIOR_HOLD';
+      } else {
+        const inPassage = isPointInsideAnyBreachPassage(
+          enemy.x,
+          enemy.y,
+          [activeBreach.hullOpeningRect],
+          0
+        );
+        const distToExteriorEntry = distanceBetween(
+          enemy.x,
+          enemy.y,
+          activeBreach.exteriorEntryX,
+          activeBreach.exteriorEntryY
+        );
+
+        let navTargetX = activeBreach.exteriorEntryX;
+        let navTargetY = activeBreach.exteriorEntryY;
+        if (inPassage || distToExteriorEntry <= 34 || isPointInsideStationHull(enemy.x, enemy.y)) {
+          navTargetX = activeBreach.interiorEntryX;
+          navTargetY = activeBreach.interiorEntryY;
+        } else {
+          const perimWp = this.computeExteriorPerimeterWaypoint(
+            enemy.x,
+            enemy.y,
+            activeBreach.exteriorEntryX,
+            activeBreach.exteriorEntryY
+          );
+          navTargetX = perimWp.x;
+          navTargetY = perimWp.y;
+        }
+
+        this.transitionAIState(rt, enemy, 'APPROACH');
+        this.steerEnemyTowards(
+          enemy,
+          rt,
+          navTargetX,
+          navTargetY,
+          rt.spec.runSpeedPxPerSec,
+          dtSec,
+          openDoorIds
+        );
+        enemy.animState = rt.hitFlashRemainingMs > 0 ? 'HIT' : 'RUN';
+        return true;
+      }
+    }
+
+    // EXTERIOR_STAGING o EXTERIOR_HOLD: mantenerse en posición táctica exterior mirando hacia el casco
+    const holdDist = distanceBetween(
+      enemy.x,
+      enemy.y,
+      rt.exteriorHoldX,
+      rt.exteriorHoldY
+    );
+    if (holdDist > 26) {
+      const perimWp = this.computeExteriorPerimeterWaypoint(
+        enemy.x,
+        enemy.y,
+        rt.exteriorHoldX,
+        rt.exteriorHoldY
+      );
+      this.transitionAIState(rt, enemy, 'PATROL');
+      this.steerEnemyTowards(
+        enemy,
+        rt,
+        perimWp.x,
+        perimWp.y,
+        rt.spec.walkSpeedPxPerSec,
+        dtSec,
+        openDoorIds
+      );
+      enemy.animState = rt.hitFlashRemainingMs > 0 ? 'HIT' : 'WALK';
+      return true;
+    }
+
+    const ptSpec = rt.assignedPointId
+      ? STATION_INFILTRATION_POINT_BY_ID[rt.assignedPointId]
+      : undefined;
+    const faceAngle = ptSpec
+      ? Math.atan2(ptSpec.breachY - enemy.y, ptSpec.breachX - enemy.x)
+      : rt.slot.guardAngleRad;
+    this.transitionAIState(rt, enemy, 'GUARD');
+    enemy.facingAngle = faceAngle;
+    enemy.aimAngle = faceAngle;
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.animState = rt.hitFlashRemainingMs > 0 ? 'HIT' : 'IDLE';
+    return true;
+  }
+
   private stepPatrolBehavior(
     enemy: GroundEnemySchema,
     rt: GroundEnemyServerRuntime,
     dtSec: number,
     openDoorIds: ReadonlySet<string>
   ): void {
-    const waypoints = rt.slot.patrolWaypoints;
+    const waypoints =
+      rt.activePatrolWaypoints.length > 0
+        ? rt.activePatrolWaypoints
+        : rt.slot.patrolWaypoints;
     if (waypoints.length === 0) {
       this.transitionAIState(rt, enemy, 'GUARD');
       enemy.animState = 'IDLE';
@@ -2060,9 +2790,9 @@ export class ServerGroundEnemySystem {
     const wp = waypoints[rt.patrolWaypointIndex % waypoints.length];
     const dist = distanceBetween(enemy.x, enemy.y, wp.x, wp.y);
 
-    if (dist <= 20) {
+    if (dist <= 24) {
       rt.patrolWaypointIndex = (rt.patrolWaypointIndex + 1) % waypoints.length;
-      rt.guardPauseRemainingMs = 950;
+      rt.guardPauseRemainingMs = rt.isInvasionUnit ? 420 : 950;
       this.transitionAIState(rt, enemy, 'GUARD');
       enemy.animState = 'IDLE';
       enemy.vx = 0;
@@ -2070,16 +2800,136 @@ export class ServerGroundEnemySystem {
       return;
     }
 
+    // Recuperación anti-atasco en puertas bloqueadas o esquinas: avanzar al siguiente waypoint
+    if (rt.stuckTimerMs >= 950 && waypoints.length > 1) {
+      rt.patrolWaypointIndex = (rt.patrolWaypointIndex + 1) % waypoints.length;
+      rt.stuckTimerMs = 0;
+      rt.strafeSign = rt.strafeSign === 1 ? -1 : 1;
+    }
+
     this.steerEnemyTowards(
       enemy,
       rt,
       wp.x,
       wp.y,
-      rt.spec.walkSpeedPxPerSec,
+      rt.isInvasionUnit ? rt.spec.runSpeedPxPerSec * 0.86 : rt.spec.walkSpeedPxPerSec,
       dtSec,
       openDoorIds
     );
     enemy.animState = rt.hitFlashRemainingMs > 0 ? 'HIT' : 'WALK';
+  }
+
+  /**
+   * Fase 3 de Campaña: permite a enemigos terrestres (especialmente unidades exteriores o
+   * sin objetivo piloto activo) aproximarse a un punto de acceso (puerta, brecha o conducto)
+   * y atacarlo progresivamente hasta romperlo para infiltrarse.
+   */
+  private stepCampaignAccessPointAttackBehavior(
+    state: ArenaRoomState,
+    rt: GroundEnemyServerRuntime,
+    enemy: GroundEnemySchema,
+    deltaTimeMs: number,
+    dtSec: number,
+    openDoorIds: ReadonlySet<string>
+  ): boolean {
+    if (!this.campaignAccessPointProvider || !this.onAttackCampaignAccessPoint) {
+      return false;
+    }
+    if (rt.allowInsideHangar) {
+      return false;
+    }
+
+    const targets = this.campaignAccessPointProvider();
+    if (targets.length === 0) {
+      return false;
+    }
+
+    const enemyIsInside = isPointInsideStationHull(enemy.x, enemy.y);
+    let bestTarget: GroundEnemyAccessPointTarget | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const ap of targets) {
+      // Unidades exteriores atacan accesos del casco exterior; unidades interiores atacan puertas de seguridad
+      if (enemyIsInside && ap.isExteriorHullAccess) continue;
+      if (!enemyIsInside && !ap.isExteriorHullAccess) continue;
+      const dist = distanceBetween(
+        enemy.x,
+        enemy.y,
+        ap.exteriorApproachX,
+        ap.exteriorApproachY
+      );
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestTarget = ap;
+      }
+    }
+
+    if (!bestTarget || bestDist > 680) {
+      return false;
+    }
+
+    if (rt.accessPointAttackCooldownMs && rt.accessPointAttackCooldownMs > 0) {
+      rt.accessPointAttackCooldownMs = Math.max(
+        0,
+        rt.accessPointAttackCooldownMs - deltaTimeMs
+      );
+    }
+
+    const attackStandX = bestTarget.exteriorApproachX;
+    const attackStandY = bestTarget.exteriorApproachY;
+    const distToStand = distanceBetween(
+      enemy.x,
+      enemy.y,
+      attackStandX,
+      attackStandY
+    );
+
+    if (distToStand > 76) {
+      const wp = enemyIsInside
+        ? { x: attackStandX, y: attackStandY }
+        : this.computeExteriorPerimeterWaypoint(
+            enemy.x,
+            enemy.y,
+            attackStandX,
+            attackStandY
+          );
+      this.transitionAIState(rt, enemy, 'APPROACH');
+      this.steerEnemyTowards(
+        enemy,
+        rt,
+        wp.x,
+        wp.y,
+        rt.spec.walkSpeedPxPerSec * 1.15,
+        dtSec,
+        openDoorIds
+      );
+      enemy.animState = rt.hitFlashRemainingMs > 0 ? 'HIT' : 'RUN';
+      return true;
+    }
+
+    const faceAngle = Math.atan2(
+      bestTarget.y - enemy.y,
+      bestTarget.x - enemy.x
+    );
+    enemy.facingAngle = faceAngle;
+    enemy.aimAngle = faceAngle;
+    enemy.vx = 0;
+    enemy.vy = 0;
+    this.transitionAIState(rt, enemy, 'COMBAT');
+
+    if ((rt.accessPointAttackCooldownMs ?? 0) <= 0) {
+      rt.accessPointAttackCooldownMs = 1550;
+      enemy.animState = 'ATTACK';
+      const breachDmg =
+        rt.spec.id === 'DEMOLITION'
+          ? 28
+          : rt.spec.id === 'HEAVY'
+            ? 20
+            : 14;
+      this.onAttackCampaignAccessPoint(state, bestTarget.id, breachDmg, enemy.id);
+    } else {
+      enemy.animState = 'PREPARE';
+    }
+    return true;
   }
 
   private steerEnemyTowards(
@@ -2091,11 +2941,17 @@ export class ServerGroundEnemySystem {
     dtSec: number,
     openDoorIds: ReadonlySet<string>
   ): void {
-    // Evitar nunca dirigir al enemigo dentro del Hangar protegido
-    const safeTargetY = Math.min(
-      targetY,
-      GROUND_PROTECTED_HANGAR_RECT.minY - 26
+    const allowInsideHangar = Boolean(
+      this.campaignHangarCombatActive && rt.allowInsideHangar
     );
+    // Evitar dirigir al enemigo dentro del Hangar protegido salvo intrusos autorizados de Fase 2
+    const inHangarXSpan =
+      !allowInsideHangar &&
+      targetX >= GROUND_PROTECTED_HANGAR_RECT.minX - 30 &&
+      targetX <= GROUND_PROTECTED_HANGAR_RECT.maxX + 30;
+    const safeTargetY = inHangarXSpan
+      ? Math.min(targetY, GROUND_PROTECTED_HANGAR_RECT.minY - 26)
+      : targetY;
     const angle = Math.atan2(safeTargetY - enemy.y, targetX - enemy.x);
     let vx = Math.cos(angle) * speedPxPerSec;
     let vy = Math.sin(angle) * speedPxPerSec;
@@ -2113,7 +2969,7 @@ export class ServerGroundEnemySystem {
         const slideAngle = angle + (Math.PI / 2) * rt.strafeSign;
         vx = Math.cos(slideAngle) * speedPxPerSec;
         vy = Math.sin(slideAngle) * speedPxPerSec;
-        if (rt.stuckTimerMs >= 750) {
+        if (rt.stuckTimerMs >= 1150) {
           rt.strafeSign = rt.strafeSign === 1 ? -1 : 1;
           rt.stuckTimerMs = 0;
         }
@@ -2139,6 +2995,12 @@ export class ServerGroundEnemySystem {
   ): void {
     const desiredX = enemy.x + vx * dtSec;
     const desiredY = enemy.y + vy * dtSec;
+    const allowBreachCrossing =
+      (rt.isInvasionUnit && rt.infiltrationPhase === 'ENTERING_BREACH') ||
+      this.activeOpenBreachPassages.length > 0;
+    const allowInsideHangar = Boolean(
+      this.campaignHangarCombatActive && rt.allowInsideHangar
+    );
     this.applyValidatedEnemyPosition(
       enemy,
       desiredX,
@@ -2146,7 +3008,9 @@ export class ServerGroundEnemySystem {
       openDoorIds,
       vx,
       vy,
-      rt.spec.radiusPx
+      rt.spec.radiusPx,
+      allowBreachCrossing,
+      allowInsideHangar
     );
   }
 
@@ -2157,10 +3021,13 @@ export class ServerGroundEnemySystem {
     openDoorIds: ReadonlySet<string>,
     vx: number = 0,
     vy: number = 0,
-    radiusPx: number = 16
+    radiusPx: number = 16,
+    allowBreachCrossing: boolean = false,
+    allowInsideHangar: boolean = false
   ): void {
-    // Nunca permitir que el enemigo entre en el Hangar Principal protegido (Y >= 3750)
+    // Nunca permitir que el enemigo entre en el Hangar Principal protegido (salvo intrusos de Fase 2)
     const clampedDesiredY =
+      !allowInsideHangar &&
       desiredX >= GROUND_PROTECTED_HANGAR_RECT.minX - 24 &&
       desiredX <= GROUND_PROTECTED_HANGAR_RECT.maxX + 24
         ? Math.min(desiredY, GROUND_PROTECTED_HANGAR_RECT.minY - 22)
@@ -2174,7 +3041,8 @@ export class ServerGroundEnemySystem {
       radiusPx,
       openDoorIds,
       vx,
-      vy
+      vy,
+      allowBreachCrossing ? this.activeOpenBreachPassages : undefined
     );
 
     enemy.x = Math.round(resolved.x * 100) / 100;
@@ -2254,6 +3122,22 @@ export class ServerGroundEnemySystem {
     enemy: GroundEnemySchema,
     connectedPlayerCount: number
   ): void {
+    // Nunca reaparecer detrás o demasiado cerca de un piloto activo
+    let pilotTooClose = false;
+    state.players.forEach((p) => {
+      if (pilotTooClose || isPilotInGroundProtectedZone(p)) return;
+      if (
+        distanceBetween(rt.slot.spawnX, rt.slot.spawnY, p.x, p.y) <
+        INVASION_SAFETY_RULES.minSpawnDistanceFromPlayerPx
+      ) {
+        pilotTooClose = true;
+      }
+    });
+    if (pilotTooClose) {
+      rt.respawnRemainingMs = 2000;
+      return;
+    }
+
     const scaledMaxHp = computeScaledGroundEnemyMaxHp(
       rt.spec.baseMaxHp,
       connectedPlayerCount
@@ -2359,11 +3243,29 @@ export class ServerGroundEnemySystem {
       rt.specialChannelElapsedMs = 0;
       enemy.telegraphActive = false;
       this.transitionAIState(rt, enemy, 'APPROACH');
+
+      // Flanqueo por corredores abiertos antes de girar hacia la terminal si aún está lejos
+      let navX = terminal.x;
+      let navY = terminal.y;
+      if (
+        distToTerminal > 260 &&
+        rt.activePatrolWaypoints.length > 0 &&
+        rt.patrolWaypointIndex < rt.activePatrolWaypoints.length
+      ) {
+        const wp = rt.activePatrolWaypoints[rt.patrolWaypointIndex];
+        if (distanceBetween(enemy.x, enemy.y, wp.x, wp.y) <= 36) {
+          rt.patrolWaypointIndex += 1;
+        } else {
+          navX = wp.x;
+          navY = wp.y;
+        }
+      }
+
       this.steerEnemyTowards(
         enemy,
         rt,
-        terminal.x,
-        terminal.y,
+        navX,
+        navY,
         rt.spec.runSpeedPxPerSec,
         dtSec,
         openDoorIds

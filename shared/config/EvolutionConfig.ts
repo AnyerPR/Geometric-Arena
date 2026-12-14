@@ -79,7 +79,23 @@ export const EVOLUTION_DEFINITIONS: readonly EvolutionDefinitionSpec[] = [
       mounts: PLAYER_BASE_CONFIG.defaultMounts,
       projectileSpec: KINETIC_PULSE_PROJECTILE_CONFIG,
     },
-    specialAbilities: [],
+    specialAbilities: [
+      {
+        id: 'ability-kinetic-impulse-base',
+        kind: 'KINETIC_IMPULSE',
+        name: 'Impulso Cinético',
+        description:
+          'Impulso corto en la dirección de movimiento con aumento temporal de velocidad (+38%) y desplazamiento controlado sobre enemigos ligeros.',
+        tier: 1,
+        durationMs: 1400,
+        cooldownMs: 5500,
+        speedMultiplier: 1.38,
+        impulseSpeedPxPerSec: 620,
+        impulseBurstMs: 280,
+        knockbackForcePxPerSec: 460,
+        collisionDamage: 12,
+      },
+    ],
     graphicsAssetId: 'hull_base_vanguard_mk1',
   },
 

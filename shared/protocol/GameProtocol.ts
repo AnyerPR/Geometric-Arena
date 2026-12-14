@@ -81,6 +81,7 @@ export const PHASE1_MESSAGE_TYPES = {
   PILOT_COMBAT_ACTION: 'pilot_combat_action',
   INVASION_ACTION: 'invasion_action',
   MISSION_PROGRESSION_ACTION: 'mission_progression_action',
+  CAMPAIGN_ACTION: 'campaign_action',
   ACTION_FEEDBACK: 'action_feedback',
   COMBAT_EVENT: 'combat_event',
 } as const;
@@ -319,6 +320,16 @@ export interface MissionProgressionActionPayload {
   readonly unlockKind?: 'COSMETIC' | 'BADGE' | 'TITLE' | 'VISUAL_DESIGN';
 }
 
+export type CampaignActionKind =
+  | 'OPEN_HANGAR_DOOR'
+  | 'REPAIR_ACCESS_POINT'
+  | 'UPGRADE_ACCESS_POINT';
+
+export interface CampaignActionPayload {
+  readonly action: CampaignActionKind;
+  readonly accessPointId?: string;
+}
+
 export type EmbarkRejectionReason =
   | 'INVALID_PAYLOAD'
   | 'NOT_IN_GAME'
@@ -408,7 +419,14 @@ export type OnlineCombatEventKind =
   | 'OPERATION_PHASE_COMPLETED'
   | 'OPERATION_COMPLETED'
   | 'REPUTATION_RANK_UP'
-  | 'CONTRACT_COMPLETED';
+  | 'CONTRACT_COMPLETED'
+  | 'CAMPAIGN_KEY_OBTAINED'
+  | 'CAMPAIGN_DOOR_UNLOCKED'
+  | 'CAMPAIGN_PHASE_COMPLETED'
+  | 'CAMPAIGN_ACCESS_UNDER_ATTACK'
+  | 'CAMPAIGN_ACCESS_BROKEN'
+  | 'CAMPAIGN_ACCESS_REPAIRED'
+  | 'CAMPAIGN_ACCESS_UPGRADED';
 
 export interface OnlineCombatEventPayload {
   readonly eventId: string;
@@ -614,6 +632,68 @@ export function buildColyseusEndpointsFromUrl(
     wsEndpoint: `wss://${normalized}`,
     label: `https://${normalized}`,
   };
+}
+
+export function isLocalDevelopmentHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '[::1]' ||
+    lower === '::1'
+  );
+}
+
+export function isHostedProductionFrontendHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return (
+    lower === 'anyerpr.github.io' ||
+    lower.endsWith('.github.io') ||
+    lower.endsWith('.run.app')
+  );
+}
+
+export interface EndpointResolutionContext {
+  readonly configuredUrl?: string;
+  readonly hostname?: string;
+  readonly origin?: string;
+}
+
+/**
+ * Resuelve de forma determinista el backend autoritativo compartido por ColyseusClient y AccountClient:
+ *  1. Respeta `VITE_COLYSEUS_URL` si está definida.
+ *  2. En GitHub Pages (`*.github.io`) y vista previa de Google AI Studio (`*.run.app`) usa Render.
+ *  3. En `localhost` / `127.0.0.1` mantiene el servidor local independiente.
+ */
+export function resolveColyseusEndpointsForContext(
+  context: EndpointResolutionContext
+): ResolvedColyseusEndpointsSpec {
+  const configuredRaw =
+    typeof context.configuredUrl === 'string'
+      ? context.configuredUrl.trim()
+      : '';
+  if (configuredRaw.length > 0) {
+    return buildColyseusEndpointsFromUrl(configuredRaw);
+  }
+
+  const hostname =
+    typeof context.hostname === 'string' ? context.hostname.trim() : '';
+  const origin =
+    typeof context.origin === 'string' ? context.origin.trim() : '';
+
+  if (hostname && isHostedProductionFrontendHostname(hostname)) {
+    return buildColyseusEndpointsFromUrl(DEFAULT_PRODUCTION_COLYSEUS_URL);
+  }
+
+  if (hostname && isLocalDevelopmentHostname(hostname)) {
+    return buildColyseusEndpointsFromUrl(origin || 'http://localhost:3000');
+  }
+
+  if (origin) {
+    return buildColyseusEndpointsFromUrl(origin);
+  }
+
+  return buildColyseusEndpointsFromUrl('http://localhost:3000');
 }
 
 /**
