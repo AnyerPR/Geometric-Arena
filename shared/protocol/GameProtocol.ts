@@ -79,6 +79,7 @@ export const PHASE1_MESSAGE_TYPES = {
   COMMUNICATIONS_ACTION: 'communications_action',
   OPERATIONS_ACTION: 'operations_action',
   PILOT_COMBAT_ACTION: 'pilot_combat_action',
+  SHIP_COMBAT_ACTION: 'ship_combat_action',
   INVASION_ACTION: 'invasion_action',
   MISSION_PROGRESSION_ACTION: 'mission_progression_action',
   CAMPAIGN_ACTION: 'campaign_action',
@@ -120,6 +121,18 @@ export interface PilotCombatActionPayload {
   readonly moveX?: number;
   readonly moveY?: number;
   readonly targetId?: string;
+}
+
+export type ShipCombatActionKind =
+  | 'MELEE_ATTACK'
+  | 'LAUNCH_STUN_GRENADE'
+  | 'DEPLOY_STUN_MINE';
+
+export interface ShipCombatActionPayload {
+  readonly action: ShipCombatActionKind;
+  readonly aimAngle?: number;
+  readonly targetWorldX?: number;
+  readonly targetWorldY?: number;
 }
 
 export interface SelectEvolutionPayload {
@@ -426,7 +439,16 @@ export type OnlineCombatEventKind =
   | 'CAMPAIGN_ACCESS_UNDER_ATTACK'
   | 'CAMPAIGN_ACCESS_BROKEN'
   | 'CAMPAIGN_ACCESS_REPAIRED'
-  | 'CAMPAIGN_ACCESS_UPGRADED';
+  | 'CAMPAIGN_ACCESS_UPGRADED'
+  | 'CAMPAIGN_DROPSHIP_ARRIVING'
+  | 'CAMPAIGN_DROPSHIP_DEPLOYING'
+  | 'CAMPAIGN_DROPSHIP_DESTROYED'
+  | 'SHIP_MELEE_SLASH'
+  | 'STUN_GRENADE_LAUNCHED'
+  | 'STUN_GRENADE_DETONATED'
+  | 'STUN_MINE_DEPLOYED'
+  | 'STUN_MINE_DETONATED'
+  | 'ENEMY_STUNNED';
 
 export interface OnlineCombatEventPayload {
   readonly eventId: string;
@@ -456,6 +478,10 @@ export interface OnlineCombatEventPayload {
   readonly shieldBroken?: boolean;
   readonly label?: string;
   readonly weaponId?: string;
+  readonly comboStep?: number;
+  readonly isHeavyFinisher?: boolean;
+  readonly isMeleeHit?: boolean;
+  readonly stunDurationMs?: number;
 }
 
 export type OnlineCombatEventInput = Omit<OnlineCombatEventPayload, 'eventId'>;

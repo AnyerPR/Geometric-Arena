@@ -11,6 +11,7 @@
 
 import { type GroundEnemyClassId } from './GroundEnemyConfig';
 import { type AxisAlignedRect } from './SpaceStationConfig';
+import { type EnemyArchetypeId } from '../types/SimulationTypes';
 
 // ============================================================================
 // TIPOS BASE DEL SISTEMA DE MISIONES POR FASES (EXTENSIBLE)
@@ -150,6 +151,35 @@ export interface CampaignBannerSnapshot {
   readonly createdAtMs: number;
 }
 
+export type CampaignDropshipState =
+  | 'APPROACHING'
+  | 'POSITIONING'
+  | 'OPENING_HATCH'
+  | 'DEPLOYING'
+  | 'RETREATING'
+  | 'DESTROYED';
+
+export interface CampaignDropshipSnapshot {
+  readonly id: string;
+  readonly enemyId: string;
+  readonly name: string;
+  readonly targetAccessPointId: string;
+  readonly targetAccessCode: string;
+  readonly state: CampaignDropshipState;
+  readonly x: number;
+  readonly y: number;
+  readonly hullRotation: number;
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly hatchOpenProgress: number;
+  readonly troopsTotal: number;
+  readonly troopsDeployed: number;
+  readonly linkedEnemyIds: readonly string[];
+  readonly destroyedBeforeDisembark: boolean;
+  readonly dockX: number;
+  readonly dockY: number;
+}
+
 export interface CampaignHudStateSnapshot {
   readonly active: boolean;
   readonly campaignId: string;
@@ -162,6 +192,7 @@ export interface CampaignHudStateSnapshot {
   readonly phaseProgressTarget: number;
   readonly phases: readonly CampaignPhaseSnapshot[];
   readonly accessPoints: readonly CampaignAccessPointSnapshot[];
+  readonly dropships: readonly CampaignDropshipSnapshot[];
   readonly lastBanner: CampaignBannerSnapshot | null;
 }
 
@@ -189,8 +220,79 @@ export const CAMPAIGN_HANGAR_DOOR_IDS: readonly string[] = [
 export const CAMPAIGN_PHASE_1_REQUIRED_KILLS = 3;
 
 /**
- * 8 puntos de aparición válidos FUERA del Hangar (Rotonda Central y Avenida Central-Sur, Y: 3175..3305),
- * despejados de muros, puertas y zonas protegidas, orientados hacia las alas y la compuerta del Hangar.
+ * 8 puntos de aparición iniciales en el ESPACIO EXTERIOR cerca de Aegis-Hex (al sur del
+ * Escudo Magnético Sur, Y: 4520..4700, X: 2860..3540), orientados al norte (-PI/2) hacia la estación.
+ * Todos los jugadores comienzan pilotando su propia nave en estas coordenadas exteriores.
+ */
+export const CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS: ReadonlyArray<{
+  readonly x: number;
+  readonly y: number;
+  readonly angleRad: number;
+}> = [
+  { x: 3200, y: 4540, angleRad: -Math.PI / 2 },
+  { x: 3040, y: 4560, angleRad: -Math.PI / 2 },
+  { x: 3360, y: 4560, angleRad: -Math.PI / 2 },
+  { x: 2880, y: 4610, angleRad: -Math.PI / 2 },
+  { x: 3520, y: 4610, angleRad: -Math.PI / 2 },
+  { x: 3200, y: 4690, angleRad: -Math.PI / 2 },
+  { x: 3020, y: 4700, angleRad: -Math.PI / 2 },
+  { x: 3380, y: 4700, angleRad: -Math.PI / 2 },
+];
+
+export function getCampaignExteriorShipSpawn(slotIndex: number): {
+  x: number;
+  y: number;
+  initialAngle: number;
+} {
+  const safeIdx =
+    ((Math.floor(slotIndex) % CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS.length) +
+      CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS.length) %
+    CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS.length;
+  const pt = CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS[safeIdx];
+  return { x: pt.x, y: pt.y, initialAngle: pt.angleRad };
+}
+
+/**
+ * Especificación de los 3 enemigos espaciales de Fase 1 en el espacio exterior frente a Aegis-Hex.
+ */
+export interface CampaignSpaceEnemySpawnSpec {
+  readonly id: string;
+  readonly archetypeId: EnemyArchetypeId;
+  readonly name: string;
+  readonly x: number;
+  readonly y: number;
+  readonly initialAngle: number;
+}
+
+export const CAMPAIGN_PHASE_1_SPACE_ENEMY_SPECS: readonly CampaignSpaceEnemySpawnSpec[] = [
+  {
+    id: 'CAMP-P1-SPACE-1',
+    archetypeId: 'SENTINEL_SCOUT',
+    name: 'Centinela de Bloqueo Sur-Oeste',
+    x: 2820,
+    y: 4920,
+    initialAngle: -Math.PI / 2,
+  },
+  {
+    id: 'CAMP-P1-SPACE-2',
+    archetypeId: 'VANGUARD_STRIKER',
+    name: 'Asaltante de Bloqueo Central',
+    x: 3200,
+    y: 5040,
+    initialAngle: -Math.PI / 2,
+  },
+  {
+    id: 'CAMP-P1-SPACE-3',
+    archetypeId: 'INTERCEPTOR_VELOZ',
+    name: 'Interceptor de Bloqueo Sur-Este',
+    x: 3580,
+    y: 4920,
+    initialAngle: -Math.PI / 2,
+  },
+];
+
+/**
+ * Puntos de referencia interiores fuera del Hangar (conservados por compatibilidad de rutas).
  */
 export const CAMPAIGN_OUTSIDE_HANGAR_SPAWN_POINTS: ReadonlyArray<{
   readonly x: number;
@@ -346,16 +448,17 @@ export const CAMPAIGN_PHASE_DEFINITIONS: readonly CampaignPhaseDefinition[] = [
     name: 'Acceso al Hangar',
     shortTitle: 'Fase 1 · Llave del Hangar',
     description:
-      'El Hangar Principal está sellado. Elimina 3 enemigos terrestres en la estación para recuperar la llave autorizada.',
+      'El Escudo Magnético del Hangar está sellado. Derrota a 3 enemigos en el espacio exterior con tu nave para obtener la llave de acceso.',
     requiredObjectives: [
       {
-        id: 'OBJ_DEFEAT_3_GROUND_ENEMIES',
+        id: 'OBJ_DEFEAT_3_SPACE_ENEMIES',
         title: 'Consigue la llave del hangar',
-        description: 'Derrota a 3 enemigos terrestres para obtener la llave de acceso.',
+        description:
+          'Derrota a 3 enemigos en el espacio exterior pilotando tu nave para desbloquear el Hangar.',
         targetCount: CAMPAIGN_PHASE_1_REQUIRED_KILLS,
       },
     ],
-    completionCondition: '3 bajas terrestres válidas confirmadas por el servidor.',
+    completionCondition: '3 bajas espaciales válidas confirmadas por el servidor.',
     rewards: {
       xp: 90,
       parts: 20,
@@ -371,17 +474,18 @@ export const CAMPAIGN_PHASE_DEFINITIONS: readonly CampaignPhaseDefinition[] = [
     name: 'Liberar el Hangar',
     shortTitle: 'Fase 2 · Liberar el Hangar',
     description:
-      'Abre la compuerta del Hangar con la llave y elimina por completo a la fuerza de intrusos que ocupa las bahías.',
+      'Entra al Hangar Principal con tu nave, desembarca en tu bahía [F] y elimina a los 5 invasores que ocupan el interior.',
     requiredObjectives: [
       {
         id: 'OBJ_ELIMINATE_HANGAR_INTRUDERS',
-        title: 'Elimina a todos los intrusos del hangar',
-        description: 'Neutraliza todas las amenazas asignadas dentro del Hangar Principal.',
+        title: 'Entra al Hangar y elimina a los 5 invasores',
+        description:
+          'Atraviesa el Escudo Sur con tu nave, desembarca a pie y neutraliza a los 5 invasores del Hangar.',
         targetCount: CAMPAIGN_HANGAR_INTRUDER_SPECS.length,
       },
     ],
     completionCondition:
-      'Todas las amenazas asignadas al Hangar eliminadas y verificadas por el servidor.',
+      'Todos los 5 invasores del Hangar eliminados y verificados por el servidor.',
     rewards: {
       xp: 180,
       parts: 45,
@@ -394,21 +498,21 @@ export const CAMPAIGN_PHASE_DEFINITIONS: readonly CampaignPhaseDefinition[] = [
   {
     id: 'PHASE_3_ACCESS_DEFENSE',
     order: 3,
-    name: 'Puntos de Acceso e Infiltración',
-    shortTitle: 'Fase 3 · Defensa de Accesos',
+    name: 'Defensa de Aegis-Hex',
+    shortTitle: 'Fase 3 · Naves de Asalto y Accesos',
     description:
-      'El Hangar está asegurado. Defiende, repara y mejora las puertas de seguridad, brechas del casco y conductos de Aegis-Hex.',
+      'Naves de transporte enemigas llegan desde el espacio exterior hacia las aberturas de Aegis-Hex. Destrúyelas antes del desembarque y repara o mejora los accesos.',
     requiredObjectives: [
       {
         id: 'OBJ_SECURE_ACCESS_POINTS',
-        title: 'Defiende y refuerza los accesos de la estación',
+        title: 'Intercepta naves de asalto y defiende los accesos',
         description:
-          'Mantén sellados los puntos de acceso, repáralos si sufren daño y mejóralos con recursos.',
+          'Destruye las naves enemigas antes de que desembarquen tropas y refuerza las brechas, conductos y puertas.',
         targetCount: 6,
       },
     ],
     completionCondition:
-      'Operación de defensa perimetral activa; prepara la estación para fases posteriores.',
+      'Defensa cooperativa activa contra naves de desembarque enemigas y protección de accesos.',
     rewards: {
       xp: 240,
       parts: 60,
@@ -654,6 +758,94 @@ export function safeParseCampaignJson<T>(raw: string | undefined, fallback: T): 
   }
 }
 
+// ============================================================================
+// FASE 3 — NAVES ENEMIGAS DE TRANSPORTE / DESEMBARQUE DESDE EL ESPACIO EXTERIOR
+// ============================================================================
+
+export interface CampaignDropshipRouteSpec {
+  readonly accessPointId: string;
+  readonly spawnX: number;
+  readonly spawnY: number;
+  readonly dockX: number;
+  readonly dockY: number;
+  readonly dockAngleRad: number;
+  readonly retreatX: number;
+  readonly retreatY: number;
+  readonly deployX: number;
+  readonly deployY: number;
+  readonly squadClasses: readonly GroundEnemyClassId[];
+}
+
+export const CAMPAIGN_DROPSHIP_CONFIG = {
+  maxConcurrentDropships: 2,
+  firstWaveDelayMs: 2500,
+  waveIntervalMs: 22000,
+  approachSpeedPxPerSec: 175,
+  retreatSpeedPxPerSec: 230,
+  positioningDurationMs: 1400,
+  hatchOpenDurationMs: 1800,
+  deployIntervalMs: 950,
+  hatchCloseDurationMs: 700,
+  destroyedRetentionMs: 5000,
+  baseHp: 210,
+  hullRadiusPx: 44,
+} as const;
+
+export const CAMPAIGN_DROPSHIP_ROUTES: readonly CampaignDropshipRouteSpec[] = [
+  {
+    accessPointId: 'AP-BREACH-NW',
+    spawnX: 1120,
+    spawnY: 2180,
+    dockX: 1790,
+    dockY: 2180,
+    dockAngleRad: 0,
+    retreatX: 920,
+    retreatY: 2180,
+    deployX: 1885,
+    deployY: 2180,
+    squadClasses: ['ASSAULTER', 'RIFLEMAN', 'HEAVY'],
+  },
+  {
+    accessPointId: 'AP-BREACH-NE',
+    spawnX: 5280,
+    spawnY: 2180,
+    dockX: 4610,
+    dockY: 2180,
+    dockAngleRad: Math.PI,
+    retreatX: 5480,
+    retreatY: 2180,
+    deployX: 4515,
+    deployY: 2180,
+    squadClasses: ['SHOTGUNNER', 'ASSAULTER', 'RIFLEMAN'],
+  },
+  {
+    accessPointId: 'AP-DUCT-NW',
+    spawnX: 2770,
+    spawnY: 1220,
+    dockX: 2770,
+    dockY: 1890,
+    dockAngleRad: Math.PI / 2,
+    retreatX: 2770,
+    retreatY: 1020,
+    deployX: 2770,
+    deployY: 1990,
+    squadClasses: ['ASSAULTER', 'RIFLEMAN'],
+  },
+  {
+    accessPointId: 'AP-DUCT-NE',
+    spawnX: 3630,
+    spawnY: 1220,
+    dockX: 3630,
+    dockY: 1890,
+    dockAngleRad: Math.PI / 2,
+    retreatX: 3630,
+    retreatY: 1020,
+    deployX: 3630,
+    deployY: 1990,
+    squadClasses: ['SHOTGUNNER', 'SUPPORT_ENGINEER'],
+  },
+];
+
 export const INITIAL_CAMPAIGN_HUD_STATE: CampaignHudStateSnapshot = {
   active: false,
   campaignId: CAMPAIGN_ID_ACT_1,
@@ -666,5 +858,6 @@ export const INITIAL_CAMPAIGN_HUD_STATE: CampaignHudStateSnapshot = {
   phaseProgressTarget: CAMPAIGN_PHASE_1_REQUIRED_KILLS,
   phases: [],
   accessPoints: [],
+  dropships: [],
   lastBanner: null,
 };

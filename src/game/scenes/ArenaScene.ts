@@ -18,6 +18,12 @@ import {
   TANK_AUDIO_ASSETS,
   resolveTankAudioProfile,
 } from '../config/TankAudioConfig';
+import {
+  SHIP_MELEE_CONFIG,
+  TACTICAL_LAUNCHERS_CATALOG,
+  computeEffectiveStunEffect,
+  HEAVY_SPACE_ENEMY_ARCHETYPES,
+} from '../../../shared/config/ShipCombatConfig';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
   AbilityActivationResult,
@@ -53,6 +59,7 @@ import { ProjectileSystem } from '../systems/ProjectileSystem';
 import { SafeZoneSystem } from '../systems/SafeZoneSystem';
 import { WeaponHeatSystem } from '../systems/WeaponHeatSystem';
 import { WeaponSystem } from '../systems/WeaponSystem';
+import { OnlineVfxSystem } from '../systems/OnlineVfxSystem';
 import {
   ArenaTelemetryState,
   AuxiliarySkillSlotKey,
@@ -62,10 +69,34 @@ import {
   EvolutionDefinitionSpec,
   SafeZoneStationKind,
   SelectableEvolutionBranch,
+  ShipCombatTelemetryState,
   WeaponFireResult,
 } from '../types/GameTypes';
 import { SAFE_ZONE_STATIONS_CONFIG } from '../config/EconomyConfig';
 import { ArenaMapBuilder } from '../world/ArenaMapBuilder';
+
+interface SoloTacticalDeployable {
+  id: string;
+  kind: 'STUN_GRENADE' | 'STUN_MINE';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  triggerRadiusPx: number;
+  blastRadiusPx: number;
+  armed: boolean;
+  armRemainingMs: number;
+  remainingMs: number;
+  travelledPx: number;
+  maxRangePx: number;
+}
+
+interface SoloStunTracker {
+  stunRemainingMs: number;
+  stunTotalMs: number;
+  slowRemainingMs: number;
+}
 
 export type TelemetryListener = (telemetry: ArenaTelemetryState) => void;
 
@@ -202,6 +233,24 @@ export class ArenaScene extends Phaser.Scene {
   private lastPriorityBossVoiceAtMs: number = -Infinity;
   private crimsonTauntIndex: number = 0;
   private isSystemsCleanedUp: boolean = false;
+
+  // Combate en nave ampliado (Láser cuerpo a cuerpo + Granadas y Minas aturdidoras + ambiente espacial)
+  private soloVfxSystem?: OnlineVfxSystem;
+  private soloTacticalGraphics?: Phaser.GameObjects.Graphics;
+  private soloAmbientSound: Phaser.Sound.BaseSound | null = null;
+  private soloShipMeleeCooldownMs: number = 0;
+  private soloGrenadeCharges: number =
+    TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges;
+  private soloGrenadeCooldownMs: number = 0;
+  private soloGrenadeRechargeMs: number = 0;
+  private soloMineCharges: number =
+    TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxCharges;
+  private soloMineCooldownMs: number = 0;
+  private soloMineRechargeMs: number = 0;
+  private soloDeployableSeq: number = 0;
+  private readonly soloDeployables: SoloTacticalDeployable[] = [];
+  private readonly soloEnemyStuns = new Map<string, SoloStunTracker>();
+  private soloBossStun: SoloStunTracker | null = null;
 
   constructor(telemetryListener?: TelemetryListener) {
     super({ key: ArenaScene.KEY });
@@ -735,6 +784,22 @@ export class ArenaScene extends Phaser.Scene {
     this.abilitySystem.syncWithEvolution(initialEvolution, this.player);
     this.weaponHeatSystem.applyEvolutionThermalProfile(initialEvolution);
 
+    // Inicializar capa VFX, gráficos tácticos de lanzadores y audio ambiental espacial
+    this.soloVfxSystem = new OnlineVfxSystem(this);
+    this.soloTacticalGraphics = this.add.graphics();
+    this.soloTacticalGraphics.setDepth(28);
+    this.soloShipMeleeCooldownMs = 0;
+    this.soloGrenadeCharges = TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges;
+    this.soloGrenadeCooldownMs = 0;
+    this.soloGrenadeRechargeMs = 0;
+    this.soloMineCharges = TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxCharges;
+    this.soloMineCooldownMs = 0;
+    this.soloMineRechargeMs = 0;
+    this.soloDeployables.length = 0;
+    this.soloEnemyStuns.clear();
+    this.soloBossStun = null;
+    this.startSoloSpaceAmbientLoop();
+
     // Establecer cursor táctico sobre el lienzo
     this.input.setDefaultCursor('crosshair');
 
@@ -802,6 +867,10 @@ export class ArenaScene extends Phaser.Scene {
           moveY: 0,
           isPrimaryFirePressed: false,
           isSecondaryFirePressed: false,
+          isShipMeleeJustPressed: false,
+          isShipRangedFirePressed: false,
+          isStunGrenadeJustPressed: false,
+          isStunMineJustPressed: false,
           isSpecialAbilityPressed: false,
           isSpecialAbilityJustPressed: false,
           isParryJustPressed: false,
@@ -863,10 +932,28 @@ export class ArenaScene extends Phaser.Scene {
         );
       }
 
-      // 5. Actualizar sistema modular de armas (respeta bloqueo térmico de WeaponHeatSystem y pausa de disparo si hay estación abierta)
+      // 4c. Combate en Nave ampliado: Clic Izquierdo = Láser cuerpo a cuerpo, Q = Granada aturdidora, C = Mina aturdidora
+      if (effectiveInputSnapshot.isShipMeleeJustPressed) {
+        this.tryExecuteSoloShipMelee(time);
+      }
+      if (effectiveInputSnapshot.isStunGrenadeJustPressed) {
+        this.tryLaunchSoloStunGrenade(effectiveInputSnapshot, time);
+      }
+      if (effectiveInputSnapshot.isStunMineJustPressed) {
+        this.tryDeploySoloStunMine(time);
+      }
+
+      // 5. Actualizar sistema modular de armas (Clic Derecho / RT / joystick táctil = cañones convencionales)
+      const isShipRangedFiring = Boolean(
+        effectiveInputSnapshot.isShipRangedFirePressed
+      );
+      const rangedWeaponInput = {
+        ...effectiveInputSnapshot,
+        isPrimaryFirePressed: isShipRangedFiring,
+      };
       this.weaponSystem.update(
         this.player,
-        effectiveInputSnapshot,
+        rangedWeaponInput,
         time,
         delta
       );
@@ -874,7 +961,7 @@ export class ArenaScene extends Phaser.Scene {
       // 6. Actualizar enfriamiento y medidor térmico junto al cañón (desaparece en 0%)
       this.weaponHeatSystem.update(
         delta,
-        effectiveInputSnapshot.isPrimaryFirePressed,
+        isShipRangedFiring,
         false,
         false,
         time,
@@ -1018,6 +1105,9 @@ export class ArenaScene extends Phaser.Scene {
 
     // 10c. Actualizar sistema de Jefes (advertencia, aparición, 3 ataques por jefe, Fase de Furia <30%, DASH y zonas de bombardeo)
     this.bossSystem.update(this.player, isPlayerDefeated, time, delta);
+
+    // 10d. Actualizar temporizadores tácticos, proyectiles/minas aturdidoras, estados de aturdimiento y VFX
+    this.stepSoloShipCombatAndTacticalEffects(time, delta);
 
     // 11. Resolver colisiones proyectil-barrera/jefe/enemigo/polígono/jugador y contacto con Parry/Escudo/Zona Segura
     this.collisionSystem.update(this.player, time);
@@ -2904,6 +2994,39 @@ export class ArenaScene extends Phaser.Scene {
       ability: abilityState,
       parry: parryState,
       weaponHeat: weaponHeatState,
+      shipCombat: {
+        meleeCooldownRemainingMs: Math.max(0, Math.round(this.soloShipMeleeCooldownMs)),
+        meleeCooldownTotalMs: SHIP_MELEE_CONFIG.cooldownMs,
+        meleeReady: this.soloShipMeleeCooldownMs <= 0,
+        stunGrenadeCharges: this.soloGrenadeCharges,
+        stunGrenadeMaxCharges: TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges,
+        stunGrenadeCooldownRemainingMs: Math.max(
+          0,
+          Math.round(this.soloGrenadeCooldownMs)
+        ),
+        stunGrenadeRechargeRemainingMs: Math.max(
+          0,
+          Math.round(this.soloGrenadeRechargeMs)
+        ),
+        stunGrenadeRechargeTotalMs:
+          TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.rechargeMs,
+        stunMineCharges: this.soloMineCharges,
+        stunMineMaxCharges: TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxCharges,
+        stunMineCooldownRemainingMs: Math.max(
+          0,
+          Math.round(this.soloMineCooldownMs)
+        ),
+        stunMineRechargeRemainingMs: Math.max(
+          0,
+          Math.round(this.soloMineRechargeMs)
+        ),
+        stunMineRechargeTotalMs: TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.rechargeMs,
+        activeStunMinesCount: this.soloDeployables.filter(
+          (d) => d.kind === 'STUN_MINE'
+        ).length,
+        maxActiveStunMines:
+          TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxActivePerPlayer,
+      } satisfies ShipCombatTelemetryState,
       runtimeSpecs: {
         hullShape: hullSpec.shape,
         hullRadius: hullSpec.radius,
@@ -2925,9 +3048,698 @@ export class ArenaScene extends Phaser.Scene {
     });
   }
 
+  private startSoloSpaceAmbientLoop(): void {
+    try {
+      const soundMgr = this.sound as Phaser.Sound.WebAudioSoundManager | undefined;
+      if (soundMgr?.context && soundMgr.context.state === 'closed') {
+        return;
+      }
+      if (!this.cache.audio.exists(TANK_AUDIO_ASSETS.SPACE_AMBIENT_LOOP.key)) {
+        return;
+      }
+      if (this.soloAmbientSound) {
+        return;
+      }
+      const sound = this.sound.add(TANK_AUDIO_ASSETS.SPACE_AMBIENT_LOOP.key, {
+        loop: true,
+        volume: 0.14,
+      });
+      this.soloAmbientSound = sound;
+      sound.play();
+    } catch {
+      // Ignorar si el contexto de audio del navegador aún está bloqueado o cerrado
+    }
+  }
+
+  private playSoloSafeAudio(key: string, volume: number): void {
+    try {
+      const soundMgr = this.sound as Phaser.Sound.WebAudioSoundManager | undefined;
+      if (soundMgr?.context && soundMgr.context.state === 'closed') {
+        return;
+      }
+      if (this.cache.audio.exists(key)) {
+        this.sound.play(key, { volume });
+      }
+    } catch {
+      // Ignorar errores de contexto cerrado
+    }
+  }
+
+  private tryExecuteSoloShipMelee(timeMs: number): void {
+    if (this.soloShipMeleeCooldownMs > 0 || this.safeZoneSystem.isPlayerInside()) {
+      return;
+    }
+    this.soloShipMeleeCooldownMs = SHIP_MELEE_CONFIG.cooldownMs;
+    const playerPos = this.player.getPosition();
+    const aimAngle = this.player.getAimAngle();
+    const rangePx = SHIP_MELEE_CONFIG.rangePx;
+    const halfArcRad = SHIP_MELEE_CONFIG.arcHalfAngleRad;
+
+    this.soloVfxSystem?.spawnShipMeleeSlash(
+      playerPos.x,
+      playerPos.y,
+      aimAngle,
+      rangePx,
+      0x38bdf8,
+      timeMs
+    );
+    this.playSoloSafeAudio(TANK_AUDIO_ASSETS.SHIP_MELEE_LASER.key, 0.78);
+    this.cameras?.main?.shake(85, 0.0032);
+
+    // Golpear enemigos en arco frontal
+    for (const enemy of this.enemySystem.getActiveEnemies()) {
+      if (!enemy.isAlive() || enemy.isDestroyed()) continue;
+      const ePos = enemy.getPosition();
+      const dx = ePos.x - playerPos.x;
+      const dy = ePos.y - playerPos.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > rangePx + enemy.getRadius()) continue;
+      const angleToTarget = Math.atan2(dy, dx);
+      const diff = Math.abs(Phaser.Math.Angle.Wrap(angleToTarget - aimAngle));
+      if (diff > halfArcRad && dist > enemy.getRadius() + 28) continue;
+
+      const dmgRes = enemy.applyDamage(
+        SHIP_MELEE_CONFIG.damage,
+        this.player.id,
+        angleToTarget,
+        timeMs
+      );
+      this.soloVfxSystem?.spawnProjectileImpact(
+        ePos.x,
+        ePos.y,
+        12,
+        0x38bdf8,
+        timeMs
+      );
+      const isHeavy = HEAVY_SPACE_ENEMY_ARCHETYPES.has(enemy.config.id);
+      const body = enemy.getPhysicsBody();
+      if (body && body.enable && dist > 1) {
+        const kb = SHIP_MELEE_CONFIG.knockbackSpeedPxPerSec * (isHeavy ? 0.35 : 1);
+        body.setVelocity((dx / dist) * kb, (dy / dist) * kb);
+      }
+      if (dmgRes.destroyed) {
+        this.enemySystem.removeEnemyById(enemy.id, timeMs, true, dmgRes.xpReward);
+        this.experienceSystem.awardExperienceFromTarget(
+          enemy.id,
+          dmgRes.xpReward,
+          'ENEMY'
+        );
+        this.economySystem.awardEnemyResources(
+          enemy.id,
+          enemy.config.id,
+          enemy.config.displayName,
+          ePos,
+          timeMs
+        );
+        this.bossSystem.registerPlayerEnemyKill(
+          enemy.id,
+          enemy.config.id,
+          playerPos,
+          timeMs
+        );
+        this.handlePlayerEnemyKilledAudio(enemy.config.id);
+      }
+    }
+
+    // Golpear polígonos en arco frontal
+    for (const poly of this.polygonSystem.getActivePolygons()) {
+      if (!poly.isAlive()) continue;
+      const pPos = poly.getPosition();
+      const dx = pPos.x - playerPos.x;
+      const dy = pPos.y - playerPos.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > rangePx + poly.getRadius()) continue;
+      const angleToTarget = Math.atan2(dy, dx);
+      const diff = Math.abs(Phaser.Math.Angle.Wrap(angleToTarget - aimAngle));
+      if (diff > halfArcRad && dist > poly.getRadius() + 24) continue;
+
+      const dmgRes = poly.applyDamage(
+        SHIP_MELEE_CONFIG.damage,
+        this.player.id,
+        angleToTarget,
+        timeMs
+      );
+      this.soloVfxSystem?.spawnProjectileImpact(pPos.x, pPos.y, 10, 0x38bdf8, timeMs);
+      if (dmgRes.destroyed) {
+        this.polygonSystem.removePolygonById(
+          poly.id,
+          timeMs,
+          true,
+          dmgRes.xpReward
+        );
+        this.experienceSystem.awardExperienceFromTarget(
+          poly.id,
+          dmgRes.xpReward,
+          'POLYGON'
+        );
+        this.economySystem.awardPolygonResources(
+          poly.id,
+          poly.config.type,
+          pPos,
+          timeMs
+        );
+      }
+    }
+
+    // Golpear Jefe activo si está en rango
+    const activeBoss = this.bossSystem.getActiveBoss();
+    if (activeBoss && activeBoss.isAlive()) {
+      const bPos = activeBoss.getPosition();
+      const dx = bPos.x - playerPos.x;
+      const dy = bPos.y - playerPos.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= rangePx + activeBoss.getRadius()) {
+        const angleToTarget = Math.atan2(dy, dx);
+        const diff = Math.abs(Phaser.Math.Angle.Wrap(angleToTarget - aimAngle));
+        if (diff <= halfArcRad || dist <= activeBoss.getRadius() + 34) {
+          const dmgRes = activeBoss.applyDamage(
+            SHIP_MELEE_CONFIG.damage,
+            this.player.id,
+            angleToTarget,
+            timeMs
+          );
+          this.soloVfxSystem?.spawnProjectileImpact(
+            bPos.x,
+            bPos.y,
+            14,
+            0x38bdf8,
+            timeMs
+          );
+          if (dmgRes.destroyed) {
+            this.bossSystem.handleBossDefeated(
+              activeBoss.id,
+              dmgRes.xpReward,
+              timeMs
+            );
+          }
+        }
+      }
+    }
+  }
+
+  private tryLaunchSoloStunGrenade(
+    inputSnapshot: { aimWorldX: number; aimWorldY: number },
+    timeMs: number
+  ): void {
+    const cfg = TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE;
+    if (
+      this.soloGrenadeCharges <= 0 ||
+      this.soloGrenadeCooldownMs > 0 ||
+      this.safeZoneSystem.isPlayerInside()
+    ) {
+      return;
+    }
+    this.soloGrenadeCharges -= 1;
+    this.soloGrenadeCooldownMs = cfg.fireCooldownMs;
+    if (this.soloGrenadeRechargeMs <= 0) {
+      this.soloGrenadeRechargeMs = cfg.rechargeMs;
+    }
+
+    const pos = this.player.getPosition();
+    const angle = this.player.getAimAngle();
+    const targetDist = Math.hypot(
+      inputSnapshot.aimWorldX - pos.x,
+      inputSnapshot.aimWorldY - pos.y
+    );
+    const maxRangePx = Phaser.Math.Clamp(
+      targetDist,
+      140,
+      cfg.maxThrowRangePx
+    );
+    const spawnOffset = this.player.getHullRadius() + 14;
+    this.soloDeployableSeq += 1;
+    this.soloDeployables.push({
+      id: `solo-grn-${this.soloDeployableSeq}`,
+      kind: 'STUN_GRENADE',
+      x: pos.x + Math.cos(angle) * spawnOffset,
+      y: pos.y + Math.sin(angle) * spawnOffset,
+      vx: Math.cos(angle) * cfg.throwSpeedPxPerSec,
+      vy: Math.sin(angle) * cfg.throwSpeedPxPerSec,
+      radius: 9,
+      triggerRadiusPx: 0,
+      blastRadiusPx: cfg.blastRadiusPx,
+      armed: true,
+      armRemainingMs: 0,
+      remainingMs: cfg.fuseMs,
+      travelledPx: 0,
+      maxRangePx,
+    });
+    this.soloVfxSystem?.spawnMuzzleFlash(
+      pos.x + Math.cos(angle) * spawnOffset,
+      pos.y + Math.sin(angle) * spawnOffset,
+      angle,
+      0x38bdf8,
+      timeMs
+    );
+    this.playSoloSafeAudio(ArenaScene.SHOT_SOUND_KEY, 0.42);
+  }
+
+  private tryDeploySoloStunMine(timeMs: number): void {
+    const cfg = TACTICAL_LAUNCHERS_CATALOG.STUN_MINE;
+    if (
+      this.soloMineCharges <= 0 ||
+      this.soloMineCooldownMs > 0 ||
+      this.safeZoneSystem.isPlayerInside()
+    ) {
+      return;
+    }
+    // Límite máximo de minas activas: si ya está al tope, retirar la más antigua
+    const activeMines = this.soloDeployables.filter((d) => d.kind === 'STUN_MINE');
+    if (activeMines.length >= cfg.maxActivePerPlayer) {
+      const oldestIdx = this.soloDeployables.findIndex((d) => d.kind === 'STUN_MINE');
+      if (oldestIdx >= 0) {
+        this.soloDeployables.splice(oldestIdx, 1);
+      }
+    }
+
+    this.soloMineCharges -= 1;
+    this.soloMineCooldownMs = cfg.fireCooldownMs;
+    if (this.soloMineRechargeMs <= 0) {
+      this.soloMineRechargeMs = cfg.rechargeMs;
+    }
+
+    const pos = this.player.getPosition();
+    const backAngle = this.player.getAimAngle() + Math.PI;
+    const dropX = Phaser.Math.Clamp(
+      pos.x + Math.cos(backAngle) * (this.player.getHullRadius() + 20),
+      40,
+      ARENA_CONFIG.worldWidth - 40
+    );
+    const dropY = Phaser.Math.Clamp(
+      pos.y + Math.sin(backAngle) * (this.player.getHullRadius() + 20),
+      40,
+      ARENA_CONFIG.worldHeight - 40
+    );
+
+    this.soloDeployableSeq += 1;
+    this.soloDeployables.push({
+      id: `solo-mine-${this.soloDeployableSeq}`,
+      kind: 'STUN_MINE',
+      x: dropX,
+      y: dropY,
+      vx: 0,
+      vy: 0,
+      radius: 13,
+      triggerRadiusPx: cfg.triggerRadiusPx,
+      blastRadiusPx: cfg.blastRadiusPx,
+      armed: false,
+      armRemainingMs: cfg.armDelayMs,
+      remainingMs: cfg.lifetimeMs,
+      travelledPx: 0,
+      maxRangePx: 0,
+    });
+    this.soloVfxSystem?.spawnShockwave(dropX, dropY, 44, 0xf59e0b, 220, timeMs);
+    this.playSoloSafeAudio(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, 0.35);
+  }
+
+  private detonateSoloDeployable(dep: SoloTacticalDeployable, timeMs: number): void {
+    const isMine = dep.kind === 'STUN_MINE';
+    const cfg = isMine
+      ? TACTICAL_LAUNCHERS_CATALOG.STUN_MINE
+      : TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE;
+    this.soloVfxSystem?.spawnTacticalStunBlast(
+      dep.x,
+      dep.y,
+      dep.blastRadiusPx,
+      isMine ? 0xf59e0b : 0x38bdf8,
+      isMine,
+      timeMs
+    );
+    this.cameras?.main?.shake(isMine ? 135 : 115, isMine ? 0.0048 : 0.004);
+    this.playSoloSafeAudio(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, 0.52);
+
+    const playerPos = this.player.getPosition();
+
+    // Aplicar daño bajo + aturdimiento/ralentización a enemigos
+    for (const enemy of this.enemySystem.getActiveEnemies()) {
+      if (!enemy.isAlive() || enemy.isDestroyed()) continue;
+      const ePos = enemy.getPosition();
+      const dist = Math.hypot(ePos.x - dep.x, ePos.y - dep.y);
+      if (dist > dep.blastRadiusPx + enemy.getRadius()) continue;
+
+      const eff = computeEffectiveStunEffect(
+        cfg.stunDurationMs,
+        cfg.slowDurationMs,
+        cfg.slowSpeedMultiplier,
+        { archetypeId: enemy.config.id, maxHp: enemy.getMaxHealth() }
+      );
+      const prev = this.soloEnemyStuns.get(enemy.id);
+      const nextStun = Math.max(prev?.stunRemainingMs ?? 0, eff.effectiveStunMs);
+      this.soloEnemyStuns.set(enemy.id, {
+        stunRemainingMs: nextStun,
+        stunTotalMs: Math.max(prev?.stunTotalMs ?? 0, nextStun),
+        slowRemainingMs: Math.max(prev?.slowRemainingMs ?? 0, eff.effectiveSlowMs),
+      });
+
+      const dmgRes = enemy.applyDamage(
+        cfg.directDamage,
+        this.player.id,
+        Math.atan2(ePos.y - dep.y, ePos.x - dep.x),
+        timeMs
+      );
+      if (dmgRes.destroyed) {
+        this.soloEnemyStuns.delete(enemy.id);
+        this.enemySystem.removeEnemyById(enemy.id, timeMs, true, dmgRes.xpReward);
+        this.experienceSystem.awardExperienceFromTarget(
+          enemy.id,
+          dmgRes.xpReward,
+          'ENEMY'
+        );
+        this.economySystem.awardEnemyResources(
+          enemy.id,
+          enemy.config.id,
+          enemy.config.displayName,
+          ePos,
+          timeMs
+        );
+        this.bossSystem.registerPlayerEnemyKill(
+          enemy.id,
+          enemy.config.id,
+          playerPos,
+          timeMs
+        );
+      }
+    }
+
+    // Aplicar resistencia de Jefe al aturdimiento
+    const activeBoss = this.bossSystem.getActiveBoss();
+    if (activeBoss && activeBoss.isAlive()) {
+      const bPos = activeBoss.getPosition();
+      const dist = Math.hypot(bPos.x - dep.x, bPos.y - dep.y);
+      if (dist <= dep.blastRadiusPx + activeBoss.getRadius()) {
+        const eff = computeEffectiveStunEffect(
+          cfg.stunDurationMs,
+          cfg.slowDurationMs,
+          cfg.slowSpeedMultiplier,
+          { isBoss: true }
+        );
+        this.soloBossStun = {
+          stunRemainingMs: Math.max(
+            this.soloBossStun?.stunRemainingMs ?? 0,
+            eff.effectiveStunMs
+          ),
+          stunTotalMs: Math.max(
+            this.soloBossStun?.stunTotalMs ?? 0,
+            eff.effectiveStunMs
+          ),
+          slowRemainingMs: Math.max(
+            this.soloBossStun?.slowRemainingMs ?? 0,
+            eff.effectiveSlowMs
+          ),
+        };
+        const dmgRes = activeBoss.applyDamage(
+          cfg.directDamage,
+          this.player.id,
+          Math.atan2(bPos.y - dep.y, bPos.x - dep.x),
+          timeMs
+        );
+        if (dmgRes.destroyed) {
+          this.soloBossStun = null;
+          this.bossSystem.handleBossDefeated(
+            activeBoss.id,
+            dmgRes.xpReward,
+            timeMs
+          );
+        }
+      }
+    }
+  }
+
+  private stepSoloShipCombatAndTacticalEffects(
+    timeMs: number,
+    deltaMs: number
+  ): void {
+    const dtSec = Math.max(0, deltaMs) / 1000;
+    const grnCfg = TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE;
+    const mineCfg = TACTICAL_LAUNCHERS_CATALOG.STUN_MINE;
+
+    if (this.soloShipMeleeCooldownMs > 0) {
+      this.soloShipMeleeCooldownMs = Math.max(0, this.soloShipMeleeCooldownMs - deltaMs);
+    }
+    if (this.soloGrenadeCooldownMs > 0) {
+      this.soloGrenadeCooldownMs = Math.max(0, this.soloGrenadeCooldownMs - deltaMs);
+    }
+    if (this.soloGrenadeCharges < grnCfg.maxCharges) {
+      this.soloGrenadeRechargeMs -= deltaMs;
+      if (this.soloGrenadeRechargeMs <= 0) {
+        this.soloGrenadeCharges += 1;
+        this.soloGrenadeRechargeMs =
+          this.soloGrenadeCharges < grnCfg.maxCharges ? grnCfg.rechargeMs : 0;
+      }
+    } else {
+      this.soloGrenadeRechargeMs = 0;
+    }
+
+    if (this.soloMineCooldownMs > 0) {
+      this.soloMineCooldownMs = Math.max(0, this.soloMineCooldownMs - deltaMs);
+    }
+    if (this.soloMineCharges < mineCfg.maxCharges) {
+      this.soloMineRechargeMs -= deltaMs;
+      if (this.soloMineRechargeMs <= 0) {
+        this.soloMineCharges += 1;
+        this.soloMineRechargeMs =
+          this.soloMineCharges < mineCfg.maxCharges ? mineCfg.rechargeMs : 0;
+      }
+    } else {
+      this.soloMineRechargeMs = 0;
+    }
+
+    // Actualizar proyectiles/minas tácticas activas
+    const activeEnemies = this.enemySystem.getActiveEnemies();
+    const activeBoss = this.bossSystem.getActiveBoss();
+
+    for (let i = this.soloDeployables.length - 1; i >= 0; i -= 1) {
+      const dep = this.soloDeployables[i];
+      dep.remainingMs -= deltaMs;
+
+      if (dep.kind === 'STUN_GRENADE') {
+        const stepX = dep.vx * dtSec;
+        const stepY = dep.vy * dtSec;
+        dep.x += stepX;
+        dep.y += stepY;
+        dep.travelledPx += Math.hypot(stepX, stepY);
+
+        let shouldDetonate =
+          dep.remainingMs <= 0 ||
+          dep.travelledPx >= dep.maxRangePx ||
+          dep.x <= 24 ||
+          dep.x >= ARENA_CONFIG.worldWidth - 24 ||
+          dep.y <= 24 ||
+          dep.y >= ARENA_CONFIG.worldHeight - 24;
+
+        if (!shouldDetonate) {
+          for (const enemy of activeEnemies) {
+            if (!enemy.isAlive() || enemy.isDestroyed()) continue;
+            const ePos = enemy.getPosition();
+            if (
+              Math.hypot(ePos.x - dep.x, ePos.y - dep.y) <=
+              enemy.getRadius() + dep.radius + 8
+            ) {
+              shouldDetonate = true;
+              break;
+            }
+          }
+        }
+        if (!shouldDetonate && activeBoss && activeBoss.isAlive()) {
+          const bPos = activeBoss.getPosition();
+          if (
+            Math.hypot(bPos.x - dep.x, bPos.y - dep.y) <=
+            activeBoss.getRadius() + dep.radius + 8
+          ) {
+            shouldDetonate = true;
+          }
+        }
+
+        if (shouldDetonate) {
+          this.soloDeployables.splice(i, 1);
+          this.detonateSoloDeployable(dep, timeMs);
+        }
+      } else {
+        // STUN_MINE
+        if (!dep.armed) {
+          dep.armRemainingMs -= deltaMs;
+          if (dep.armRemainingMs <= 0) {
+            dep.armed = true;
+            dep.armRemainingMs = 0;
+          }
+        }
+        if (dep.remainingMs <= 0) {
+          this.soloDeployables.splice(i, 1);
+          continue;
+        }
+        if (dep.armed) {
+          let triggered = false;
+          for (const enemy of activeEnemies) {
+            if (!enemy.isAlive() || enemy.isDestroyed()) continue;
+            const ePos = enemy.getPosition();
+            if (
+              Math.hypot(ePos.x - dep.x, ePos.y - dep.y) <=
+              dep.triggerRadiusPx + enemy.getRadius()
+            ) {
+              triggered = true;
+              break;
+            }
+          }
+          if (!triggered && activeBoss && activeBoss.isAlive()) {
+            const bPos = activeBoss.getPosition();
+            if (
+              Math.hypot(bPos.x - dep.x, bPos.y - dep.y) <=
+              dep.triggerRadiusPx + activeBoss.getRadius()
+            ) {
+              triggered = true;
+            }
+          }
+          if (triggered) {
+            this.soloDeployables.splice(i, 1);
+            this.detonateSoloDeployable(dep, timeMs);
+          }
+        }
+      }
+    }
+
+    // Aplicar efecto real de aturdimiento/ralentización + renderizar barras y dispositivos
+    this.soloVfxSystem?.beginFrame();
+    if (this.soloTacticalGraphics) {
+      this.soloTacticalGraphics.clear();
+      const pulse = 0.55 + 0.45 * Math.sin(timeMs * 0.018);
+
+      for (const enemy of activeEnemies) {
+        const tracker = this.soloEnemyStuns.get(enemy.id);
+        if (!tracker) continue;
+        if (!enemy.isAlive() || enemy.isDestroyed()) {
+          this.soloEnemyStuns.delete(enemy.id);
+          continue;
+        }
+        tracker.stunRemainingMs = Math.max(0, tracker.stunRemainingMs - deltaMs);
+        tracker.slowRemainingMs = Math.max(0, tracker.slowRemainingMs - deltaMs);
+
+        const body = enemy.getPhysicsBody();
+        const pos = enemy.getPosition();
+        const radius = enemy.getRadius();
+        if (tracker.stunRemainingMs > 0) {
+          if (body && body.enable) {
+            body.setVelocity(0, 0);
+          }
+          enemy.setTelegraphState(false);
+          const stunRatio =
+            tracker.stunTotalMs > 0
+              ? Math.max(0, Math.min(1, tracker.stunRemainingMs / tracker.stunTotalMs))
+              : 1;
+          this.soloTacticalGraphics.lineStyle(2.4, 0x38bdf8, 0.72 * pulse + 0.25);
+          this.soloTacticalGraphics.strokeCircle(pos.x, pos.y, radius + 9 + pulse * 2.5);
+          const sw = Math.max(34, radius * 1.6);
+          const sx = pos.x - sw / 2;
+          const sy = pos.y - radius - 16;
+          this.soloTacticalGraphics.fillStyle(0x020617, 0.88);
+          this.soloTacticalGraphics.fillRect(sx - 1, sy - 1, sw + 2, 5);
+          this.soloTacticalGraphics.fillStyle(0x38bdf8, 0.96);
+          this.soloTacticalGraphics.fillRect(sx, sy, sw * stunRatio, 3);
+        } else if (tracker.slowRemainingMs > 0) {
+          if (body && body.enable) {
+            body.setVelocity(body.velocity.x * 0.58, body.velocity.y * 0.58);
+          }
+          this.soloTacticalGraphics.lineStyle(1.8, 0x7dd3fc, 0.5);
+          this.soloTacticalGraphics.strokeCircle(pos.x, pos.y, radius + 6);
+        } else {
+          this.soloEnemyStuns.delete(enemy.id);
+        }
+      }
+
+      if (this.soloBossStun && activeBoss && activeBoss.isAlive()) {
+        this.soloBossStun.stunRemainingMs = Math.max(
+          0,
+          this.soloBossStun.stunRemainingMs - deltaMs
+        );
+        this.soloBossStun.slowRemainingMs = Math.max(
+          0,
+          this.soloBossStun.slowRemainingMs - deltaMs
+        );
+        const bPos = activeBoss.getPosition();
+        const bRad = activeBoss.getRadius();
+        if (this.soloBossStun.stunRemainingMs > 0) {
+          const stunRatio =
+            this.soloBossStun.stunTotalMs > 0
+              ? this.soloBossStun.stunRemainingMs / this.soloBossStun.stunTotalMs
+              : 1;
+          this.soloTacticalGraphics.lineStyle(3, 0x38bdf8, 0.75 * pulse + 0.2);
+          this.soloTacticalGraphics.strokeCircle(bPos.x, bPos.y, bRad + 12 + pulse * 3);
+          const sw = 54;
+          const sx = bPos.x - sw / 2;
+          const sy = bPos.y - bRad - 22;
+          this.soloTacticalGraphics.fillStyle(0x020617, 0.9);
+          this.soloTacticalGraphics.fillRect(sx - 1, sy - 1, sw + 2, 6);
+          this.soloTacticalGraphics.fillStyle(0x38bdf8, 0.96);
+          this.soloTacticalGraphics.fillRect(sx, sy, sw * stunRatio, 4);
+        } else if (this.soloBossStun.slowRemainingMs <= 0) {
+          this.soloBossStun = null;
+        }
+      } else {
+        this.soloBossStun = null;
+      }
+
+      for (const dep of this.soloDeployables) {
+        if (dep.kind === 'STUN_GRENADE') {
+          this.soloTacticalGraphics.fillStyle(0x38bdf8, 0.25 + 0.2 * pulse);
+          this.soloTacticalGraphics.fillCircle(dep.x, dep.y, dep.radius + 7);
+          this.soloTacticalGraphics.fillStyle(0x0284c7, 0.95);
+          this.soloTacticalGraphics.lineStyle(2.2, 0xe0f2fe, 0.98);
+          this.soloTacticalGraphics.fillCircle(dep.x, dep.y, dep.radius);
+          this.soloTacticalGraphics.strokeCircle(dep.x, dep.y, dep.radius);
+          this.soloTacticalGraphics.fillStyle(0xffffff, 0.95);
+          this.soloTacticalGraphics.fillCircle(dep.x, dep.y, 3.6);
+        } else {
+          const accent = dep.armed ? 0xf59e0b : 0x38bdf8;
+          if (dep.armed) {
+            this.soloTacticalGraphics.lineStyle(1.4, accent, 0.22 + 0.16 * pulse);
+            this.soloTacticalGraphics.strokeCircle(dep.x, dep.y, dep.triggerRadiusPx);
+          }
+          const hexPts: Phaser.Math.Vector2[] = [];
+          for (let v = 0; v < 6; v += 1) {
+            const a = (v * Math.PI) / 3 + (dep.armed ? timeMs * 0.0012 : 0);
+            hexPts.push(
+              new Phaser.Math.Vector2(
+                dep.x + Math.cos(a) * dep.radius,
+                dep.y + Math.sin(a) * dep.radius
+              )
+            );
+          }
+          this.soloTacticalGraphics.fillStyle(0x0f172a, 0.94);
+          this.soloTacticalGraphics.lineStyle(2.4, accent, 0.95);
+          this.soloTacticalGraphics.fillPoints(hexPts, true);
+          this.soloTacticalGraphics.strokePoints(hexPts, true);
+          this.soloTacticalGraphics.fillStyle(
+            dep.armed ? 0xfef08a : 0x7dd3fc,
+            0.55 + 0.45 * pulse
+          );
+          this.soloTacticalGraphics.fillCircle(dep.x, dep.y, dep.armed ? 5.2 : 3.5);
+        }
+      }
+    }
+    this.soloVfxSystem?.finishFrame(timeMs, deltaMs);
+  }
+
   private cleanupSystems(): void {
     if (this.isSystemsCleanedUp) return;
     this.isSystemsCleanedUp = true;
+
+    if (this.soloAmbientSound) {
+      try {
+        if (this.soloAmbientSound.isPlaying) {
+          this.soloAmbientSound.stop();
+        }
+        this.soloAmbientSound.destroy();
+      } catch {
+        // Ignorar si el contexto de audio ya estaba cerrado
+      }
+      this.soloAmbientSound = null;
+    }
+    this.soloVfxSystem?.destroy();
+    this.soloVfxSystem = undefined;
+    this.soloTacticalGraphics?.destroy();
+    this.soloTacticalGraphics = undefined;
+    this.soloDeployables.length = 0;
+    this.soloEnemyStuns.clear();
+    this.soloBossStun = null;
 
     if (this.activeBossVoiceSound) {
       if (this.activeBossVoiceSound.isPlaying) {

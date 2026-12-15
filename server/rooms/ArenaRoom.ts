@@ -15,7 +15,7 @@ import {
   isPilotNearAssignedBay,
   isShipInDisembarkRangeOfBay,
 } from '../../shared/math/StationCollisionMath';
-import { getCampaignOutsideHangarSpawn } from '../../shared/config/StationCampaignConfig';
+import { getCampaignExteriorShipSpawn } from '../../shared/config/StationCampaignConfig';
 import {
   ONLINE_PLAYER_COLOR_PRESETS,
   PHASE1_MESSAGE_TYPES,
@@ -41,7 +41,6 @@ import {
   syncActiveHealthToHud,
 } from '../entities/ServerPlayerProgression';
 import {
-  computeHangarBaySpawnPosition,
   computeSafeZoneSpawnPosition,
   MAX_DISEMBARK_SPEED_PX_PER_SEC,
   ServerPlayerSimulation,
@@ -75,6 +74,7 @@ import {
   validateSecuritySetSystemPayload,
   validateSelectEvolutionPayload,
   validateSetCombatBlockedPayload,
+  validateShipCombatActionPayload,
   validateStationBuySkillPayload,
   validateStationRepairPayload,
   validateWorkshopSetCalibrationPayload,
@@ -200,6 +200,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         );
       },
     });
+    this.progression.attachWorldSimulation(this.worldSimulation);
   }
 
   public async onCreate(options?: ArenaRoomCreateOptions): Promise<void> {
@@ -368,11 +369,11 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
     const colorPreset = ONLINE_PLAYER_COLOR_PRESETS[colorIndex];
 
-    // En modo estación Aegis-Hex cada jugador aparece en su bahía asignada del Hangar (0..7).
-    // En modo arena legado (4200x4200) se conserva el anillo en Zona Segura sin regresiones.
+    // En modo estación Aegis-Hex cada jugador aparece pilotando su propia nave en el ESPACIO EXTERIOR
+    // cerca de Aegis-Hex (conservando su bahía asignada 0..7 para atracar al desbloquear el Hangar).
     let spawn: { x: number; y: number; initialAngle: number };
     if (this.state.stationLayoutActive) {
-      spawn = computeHangarBaySpawnPosition(assignedBayIndex);
+      spawn = getCampaignExteriorShipSpawn(assignedBayIndex);
     } else {
       const isJoiningMidMatch = this.state.phase === 'IN_GAME';
       const spawnSlotIndex = isJoiningMidMatch
@@ -460,15 +461,11 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     if (this.state.phase === 'WAITING') {
       this.rebalanceWaitingSpawnPositions();
     } else {
-      // Si se une o reconecta durante una campaña con el Hangar aún sin liberar, situarlo fuera del Hangar como PILOTO
-      if (
-        this.state.stationLayoutActive &&
-        this.progression.campaignSystem.isActive() &&
-        !this.progression.campaignSystem.isHangarLiberated()
-      ) {
-        this.placePlayerOutsideHangarForCampaign(
+      // Si se une durante la campaña activa, siempre comienza pilotando su nave en el espacio exterior
+      if (this.state.stationLayoutActive) {
+        this.placePlayerInExteriorShipForCampaign(
           player,
-          Math.max(0, this.nextPlayerOrder - 1)
+          Math.max(0, player.assignedBayIndex)
         );
       }
       client.send(PHASE1_MESSAGE_TYPES.MATCH_STARTED, {
@@ -591,7 +588,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           this.progression.campaignSystem.startCampaignForStation(this.state);
           let spawnIdx = 0;
           this.state.players.forEach((p) => {
-            this.placePlayerOutsideHangarForCampaign(p, spawnIdx);
+            this.placePlayerInExteriorShipForCampaign(p, spawnIdx);
             spawnIdx += 1;
           });
         } else {
@@ -1119,6 +1116,34 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     );
 
     this.onMessage(
+      PHASE1_MESSAGE_TYPES.SHIP_COMBAT_ACTION,
+      (client: Client, rawMessage: unknown) => {
+        if (this.state.phase !== 'IN_GAME') return;
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        const validated = validateShipCombatActionPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'ABILITY',
+            accepted: false,
+            message:
+              validated.reason ??
+              'Solicitud de acción de combate de nave inválida.',
+          });
+          return;
+        }
+
+        this.worldSimulation.handleShipCombatAction(
+          this.state,
+          player,
+          validated.data,
+          this.progression
+        );
+      }
+    );
+
+    this.onMessage(
       PHASE1_MESSAGE_TYPES.INVASION_ACTION,
       (client: Client, rawMessage: unknown) => {
         if (this.state.phase !== 'IN_GAME') return;
@@ -1200,27 +1225,26 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   }
 
   /**
-   * Sitúa a un jugador a pie (`PILOT`) en una zona válida de la estación fuera del Hangar
-   * con su nave acoplada en su bahía asignada para el inicio de la campaña cooperativa.
+   * Sitúa a un jugador pilotando su propia nave (`SHIP`, `isShipDocked = false`)
+   * en el ESPACIO EXTERIOR cerca de Aegis-Hex para el inicio de la campaña cooperativa.
    */
-  private placePlayerOutsideHangarForCampaign(
+  private placePlayerInExteriorShipForCampaign(
     player: PlayerSchema,
     slotIndex: number
   ): void {
-    const bay = getHangarBayByIndex(player.assignedBayIndex);
-    const outsideSpawn = getCampaignOutsideHangarSpawn(slotIndex);
+    const exteriorSpawn = getCampaignExteriorShipSpawn(slotIndex);
 
-    player.shipX = bay.shipX;
-    player.shipY = bay.shipY;
-    player.shipRotation = bay.shipRotationRad;
-    player.isShipDocked = true;
-    player.controlMode = 'PILOT';
-    player.x = outsideSpawn.x;
-    player.y = outsideSpawn.y;
+    player.controlMode = 'SHIP';
+    player.isShipDocked = false;
+    player.x = exteriorSpawn.x;
+    player.y = exteriorSpawn.y;
+    player.shipX = exteriorSpawn.x;
+    player.shipY = exteriorSpawn.y;
     player.vx = 0;
     player.vy = 0;
-    player.hullRotation = outsideSpawn.initialAngle;
-    player.aimAngle = outsideSpawn.initialAngle;
+    player.hullRotation = exteriorSpawn.initialAngle;
+    player.aimAngle = exteriorSpawn.initialAngle;
+    player.shipRotation = exteriorSpawn.initialAngle;
     if (player.economy) {
       player.economy.pilotIsBlocking = false;
       player.economy.pilotDodgeRemainingMs = 0;
@@ -1313,6 +1337,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     const bay = getHangarBayByIndex(bayIndex);
 
     if (currentMode === 'SHIP') {
+      if (this.progression.campaignSystem.isHangarShieldLockedForShips()) {
+        sendReject(
+          'SHIP_OUT_OF_BAY_RANGE',
+          'El Hangar está sellado: derrota a 3 enemigos en el espacio exterior para conseguir la llave.'
+        );
+        return;
+      }
+
       const speedPxPerSec = Math.hypot(player.vx, player.vy);
       if (speedPxPerSec > MAX_DISEMBARK_SPEED_PX_PER_SEC) {
         sendReject(
@@ -1517,6 +1549,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         worldWidth: this.state.worldWidth,
         worldHeight: this.state.worldHeight,
         stationLayoutActive: this.state.stationLayoutActive,
+        hangarShieldLocked:
+          this.progression.campaignSystem.isHangarShieldLockedForShips(),
         openDoorIds,
         kineticBurst: activeKinetic
           ? {
@@ -1594,6 +1628,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
     // Proyectiles (aliados y enemigos) e impactos a 20 Hz para respuesta táctil precisa
     this.worldSimulation.stepProjectilesAndCombat(
+      this.state,
+      this.progression,
+      deltaTimeMs
+    );
+
+    // Cooldowns de ataque láser cuerpo a cuerpo de nave y lanzadores tácticos (Granadas/Minas Aturdidoras)
+    this.worldSimulation.stepShipCombatTimersAndDeployables(
       this.state,
       this.progression,
       deltaTimeMs
@@ -1703,7 +1744,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   private rebalanceWaitingSpawnPositions(): void {
     if (this.state.stationLayoutActive) {
       this.state.players.forEach((player) => {
-        const spawn = computeHangarBaySpawnPosition(player.assignedBayIndex);
+        const spawn = getCampaignExteriorShipSpawn(player.assignedBayIndex);
+        player.controlMode = 'SHIP';
+        player.isShipDocked = false;
         player.x = spawn.x;
         player.y = spawn.y;
         player.shipX = spawn.x;

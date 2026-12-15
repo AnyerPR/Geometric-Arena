@@ -87,6 +87,16 @@ export const PlayerEconomySchema = schema(
     pilotIsBlocking: t.boolean().default(false),
     pilotIncapacitated: t.boolean().default(false),
     pilotRecoveryRemainingMs: t.uint16().default(0),
+
+    // Combate de Nave: Ataque Láser Cuerpo a Cuerpo y Lanzadores Tácticos (Granadas/Minas Aturdidoras)
+    shipMeleeCooldownRemainingMs: t.uint16().default(0),
+    stunGrenadeCharges: t.uint8().default(2),
+    stunGrenadeMaxCharges: t.uint8().default(2),
+    stunGrenadeRechargeRemainingMs: t.uint16().default(0),
+    stunMineCharges: t.uint8().default(2),
+    stunMineMaxCharges: t.uint8().default(2),
+    stunMineRechargeRemainingMs: t.uint16().default(0),
+    activeStunMinesCount: t.uint8().default(0),
   },
   'PlayerEconomySchema'
 );
@@ -220,6 +230,9 @@ export const EnemySchema = schema(
     telegraphActive: t.boolean().default(false),
     telegraphProgress: t.number().default(0),
     telegraphRangePx: t.uint16().default(560),
+    stunRemainingMs: t.uint16().default(0),
+    stunTotalMs: t.uint16().default(0),
+    slowRemainingMs: t.uint16().default(0),
   },
   'EnemySchema'
 );
@@ -255,6 +268,9 @@ export const GroundEnemySchema = schema(
     telegraphRangePx: t.uint16().default(0),
     hasDefensiveBuff: t.boolean().default(false),
     isInvasionUnit: t.boolean().default(false),
+    stunRemainingMs: t.uint16().default(0),
+    stunTotalMs: t.uint16().default(0),
+    slowRemainingMs: t.uint16().default(0),
   },
   'GroundEnemySchema'
 );
@@ -283,6 +299,29 @@ export const ProjectileSchema = schema(
 );
 
 export type ProjectileSchema = SchemaType<typeof ProjectileSchema>;
+
+/**
+ * Estado sincronizado de lanzadores tácticos activos en el mundo (Granadas y Minas Aturdidoras).
+ */
+export const TacticalDeployableSchema = schema(
+  {
+    id: t.string().default(''),
+    kind: t.string().default('STUN_GRENADE'),
+    ownerSessionId: t.string().default(''),
+    x: t.number().default(0),
+    y: t.number().default(0),
+    vx: t.number().default(0),
+    vy: t.number().default(0),
+    blastRadiusPx: t.uint16().default(168),
+    triggerRadiusPx: t.uint16().default(94),
+    armed: t.boolean().default(false),
+    remainingMs: t.uint16().default(0),
+    maxLifetimeMs: t.uint16().default(1000),
+  },
+  'TacticalDeployableSchema'
+);
+
+export type TacticalDeployableSchema = SchemaType<typeof TacticalDeployableSchema>;
 
 /**
  * Sub-esquema autoritativo de los sistemas de la Estación Orbital Aegis-Hex (Etapa 4.2, 4.3, 4.4, 5.1 y 5.2).
@@ -440,6 +479,7 @@ export const StationCampaignSchema = schema(
     phaseProgressTarget: t.uint16().default(3),
     phasesJson: t.string().default('[]'),
     accessPointsJson: t.string().default('[]'),
+    dropshipsJson: t.string().default('[]'),
     lastEventBannerJson: t.string().default(''),
   },
   'StationCampaignSchema'
@@ -471,6 +511,7 @@ export const ArenaRoomState = schema(
     enemies: t.map(EnemySchema),
     groundEnemies: t.map(GroundEnemySchema),
     projectiles: t.map(ProjectileSchema),
+    tacticalDeployables: t.map(TacticalDeployableSchema),
   },
   'ArenaRoomState'
 );

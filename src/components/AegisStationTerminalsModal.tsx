@@ -377,7 +377,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal de Control del Hangar · Aegis-Hex
+                  ▲ Hangar · Aegis-Hex
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   Control de las 8 Bahías B-1..B-8 · Escudo Magnético Sur ·
@@ -904,7 +904,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal de Control del Reactor · Núcleo Aegis-Hex
+                  ⚡ Reactor · Núcleo Aegis-Hex
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   4 Circuitos de Energía (Nv. 1..4) · Reserva Mínima Protegida{' '}
@@ -1391,7 +1391,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal Táctica de Seguridad · Aegis-Hex
+                  ⛨ Seguridad · Aegis-Hex
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   30 Compuertas con Ruta de Evacuación Garantizada · 6 Cámaras
@@ -2110,7 +2110,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal Clínica de Enfermería · Aegis-Hex
+                  ✚ Enfermería · Aegis-Hex
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   4 Cápsulas Médicas (MED-1..MED-4) · Curación Pasiva en Sala ·
@@ -2687,7 +2687,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal Táctica del Arsenal · Combate Terrestre de Pilotos
+                  ⚔ Arsenal · Combate de Pilotos
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   Ranura 1: Armas de Fuego [1] · Ranura 2: Armas Cuerpo a Cuerpo [2] ·
@@ -3667,7 +3667,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal de Investigación del Laboratorio · Aegis-Hex
+                  ⬡ Laboratorio · Aegis-Hex
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   Análisis de Muestras · Árbol Científico de 5 Ramas · Proyectos
@@ -4440,7 +4440,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Terminal de Radar y Comunicaciones · Aegis-Hex
+                  ◎ Comunicaciones · Radar
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   Radar de Largo Alcance · Escaneo de Sectores y Anomalías ·
@@ -5147,7 +5147,7 @@ export const AegisStationTerminalsModal: React.FC<
               </div>
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                  Centro de Operaciones y Mando Táctico · Aegis-Hex
+                  ✦ Operaciones · Mando Táctico
                 </h2>
                 <p className="text-[11px] text-teal-200/70">
                   Mapa Táctico Integral · Estado de las 9 Instalaciones ·
@@ -6641,7 +6641,7 @@ export const AegisStationTerminalsModal: React.FC<
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-bold text-teal-50">
-                Terminal de Ingeniería del Taller · Aegis-Hex
+                ⚙ Taller · Ingeniería Aegis-Hex
               </h2>
               <p className="text-[11px] text-teal-200/70">
                 Mantenimiento de Chasis · Módulos Auxiliares [1]/[2] · Árbol de

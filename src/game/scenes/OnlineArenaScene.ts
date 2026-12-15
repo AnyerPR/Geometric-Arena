@@ -61,6 +61,10 @@ import {
   SAFE_ZONE_STATIONS_CONFIG,
 } from '../../../shared/config/EconomyConfig';
 import { PARRY_DEFAULT_CONFIG } from '../../../shared/config/ParryConfig';
+import {
+  SHIP_MELEE_CONFIG,
+  TACTICAL_LAUNCHERS_CATALOG,
+} from '../../../shared/config/ShipCombatConfig';
 import { resolveThermalConfigForEvolution } from '../../../shared/config/WeaponHeatConfig';
 import { ARENA_CONFIG } from '../config/ArenaConfig';
 import { ENEMY_ARCHETYPES } from '../config/EnemyConfig';
@@ -104,6 +108,7 @@ import {
   type ResourceGainNotificationSnapshot,
   type SafeZoneStationKind,
   type SafeZoneStationPlacementSpec,
+  type ShipCombatTelemetryState,
   type Vector2D,
 } from '../types/GameTypes';
 import { ArenaMapBuilder } from '../world/ArenaMapBuilder';
@@ -174,6 +179,12 @@ export interface OnlineArenaExtraState {
   readonly calibrationProfileId: ShipCalibrationProfileId;
   readonly stationSystems: OnlineStationSystemsSnapshot;
   readonly nearbyInvasionPrompt?: string | null;
+  readonly pilotWeaponSwitchToast?: {
+    readonly slot: PilotActiveWeaponSlot;
+    readonly weaponName: string;
+    readonly iconKind: 'RANGED' | 'MELEE' | 'UNARMED';
+    readonly timestampMs: number;
+  } | null;
 }
 
 export type OnlineArenaTelemetryListener = (
@@ -294,6 +305,9 @@ interface SyncedEnemyActor {
   hp: number;
   maxHp: number;
   aiState: EnemyAIState;
+  stunRemainingMs: number;
+  stunTotalMs: number;
+  slowRemainingMs: number;
 }
 
 interface SyncedProjectileActor {
@@ -515,6 +529,17 @@ export class OnlineArenaScene extends Phaser.Scene {
     readonly message: string;
   } | null = null;
   private perfectParryBannerUntilMs: number = 0;
+  private lastPilotWeaponSwitchToast: {
+    readonly slot: PilotActiveWeaponSlot;
+    readonly weaponName: string;
+    readonly iconKind: 'RANGED' | 'MELEE' | 'UNARMED';
+    readonly timestampMs: number;
+    readonly expiresAtMs: number;
+  } | null = null;
+  private readonly groundEnemyStunById = new Map<
+    string,
+    { stunRemainingMs: number; stunTotalMs: number; slowRemainingMs: number }
+  >();
 
   constructor(onTelemetryUpdate?: OnlineArenaTelemetryListener) {
     super({ key: 'OnlineArenaScene' });
@@ -610,6 +635,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       this,
       this.initialAudioMuted
     );
+    this.audioController.startAmbientLoop();
     this.vfxSystem = new OnlineVfxSystem(this);
 
     // 3. Entrada completa (teclado/ratón + táctil + mando), apuntado y cámara
@@ -830,21 +856,19 @@ export class OnlineArenaScene extends Phaser.Scene {
       // Acciones de combate one-shot hacia el servidor autoritativo (SHIP vs PILOT)
       if (!isActionBlocked) {
         if (isPilotMode) {
-          if (rawInput.isAuxSlot1JustPressed) {
-            onlineRoomService.sendPilotCombatAction({
-              action: 'SWITCH_SLOT',
-              slot: 'SLOT_1',
-            });
+          const wheelDelta = rawInput.wheelWeaponSwitchDelta ?? 0;
+          if (wheelDelta !== 0) {
+            this.cyclePilotWeaponSlotByWheel(
+              localPlayerSnap,
+              wheelDelta,
+              timeMs
+            );
+          } else if (rawInput.isAuxSlot1JustPressed) {
+            this.requestPilotSlotSwitch(localPlayerSnap, 'SLOT_1', timeMs);
           } else if (rawInput.isAuxSlot2JustPressed) {
-            onlineRoomService.sendPilotCombatAction({
-              action: 'SWITCH_SLOT',
-              slot: 'SLOT_2',
-            });
+            this.requestPilotSlotSwitch(localPlayerSnap, 'SLOT_2', timeMs);
           } else if (rawInput.isSlot3UnarmedJustPressed) {
-            onlineRoomService.sendPilotCombatAction({
-              action: 'SWITCH_SLOT',
-              slot: 'UNARMED',
-            });
+            this.requestPilotSlotSwitch(localPlayerSnap, 'UNARMED', timeMs);
           }
 
           if (rawInput.isDodgeJustPressed) {
@@ -887,6 +911,27 @@ export class OnlineArenaScene extends Phaser.Scene {
             });
           }
         } else {
+          // Combate en Nave: Clic Izquierdo = Láser cuerpo a cuerpo, Q = Granada aturdidora, C = Mina aturdidora
+          if (rawInput.isShipMeleeJustPressed) {
+            onlineRoomService.sendShipCombatAction({
+              action: 'MELEE_ATTACK',
+              aimAngle: desiredAimAngle,
+            });
+          }
+          if (rawInput.isStunGrenadeJustPressed) {
+            onlineRoomService.sendShipCombatAction({
+              action: 'LAUNCH_STUN_GRENADE',
+              aimAngle: desiredAimAngle,
+              targetWorldX: rawInput.aimWorldX,
+              targetWorldY: rawInput.aimWorldY,
+            });
+          }
+          if (rawInput.isStunMineJustPressed) {
+            onlineRoomService.sendShipCombatAction({
+              action: 'DEPLOY_STUN_MINE',
+              aimAngle: desiredAimAngle,
+            });
+          }
           if (rawInput.isParryJustPressed) {
             onlineRoomService.activateParry();
           }
@@ -905,13 +950,14 @@ export class OnlineArenaScene extends Phaser.Scene {
         }
       }
 
-      const isPrimaryFirePressed = isActionBlocked
+      // En nave, los cañones a distancia se activan con Clic Derecho / RT / joystick táctil de disparo
+      const isPrimaryFirePressed: boolean = isActionBlocked
         ? false
         : isPilotMode
           ? localPlayerSnap.activePilotWeaponSlot === 'SLOT_1' &&
             Boolean(localPlayerSnap.equippedWeaponId) &&
-            rawInput.isPrimaryFirePressed
-          : rawInput.isPrimaryFirePressed;
+            Boolean(rawInput.isPrimaryFirePressed)
+          : Boolean(rawInput.isShipRangedFirePressed);
 
       const isSecondaryFirePressed =
         !isActionBlocked && isPilotMode && rawInput.isSecondaryFirePressed;
@@ -1228,6 +1274,7 @@ export class OnlineArenaScene extends Phaser.Scene {
         damagedSystems: inv.damagedSystems,
         lightingBlackoutActive: inv.lightingBlackoutActive,
         campaignAccessPoints: campaign.active ? campaign.accessPoints : undefined,
+        campaignDropships: campaign.active ? campaign.dropships : undefined,
         campaignHangarUnlocked: !campaign.active || campaign.hangarDoorUnlocked,
       });
       stationRenderMs =
@@ -1927,6 +1974,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       return stepped;
     }
 
+    const campaign = this.latestSessionSnapshot.campaign;
     const col = resolveShipStationCollisions(
       state.x,
       state.y,
@@ -1934,7 +1982,12 @@ export class OnlineArenaScene extends Phaser.Scene {
       stepped.y,
       physicsParams.hullRadius,
       stepped.vx,
-      stepped.vy
+      stepped.vy,
+      {
+        hangarShieldLocked: Boolean(
+          campaign.active && !campaign.hangarDoorUnlocked
+        ),
+      }
     );
     return {
       ...stepped,
@@ -2690,56 +2743,162 @@ export class OnlineArenaScene extends Phaser.Scene {
         return;
       }
 
-      case 'PILOT_MELEE_SWING': {
-        this.vfxSystem?.spawnShockwave(
-          event.x + Math.cos(event.angleRad ?? 0) * 18,
-          event.y + Math.sin(event.angleRad ?? 0) * 18,
-          event.radiusPx ?? 48,
+      case 'SHIP_MELEE_SLASH': {
+        this.vfxSystem?.spawnShipMeleeSlash(
+          event.x,
+          event.y,
+          event.angleRad ?? 0,
+          event.radiusPx ?? SHIP_MELEE_CONFIG.rangePx,
           eventColor,
-          220,
           now
         );
-        if (isLocal && event.label && event.label.includes('PESADO')) {
+        if (isLocal) {
+          this.cameras?.main?.shake(90, 0.0035);
+        }
+        return;
+      }
+
+      case 'STUN_GRENADE_LAUNCHED': {
+        this.vfxSystem?.spawnMuzzleFlash(
+          event.x,
+          event.y,
+          event.angleRad ?? 0,
+          0x38bdf8,
+          now
+        );
+        return;
+      }
+
+      case 'STUN_GRENADE_DETONATED': {
+        this.vfxSystem?.spawnTacticalStunBlast(
+          event.x,
+          event.y,
+          event.radiusPx ?? TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.blastRadiusPx,
+          0x38bdf8,
+          false,
+          now
+        );
+        if (isLocal) {
+          this.cameras?.main?.shake(120, 0.0045);
+        }
+        return;
+      }
+
+      case 'STUN_MINE_DEPLOYED': {
+        this.vfxSystem?.spawnShockwave(event.x, event.y, 44, 0xf59e0b, 220, now);
+        return;
+      }
+
+      case 'STUN_MINE_DETONATED': {
+        this.vfxSystem?.spawnTacticalStunBlast(
+          event.x,
+          event.y,
+          event.radiusPx ?? TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.blastRadiusPx,
+          0xf59e0b,
+          true,
+          now
+        );
+        if (isLocal) {
+          this.cameras?.main?.shake(140, 0.005);
+        }
+        return;
+      }
+
+      case 'ENEMY_STUNNED': {
+        this.vfxSystem?.spawnShockwave(event.x, event.y, 42, 0x38bdf8, 220, now);
+        if (isLocal && event.stunDurationMs && event.stunDurationMs > 0) {
           this.vfxSystem?.spawnFloatingLabel(
             event.x,
             event.y - 34,
-            event.label,
-            event.colorHex ?? '#38bdf8',
+            `⚡ ATURDIDO ${(event.stunDurationMs / 1000).toFixed(1)}s`,
+            '#7dd3fc',
             '11px',
             22,
-            650,
+            720,
             now
           );
         }
         return;
       }
 
-      case 'PILOT_ATTACK_UNARMED': {
-        this.vfxSystem?.spawnShockwave(
-          event.x + Math.cos(event.angleRad ?? 0) * 14,
-          event.y + Math.sin(event.angleRad ?? 0) * 14,
-          event.radiusPx ?? 36,
-          eventColor,
-          190,
-          now
-        );
-        if (
-          isLocal &&
-          event.label &&
-          (event.label.includes('3/3') ||
-            event.label.includes('Patada') ||
-            event.label.includes('Pesado'))
-        ) {
-          this.vfxSystem?.spawnFloatingLabel(
+      case 'PILOT_MELEE_SWING': {
+        if (event.isHeavyFinisher) {
+          this.vfxSystem?.spawnPilotComboFinisher(
             event.x,
-            event.y - 32,
-            event.label,
-            event.colorHex ?? '#7dd3fc',
-            '11px',
-            20,
-            620,
+            event.y,
+            event.angleRad ?? 0,
+            event.radiusPx ?? 64,
+            0xfde047,
+            isLocal,
             now
           );
+          if (isLocal) {
+            this.cameras?.main?.shake(110, 0.004);
+          }
+        } else {
+          this.vfxSystem?.spawnShockwave(
+            event.x + Math.cos(event.angleRad ?? 0) * 18,
+            event.y + Math.sin(event.angleRad ?? 0) * 18,
+            event.radiusPx ?? 48,
+            eventColor,
+            220,
+            now
+          );
+          if (isLocal && event.label && event.label.includes('PESADO')) {
+            this.vfxSystem?.spawnFloatingLabel(
+              event.x,
+              event.y - 34,
+              event.label,
+              event.colorHex ?? '#38bdf8',
+              '11px',
+              22,
+              650,
+              now
+            );
+          }
+        }
+        return;
+      }
+
+      case 'PILOT_ATTACK_UNARMED': {
+        if (event.isHeavyFinisher) {
+          this.vfxSystem?.spawnPilotComboFinisher(
+            event.x,
+            event.y,
+            event.angleRad ?? 0,
+            event.radiusPx ?? 52,
+            0xfde047,
+            isLocal,
+            now
+          );
+          if (isLocal) {
+            this.cameras?.main?.shake(105, 0.0038);
+          }
+        } else {
+          this.vfxSystem?.spawnShockwave(
+            event.x + Math.cos(event.angleRad ?? 0) * 14,
+            event.y + Math.sin(event.angleRad ?? 0) * 14,
+            event.radiusPx ?? 36,
+            eventColor,
+            190,
+            now
+          );
+          if (
+            isLocal &&
+            event.label &&
+            (event.label.includes('Patada') || event.label.includes('Pesado'))
+          ) {
+            this.vfxSystem?.spawnFloatingLabel(
+              event.x,
+              event.y - 32,
+              event.label,
+              event.colorHex ?? '#7dd3fc',
+              '11px',
+              20,
+              620,
+              now
+            );
+          }
         }
         return;
       }
@@ -3655,6 +3814,9 @@ export class OnlineArenaScene extends Phaser.Scene {
     const activeIds = new Set<string>();
 
     for (const enemy of enemies) {
+      if (enemy.id.startsWith('CAMP-DROPSHIP-')) {
+        continue;
+      }
       activeIds.add(enemy.id);
       const existing = this.enemyActors.get(enemy.id);
       if (!existing) {
@@ -3691,6 +3853,9 @@ export class OnlineArenaScene extends Phaser.Scene {
           hp: enemy.hp,
           maxHp: enemy.maxHp,
           aiState: enemy.aiState,
+          stunRemainingMs: enemy.stunRemainingMs,
+          stunTotalMs: enemy.stunTotalMs,
+          slowRemainingMs: enemy.slowRemainingMs,
         });
       } else {
         if (enemy.hp < existing.hp && enemy.hp > 0) {
@@ -3703,6 +3868,9 @@ export class OnlineArenaScene extends Phaser.Scene {
         existing.hp = enemy.hp;
         existing.maxHp = enemy.maxHp;
         existing.aiState = enemy.aiState;
+        existing.stunRemainingMs = enemy.stunRemainingMs;
+        existing.stunTotalMs = enemy.stunTotalMs;
+        existing.slowRemainingMs = enemy.slowRemainingMs;
         existing.entity.setAIState(enemy.aiState);
         existing.entity.setTelegraphState(
           enemy.telegraphActive,
@@ -3728,6 +3896,18 @@ export class OnlineArenaScene extends Phaser.Scene {
     for (const enemy of groundEnemies) {
       activeIds.add(enemy.id);
       this.dyingGroundEnemyIds.delete(enemy.id);
+      const geStun = enemy.stunRemainingMs ?? 0;
+      const geTotal = enemy.stunTotalMs ?? 0;
+      const geSlow = enemy.slowRemainingMs ?? 0;
+      if (geStun > 0 || geSlow > 0) {
+        this.groundEnemyStunById.set(enemy.id, {
+          stunRemainingMs: geStun,
+          stunTotalMs: geTotal,
+          slowRemainingMs: geSlow,
+        });
+      } else {
+        this.groundEnemyStunById.delete(enemy.id);
+      }
       const existing = this.groundEnemyActors.get(enemy.id);
       if (!existing) {
         if (enemy.hp <= 0 || enemy.animState === 'DEATH') {
@@ -3742,6 +3922,7 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     this.groundEnemyActors.forEach((actor, id) => {
       if (!activeIds.has(id)) {
+        this.groundEnemyStunById.delete(id);
         if (!actor.isInDeathAnimation()) {
           actor.startDeathAnimation();
         }
@@ -3970,29 +4151,140 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
     });
 
-    // 2. Barras de vida de enemigos dañados (solo visibles en cámara)
+    // 2. Barras de vida y estado de aturdimiento de enemigos espaciales (solo visibles en cámara)
+    const stunPulse = 0.55 + 0.45 * Math.sin(this.currentFrameTimeMs * 0.018);
     this.enemyActors.forEach((enemy) => {
-      if (enemy.hp >= enemy.maxHp || enemy.maxHp <= 0) return;
       const pos = enemy.entity.getPosition();
       if (
         hasCullView &&
-        (pos.x + 90 < cullLeft ||
-          pos.x - 90 > cullRight ||
-          pos.y + 90 < cullTop ||
-          pos.y - 90 > cullBottom)
+        (pos.x + 110 < cullLeft ||
+          pos.x - 110 > cullRight ||
+          pos.y + 110 < cullTop ||
+          pos.y - 110 > cullBottom)
       ) {
         return;
       }
-      const ratio = Math.max(0, Math.min(1, enemy.hp / enemy.maxHp));
-      const w = Math.max(38, enemy.entity.getRadius() * 1.75);
-      const h = 6;
-      const x = pos.x - w / 2;
-      const y = pos.y + enemy.entity.getRadius() + 12;
-      this.worldEffectsGraphics.fillStyle(0x020617, 0.86);
-      this.worldEffectsGraphics.fillRect(x - 1, y - 1, w + 2, h + 2);
-      this.worldEffectsGraphics.fillStyle(0xf43f5e, 0.96);
-      this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
+      const radius = enemy.entity.getRadius();
+      if (enemy.hp < enemy.maxHp && enemy.maxHp > 0) {
+        const ratio = Math.max(0, Math.min(1, enemy.hp / enemy.maxHp));
+        const w = Math.max(38, radius * 1.75);
+        const h = 6;
+        const x = pos.x - w / 2;
+        const y = pos.y + radius + 12;
+        this.worldEffectsGraphics.fillStyle(0x020617, 0.86);
+        this.worldEffectsGraphics.fillRect(x - 1, y - 1, w + 2, h + 2);
+        this.worldEffectsGraphics.fillStyle(0xf43f5e, 0.96);
+        this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
+      }
+
+      if (enemy.stunRemainingMs > 0) {
+        const stunRatio =
+          enemy.stunTotalMs > 0
+            ? Math.max(0, Math.min(1, enemy.stunRemainingMs / enemy.stunTotalMs))
+            : 1;
+        this.worldEffectsGraphics.lineStyle(2.4, 0x38bdf8, 0.72 * stunPulse + 0.25);
+        this.worldEffectsGraphics.strokeCircle(pos.x, pos.y, radius + 9 + stunPulse * 2.5);
+        const sw = Math.max(34, radius * 1.6);
+        const sx = pos.x - sw / 2;
+        const sy = pos.y - radius - 16;
+        this.worldEffectsGraphics.fillStyle(0x020617, 0.88);
+        this.worldEffectsGraphics.fillRect(sx - 1, sy - 1, sw + 2, 5);
+        this.worldEffectsGraphics.fillStyle(0x38bdf8, 0.96);
+        this.worldEffectsGraphics.fillRect(sx, sy, sw * stunRatio, 3);
+      } else if (enemy.slowRemainingMs > 0) {
+        this.worldEffectsGraphics.lineStyle(1.8, 0x7dd3fc, 0.5);
+        this.worldEffectsGraphics.strokeCircle(pos.x, pos.y, radius + 6);
+      }
     });
+
+    // 2b. Indicadores de aturdimiento/ralentización sobre enemigos terrestres
+    this.groundEnemyStunById.forEach((stunInfo, id) => {
+      const groundActor = this.groundEnemyActors.get(id);
+      if (!groundActor || !groundActor.isCurrentlyRendered()) return;
+      const pos = groundActor.getPosition();
+      if (
+        hasCullView &&
+        (pos.x + 80 < cullLeft ||
+          pos.x - 80 > cullRight ||
+          pos.y + 80 < cullTop ||
+          pos.y - 80 > cullBottom)
+      ) {
+        return;
+      }
+      if (stunInfo.stunRemainingMs > 0) {
+        const stunRatio =
+          stunInfo.stunTotalMs > 0
+            ? Math.max(0, Math.min(1, stunInfo.stunRemainingMs / stunInfo.stunTotalMs))
+            : 1;
+        this.worldEffectsGraphics.lineStyle(2.2, 0x38bdf8, 0.7 * stunPulse + 0.25);
+        this.worldEffectsGraphics.strokeCircle(pos.x, pos.y, 20 + stunPulse * 2);
+        const sw = 32;
+        const sx = pos.x - sw / 2;
+        const sy = pos.y - 34;
+        this.worldEffectsGraphics.fillStyle(0x020617, 0.88);
+        this.worldEffectsGraphics.fillRect(sx - 1, sy - 1, sw + 2, 5);
+        this.worldEffectsGraphics.fillStyle(0x38bdf8, 0.96);
+        this.worldEffectsGraphics.fillRect(sx, sy, sw * stunRatio, 3);
+      } else if (stunInfo.slowRemainingMs > 0) {
+        this.worldEffectsGraphics.lineStyle(1.6, 0x7dd3fc, 0.45);
+        this.worldEffectsGraphics.strokeCircle(pos.x, pos.y, 17);
+      }
+    });
+
+    // 2c. Dispositivos tácticos activos (Granadas aturdidoras y Minas aturdidoras)
+    const deployables = this.latestSessionSnapshot.tacticalDeployables;
+    for (let i = 0; i < deployables.length; i += 1) {
+      const dep = deployables[i];
+      if (
+        hasCullView &&
+        (dep.x + dep.triggerRadiusPx + 60 < cullLeft ||
+          dep.x - dep.triggerRadiusPx - 60 > cullRight ||
+          dep.y + dep.triggerRadiusPx + 60 < cullTop ||
+          dep.y - dep.triggerRadiusPx - 60 > cullBottom)
+      ) {
+        continue;
+      }
+
+      if (dep.kind === 'STUN_GRENADE') {
+        const grenadeR = 9;
+        this.worldEffectsGraphics.fillStyle(0x38bdf8, 0.25 + 0.2 * stunPulse);
+        this.worldEffectsGraphics.fillCircle(dep.x, dep.y, grenadeR + 7);
+        this.worldEffectsGraphics.fillStyle(0x0284c7, 0.95);
+        this.worldEffectsGraphics.lineStyle(2.2, 0xe0f2fe, 0.98);
+        this.worldEffectsGraphics.fillCircle(dep.x, dep.y, grenadeR);
+        this.worldEffectsGraphics.strokeCircle(dep.x, dep.y, grenadeR);
+        this.worldEffectsGraphics.fillStyle(0xffffff, 0.95);
+        this.worldEffectsGraphics.fillCircle(dep.x, dep.y, Math.max(2.5, grenadeR * 0.4));
+      } else {
+        // STUN_MINE
+        const accentColor = dep.armed ? 0xf59e0b : 0x38bdf8;
+        if (dep.armed && dep.triggerRadiusPx > 0) {
+          this.worldEffectsGraphics.lineStyle(1.4, accentColor, 0.22 + 0.16 * stunPulse);
+          this.worldEffectsGraphics.strokeCircle(dep.x, dep.y, dep.triggerRadiusPx);
+        }
+        const mineR = 13;
+        const hexPts: Phaser.Math.Vector2[] = [];
+        for (let v = 0; v < 6; v += 1) {
+          const a = (v * Math.PI) / 3 + (dep.armed ? this.currentFrameTimeMs * 0.0012 : 0);
+          hexPts.push(
+            new Phaser.Math.Vector2(
+              dep.x + Math.cos(a) * mineR,
+              dep.y + Math.sin(a) * mineR
+            )
+          );
+        }
+        this.worldEffectsGraphics.fillStyle(0x0f172a, 0.94);
+        this.worldEffectsGraphics.lineStyle(2.4, accentColor, 0.95);
+        this.worldEffectsGraphics.fillPoints(hexPts, true);
+        this.worldEffectsGraphics.strokePoints(hexPts, true);
+
+        this.worldEffectsGraphics.fillStyle(
+          dep.armed ? 0xfef08a : 0x7dd3fc,
+          0.55 + 0.45 * stunPulse
+        );
+        this.worldEffectsGraphics.fillCircle(dep.x, dep.y, dep.armed ? 5.2 : 3.5);
+      }
+    }
 
     // 3. Barras de vida sobre aliados remotos cuando tienen daño
     this.actors.forEach((actor) => {
@@ -4018,6 +4310,84 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.worldEffectsGraphics.fillStyle(0x34d399, 0.95);
       this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
     });
+  }
+
+  private getUnlockedPilotSlots(
+    playerSnap: OnlinePlayerSnapshot
+  ): PilotActiveWeaponSlot[] {
+    const slots: PilotActiveWeaponSlot[] = [];
+    if (
+      playerSnap.equippedWeaponId &&
+      playerSnap.unlockedPilotEquipmentIds.includes(playerSnap.equippedWeaponId)
+    ) {
+      slots.push('SLOT_1');
+    }
+    if (
+      playerSnap.equippedMeleeId &&
+      playerSnap.unlockedPilotEquipmentIds.includes(playerSnap.equippedMeleeId)
+    ) {
+      slots.push('SLOT_2');
+    }
+    slots.push('UNARMED');
+    return slots;
+  }
+
+  private recordPilotWeaponSwitchToast(
+    playerSnap: OnlinePlayerSnapshot,
+    slot: PilotActiveWeaponSlot,
+    nowMs: number
+  ): void {
+    const weaponName =
+      slot === 'SLOT_1' && playerSnap.equippedWeaponId
+        ? getPilotEquipmentItemById(playerSnap.equippedWeaponId)?.name ??
+          'Arma de Fuego'
+        : slot === 'SLOT_2' && playerSnap.equippedMeleeId
+          ? getPilotEquipmentItemById(playerSnap.equippedMeleeId)?.name ??
+            'Arma Cuerpo a Cuerpo'
+          : 'Combate Desarmado';
+    const iconKind: 'RANGED' | 'MELEE' | 'UNARMED' =
+      slot === 'SLOT_1' ? 'RANGED' : slot === 'SLOT_2' ? 'MELEE' : 'UNARMED';
+    this.lastPilotWeaponSwitchToast = {
+      slot,
+      weaponName,
+      iconKind,
+      timestampMs: nowMs,
+      expiresAtMs: nowMs + 1650,
+    };
+  }
+
+  private requestPilotSlotSwitch(
+    playerSnap: OnlinePlayerSnapshot,
+    targetSlot: PilotActiveWeaponSlot,
+    nowMs: number
+  ): void {
+    const unlockedSlots = this.getUnlockedPilotSlots(playerSnap);
+    if (!unlockedSlots.includes(targetSlot)) {
+      return;
+    }
+    onlineRoomService.sendPilotCombatAction({
+      action: 'SWITCH_SLOT',
+      slot: targetSlot,
+    });
+    this.recordPilotWeaponSwitchToast(playerSnap, targetSlot, nowMs);
+  }
+
+  private cyclePilotWeaponSlotByWheel(
+    playerSnap: OnlinePlayerSnapshot,
+    delta: -1 | 0 | 1,
+    nowMs: number
+  ): void {
+    if (delta === 0) return;
+    const unlockedSlots = this.getUnlockedPilotSlots(playerSnap);
+    if (unlockedSlots.length <= 1) return;
+    const currentIndex = unlockedSlots.indexOf(playerSnap.activePilotWeaponSlot);
+    const baseIndex = currentIndex >= 0 ? currentIndex : 0;
+    const nextIndex =
+      (baseIndex + delta + unlockedSlots.length) % unlockedSlots.length;
+    const nextSlot = unlockedSlots[nextIndex];
+    if (nextSlot && nextSlot !== playerSnap.activePilotWeaponSlot) {
+      this.requestPilotSlotSwitch(playerSnap, nextSlot, nowMs);
+    }
   }
 
   private createSafeZoneStationLabels(): void {
@@ -4964,6 +5334,14 @@ export class OnlineArenaScene extends Phaser.Scene {
       pilotIsBlocking: false,
       pilotIncapacitated: false,
       pilotRecoveryRemainingMs: 0,
+      shipMeleeCooldownRemainingMs: 0,
+      stunGrenadeCharges: TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges,
+      stunGrenadeMaxCharges: TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges,
+      stunGrenadeRechargeRemainingMs: 0,
+      stunMineCharges: TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxCharges,
+      stunMineMaxCharges: TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxCharges,
+      stunMineRechargeRemainingMs: 0,
+      activeStunMinesCount: 0,
     };
 
     const currentEvo = getEvolutionDefOrBase(fallbackPlayer.currentEvolutionId);
@@ -5147,6 +5525,32 @@ export class OnlineArenaScene extends Phaser.Scene {
       ability: abilityState,
       parry: parryState,
       weaponHeat: weaponHeatState,
+      shipCombat: {
+        meleeCooldownRemainingMs: fallbackPlayer.shipMeleeCooldownRemainingMs,
+        meleeCooldownTotalMs: SHIP_MELEE_CONFIG.cooldownMs,
+        meleeReady: fallbackPlayer.shipMeleeCooldownRemainingMs <= 0,
+        stunGrenadeCharges: fallbackPlayer.stunGrenadeCharges,
+        stunGrenadeMaxCharges:
+          fallbackPlayer.stunGrenadeMaxCharges ||
+          TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges,
+        stunGrenadeCooldownRemainingMs: 0,
+        stunGrenadeRechargeRemainingMs:
+          fallbackPlayer.stunGrenadeRechargeRemainingMs,
+        stunGrenadeRechargeTotalMs:
+          TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.rechargeMs,
+        stunMineCharges: fallbackPlayer.stunMineCharges,
+        stunMineMaxCharges:
+          fallbackPlayer.stunMineMaxCharges ||
+          TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxCharges,
+        stunMineCooldownRemainingMs: 0,
+        stunMineRechargeRemainingMs: fallbackPlayer.stunMineRechargeRemainingMs,
+        stunMineRechargeTotalMs: TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.rechargeMs,
+        activeStunMinesCount: snap.tacticalDeployables.filter(
+          (d) =>
+            d.kind === 'STUN_MINE' && d.ownerSessionId === snap.localSessionId
+        ).length,
+        maxActiveStunMines: TACTICAL_LAUNCHERS_CATALOG.STUN_MINE.maxActivePerPlayer,
+      } satisfies ShipCombatTelemetryState,
       runtimeSpecs: {
         hullShape: currentEvo.hull.shape,
         hullRadius:
@@ -5188,6 +5592,16 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.lastEmbarkFeedback && this.lastEmbarkFeedback.expiresAtMs > nowMs
         ? this.lastEmbarkFeedback
         : null;
+    const activeWeaponSwitchToast =
+      this.lastPilotWeaponSwitchToast &&
+      this.lastPilotWeaponSwitchToast.expiresAtMs > nowMs
+        ? {
+            slot: this.lastPilotWeaponSwitchToast.slot,
+            weaponName: this.lastPilotWeaponSwitchToast.weaponName,
+            iconKind: this.lastPilotWeaponSwitchToast.iconKind,
+            timestampMs: this.lastPilotWeaponSwitchToast.timestampMs,
+          }
+        : null;
 
     const extras: OnlineArenaExtraState = {
       roomCode: snap.roomCode,
@@ -5227,6 +5641,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       ).id,
       stationSystems: snap.stationSystems,
       nearbyInvasionPrompt: this.nearbyInvasionPrompt,
+      pilotWeaponSwitchToast: activeWeaponSwitchToast,
     };
 
     this.onTelemetryUpdate(telemetry, extras);
@@ -5283,6 +5698,8 @@ export class OnlineArenaScene extends Phaser.Scene {
     });
     this.groundEnemyActors.clear();
     this.dyingGroundEnemyIds.clear();
+    this.groundEnemyStunById.clear();
+    this.lastPilotWeaponSwitchToast = null;
 
     this.projectileActors.clear();
     this.processedEventIds.clear();

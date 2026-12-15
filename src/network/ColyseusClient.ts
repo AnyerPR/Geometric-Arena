@@ -106,6 +106,7 @@ import {
   INITIAL_CAMPAIGN_HUD_STATE,
   type CampaignAccessPointSnapshot,
   type CampaignBannerSnapshot,
+  type CampaignDropshipSnapshot,
   type CampaignHudStateSnapshot,
   type CampaignPhaseId,
   type CampaignPhaseSnapshot,
@@ -132,6 +133,7 @@ import {
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventPayload,
   type OnlineRoomPhase,
+  type ShipCombatActionPayload,
   type OperationsActionPayload,
   type Phase1PlayerInputPayload,
   type PilotCombatActionPayload,
@@ -306,6 +308,14 @@ export interface OnlinePlayerSnapshot {
   readonly pilotIsBlocking: boolean;
   readonly pilotIncapacitated: boolean;
   readonly pilotRecoveryRemainingMs: number;
+  readonly shipMeleeCooldownRemainingMs: number;
+  readonly stunGrenadeCharges: number;
+  readonly stunGrenadeMaxCharges: number;
+  readonly stunGrenadeRechargeRemainingMs: number;
+  readonly stunMineCharges: number;
+  readonly stunMineMaxCharges: number;
+  readonly stunMineRechargeRemainingMs: number;
+  readonly activeStunMinesCount: number;
 }
 
 export interface OnlineMedicalPodSnapshot {
@@ -337,6 +347,9 @@ export interface OnlineEnemySnapshot {
   readonly telegraphActive: boolean;
   readonly telegraphProgress: number;
   readonly telegraphRangePx: number;
+  readonly stunRemainingMs: number;
+  readonly stunTotalMs: number;
+  readonly slowRemainingMs: number;
 }
 
 export interface OnlineGroundEnemySnapshot {
@@ -364,6 +377,24 @@ export interface OnlineGroundEnemySnapshot {
   readonly telegraphRangePx: number;
   readonly hasDefensiveBuff: boolean;
   readonly isInvasionUnit: boolean;
+  readonly stunRemainingMs?: number;
+  readonly stunTotalMs?: number;
+  readonly slowRemainingMs?: number;
+}
+
+export interface OnlineTacticalDeployableSnapshot {
+  readonly id: string;
+  readonly kind: 'STUN_GRENADE' | 'STUN_MINE';
+  readonly ownerSessionId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly blastRadiusPx: number;
+  readonly triggerRadiusPx: number;
+  readonly armed: boolean;
+  readonly remainingMs: number;
+  readonly maxLifetimeMs: number;
 }
 
 export interface OnlineInvasionSnapshot {
@@ -502,6 +533,7 @@ export interface OnlineSessionSnapshot {
   readonly enemies: readonly OnlineEnemySnapshot[];
   readonly groundEnemies: readonly OnlineGroundEnemySnapshot[];
   readonly projectiles: readonly OnlineProjectileSnapshot[];
+  readonly tacticalDeployables: readonly OnlineTacticalDeployableSnapshot[];
   readonly errorMessage: string | null;
   readonly noticeMessage: string | null;
   readonly serverEndpointLabel: string;
@@ -563,6 +595,14 @@ interface RawColyseusPlayerEconomyState {
   pilotIsBlocking?: boolean;
   pilotIncapacitated?: boolean;
   pilotRecoveryRemainingMs?: number;
+  shipMeleeCooldownRemainingMs?: number;
+  stunGrenadeCharges?: number;
+  stunGrenadeMaxCharges?: number;
+  stunGrenadeRechargeRemainingMs?: number;
+  stunMineCharges?: number;
+  stunMineMaxCharges?: number;
+  stunMineRechargeRemainingMs?: number;
+  activeStunMinesCount?: number;
 }
 
 interface RawColyseusPlayerState {
@@ -662,6 +702,9 @@ interface RawColyseusEnemyState {
   telegraphActive?: boolean;
   telegraphProgress?: number;
   telegraphRangePx?: number;
+  stunRemainingMs?: number;
+  stunTotalMs?: number;
+  slowRemainingMs?: number;
 }
 
 interface RawColyseusGroundEnemyState {
@@ -689,6 +732,24 @@ interface RawColyseusGroundEnemyState {
   telegraphRangePx?: number;
   hasDefensiveBuff?: boolean;
   isInvasionUnit?: boolean;
+  stunRemainingMs?: number;
+  stunTotalMs?: number;
+  slowRemainingMs?: number;
+}
+
+interface RawColyseusTacticalDeployableState {
+  id?: string;
+  kind?: string;
+  ownerSessionId?: string;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  blastRadiusPx?: number;
+  triggerRadiusPx?: number;
+  armed?: boolean;
+  remainingMs?: number;
+  maxLifetimeMs?: number;
 }
 
 interface RawColyseusProjectileState {
@@ -795,6 +856,7 @@ interface RawColyseusCampaignState {
   phaseProgressTarget?: number;
   phasesJson?: string;
   accessPointsJson?: string;
+  dropshipsJson?: string;
   lastEventBannerJson?: string;
 }
 
@@ -834,6 +896,12 @@ interface RawColyseusArenaState {
   projectiles?: {
     forEach: (
       cb: (value: RawColyseusProjectileState, key: string) => void
+    ) => void;
+    size?: number;
+  };
+  tacticalDeployables?: {
+    forEach: (
+      cb: (value: RawColyseusTacticalDeployableState, key: string) => void
     ) => void;
     size?: number;
   };
@@ -1623,6 +1691,7 @@ function extractCampaignSnapshot(
     accessPoints: parseJsonArraySafe<CampaignAccessPointSnapshot>(
       raw.accessPointsJson
     ),
+    dropships: parseJsonArraySafe<CampaignDropshipSnapshot>(raw.dropshipsJson),
     lastBanner,
   };
 }
@@ -1653,6 +1722,7 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     enemies: [],
     groundEnemies: [],
     projectiles: [],
+    tacticalDeployables: [],
     errorMessage: null,
     noticeMessage: null,
     serverEndpointLabel: endpoints.label,
@@ -2055,6 +2125,38 @@ function extractPlayersList(
         typeof player.economy?.pilotRecoveryRemainingMs === 'number'
           ? Math.max(0, player.economy.pilotRecoveryRemainingMs)
           : 0,
+      shipMeleeCooldownRemainingMs:
+        typeof player.economy?.shipMeleeCooldownRemainingMs === 'number'
+          ? Math.max(0, player.economy.shipMeleeCooldownRemainingMs)
+          : 0,
+      stunGrenadeCharges:
+        typeof player.economy?.stunGrenadeCharges === 'number'
+          ? Math.max(0, player.economy.stunGrenadeCharges)
+          : 2,
+      stunGrenadeMaxCharges:
+        typeof player.economy?.stunGrenadeMaxCharges === 'number'
+          ? Math.max(1, player.economy.stunGrenadeMaxCharges)
+          : 2,
+      stunGrenadeRechargeRemainingMs:
+        typeof player.economy?.stunGrenadeRechargeRemainingMs === 'number'
+          ? Math.max(0, player.economy.stunGrenadeRechargeRemainingMs)
+          : 0,
+      stunMineCharges:
+        typeof player.economy?.stunMineCharges === 'number'
+          ? Math.max(0, player.economy.stunMineCharges)
+          : 2,
+      stunMineMaxCharges:
+        typeof player.economy?.stunMineMaxCharges === 'number'
+          ? Math.max(1, player.economy.stunMineMaxCharges)
+          : 2,
+      stunMineRechargeRemainingMs:
+        typeof player.economy?.stunMineRechargeRemainingMs === 'number'
+          ? Math.max(0, player.economy.stunMineRechargeRemainingMs)
+          : 0,
+      activeStunMinesCount:
+        typeof player.economy?.activeStunMinesCount === 'number'
+          ? Math.max(0, player.economy.activeStunMinesCount)
+          : 0,
     });
   });
 
@@ -2151,6 +2253,18 @@ function extractEnemiesList(
         typeof enemy.telegraphRangePx === 'number'
           ? enemy.telegraphRangePx
           : 560,
+      stunRemainingMs:
+        typeof enemy.stunRemainingMs === 'number'
+          ? Math.max(0, enemy.stunRemainingMs)
+          : 0,
+      stunTotalMs:
+        typeof enemy.stunTotalMs === 'number'
+          ? Math.max(0, enemy.stunTotalMs)
+          : 0,
+      slowRemainingMs:
+        typeof enemy.slowRemainingMs === 'number'
+          ? Math.max(0, enemy.slowRemainingMs)
+          : 0,
     });
   });
 
@@ -2269,9 +2383,56 @@ function extractGroundEnemiesList(
           : 0,
       hasDefensiveBuff: Boolean(enemy.hasDefensiveBuff),
       isInvasionUnit: Boolean(enemy.isInvasionUnit),
+      stunRemainingMs:
+        typeof enemy.stunRemainingMs === 'number'
+          ? Math.max(0, enemy.stunRemainingMs)
+          : 0,
+      stunTotalMs:
+        typeof enemy.stunTotalMs === 'number'
+          ? Math.max(0, enemy.stunTotalMs)
+          : 0,
+      slowRemainingMs:
+        typeof enemy.slowRemainingMs === 'number'
+          ? Math.max(0, enemy.slowRemainingMs)
+          : 0,
     });
   });
 
+  return list;
+}
+
+function extractTacticalDeployablesList(
+  rawState: RawColyseusArenaState | undefined
+): OnlineTacticalDeployableSnapshot[] {
+  const list: OnlineTacticalDeployableSnapshot[] = [];
+  if (
+    !rawState?.tacticalDeployables ||
+    typeof rawState.tacticalDeployables.forEach !== 'function'
+  ) {
+    return list;
+  }
+  rawState.tacticalDeployables.forEach((item, key) => {
+    list.push({
+      id: item.id || key,
+      kind: item.kind === 'STUN_MINE' ? 'STUN_MINE' : 'STUN_GRENADE',
+      ownerSessionId: item.ownerSessionId || '',
+      x: typeof item.x === 'number' ? item.x : 0,
+      y: typeof item.y === 'number' ? item.y : 0,
+      vx: typeof item.vx === 'number' ? item.vx : 0,
+      vy: typeof item.vy === 'number' ? item.vy : 0,
+      blastRadiusPx:
+        typeof item.blastRadiusPx === 'number' ? item.blastRadiusPx : 168,
+      triggerRadiusPx:
+        typeof item.triggerRadiusPx === 'number' ? item.triggerRadiusPx : 94,
+      armed: Boolean(item.armed),
+      remainingMs:
+        typeof item.remainingMs === 'number' ? Math.max(0, item.remainingMs) : 0,
+      maxLifetimeMs:
+        typeof item.maxLifetimeMs === 'number'
+          ? Math.max(1, item.maxLifetimeMs)
+          : 1000,
+    });
+  });
   return list;
 }
 
@@ -2794,6 +2955,14 @@ export class OnlineRoomService {
     this.requestPilotCombatAction(payload);
   }
 
+  public requestShipCombatAction(payload: ShipCombatActionPayload): void {
+    this.sendInGameMessage(PHASE1_MESSAGE_TYPES.SHIP_COMBAT_ACTION, payload);
+  }
+
+  public sendShipCombatAction(payload: ShipCombatActionPayload): void {
+    this.requestShipCombatAction(payload);
+  }
+
   public requestInvasionAction(payload: InvasionActionPayload): void {
     this.sendInGameMessage(PHASE1_MESSAGE_TYPES.INVASION_ACTION, payload);
   }
@@ -2876,6 +3045,7 @@ export class OnlineRoomService {
       const enemies = extractEnemiesList(rawState);
       const groundEnemies = extractGroundEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
+      const tacticalDeployables = extractTacticalDeployablesList(rawState);
       const stationSystems = extractStationSystemsSnapshot(rawState);
       const invasion = extractInvasionSnapshot(rawState);
       const missionsProgression = extractMissionProgressionSnapshot(rawState);
@@ -2932,6 +3102,7 @@ export class OnlineRoomService {
         enemies,
         groundEnemies,
         projectiles,
+        tacticalDeployables,
         serverEndpointLabel: endpointLabel,
       });
     };

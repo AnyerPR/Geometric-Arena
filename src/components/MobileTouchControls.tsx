@@ -4,6 +4,7 @@ import {
   PlayerAbilityState,
   PlayerParryState,
   SafeZoneStationKind,
+  ShipCombatTelemetryState,
 } from '../game/types/GameTypes';
 import { TouchOneShotAction } from '../game/systems/InputController';
 import { SkillArtIcon, UiIcon } from './SciFiUiKit';
@@ -12,6 +13,7 @@ interface MobileTouchControlsProps {
   readonly visible: boolean;
   readonly parry: PlayerParryState;
   readonly ability: PlayerAbilityState;
+  readonly shipCombat?: ShipCombatTelemetryState;
   readonly slot1State: AuxiliarySlotTelemetryState;
   readonly slot2State: AuxiliarySlotTelemetryState;
   readonly isSlot2Unlocked: boolean;
@@ -42,6 +44,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   visible,
   parry,
   ability,
+  shipCombat,
   slot1State,
   slot2State,
   isSlot2Unlocked,
@@ -452,6 +455,61 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             </span>
           </button>
         )}
+
+        {/* Fila táctica de Nave: Láser cuerpo a cuerpo + Granada Aturdidora [Q] + Mina Aturdidora [C] */}
+        <div className="pointer-events-auto absolute right-0 bottom-[184px] flex items-center gap-1.5">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              onTriggerAction('SHIP_MELEE');
+            }}
+            className={`px-2.5 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition whitespace-nowrap ${
+              !shipCombat || shipCombat.meleeReady
+                ? 'border-cyan-400/85 bg-cyan-950/90 text-cyan-100'
+                : 'border-slate-700 bg-slate-950/80 text-slate-400'
+            }`}
+            style={{ touchAction: 'none' }}
+            aria-label="Ataque láser cuerpo a cuerpo de nave"
+          >
+            ⚔{' '}
+            {shipCombat && !shipCombat.meleeReady
+              ? formatShortSec(shipCombat.meleeCooldownRemainingMs)
+              : 'LÁSER'}
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              onTriggerAction('STUN_GRENADE');
+            }}
+            className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition whitespace-nowrap ${
+              (shipCombat?.stunGrenadeCharges ?? 2) > 0
+                ? 'border-sky-400/85 bg-sky-950/90 text-sky-100'
+                : 'border-slate-700 bg-slate-950/80 text-slate-400'
+            }`}
+            style={{ touchAction: 'none' }}
+            aria-label="Lanzar granada aturdidora"
+          >
+            ⚡GRN {shipCombat ? `x${shipCombat.stunGrenadeCharges}` : ''}
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              onTriggerAction('STUN_MINE');
+            }}
+            className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition whitespace-nowrap ${
+              (shipCombat?.stunMineCharges ?? 2) > 0
+                ? 'border-amber-400/85 bg-amber-950/90 text-amber-100'
+                : 'border-slate-700 bg-slate-950/80 text-slate-400'
+            }`}
+            style={{ touchAction: 'none' }}
+            aria-label="Desplegar mina aturdidora"
+          >
+            ⬡MIN {shipCombat ? `x${shipCombat.stunMineCharges}` : ''}
+          </button>
+        </div>
           </>
         )}
 
@@ -523,8 +581,20 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               </span>
             </button>
 
-            {/* Fila táctica superior: Parry [E], Bloqueo Frontal (mantener), Recarga [R] y Ranuras [1]/[2] */}
+            {/* Fila táctica superior: Rotar arma, Ranuras [1]/[2], Recarga [R], Parry [E], Bloqueo */}
             <div className="pointer-events-auto absolute right-0 bottom-[184px] flex items-center gap-1.5">
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onTriggerAction('CYCLE_WEAPON');
+                }}
+                className="px-2 py-1.5 rounded-lg border border-cyan-400/75 bg-cyan-950/90 text-[9px] font-mono-tabular font-bold text-cyan-100 backdrop-blur-sm active:scale-95 whitespace-nowrap"
+                style={{ touchAction: 'none' }}
+                aria-label="Cambiar arma equipada"
+              >
+                ⇅ ARMA
+              </button>
               <button
                 type="button"
                 onPointerDown={(e) => {

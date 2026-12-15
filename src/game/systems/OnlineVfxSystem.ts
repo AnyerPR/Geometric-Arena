@@ -85,6 +85,28 @@ interface FloatingCombatLabel {
   durationMs: number;
 }
 
+interface ShipMeleeSlashEffect {
+  x: number;
+  y: number;
+  angleRad: number;
+  rangePx: number;
+  halfArcRad: number;
+  color: number;
+  createdAtMs: number;
+  durationMs: number;
+}
+
+interface TacticalStunBlastEffect {
+  x: number;
+  y: number;
+  radiusPx: number;
+  color: number;
+  isMine: boolean;
+  seed: number;
+  createdAtMs: number;
+  durationMs: number;
+}
+
 const MAX_PARTICLES = 180;
 const MAX_BURSTS = 52;
 const MAX_FLOATING_LABELS = 30;
@@ -108,6 +130,8 @@ export class OnlineVfxSystem {
   private readonly shockwaves: ShockwaveRingEffect[] = [];
   private readonly particles: KineticParticle[] = [];
   private readonly floatingLabels: FloatingCombatLabel[] = [];
+  private readonly shipMeleeSlashes: ShipMeleeSlashEffect[] = [];
+  private readonly tacticalStunBlasts: TacticalStunBlastEffect[] = [];
 
   private destroyed: boolean = false;
 
@@ -606,6 +630,172 @@ export class OnlineVfxSystem {
         '13px',
         26,
         820,
+        nowMs
+      );
+    }
+  }
+
+  public spawnShipMeleeSlash(
+    x: number,
+    y: number,
+    angleRad: number,
+    rangePx: number,
+    color: number,
+    nowMs: number
+  ): void {
+    if (this.destroyed) return;
+    if (this.shipMeleeSlashes.length >= MAX_BURSTS) {
+      this.shipMeleeSlashes.shift();
+    }
+    this.shipMeleeSlashes.push({
+      x,
+      y,
+      angleRad,
+      rangePx: Math.max(76, rangePx),
+      halfArcRad: 1.05,
+      color,
+      createdAtMs: nowMs,
+      durationMs: 240,
+    });
+
+    for (let i = 0; i < 12; i++) {
+      const t = i / 11 - 0.5;
+      const a = angleRad + t * 2.0;
+      const dist = rangePx * (0.45 + Math.random() * 0.48);
+      const speed = 130 + Math.random() * 145;
+      this.pushParticle({
+        x: x + Math.cos(a) * dist,
+        y: y + Math.sin(a) * dist,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed,
+        radius: 2.4 + Math.random() * 2.4,
+        color: i % 3 === 0 ? 0xffffff : color,
+        drag: 0.89,
+        diamond: true,
+        createdAtMs: nowMs,
+        durationMs: 230,
+      });
+    }
+  }
+
+  public spawnTacticalStunBlast(
+    x: number,
+    y: number,
+    radiusPx: number,
+    color: number,
+    isMine: boolean,
+    nowMs: number
+  ): void {
+    if (this.destroyed) return;
+    const effectiveRadius = Math.max(90, radiusPx);
+    this.pushShockwave({
+      x,
+      y,
+      maxRadius: effectiveRadius,
+      color,
+      innerOctagon: true,
+      initialFlash: true,
+      createdAtMs: nowMs,
+      durationMs: 420,
+    });
+
+    if (this.tacticalStunBlasts.length >= MAX_BURSTS) {
+      this.tacticalStunBlasts.shift();
+    }
+    this.tacticalStunBlasts.push({
+      x,
+      y,
+      radiusPx: effectiveRadius,
+      color,
+      isMine,
+      seed: Math.random() * 100,
+      createdAtMs: nowMs,
+      durationMs: 390,
+    });
+
+    const sparkCount = isMine ? 16 : 14;
+    for (let i = 0; i < sparkCount; i++) {
+      const a = (i * Math.PI * 2) / sparkCount + (Math.random() - 0.5) * 0.25;
+      const speed = 165 + Math.random() * 180;
+      this.pushParticle({
+        x: x + Math.cos(a) * 18,
+        y: y + Math.sin(a) * 18,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed,
+        radius: 2.8 + Math.random() * 2.4,
+        color: i % 3 === 0 ? 0xffffff : color,
+        drag: 0.91,
+        diamond: true,
+        createdAtMs: nowMs,
+        durationMs: 340,
+      });
+    }
+  }
+
+  public spawnPilotComboFinisher(
+    x: number,
+    y: number,
+    angleRad: number,
+    rangePx: number,
+    color: number,
+    showLabel: boolean,
+    nowMs: number
+  ): void {
+    if (this.destroyed) return;
+    const hitX = x + Math.cos(angleRad) * Math.max(22, rangePx * 0.6);
+    const hitY = y + Math.sin(angleRad) * Math.max(22, rangePx * 0.6);
+
+    if (this.shipMeleeSlashes.length >= MAX_BURSTS) {
+      this.shipMeleeSlashes.shift();
+    }
+    this.shipMeleeSlashes.push({
+      x,
+      y,
+      angleRad,
+      rangePx: Math.max(46, rangePx),
+      halfArcRad: 1.15,
+      color,
+      createdAtMs: nowMs,
+      durationMs: 260,
+    });
+
+    this.pushShockwave({
+      x: hitX,
+      y: hitY,
+      maxRadius: Math.max(54, rangePx * 0.9),
+      color,
+      innerOctagon: false,
+      initialFlash: true,
+      createdAtMs: nowMs,
+      durationMs: 280,
+    });
+
+    for (let i = 0; i < 14; i++) {
+      const a = angleRad + (Math.random() - 0.5) * 1.9;
+      const speed = 135 + Math.random() * 175;
+      this.pushParticle({
+        x: hitX,
+        y: hitY,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed,
+        radius: 2.6 + Math.random() * 2.2,
+        color: i % 2 === 0 ? 0xfef08a : color,
+        drag: 0.9,
+        diamond: true,
+        createdAtMs: nowMs,
+        durationMs: 290,
+      });
+    }
+
+    if (showLabel) {
+      this.spawnFloatingLabel(
+        hitX,
+        hitY - 28,
+        '★ GOLPE FUERTE',
+        '#fde047',
+        '13px',
+        26,
+        680,
         nowMs
       );
     }
@@ -1205,6 +1395,102 @@ export class OnlineVfxSystem {
       label.textObj.setY(label.startY - p * label.risePx);
       label.textObj.setAlpha(1 - Math.pow(p, 1.65));
     }
+
+    // 9. Cortes láser cuerpo a cuerpo de nave / remates pesados de piloto
+    for (let i = this.shipMeleeSlashes.length - 1; i >= 0; i--) {
+      const slash = this.shipMeleeSlashes[i];
+      const elapsed = nowMs - slash.createdAtMs;
+      if (elapsed >= slash.durationMs) {
+        this.shipMeleeSlashes.splice(i, 1);
+        continue;
+      }
+      const p = Phaser.Math.Clamp(elapsed / slash.durationMs, 0, 1);
+      const easeOut = 1 - Math.pow(1 - p, 3);
+      const alpha = (1 - p) * 0.96;
+      const outerR = slash.rangePx * (0.68 + 0.36 * easeOut);
+      const innerR = outerR * (0.58 + 0.14 * p);
+      const sweepStart = slash.angleRad - slash.halfArcRad;
+      const sweepEnd =
+        sweepStart + slash.halfArcRad * 2 * Math.min(1, p * 2.2 + 0.25);
+
+      const segments = 14;
+      const pts: Phaser.Math.Vector2[] = [];
+      for (let s = 0; s <= segments; s++) {
+        const a = sweepStart + ((sweepEnd - sweepStart) * s) / segments;
+        pts.push(
+          new Phaser.Math.Vector2(
+            slash.x + Math.cos(a) * outerR,
+            slash.y + Math.sin(a) * outerR
+          )
+        );
+      }
+      for (let s = segments; s >= 0; s--) {
+        const a = sweepStart + ((sweepEnd - sweepStart) * s) / segments;
+        pts.push(
+          new Phaser.Math.Vector2(
+            slash.x + Math.cos(a) * innerR,
+            slash.y + Math.sin(a) * innerR
+          )
+        );
+      }
+      this.overGraphics.fillStyle(slash.color, alpha * 0.34);
+      this.overGraphics.fillPoints(pts, true);
+
+      this.overGraphics.lineStyle(4.5 * (1 - p * 0.4), slash.color, alpha);
+      this.overGraphics.beginPath();
+      this.overGraphics.arc(slash.x, slash.y, outerR, sweepStart, sweepEnd, false);
+      this.overGraphics.strokePath();
+
+      this.overGraphics.lineStyle(2.2 * (1 - p * 0.35), 0xffffff, alpha);
+      this.overGraphics.beginPath();
+      this.overGraphics.arc(
+        slash.x,
+        slash.y,
+        (outerR + innerR) * 0.52,
+        sweepStart,
+        sweepEnd,
+        false
+      );
+      this.overGraphics.strokePath();
+    }
+
+    // 10. Descargas eléctricas de granadas y minas aturdidoras
+    for (let i = this.tacticalStunBlasts.length - 1; i >= 0; i--) {
+      const blast = this.tacticalStunBlasts[i];
+      const elapsed = nowMs - blast.createdAtMs;
+      if (elapsed >= blast.durationMs) {
+        this.tacticalStunBlasts.splice(i, 1);
+        continue;
+      }
+      const p = Phaser.Math.Clamp(elapsed / blast.durationMs, 0, 1);
+      const alpha = (1 - p) * 0.92;
+      const r = blast.radiusPx * (0.35 + 0.65 * (1 - Math.pow(1 - p, 2)));
+      const boltCount = blast.isMine ? 8 : 6;
+      for (let b = 0; b < boltCount; b++) {
+        const baseAngle =
+          (b * Math.PI * 2) / boltCount + blast.seed + Math.floor(elapsed / 55) * 0.35;
+        const midR = r * 0.52;
+        const jitterAngle = baseAngle + (b % 2 === 0 ? 0.22 : -0.22);
+        const mx = blast.x + Math.cos(jitterAngle) * midR;
+        const my = blast.y + Math.sin(jitterAngle) * midR;
+        const ex = blast.x + Math.cos(baseAngle) * r;
+        const ey = blast.y + Math.sin(baseAngle) * r;
+
+        this.overGraphics.lineStyle(2.8, blast.color, alpha);
+        this.overGraphics.beginPath();
+        this.overGraphics.moveTo(blast.x, blast.y);
+        this.overGraphics.lineTo(mx, my);
+        this.overGraphics.lineTo(ex, ey);
+        this.overGraphics.strokePath();
+
+        this.overGraphics.lineStyle(1.3, 0xffffff, alpha * 0.9);
+        this.overGraphics.beginPath();
+        this.overGraphics.moveTo(blast.x, blast.y);
+        this.overGraphics.lineTo(mx, my);
+        this.overGraphics.lineTo(ex, ey);
+        this.overGraphics.strokePath();
+      }
+    }
   }
 
   private pushShockwave(wave: ShockwaveRingEffect): void {
@@ -1236,6 +1522,8 @@ export class OnlineVfxSystem {
     this.muzzleFlashes.length = 0;
     this.shockwaves.length = 0;
     this.particles.length = 0;
+    this.shipMeleeSlashes.length = 0;
+    this.tacticalStunBlasts.length = 0;
 
     this.underGraphics.clear();
     this.underGraphics.destroy();

@@ -49,11 +49,34 @@ export interface PlayerInputSnapshot {
   isHeavyAttackJustPressed?: boolean;
   isKickJustPressed?: boolean;
   isReloadJustPressed?: boolean;
+  isShipMeleeJustPressed?: boolean;
+  isShipRangedFirePressed?: boolean;
+  isStunGrenadeJustPressed?: boolean;
+  isStunMineJustPressed?: boolean;
+  wheelWeaponSwitchDelta?: -1 | 0 | 1;
   isMinimapToggleJustPressed: boolean;
   isHudToggleJustPressed: boolean;
   isEvolutionTreeToggleJustPressed: boolean;
   isGamepadCancelJustPressed: boolean;
   timestamp: number;
+}
+
+export interface ShipCombatTelemetryState {
+  readonly meleeCooldownRemainingMs: number;
+  readonly meleeCooldownTotalMs: number;
+  readonly meleeReady: boolean;
+  readonly stunGrenadeCharges: number;
+  readonly stunGrenadeMaxCharges: number;
+  readonly stunGrenadeCooldownRemainingMs: number;
+  readonly stunGrenadeRechargeRemainingMs: number;
+  readonly stunGrenadeRechargeTotalMs: number;
+  readonly stunMineCharges: number;
+  readonly stunMineMaxCharges: number;
+  readonly stunMineCooldownRemainingMs: number;
+  readonly stunMineRechargeRemainingMs: number;
+  readonly stunMineRechargeTotalMs: number;
+  readonly activeStunMinesCount: number;
+  readonly maxActiveStunMines: number;
 }
 
 /**
@@ -106,4 +129,5 @@ export interface ArenaTelemetryState {
   cameraDefaultZoom: number;
   cameraWithinArenaBounds: boolean;
   inputDevice: GamepadTelemetryState;
+  shipCombat?: ShipCombatTelemetryState;
 }

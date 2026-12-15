@@ -42,6 +42,7 @@ export interface ServerPlayerStepContext {
   readonly worldWidth?: number;
   readonly worldHeight?: number;
   readonly stationLayoutActive?: boolean;
+  readonly hangarShieldLocked?: boolean;
   readonly openDoorIds?: ReadonlySet<string>;
   readonly kineticBurst?: {
     readonly dirX: number;
@@ -393,7 +394,8 @@ export class ServerPlayerSimulation {
             nextY,
             evo.hull.radius,
             curVx,
-            curVy
+            curVy,
+            { hangarShieldLocked: context.hangarShieldLocked }
           );
           curX = shipCollision.x;
           curY = shipCollision.y;
@@ -411,7 +413,7 @@ export class ServerPlayerSimulation {
       finalVy = curVy;
     } else if (context?.stationLayoutActive) {
       // En modo estación Aegis-Hex, la nave atraviesa el Escudo Magnético Sur hacia el Hangar
-      // y colisiona limpiamente contra paredes sólidas del casco y los bolardos Y=3890.
+      // solo cuando está desbloqueado; si la Campaña lo mantiene sellado, bloquea físicamente el paso.
       const shipCollision = resolveShipStationCollisions(
         player.x,
         player.y,
@@ -419,7 +421,8 @@ export class ServerPlayerSimulation {
         finalY,
         evo.hull.radius,
         finalVx,
-        finalVy
+        finalVy,
+        { hangarShieldLocked: context.hangarShieldLocked }
       );
       finalX = shipCollision.x;
       finalY = shipCollision.y;

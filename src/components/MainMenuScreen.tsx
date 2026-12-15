@@ -186,8 +186,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
       <header className="relative z-10 w-full max-w-6xl mx-auto px-3 sm:px-6 pt-3 sm:pt-4 flex items-center justify-between gap-2">
         <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#041418]/92 border border-emerald-400/35 shadow-lg">
           <GreenBadgeIcon name="SHIELD" tone="emerald" size={22} />
-          <span className="text-[11px] sm:text-xs font-mono-tabular font-semibold tracking-wider uppercase text-teal-100">
-            Arena Táctica Top-Down · 4200×4200
+          <span className="text-[11px] sm:text-xs font-mono-tabular font-semibold tracking-wider uppercase text-teal-100 whitespace-nowrap">
+            Geometric Arena · Aegis-Hex
           </span>
         </div>
 
@@ -321,9 +321,9 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               ))}
             </div>
 
-            {/* Resumen visual con habilidades 64x64 y emblema de jefes */}
-            <div className="pt-1 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-[11px] text-teal-100/85">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30">
+            {/* Resumen visual compacto */}
+            <div className="pt-1 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-[11px] text-teal-100/90">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
                 <SkillArtIcon
                   abilityKind="KINETIC_OVERDRIVE"
                   size={20}
@@ -331,15 +331,15 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 />
                 <span>13 Evoluciones</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
                 <SkillArtIcon
                   abilityKind="DEVASTATOR_CANNON"
                   size={20}
                   active
                 />
-                <span>Parry [E] y Calor Térmico</span>
+                <span>Láser · Cañón · Aturdimiento</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
                 <img
                   src={BOSS_CREST_ICON_URL}
                   alt=""
@@ -348,7 +348,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                   draggable={false}
                   className="w-5 h-5 rounded object-cover border border-rose-400/60"
                 />
-                <span>5 Familias y Jefes</span>
+                <span>5 Jefes · Aegis-Hex</span>
               </span>
             </div>
           </div>
@@ -396,9 +396,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 </div>
               </div>
 
-              <p className="text-xs text-teal-100/75 leading-relaxed">
-                Descubre el universo de Geometric Arena. Explora el origen de
-                los guardianes poligonales y supera capítulos tácticos.
+              <p className="text-xs text-teal-100/75 leading-snug">
+                Capítulos tácticos y guardianes de sector.
               </p>
 
               <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
@@ -463,10 +462,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 </div>
               </div>
 
-              <p className="text-xs text-teal-100/90 leading-relaxed">
-                Domina la arena offline completa: sube de nivel, desbloquea 13
-                evoluciones en 3 ramas, derrota jefes y mejora tu chasis en la
-                Zona Segura.
+              <p className="text-xs text-teal-100/90 leading-snug">
+                Arena completa offline: evoluciona tu nave, derrota jefes y mejora en Zona Segura.
               </p>
 
               <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
@@ -530,10 +527,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 </div>
               </div>
 
-              <p className="text-xs text-teal-100/90 leading-relaxed">
-                Crea una sala privada o únete con un código de 6 caracteres.
-                Combate cooperativo sin fuego amigo con entrada permitida a
-                partidas en curso.
+              <p className="text-xs text-teal-100/90 leading-snug">
+                Campaña cooperativa en Aegis-Hex: nave + combate a pie con sala por código.
               </p>
 
               <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
@@ -596,9 +591,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 </div>
               </div>
 
-              <p className="text-xs text-teal-100/75 leading-relaxed">
-                Compite contra otros pilotos en duelos tácticos de arena,
-                domina los enfrentamientos directos con Parry y clasifícate.
+              <p className="text-xs text-teal-100/75 leading-snug">
+                Duelos competitivos y clasificación de pilotos.
               </p>
 
               <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
@@ -655,8 +649,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
             <GreenBadgeIcon name="INFO" tone="cyan" size={16} />
             <span>
               {isTouchDevice
-                ? 'Dispositivo Táctil detectado: Joysticks automáticos en partida'
-                : 'Modo PC detectado: Teclado [WASD / E / Espacio / T] y Ratón'}
+                ? 'Táctil activo · Joysticks en partida'
+                : 'PC: Clic Izq Láser · Clic Der Cañón · Q/C Aturdir · Rueda Armas'}
             </span>
           </div>
         </SciFiPanel>

@@ -13,6 +13,14 @@ import {
   STATION_PILOT_CONFIG,
 } from '../../shared/config/SpaceStationConfig';
 import {
+  computeEffectiveStunEffect,
+  SHIP_MELEE_CONFIG,
+  TACTICAL_LAUNCHERS_CATALOG,
+} from '../../shared/config/ShipCombatConfig';
+import {
+  type ShipCombatActionPayload,
+} from '../../shared/protocol/GameProtocol';
+import {
   clamp,
   clampCircleWithinRect,
   distanceBetween,
@@ -39,12 +47,14 @@ import {
   EnemySchema,
   type PlayerSchema,
   PolygonSchema,
+  TacticalDeployableSchema,
 } from '../schema/ArenaRoomState';
 import {
   getEvolutionDefinition,
   isPlayerProtectedFromExteriorThreat,
   type ServerPlayerProgression,
 } from './ServerPlayerProgression';
+import { isSegmentBlockedByStationObstacle } from './ServerPilotCombatSystem';
 
 interface PolygonMotionState {
   vx: number;
@@ -74,6 +84,9 @@ interface EnemyAIStateRuntime {
   telegraphStartedAtMs: number | null;
   phaseSeed: number;
   radius: number;
+  noAutoRespawn?: boolean;
+  disableDefaultAI?: boolean;
+  dropshipId?: string;
 }
 
 function colorNumToHex(color: number): string {
@@ -211,10 +224,27 @@ function enforceExteriorEntityBoundaries(
 export class ServerWorldSimulation {
   private readonly polygonMotion = new Map<string, PolygonMotionState>();
   private readonly enemyAI = new Map<string, EnemyAIStateRuntime>();
+  private readonly enemySlowMultiplierById = new Map<string, number>();
+  private readonly shipLauncherFireCooldownBySession = new Map<string, number>();
+  private readonly deployableRuntimeById = new Map<
+    string,
+    {
+      id: string;
+      kind: 'STUN_GRENADE' | 'STUN_MINE';
+      ownerSessionId: string;
+      createdAtMs: number;
+      armRemainingMs: number;
+      fuseRemainingMs: number;
+      lifetimeRemainingMs: number;
+      traveledPx: number;
+      maxThrowRangePx: number;
+    }
+  >();
   private initialized: boolean = false;
   private elapsedMs: number = 0;
   private polygonSeqCounter: number = 0;
   private enemySeqCounter: number = 0;
+  private deployableSeqCounter: number = 0;
 
   public initializeWorldOnce(state: ArenaRoomState): void {
     if (this.initialized) {
@@ -324,6 +354,135 @@ export class ServerWorldSimulation {
   }
 
   /**
+   * Genera una entidad espacial autoritativa de Campaña (enemigos de Fase 1 o naves de
+   * desembarque de Fase 3) sin reaparición aleatoria automática al ser destruida.
+   */
+  public spawnCampaignSpaceEnemy(
+    state: ArenaRoomState,
+    options: {
+      readonly id?: string;
+      readonly archetypeId: EnemyArchetypeId;
+      readonly x: number;
+      readonly y: number;
+      readonly initialAngle?: number;
+      readonly customMaxHp?: number;
+      readonly customRadius?: number;
+      readonly disableDefaultAI?: boolean;
+      readonly dropshipId?: string;
+    }
+  ): EnemySchema {
+    this.initialized = true;
+    const spec =
+      ENEMY_ARCHETYPES[options.archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
+    const { worldWidth, worldHeight, safeRadius } = getWorldDimensions(state);
+    const padding = ENEMY_SPAWNER_CONFIG.mapPaddingPx;
+    const minSafeDist = safeRadius + SAFE_ZONE_CONFIG.enemyRepelMarginPx;
+    const radius = options.customRadius ?? spec.radius;
+    const maxHp = Math.max(1, Math.round(options.customMaxHp ?? spec.maxHealth));
+
+    const clampedBounds = clampCircleWithinRect(
+      options.x,
+      options.y,
+      radius + 20,
+      worldWidth,
+      worldHeight
+    );
+    let finalX = clampedBounds.x;
+    let finalY = clampedBounds.y;
+    if (!options.disableDefaultAI) {
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        finalX,
+        finalY,
+        radius,
+        SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+        STATION_PILOT_CONFIG.enemyHullRepelMarginPx
+      );
+      finalX = exclusion.position.x;
+      finalY = exclusion.position.y;
+    }
+
+    const angle = normalizeAngleRad(options.initialAngle ?? -Math.PI / 2);
+    let id = options.id;
+    if (!id) {
+      this.enemySeqCounter += 1;
+      id = `enemy-camp-${this.enemySeqCounter}`;
+    }
+
+    const enemy = new EnemySchema();
+    enemy.id = id;
+    enemy.archetypeId = spec.id;
+    enemy.x = Math.round(finalX * 10) / 10;
+    enemy.y = Math.round(finalY * 10) / 10;
+    enemy.hullRotation = Math.round(angle * 1000) / 1000;
+    enemy.aimAngle = Math.round(angle * 1000) / 1000;
+    enemy.hp = maxHp;
+    enemy.maxHp = maxHp;
+    enemy.aiState = 'PATROL';
+    enemy.telegraphActive = false;
+    enemy.telegraphProgress = 0;
+    enemy.telegraphRangePx = spec.weapon.fireRangePx;
+    state.enemies.set(id, enemy);
+
+    const patrolTarget = this.pickPatrolPointNear(
+      state,
+      finalX,
+      finalY,
+      padding,
+      minSafeDist + 70,
+      radius
+    );
+    this.enemyAI.set(id, {
+      archetypeId: spec.id,
+      aiState: 'PATROL',
+      targetSessionId: null,
+      vx: 0,
+      vy: 0,
+      patrolTargetX: patrolTarget.x,
+      patrolTargetY: patrolTarget.y,
+      patrolAssignedAtMs: this.elapsedMs,
+      patrolTimeoutMs: 5500 + Math.random() * 4500,
+      strafeDirection: Math.random() < 0.5 ? -1 : 1,
+      nextStrafeSwitchMs: this.elapsedMs + 1500 + Math.random() * 1400,
+      lastStuckCheckMs: this.elapsedMs,
+      lastStuckPosX: finalX,
+      lastStuckPosY: finalY,
+      lastFireAtMs: this.elapsedMs - 4000,
+      burstShotsRemaining: 0,
+      nextBurstShotAtMs: 0,
+      telegraphStartedAtMs: null,
+      phaseSeed: this.enemySeqCounter * 1.73,
+      radius,
+      noAutoRespawn: true,
+      disableDefaultAI: options.disableDefaultAI === true,
+      dropshipId: options.dropshipId,
+    });
+
+    return enemy;
+  }
+
+  public removeCampaignSpaceEnemy(
+    state: ArenaRoomState,
+    enemyId: string
+  ): void {
+    state.enemies.delete(enemyId);
+    this.enemyAI.delete(enemyId);
+  }
+
+  public damageEnemyForSimulation(
+    state: ArenaRoomState,
+    enemyId: string,
+    damage: number,
+    attacker: PlayerSchema | undefined,
+    progression: ServerPlayerProgression
+  ): boolean {
+    const enemy = state.enemies.get(enemyId);
+    if (!enemy) return false;
+    this.damageEnemy(state, enemyId, enemy, damage, attacker, progression);
+    return true;
+  }
+
+  /**
    * Actualiza la deriva y rotación de polígonos del mundo (10 Hz).
    */
   public stepWorld(state: ArenaRoomState, deltaMs: number): void {
@@ -377,6 +536,51 @@ export class ServerWorldSimulation {
     });
 
     for (const { id, enemy, ai } of enemyEntries) {
+      if (ai.disableDefaultAI) {
+        continue;
+      }
+
+      // 0. Estados tácticos de control (Aturdimiento / Ralentización por Granadas o Minas)
+      if (enemy.slowRemainingMs > 0) {
+        enemy.slowRemainingMs = Math.max(0, Math.round(enemy.slowRemainingMs - deltaMs));
+        if (enemy.slowRemainingMs <= 0) {
+          this.enemySlowMultiplierById.delete(id);
+        }
+      }
+      if (enemy.stunRemainingMs > 0) {
+        enemy.stunRemainingMs = Math.max(0, Math.round(enemy.stunRemainingMs - deltaMs));
+        if (enemy.stunRemainingMs <= 0) {
+          enemy.stunTotalMs = 0;
+        }
+        this.clearEnemyTelegraphAndBurst(enemy, ai);
+        ai.vx *= Math.max(0, 1 - dtSec * 8);
+        ai.vy *= Math.max(0, 1 - dtSec * 8);
+        if (Math.hypot(ai.vx, ai.vy) > 4) {
+          const nextX = enemy.x + ai.vx * dtSec;
+          const nextY = enemy.y + ai.vy * dtSec;
+          const clampedPos = clampCircleWithinRect(
+            nextX,
+            nextY,
+            ai.radius + 24,
+            worldWidth,
+            worldHeight,
+            ai.vx,
+            ai.vy
+          );
+          const excl = enforceExteriorEntityBoundaries(
+            state,
+            clampedPos.x,
+            clampedPos.y,
+            ai.radius,
+            SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+            STATION_PILOT_CONFIG.enemyHullRepelMarginPx
+          );
+          enemy.x = Math.round(excl.position.x * 10) / 10;
+          enemy.y = Math.round(excl.position.y * 10) / 10;
+        }
+        continue;
+      }
+
       const spec =
         ENEMY_ARCHETYPES[ai.archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
 
@@ -513,13 +717,17 @@ export class ServerWorldSimulation {
         }
       }
 
-      // Limitar velocidad máxima según estado
+      // Limitar velocidad máxima según estado y ralentización activa
+      const slowMult =
+        enemy.slowRemainingMs > 0
+          ? (this.enemySlowMultiplierById.get(id) ?? 0.5)
+          : 1;
       const maxSpeed =
-        ai.aiState === 'PATROL'
+        (ai.aiState === 'PATROL'
           ? spec.patrolSpeed
           : ai.telegraphStartedAtMs !== null
             ? spec.moveSpeed * 0.42
-            : spec.moveSpeed;
+            : spec.moveSpeed) * slowMult;
       const desiredMag = Math.hypot(desiredVx, desiredVy);
       if (desiredMag > maxSpeed && desiredMag > 0.001) {
         desiredVx = (desiredVx / desiredMag) * maxSpeed;
@@ -1032,26 +1240,28 @@ export class ServerWorldSimulation {
       const dist = distanceBetween(centerX, centerY, enemy.x, enemy.y);
       if (dist > radiusPx || dist <= 0.001) return;
       const ai = this.enemyAI.get(id);
-      const radius = ai?.radius ?? 26;
-      const nx = (enemy.x - centerX) / dist;
-      const ny = (enemy.y - centerY) / dist;
-      const pushed = clampCircleWithinRect(
-        enemy.x + nx * pushDistance,
-        enemy.y + ny * pushDistance,
-        radius + 24,
-        worldWidth,
-        worldHeight
-      );
-      const exclusion = enforceExteriorEntityBoundaries(
-        state,
-        pushed.x,
-        pushed.y,
-        radius,
-        SAFE_ZONE_CONFIG.enemyRepelMarginPx,
-        STATION_PILOT_CONFIG.enemyHullRepelMarginPx
-      );
-      enemy.x = Math.round(exclusion.position.x * 10) / 10;
-      enemy.y = Math.round(exclusion.position.y * 10) / 10;
+      if (!ai?.disableDefaultAI) {
+        const radius = ai?.radius ?? 26;
+        const nx = (enemy.x - centerX) / dist;
+        const ny = (enemy.y - centerY) / dist;
+        const pushed = clampCircleWithinRect(
+          enemy.x + nx * pushDistance,
+          enemy.y + ny * pushDistance,
+          radius + 24,
+          worldWidth,
+          worldHeight
+        );
+        const exclusion = enforceExteriorEntityBoundaries(
+          state,
+          pushed.x,
+          pushed.y,
+          radius,
+          SAFE_ZONE_CONFIG.enemyRepelMarginPx,
+          STATION_PILOT_CONFIG.enemyHullRepelMarginPx
+        );
+        enemy.x = Math.round(exclusion.position.x * 10) / 10;
+        enemy.y = Math.round(exclusion.position.y * 10) / 10;
+      }
       if (damage > 0) {
         this.damageEnemy(state, id, enemy, damage, attacker, progression);
       }
@@ -1178,10 +1388,713 @@ export class ServerWorldSimulation {
   public clear(): void {
     this.polygonMotion.clear();
     this.enemyAI.clear();
+    this.enemySlowMultiplierById.clear();
+    this.shipLauncherFireCooldownBySession.clear();
+    this.deployableRuntimeById.clear();
     this.initialized = false;
     this.elapsedMs = 0;
     this.polygonSeqCounter = 0;
     this.enemySeqCounter = 0;
+    this.deployableSeqCounter = 0;
+  }
+
+  /**
+   * Procesa acciones autoritativas de combate de NAVE:
+   * - MELEE_ATTACK (Clic izquierdo: Corte Láser cuerpo a cuerpo)
+   * - LAUNCH_STUN_GRENADE (Granada Aturdidora táctica)
+   * - DEPLOY_STUN_MINE (Mina Aturdidora de proximidad)
+   */
+  public handleShipCombatAction(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    payload: ShipCombatActionPayload,
+    progression: ServerPlayerProgression
+  ): boolean {
+    if (
+      player.controlMode !== 'SHIP' ||
+      player.isDefeated ||
+      player.combatBlocked ||
+      !player.economy
+    ) {
+      return false;
+    }
+
+    const aimAngle =
+      payload.aimAngle !== undefined && Number.isFinite(payload.aimAngle)
+        ? normalizeAngleRad(payload.aimAngle)
+        : player.aimAngle;
+
+    if (payload.action === 'MELEE_ATTACK') {
+      return this.executeShipMeleeAttack(state, player, aimAngle, progression);
+    }
+    if (payload.action === 'LAUNCH_STUN_GRENADE') {
+      return this.launchStunGrenade(
+        state,
+        player,
+        aimAngle,
+        payload.targetWorldX,
+        payload.targetWorldY,
+        progression
+      );
+    }
+    if (payload.action === 'DEPLOY_STUN_MINE') {
+      return this.deployStunMine(state, player, aimAngle, progression);
+    }
+    return false;
+  }
+
+  private isShipSegmentBlockedByWall(
+    state: ArenaRoomState,
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number
+  ): boolean {
+    if (!state.stationLayoutActive) {
+      return false;
+    }
+    const startInside = isPointInsideStationHull(ax, ay, 0);
+    const endInside = isPointInsideStationHull(bx, by, 0);
+    if (!startInside && !endInside) {
+      return isSegmentIntersectingStationHull(ax, ay, bx, by, 4);
+    }
+    if (startInside !== endInside) {
+      return isSegmentIntersectingStationHull(ax, ay, bx, by, 2);
+    }
+    return isSegmentBlockedByStationObstacle(ax, ay, bx, by, new Set<string>());
+  }
+
+  private executeShipMeleeAttack(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    aimAngle: number,
+    progression: ServerPlayerProgression
+  ): boolean {
+    if (player.economy.shipMeleeCooldownRemainingMs > 0) {
+      return false;
+    }
+
+    const cfg = SHIP_MELEE_CONFIG;
+    player.aimAngle = aimAngle;
+    player.economy.shipMeleeCooldownRemainingMs = cfg.cooldownMs;
+
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const shipRadius = evo.hull.radius;
+    const baseDamage = Math.round(cfg.damage * (1 + (player.level - 1) * 0.05));
+    let hitCount = 0;
+
+    // 1. Impacto contra enemigos espaciales exteriores
+    const enemiesSnapshot: Array<{ id: string; enemy: EnemySchema }> = [];
+    state.enemies.forEach((enemy, id) => {
+      enemiesSnapshot.push({ id, enemy });
+    });
+
+    for (const { id, enemy } of enemiesSnapshot) {
+      if (enemy.hp <= 0) continue;
+      const ai = this.enemyAI.get(id);
+      const enemyRadius = ai?.radius ?? 24;
+      const dist = distanceBetween(player.x, player.y, enemy.x, enemy.y);
+      if (dist > cfg.rangePx + enemyRadius + cfg.hitRadiusPaddingPx) {
+        continue;
+      }
+      const angleToEnemy = Math.atan2(enemy.y - player.y, enemy.x - player.x);
+      const angleDiff = Math.abs(shortestAngleDiff(aimAngle, angleToEnemy));
+      if (dist > shipRadius + enemyRadius + 16 && angleDiff > cfg.arcHalfAngleRad) {
+        continue;
+      }
+      if (this.isShipSegmentBlockedByWall(state, player.x, player.y, enemy.x, enemy.y)) {
+        continue;
+      }
+
+      if (ai) {
+        ai.vx += Math.cos(angleToEnemy) * cfg.knockbackSpeedPxPerSec;
+        ai.vy += Math.sin(angleToEnemy) * cfg.knockbackSpeedPxPerSec;
+      }
+      this.damageEnemy(state, id, enemy, baseDamage, player, progression);
+      progression.emitCombatEvent({
+        kind: 'PROJECTILE_IMPACT',
+        sessionId: player.sessionId,
+        enemyId: id,
+        x: enemy.x,
+        y: enemy.y,
+        radiusPx: 22,
+        amount: baseDamage,
+        colorHex: cfg.colorHex,
+        targetKind: 'ENEMY',
+        isMeleeHit: true,
+      });
+      hitCount += 1;
+    }
+
+    // 2. Impacto contra polígonos geométricos
+    const polygonsSnapshot: Array<{ id: string; poly: PolygonSchema }> = [];
+    state.polygons.forEach((poly, id) => {
+      polygonsSnapshot.push({ id, poly });
+    });
+
+    for (const { id, poly } of polygonsSnapshot) {
+      if (poly.hp <= 0) continue;
+      const motion = this.polygonMotion.get(id);
+      const polyRadius = motion?.radius ?? 22;
+      const dist = distanceBetween(player.x, player.y, poly.x, poly.y);
+      if (dist > cfg.rangePx + polyRadius + cfg.hitRadiusPaddingPx) {
+        continue;
+      }
+      const angleToPoly = Math.atan2(poly.y - player.y, poly.x - player.x);
+      const angleDiff = Math.abs(shortestAngleDiff(aimAngle, angleToPoly));
+      if (dist > shipRadius + polyRadius + 14 && angleDiff > cfg.arcHalfAngleRad) {
+        continue;
+      }
+      if (this.isShipSegmentBlockedByWall(state, player.x, player.y, poly.x, poly.y)) {
+        continue;
+      }
+      const polyDmg = Math.round(baseDamage * cfg.polygonDamageMultiplier);
+      this.damagePolygon(state, id, poly, polyDmg, player, progression);
+      hitCount += 1;
+    }
+
+    // 3. Impacto contra enemigos terrestres expuestos (sin atravesar muros sólidos)
+    const groundEnemiesSnapshot: Array<{ id: string; x: number; y: number; hp: number }> = [];
+    state.groundEnemies.forEach((ge, id) => {
+      groundEnemiesSnapshot.push({ id, x: ge.x, y: ge.y, hp: ge.hp });
+    });
+
+    for (const ge of groundEnemiesSnapshot) {
+      if (ge.hp <= 0) continue;
+      const dist = distanceBetween(player.x, player.y, ge.x, ge.y);
+      if (dist > cfg.rangePx + 24) continue;
+      const angleToGe = Math.atan2(ge.y - player.y, ge.x - player.x);
+      const angleDiff = Math.abs(shortestAngleDiff(aimAngle, angleToGe));
+      if (dist > shipRadius + 24 && angleDiff > cfg.arcHalfAngleRad) continue;
+      if (this.isShipSegmentBlockedByWall(state, player.x, player.y, ge.x, ge.y)) {
+        continue;
+      }
+      progression.groundEnemySystem.applyDamageToGroundEnemy(
+        state,
+        ge.id,
+        baseDamage,
+        player.sessionId,
+        angleToGe,
+        24,
+        2,
+        cfg.id,
+        new Set<string>(),
+        true
+      );
+      hitCount += 1;
+    }
+
+    progression.emitCombatEvent({
+      kind: 'SHIP_MELEE_SLASH',
+      sessionId: player.sessionId,
+      x: player.x,
+      y: player.y,
+      angleRad: aimAngle,
+      radiusPx: cfg.rangePx,
+      amount: hitCount,
+      colorHex: cfg.colorHex,
+      weaponId: cfg.id,
+      isMeleeHit: true,
+    });
+
+    return true;
+  }
+
+  private launchStunGrenade(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    aimAngle: number,
+    targetWorldX: number | undefined,
+    targetWorldY: number | undefined,
+    progression: ServerPlayerProgression
+  ): boolean {
+    const spec = TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE;
+    const fireCd = this.shipLauncherFireCooldownBySession.get(player.sessionId) ?? 0;
+    if (fireCd > 0 || player.economy.stunGrenadeCharges <= 0) {
+      return false;
+    }
+
+    player.economy.stunGrenadeCharges = Math.max(
+      0,
+      player.economy.stunGrenadeCharges - 1
+    );
+    if (
+      player.economy.stunGrenadeCharges < player.economy.stunGrenadeMaxCharges &&
+      player.economy.stunGrenadeRechargeRemainingMs <= 0
+    ) {
+      player.economy.stunGrenadeRechargeRemainingMs = spec.rechargeMs;
+    }
+    this.shipLauncherFireCooldownBySession.set(
+      player.sessionId,
+      spec.fireCooldownMs
+    );
+
+    let throwRange = spec.maxThrowRangePx;
+    if (
+      targetWorldX !== undefined &&
+      targetWorldY !== undefined &&
+      Number.isFinite(targetWorldX) &&
+      Number.isFinite(targetWorldY)
+    ) {
+      const requestedDist = distanceBetween(
+        player.x,
+        player.y,
+        targetWorldX,
+        targetWorldY
+      );
+      throwRange = clamp(requestedDist, 90, spec.maxThrowRangePx);
+    }
+
+    const deployId = `tact-gren-${++this.deployableSeqCounter}`;
+    const spawnDist = 30;
+    const startX = player.x + Math.cos(aimAngle) * spawnDist;
+    const startY = player.y + Math.sin(aimAngle) * spawnDist;
+    const vx = Math.cos(aimAngle) * spec.throwSpeedPxPerSec;
+    const vy = Math.sin(aimAngle) * spec.throwSpeedPxPerSec;
+
+    const schemaItem = new TacticalDeployableSchema();
+    schemaItem.id = deployId;
+    schemaItem.kind = 'STUN_GRENADE';
+    schemaItem.ownerSessionId = player.sessionId;
+    schemaItem.x = Math.round(startX * 10) / 10;
+    schemaItem.y = Math.round(startY * 10) / 10;
+    schemaItem.vx = Math.round(vx * 10) / 10;
+    schemaItem.vy = Math.round(vy * 10) / 10;
+    schemaItem.blastRadiusPx = spec.blastRadiusPx;
+    schemaItem.triggerRadiusPx = spec.triggerRadiusPx;
+    schemaItem.armed = true;
+    schemaItem.remainingMs = spec.fuseMs;
+    schemaItem.maxLifetimeMs = spec.fuseMs;
+    state.tacticalDeployables.set(deployId, schemaItem);
+
+    this.deployableRuntimeById.set(deployId, {
+      id: deployId,
+      kind: 'STUN_GRENADE',
+      ownerSessionId: player.sessionId,
+      createdAtMs: this.elapsedMs,
+      armRemainingMs: 0,
+      fuseRemainingMs: spec.fuseMs,
+      lifetimeRemainingMs: spec.lifetimeMs,
+      traveledPx: 0,
+      maxThrowRangePx: throwRange,
+    });
+
+    progression.emitCombatEvent({
+      kind: 'STUN_GRENADE_LAUNCHED',
+      sessionId: player.sessionId,
+      x: startX,
+      y: startY,
+      angleRad: aimAngle,
+      radiusPx: spec.blastRadiusPx,
+      colorHex: spec.colorHex,
+      weaponId: spec.id,
+    });
+    return true;
+  }
+
+  private deployStunMine(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    aimAngle: number,
+    progression: ServerPlayerProgression
+  ): boolean {
+    const spec = TACTICAL_LAUNCHERS_CATALOG.STUN_MINE;
+    const fireCd = this.shipLauncherFireCooldownBySession.get(player.sessionId) ?? 0;
+    if (fireCd > 0 || player.economy.stunMineCharges <= 0) {
+      return false;
+    }
+
+    // Limite de minas activas por jugador: reemplazar la más antigua si supera el tope
+    const ownedMines: Array<{ id: string; createdAtMs: number }> = [];
+    this.deployableRuntimeById.forEach((rt) => {
+      if (rt.kind === 'STUN_MINE' && rt.ownerSessionId === player.sessionId) {
+        ownedMines.push({ id: rt.id, createdAtMs: rt.createdAtMs });
+      }
+    });
+    ownedMines.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    while (ownedMines.length >= spec.maxActivePerPlayer) {
+      const oldest = ownedMines.shift();
+      if (oldest) {
+        state.tacticalDeployables.delete(oldest.id);
+        this.deployableRuntimeById.delete(oldest.id);
+      }
+    }
+
+    player.economy.stunMineCharges = Math.max(0, player.economy.stunMineCharges - 1);
+    if (
+      player.economy.stunMineCharges < player.economy.stunMineMaxCharges &&
+      player.economy.stunMineRechargeRemainingMs <= 0
+    ) {
+      player.economy.stunMineRechargeRemainingMs = spec.rechargeMs;
+    }
+    this.shipLauncherFireCooldownBySession.set(
+      player.sessionId,
+      spec.fireCooldownMs
+    );
+
+    const deployId = `tact-mine-${++this.deployableSeqCounter}`;
+    const dropX = player.x - Math.cos(aimAngle) * 34;
+    const dropY = player.y - Math.sin(aimAngle) * 34;
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+    const clampedX = clamp(dropX, 40, worldWidth - 40);
+    const clampedY = clamp(dropY, 40, worldHeight - 40);
+
+    const schemaItem = new TacticalDeployableSchema();
+    schemaItem.id = deployId;
+    schemaItem.kind = 'STUN_MINE';
+    schemaItem.ownerSessionId = player.sessionId;
+    schemaItem.x = Math.round(clampedX * 10) / 10;
+    schemaItem.y = Math.round(clampedY * 10) / 10;
+    schemaItem.vx = 0;
+    schemaItem.vy = 0;
+    schemaItem.blastRadiusPx = spec.blastRadiusPx;
+    schemaItem.triggerRadiusPx = spec.triggerRadiusPx;
+    schemaItem.armed = false;
+    schemaItem.remainingMs = spec.lifetimeMs;
+    schemaItem.maxLifetimeMs = spec.lifetimeMs;
+    state.tacticalDeployables.set(deployId, schemaItem);
+
+    this.deployableRuntimeById.set(deployId, {
+      id: deployId,
+      kind: 'STUN_MINE',
+      ownerSessionId: player.sessionId,
+      createdAtMs: this.elapsedMs,
+      armRemainingMs: spec.armDelayMs,
+      fuseRemainingMs: 0,
+      lifetimeRemainingMs: spec.lifetimeMs,
+      traveledPx: 0,
+      maxThrowRangePx: 0,
+    });
+
+    this.recountActiveMinesForPlayer(player);
+
+    progression.emitCombatEvent({
+      kind: 'STUN_MINE_DEPLOYED',
+      sessionId: player.sessionId,
+      x: clampedX,
+      y: clampedY,
+      radiusPx: spec.triggerRadiusPx,
+      colorHex: spec.colorHex,
+      weaponId: spec.id,
+    });
+    return true;
+  }
+
+  private recountActiveMinesForPlayer(player: PlayerSchema): void {
+    let count = 0;
+    this.deployableRuntimeById.forEach((rt) => {
+      if (rt.kind === 'STUN_MINE' && rt.ownerSessionId === player.sessionId) {
+        count += 1;
+      }
+    });
+    player.economy.activeStunMinesCount = count;
+  }
+
+  public stepShipCombatTimersAndDeployables(
+    state: ArenaRoomState,
+    progression: ServerPlayerProgression,
+    deltaMs: number
+  ): void {
+    if (deltaMs <= 0) return;
+    const dtSec = Math.min(deltaMs, 120) / 1000;
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+    const grenadeSpec = TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE;
+    const mineSpec = TACTICAL_LAUNCHERS_CATALOG.STUN_MINE;
+
+    // 1. Cooldowns y recarga de cargas por jugador
+    state.players.forEach((player) => {
+      if (!player.economy) return;
+      if (player.economy.shipMeleeCooldownRemainingMs > 0) {
+        player.economy.shipMeleeCooldownRemainingMs = Math.max(
+          0,
+          Math.round(player.economy.shipMeleeCooldownRemainingMs - deltaMs)
+        );
+      }
+      const fireCd = this.shipLauncherFireCooldownBySession.get(player.sessionId) ?? 0;
+      if (fireCd > 0) {
+        const nextCd = Math.max(0, fireCd - deltaMs);
+        if (nextCd <= 0) {
+          this.shipLauncherFireCooldownBySession.delete(player.sessionId);
+        } else {
+          this.shipLauncherFireCooldownBySession.set(player.sessionId, nextCd);
+        }
+      }
+
+      if (player.economy.stunGrenadeCharges < player.economy.stunGrenadeMaxCharges) {
+        const nextRec = player.economy.stunGrenadeRechargeRemainingMs - deltaMs;
+        if (nextRec <= 0) {
+          player.economy.stunGrenadeCharges += 1;
+          player.economy.stunGrenadeRechargeRemainingMs =
+            player.economy.stunGrenadeCharges < player.economy.stunGrenadeMaxCharges
+              ? grenadeSpec.rechargeMs
+              : 0;
+        } else {
+          player.economy.stunGrenadeRechargeRemainingMs = Math.round(nextRec);
+        }
+      } else {
+        player.economy.stunGrenadeRechargeRemainingMs = 0;
+      }
+
+      if (player.economy.stunMineCharges < player.economy.stunMineMaxCharges) {
+        const nextRec = player.economy.stunMineRechargeRemainingMs - deltaMs;
+        if (nextRec <= 0) {
+          player.economy.stunMineCharges += 1;
+          player.economy.stunMineRechargeRemainingMs =
+            player.economy.stunMineCharges < player.economy.stunMineMaxCharges
+              ? mineSpec.rechargeMs
+              : 0;
+        } else {
+          player.economy.stunMineRechargeRemainingMs = Math.round(nextRec);
+        }
+      } else {
+        player.economy.stunMineRechargeRemainingMs = 0;
+      }
+    });
+
+    // 2. Actualizar granadas aturdidoras y minas de proximidad activas
+    const toRemove: string[] = [];
+    state.tacticalDeployables.forEach((item, id) => {
+      const rt = this.deployableRuntimeById.get(id);
+      if (!rt) {
+        toRemove.push(id);
+        return;
+      }
+
+      if (rt.kind === 'STUN_GRENADE') {
+        const prevX = item.x;
+        const prevY = item.y;
+        const stepX = item.vx * dtSec;
+        const stepY = item.vy * dtSec;
+        const stepDist = Math.hypot(stepX, stepY);
+        const nextX = clamp(prevX + stepX, 20, worldWidth - 20);
+        const nextY = clamp(prevY + stepY, 20, worldHeight - 20);
+        rt.traveledPx += stepDist;
+        rt.fuseRemainingMs -= deltaMs;
+
+        const hitWall = this.isShipSegmentBlockedByWall(
+          state,
+          prevX,
+          prevY,
+          nextX,
+          nextY
+        );
+        if (!hitWall) {
+          item.x = Math.round(nextX * 10) / 10;
+          item.y = Math.round(nextY * 10) / 10;
+        }
+        item.remainingMs = Math.max(0, Math.round(rt.fuseRemainingMs));
+
+        // Detonación inmediata por impacto directo contra enemigo o pared o al completar alcance/mecha
+        let directHit = false;
+        state.enemies.forEach((enemy, enemyId) => {
+          if (directHit || enemy.hp <= 0) return;
+          const ai = this.enemyAI.get(enemyId);
+          const rad = (ai?.radius ?? 24) + item.triggerRadiusPx;
+          if (distanceBetween(item.x, item.y, enemy.x, enemy.y) <= rad) {
+            directHit = true;
+          }
+        });
+        if (!directHit) {
+          state.groundEnemies.forEach((ge) => {
+            if (directHit || ge.hp <= 0) return;
+            if (
+              distanceBetween(item.x, item.y, ge.x, ge.y) <=
+                16 + item.triggerRadiusPx &&
+              !this.isShipSegmentBlockedByWall(state, item.x, item.y, ge.x, ge.y)
+            ) {
+              directHit = true;
+            }
+          });
+        }
+
+        if (
+          hitWall ||
+          directHit ||
+          rt.fuseRemainingMs <= 0 ||
+          rt.traveledPx >= rt.maxThrowRangePx
+        ) {
+          this.detonateTacticalDeployable(state, item, progression);
+          toRemove.push(id);
+        }
+        return;
+      }
+
+      // STUN_MINE: armado y disparo por proximidad
+      rt.lifetimeRemainingMs -= deltaMs;
+      item.remainingMs = Math.max(0, Math.round(rt.lifetimeRemainingMs));
+      if (rt.lifetimeRemainingMs <= 0) {
+        toRemove.push(id);
+        return;
+      }
+
+      if (rt.armRemainingMs > 0) {
+        rt.armRemainingMs = Math.max(0, rt.armRemainingMs - deltaMs);
+        item.armed = rt.armRemainingMs <= 0;
+        return;
+      }
+      item.armed = true;
+
+      let triggered = false;
+      state.enemies.forEach((enemy, enemyId) => {
+        if (triggered || enemy.hp <= 0) return;
+        const ai = this.enemyAI.get(enemyId);
+        const triggerDist = item.triggerRadiusPx + (ai?.radius ?? 22);
+        if (
+          distanceBetween(item.x, item.y, enemy.x, enemy.y) <= triggerDist &&
+          !this.isShipSegmentBlockedByWall(state, item.x, item.y, enemy.x, enemy.y)
+        ) {
+          triggered = true;
+        }
+      });
+
+      if (!triggered) {
+        state.groundEnemies.forEach((ge) => {
+          if (triggered || ge.hp <= 0) return;
+          if (
+            distanceBetween(item.x, item.y, ge.x, ge.y) <=
+              item.triggerRadiusPx + 18 &&
+            !this.isShipSegmentBlockedByWall(state, item.x, item.y, ge.x, ge.y)
+          ) {
+            triggered = true;
+          }
+        });
+      }
+
+      if (triggered) {
+        this.detonateTacticalDeployable(state, item, progression);
+        toRemove.push(id);
+      }
+    });
+
+    if (toRemove.length > 0) {
+      for (const id of toRemove) {
+        const rt = this.deployableRuntimeById.get(id);
+        state.tacticalDeployables.delete(id);
+        this.deployableRuntimeById.delete(id);
+        if (rt && rt.kind === 'STUN_MINE') {
+          const owner = state.players.get(rt.ownerSessionId);
+          if (owner) {
+            this.recountActiveMinesForPlayer(owner);
+          }
+        }
+      }
+    }
+  }
+
+  private detonateTacticalDeployable(
+    state: ArenaRoomState,
+    item: TacticalDeployableSchema,
+    progression: ServerPlayerProgression
+  ): void {
+    const kind = item.kind === 'STUN_MINE' ? 'STUN_MINE' : 'STUN_GRENADE';
+    const spec = TACTICAL_LAUNCHERS_CATALOG[kind];
+    const owner = state.players.get(item.ownerSessionId);
+    const blastRadius = spec.blastRadiusPx;
+    let stunnedCount = 0;
+
+    // 1. Afectar enemigos espaciales (respetando resistencia de pesados/jefes)
+    const enemiesSnapshot: Array<{ id: string; enemy: EnemySchema }> = [];
+    state.enemies.forEach((enemy, id) => {
+      enemiesSnapshot.push({ id, enemy });
+    });
+
+    for (const { id, enemy } of enemiesSnapshot) {
+      if (enemy.hp <= 0) continue;
+      const ai = this.enemyAI.get(id);
+      const dist = distanceBetween(item.x, item.y, enemy.x, enemy.y);
+      if (dist > blastRadius + (ai?.radius ?? 24)) continue;
+      if (this.isShipSegmentBlockedByWall(state, item.x, item.y, enemy.x, enemy.y)) {
+        continue;
+      }
+
+      const effect = computeEffectiveStunEffect(
+        spec.stunDurationMs,
+        spec.slowDurationMs,
+        spec.slowSpeedMultiplier,
+        {
+          archetypeId: enemy.archetypeId,
+          maxHp: enemy.maxHp,
+        }
+      );
+
+      this.damageEnemy(state, id, enemy, spec.directDamage, owner, progression);
+      if (state.enemies.has(id) && enemy.hp > 0) {
+        if (effect.effectiveStunMs > 0) {
+          enemy.stunRemainingMs = Math.max(
+            enemy.stunRemainingMs,
+            effect.effectiveStunMs
+          );
+          enemy.stunTotalMs = Math.max(
+            enemy.stunTotalMs,
+            effect.effectiveStunMs
+          );
+        }
+        if (effect.effectiveSlowMs > 0) {
+          enemy.slowRemainingMs = Math.max(
+            enemy.slowRemainingMs,
+            effect.effectiveSlowMs
+          );
+          this.enemySlowMultiplierById.set(id, effect.effectiveSlowMultiplier);
+        }
+        if (ai) {
+          this.clearEnemyTelegraphAndBurst(enemy, ai);
+        }
+        stunnedCount += 1;
+        progression.emitCombatEvent({
+          kind: 'ENEMY_STUNNED',
+          sessionId: item.ownerSessionId,
+          enemyId: id,
+          x: enemy.x,
+          y: enemy.y,
+          stunDurationMs: effect.effectiveStunMs,
+          colorHex: spec.colorHex,
+          label:
+            effect.resistanceTier === 'HEAVY'
+              ? 'ATURDIDO (RESIST.)'
+              : 'ATURDIDO',
+        });
+      }
+    }
+
+    // 2. Afectar enemigos terrestres expuestos (respetando muros y resistencias)
+    const groundSnapshot: Array<{ id: string; x: number; y: number; hp: number }> = [];
+    state.groundEnemies.forEach((ge, id) => {
+      groundSnapshot.push({ id, x: ge.x, y: ge.y, hp: ge.hp });
+    });
+
+    for (const ge of groundSnapshot) {
+      if (ge.hp <= 0) continue;
+      const dist = distanceBetween(item.x, item.y, ge.x, ge.y);
+      if (dist > blastRadius + 18) continue;
+      if (this.isShipSegmentBlockedByWall(state, item.x, item.y, ge.x, ge.y)) {
+        continue;
+      }
+      const applied = progression.groundEnemySystem.applyTacticalStunAndSlow(
+        state,
+        ge.id,
+        spec.directDamage,
+        spec.stunDurationMs,
+        spec.slowDurationMs,
+        spec.slowSpeedMultiplier,
+        item.ownerSessionId,
+        spec.id
+      );
+      if (applied) {
+        stunnedCount += 1;
+      }
+    }
+
+    progression.emitCombatEvent({
+      kind:
+        kind === 'STUN_MINE' ? 'STUN_MINE_DETONATED' : 'STUN_GRENADE_DETONATED',
+      sessionId: item.ownerSessionId,
+      x: item.x,
+      y: item.y,
+      radiusPx: blastRadius,
+      amount: stunnedCount,
+      colorHex: spec.colorHex,
+      weaponId: spec.id,
+    });
   }
 
   private selectTargetPlayer(
@@ -1704,6 +2617,7 @@ export class ServerWorldSimulation {
 
     if (nextHp > 0) return;
 
+    const aiBeforeDelete = this.enemyAI.get(enemyId);
     const deathX = enemy.x;
     const deathY = enemy.y;
 
@@ -1714,7 +2628,7 @@ export class ServerWorldSimulation {
       x: deathX,
       y: deathY,
       archetypeId: spec.id,
-      radiusPx: spec.radius,
+      radiusPx: aiBeforeDelete?.radius ?? spec.radius,
       amount: spec.xpReward,
       colorHex: colorNumToHex(spec.strokeColor),
       label: spec.displayName,
@@ -1724,9 +2638,16 @@ export class ServerWorldSimulation {
       progression.awardEnemyDefeat(attacker, spec.id);
     }
 
-    // Eliminar la entidad destruida y generar reemplazo del mismo arquetipo con ID fresco
+    // Notificar a la campaña cooperativa (Fase 1 espacio exterior + naves de desembarque Fase 3)
+    progression.onSpaceEnemyDefeated(state, enemy, attacker, `space:${enemyId}`);
+
+    // Eliminar la entidad destruida; las entidades de campaña no reaparecen aleatoriamente
     state.enemies.delete(enemyId);
     this.enemyAI.delete(enemyId);
+
+    if (aiBeforeDelete?.noAutoRespawn) {
+      return;
+    }
 
     const { safeRadius } = getWorldDimensions(state);
     const pos = this.findSafeWorldPosition(

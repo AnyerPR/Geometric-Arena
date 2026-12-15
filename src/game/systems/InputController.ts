@@ -43,7 +43,11 @@ export type TouchOneShotAction =
   | 'HEAVY_ATTACK'
   | 'KICK'
   | 'RELOAD'
-  | 'UNARMED';
+  | 'UNARMED'
+  | 'SHIP_MELEE'
+  | 'STUN_GRENADE'
+  | 'STUN_MINE'
+  | 'CYCLE_WEAPON';
 
 interface TouchControlRuntimeState {
   moveX: number;
@@ -65,6 +69,7 @@ interface GamepadPreviousButtonsState {
   hud: boolean;
   evolutionTree: boolean;
   cancelB: boolean;
+  rb: boolean;
 }
 
 const STICK_MOVE_DEADZONE = 0.18;
@@ -120,6 +125,54 @@ export function isDomTextInputOrModalActive(
 }
 
 /**
+ * Determina si un evento `wheel` debe ignorarse para el cambio de arma del piloto
+ * porque hay un modal/menú abierto o el cursor está sobre un contenedor UI desplazable.
+ */
+export function shouldIgnoreWheelForWeaponSwitch(
+  target: EventTarget | null,
+  gameplayBlocked: boolean
+): boolean {
+  if (isDomTextInputOrModalActive(gameplayBlocked)) {
+    return true;
+  }
+  if (!target || typeof (target as HTMLElement).closest !== 'function') {
+    return false;
+  }
+  const el = target as HTMLElement;
+  if (
+    el.closest(
+      '[role="dialog"], [aria-modal="true"], [data-gameplay-modal="true"], [data-ui-scroll="true"], .touch-scroll-y, input, textarea, select'
+    )
+  ) {
+    return true;
+  }
+  // Comprobar si algún ancestro (excluyendo body/html) tiene scroll vertical real activo
+  let node: HTMLElement | null = el;
+  while (
+    node &&
+    node.tagName !== 'BODY' &&
+    node.tagName !== 'HTML' &&
+    node.tagName !== 'CANVAS'
+  ) {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.getComputedStyle === 'function'
+    ) {
+      const style = window.getComputedStyle(node);
+      const oy = style.overflowY;
+      if (
+        (oy === 'auto' || oy === 'scroll') &&
+        node.scrollHeight > node.clientHeight + 2
+      ) {
+        return true;
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+/**
  * Captura de forma unificada las entradas de:
  * - Teclado + Ratón (WASD / Flechas / ESPACIO / E / F / 1 / 2 / M)
  * - Controles Táctiles (Joysticks gemelos + botones ergonómicos en móvil/tablet)
@@ -151,8 +204,11 @@ export class InputController {
   };
 
   private prevPrimaryFireDown: boolean = false;
+  private prevMouseLeftDown: boolean = false;
   private keyboardSpaceDown: boolean = false;
   private queuedKeyboardSpaceJustDown: boolean = false;
+  private queuedWheelWeaponDelta: -1 | 0 | 1 = 0;
+  private lastWheelSwitchAtMs: number = -Infinity;
   private readonly queuedTouchActions: Set<TouchOneShotAction> = new Set();
 
   private prevGamepadButtons: GamepadPreviousButtonsState = {
@@ -165,9 +221,11 @@ export class InputController {
     hud: false,
     evolutionTree: false,
     cancelB: false,
+    rb: false,
   };
 
   private readonly handleWindowPointerMove: (event: PointerEvent) => void;
+  private readonly handleWindowWheel: (event: WheelEvent) => void;
   private readonly handleWindowKeyDown: (event: KeyboardEvent) => void;
   private readonly handleWindowKeyUp: (event: KeyboardEvent) => void;
   private readonly handleWindowBlur: () => void;
@@ -177,6 +235,7 @@ export class InputController {
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
     this.initializeKeyboard();
+    this.scene.input.mouse?.disableContextMenu();
 
     const isSpaceKeyEvent = (event: KeyboardEvent): boolean =>
       event.code === 'Space' ||
@@ -247,6 +306,25 @@ export class InputController {
       }
     };
 
+    this.handleWindowWheel = (event: WheelEvent) => {
+      if (Math.abs(event.deltaY) < 4) return;
+      if (
+        shouldIgnoreWheelForWeaponSwitch(
+          event.target,
+          this.gameplayInputBlocked
+        )
+      ) {
+        return;
+      }
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - this.lastWheelSwitchAtMs < 85) {
+        return;
+      }
+      this.lastWheelSwitchAtMs = now;
+      this.queuedWheelWeaponDelta = event.deltaY > 0 ? 1 : -1;
+      this.activeInputMode = 'KEYBOARD_MOUSE';
+    };
+
     this.handleGamepadConnected = (event: GamepadEvent) => {
       this.gamepadConnected = true;
       this.gamepadId = event.gamepad?.id ?? 'Mando conectado';
@@ -259,6 +337,9 @@ export class InputController {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('pointermove', this.handleWindowPointerMove, {
+        passive: true,
+      });
+      window.addEventListener('wheel', this.handleWindowWheel, {
         passive: true,
       });
       window.addEventListener('keydown', this.handleWindowKeyDown, {
@@ -331,6 +412,8 @@ export class InputController {
   public resetKeyboardKeys(): void {
     this.keyboardSpaceDown = false;
     this.queuedKeyboardSpaceJustDown = false;
+    this.queuedWheelWeaponDelta = 0;
+    this.prevMouseLeftDown = false;
     if (!this.keys) return;
     const keyList = Object.values(this.keys) as Phaser.Input.Keyboard.Key[];
     for (const key of keyList) {
@@ -506,6 +589,11 @@ export class InputController {
         isHeavyAttackJustPressed: false,
         isKickJustPressed: false,
         isReloadJustPressed: false,
+        isShipMeleeJustPressed: false,
+        isShipRangedFirePressed: false,
+        isStunGrenadeJustPressed: false,
+        isStunMineJustPressed: false,
+        wheelWeaponSwitchDelta: 0,
         isMinimapToggleJustPressed: false,
         isHudToggleJustPressed: false,
         isEvolutionTreeToggleJustPressed: gamepadEvolutionTreeJustPressed,
@@ -548,6 +636,8 @@ export class InputController {
     // 3. Entrada de Mando / Gamepad (PC y Móvil: Bluetooth o USB)
     const pad = this.getActiveGamepad();
     let gamepadPrimaryFire = false;
+    let gamepadRangedFire = false;
+    let gamepadShipMeleeJustPressed = false;
     let gamepadAbilityPressed = false;
     let gamepadAbilityJustPressed = false;
     let gamepadParryJustPressed = false;
@@ -637,6 +727,8 @@ export class InputController {
       const l3Pressed = this.isGamepadButtonPressed(pad, 10);
 
       gamepadPrimaryFire = rtPressed || rbPressed;
+      gamepadRangedFire = rtPressed;
+      gamepadShipMeleeJustPressed = rbPressed && !this.prevGamepadButtons.rb;
       gamepadAbilityPressed = aPressed;
       const parryDown = ltPressed || bPressed;
 
@@ -678,6 +770,7 @@ export class InputController {
         hud: startPressed,
         evolutionTree: l3Pressed,
         cancelB: bPressed,
+        rb: rbPressed,
       };
     } else if (this.gamepadConnected) {
       this.refreshConnectedGamepadMetadata();
@@ -691,6 +784,7 @@ export class InputController {
         hud: false,
         evolutionTree: false,
         cancelB: false,
+        rb: false,
       };
     }
 
@@ -744,9 +838,15 @@ export class InputController {
       this.activeInputMode === 'KEYBOARD_MOUSE' &&
       pointer.leftButtonDown() &&
       !pointer.wasTouch;
+    const isMouseLeftJustPressed = isMouseFirePressed && !this.prevMouseLeftDown;
+    this.prevMouseLeftDown = isMouseFirePressed;
+
+    const isMouseRightPressed =
+      this.activeInputMode === 'KEYBOARD_MOUSE' &&
+      pointer.rightButtonDown() &&
+      !pointer.wasTouch;
     const isSecondaryFirePressed =
-      (this.activeInputMode === 'KEYBOARD_MOUSE' && pointer.rightButtonDown()) ||
-      this.touchState.isBlocking;
+      isMouseRightPressed || this.touchState.isBlocking;
 
     const touchLightAttackTriggered =
       this.queuedTouchActions.delete('LIGHT_ATTACK');
@@ -772,6 +872,12 @@ export class InputController {
       this.queuedTouchActions.delete('HEAVY_ATTACK');
     const touchKickTriggered = this.queuedTouchActions.delete('KICK');
     const touchReloadTriggered = this.queuedTouchActions.delete('RELOAD');
+    const touchShipMeleeTriggered = this.queuedTouchActions.delete('SHIP_MELEE');
+    const touchStunGrenadeTriggered =
+      this.queuedTouchActions.delete('STUN_GRENADE');
+    const touchStunMineTriggered = this.queuedTouchActions.delete('STUN_MINE');
+    const touchCycleWeaponTriggered =
+      this.queuedTouchActions.delete('CYCLE_WEAPON');
 
     const windowSpaceJustDown = this.queuedKeyboardSpaceJustDown;
     this.queuedKeyboardSpaceJustDown = false;
@@ -838,6 +944,24 @@ export class InputController {
       gamepadAbilityJustPressed;
     const isKickJustPressed = cJustDown || vJustDown || touchKickTriggered;
     const isReloadJustPressed = rJustDown || touchReloadTriggered;
+
+    // Combate de Nave diferenciado: Clic Izq = Láser Cuerpo a Cuerpo · Clic Der / RT / Stick = Cañones · Q = Granada · C = Mina
+    const isShipMeleeJustPressed =
+      isMouseLeftJustPressed ||
+      gamepadShipMeleeJustPressed ||
+      touchShipMeleeTriggered;
+    const isShipRangedFirePressed =
+      isMouseRightPressed ||
+      this.touchState.isFiring ||
+      gamepadRangedFire;
+    const isStunGrenadeJustPressed = qJustDown || touchStunGrenadeTriggered;
+    const isStunMineJustPressed = cJustDown || touchStunMineTriggered;
+
+    const wheelWeaponSwitchDelta: -1 | 0 | 1 = touchCycleWeaponTriggered
+      ? 1
+      : this.queuedWheelWeaponDelta;
+    this.queuedWheelWeaponDelta = 0;
+
     const isMinimapToggleJustPressed =
       (this.keys ? Phaser.Input.Keyboard.JustDown(this.keys.M) : false) ||
       gamepadMinimapJustPressed;
@@ -865,6 +989,11 @@ export class InputController {
       isHeavyAttackJustPressed,
       isKickJustPressed,
       isReloadJustPressed,
+      isShipMeleeJustPressed,
+      isShipRangedFirePressed,
+      isStunGrenadeJustPressed,
+      isStunMineJustPressed,
+      wheelWeaponSwitchDelta,
       isMinimapToggleJustPressed,
       isHudToggleJustPressed,
       isEvolutionTreeToggleJustPressed: gamepadEvolutionTreeJustPressed,
@@ -876,6 +1005,7 @@ export class InputController {
   public destroy(): void {
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointermove', this.handleWindowPointerMove);
+      window.removeEventListener('wheel', this.handleWindowWheel);
       window.removeEventListener('keydown', this.handleWindowKeyDown, {
         capture: true,
       });
@@ -894,6 +1024,7 @@ export class InputController {
     }
     this.keyboardSpaceDown = false;
     this.queuedKeyboardSpaceJustDown = false;
+    this.queuedWheelWeaponDelta = 0;
     if (this.scene.input.keyboard && this.keys) {
       this.scene.input.keyboard.removeAllKeys(true);
     }

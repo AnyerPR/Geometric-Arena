@@ -106,6 +106,38 @@ export const TANK_AUDIO_ASSETS = {
     key: 'boss-crimson-risa-voice-sfx',
     url: 'assets/aistudio/Risa_786bb8ce.mp3',
   },
+  SHIP_MELEE_LASER: {
+    key: 'ship-melee-laser-sfx',
+    url: 'assets/aistudio/Laser_cuerpo_a_cuerpo__nave__5a8f0d24.mp3',
+  },
+  SPACE_AMBIENT_LOOP: {
+    key: 'space-ambient-loop-bgm',
+    url: 'assets/aistudio/liecio-space-sound-mid-109575_fce04f9c.mp3',
+  },
+  INVADER_DEATH: {
+    key: 'invader-death-sfx',
+    url: 'assets/aistudio/Muerte_de_Invasores_4809e444.mp3',
+  },
+  PILOT_KICK: {
+    key: 'pilot-kick-sfx',
+    url: 'assets/aistudio/patada-455285_75da1caa.mp3',
+  },
+  PILOT_PUNCH_IMPACT: {
+    key: 'pilot-punch-impact-sfx',
+    url: 'assets/aistudio/pwlpl-punch-impact-377293_e89338e0.mp3',
+  },
+  PILOT_UNARMED_PUNCH: {
+    key: 'pilot-unarmed-punch-sfx',
+    url: 'assets/aistudio/Cuerpo_a_Cuerpo_PUNCH_A_pie__47686dc8.mp3',
+  },
+  PILOT_MELEE_PRIMARY: {
+    key: 'pilot-melee-primary-sfx',
+    url: 'assets/aistudio/floraphonic-punch-5-166698_batazo_principal__3a6ff2e0.mp3',
+  },
+  PILOT_MELEE_FINISHER: {
+    key: 'pilot-melee-finisher-sfx',
+    url: 'assets/aistudio/floraphonic-punch-3-166696_batazo_final__81429463.mp3',
+  },
 } as const satisfies Readonly<Record<string, AudioAssetSpec>>;
 
 export const ALL_TANK_AUDIO_ASSETS: readonly AudioAssetSpec[] = Object.values(

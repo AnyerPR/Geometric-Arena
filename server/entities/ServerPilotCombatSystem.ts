@@ -15,6 +15,7 @@ import {
 } from '../../shared/math/StationCollisionMath';
 import {
   getPilotAmmoCombatModifierById,
+  getPilotComboStepSpec,
   getPilotFirearmCombatSpecById,
   getPilotMeleeWeaponById,
   getPilotUnarmedAttackById,
@@ -693,6 +694,27 @@ export class ServerPilotCombatSystem {
     if (player.economy.pilotIncapacitated) return false;
     if (player.economy.pilotDodgeRemainingMs > 0) return false;
 
+    // Solo permitir cambiar a ranuras con equipamiento desbloqueado y equipado (UNARMED siempre permitido)
+    if (targetSlot === 'SLOT_1') {
+      const firearmId = player.economy.equippedWeaponId;
+      if (
+        !firearmId ||
+        !getPilotFirearmCombatSpecById(firearmId) ||
+        !this.isEquipmentUnlocked(player, firearmId)
+      ) {
+        return false;
+      }
+    } else if (targetSlot === 'SLOT_2') {
+      const meleeId = player.economy.equippedMeleeId;
+      if (
+        !meleeId ||
+        !getPilotMeleeWeaponById(meleeId) ||
+        !this.isEquipmentUnlocked(player, meleeId)
+      ) {
+        return false;
+      }
+    }
+
     const currentSlot = player.economy.activePilotWeaponSlot as PilotWeaponSlotId;
     if (currentSlot === targetSlot) {
       return true;
@@ -1065,34 +1087,44 @@ export class ServerPilotCombatSystem {
       nextComboStep = player.economy.pilotComboStep + 1;
     }
 
-    let damageMult = 1.0;
-    if (nextComboStep === 2) {
-      damageMult = attackCfg.comboDamageMultiplierStep2;
-    } else if (nextComboStep >= 3) {
-      damageMult = attackCfg.comboDamageMultiplierStep3;
-    }
-
-    const finalDamage = Math.round(attackCfg.damage * damageMult);
+    const stepSpec = getPilotComboStepSpec(nextComboStep);
+    const isHeavyFinisher =
+      stepSpec.isHeavyFinisher || attackId === 'UNARMED_HEAVY_STRIKE';
+    const finalDamage = Math.round(attackCfg.damage * stepSpec.damageMultiplier);
+    const finalRange = Math.round(attackCfg.rangePx * stepSpec.rangeMultiplier);
+    const finalKnockback = Math.round(
+      attackCfg.knockbackPx * stepSpec.knockbackMultiplier
+    );
+    const finalInterrupt = isHeavyFinisher
+      ? Math.max(3, attackCfg.interruptPower + 2)
+      : attackCfg.interruptPower;
+    const finalCooldownMs = isHeavyFinisher
+      ? Math.round(attackCfg.cooldownMs * 1.32)
+      : attackCfg.cooldownMs;
 
     player.economy.pilotComboStep = nextComboStep;
     player.economy.pilotComboWindowRemainingMs =
       nextComboStep >= PILOT_MOVEMENT_COMBAT_CONFIG.comboMaxChainStep
         ? 0
         : PILOT_MOVEMENT_COMBAT_CONFIG.comboChainWindowMs;
-    player.economy.pilotActiveAttackId = attackCfg.id;
-    player.economy.pilotAttackCooldownRemainingMs = attackCfg.cooldownMs;
+    player.economy.pilotActiveAttackId = isHeavyFinisher
+      ? `${attackCfg.id}_FINISHER`
+      : attackCfg.id;
+    player.economy.pilotAttackCooldownRemainingMs = finalCooldownMs;
     player.economy.pilotAnimState = 'ATTACK';
 
     this.applyDirectionalCloseRangeHit(
       state,
       player,
       finalDamage,
-      attackCfg.rangePx,
+      finalRange,
       attackCfg.hitArcRad,
-      attackCfg.knockbackPx,
-      attackCfg.interruptPower,
+      finalKnockback,
+      finalInterrupt,
       attackCfg.id,
-      openDoorIds
+      openDoorIds,
+      true,
+      isHeavyFinisher
     );
 
     this.hooks.onCombatEvent({
@@ -1101,13 +1133,15 @@ export class ServerPilotCombatSystem {
       x: player.x,
       y: player.y,
       angleRad: player.aimAngle,
-      radiusPx: attackCfg.rangePx,
+      radiusPx: finalRange,
       amount: finalDamage,
       weaponId: attackCfg.id,
-      label:
-        nextComboStep > 1
-          ? `${attackCfg.name} (Combo x${nextComboStep})`
-          : attackCfg.name,
+      comboStep: nextComboStep,
+      isHeavyFinisher,
+      isMeleeHit: true,
+      label: isHeavyFinisher
+        ? `GOLPE FUERTE (Combo ${nextComboStep}/4)`
+        : `${attackCfg.name} (${nextComboStep}/4)`,
     });
 
     return true;
@@ -1145,30 +1179,36 @@ export class ServerPilotCombatSystem {
       nextComboStep = player.economy.pilotComboStep + 1;
     }
 
-    let comboMult = 1.0;
-    if (nextComboStep === 2) comboMult = 1.12;
-    else if (nextComboStep >= 3) comboMult = 1.28;
-
+    const stepSpec = getPilotComboStepSpec(nextComboStep);
+    const isHeavyFinisher = stepSpec.isHeavyFinisher || mode === 'HEAVY';
     const baseDamage =
       mode === 'HEAVY' ? meleeSpec.heavyDamage : meleeSpec.lightDamage;
-    const finalDamage = Math.round(baseDamage * comboMult);
-    const cooldownMs =
-      mode === 'HEAVY' ? meleeSpec.heavyCooldownMs : meleeSpec.lightCooldownMs;
-    const knockbackPx =
-      mode === 'HEAVY'
-        ? Math.round(meleeSpec.knockbackPx * 1.45)
-        : meleeSpec.knockbackPx;
-    const interruptPower =
-      mode === 'HEAVY'
-        ? meleeSpec.interruptPower + 1
-        : meleeSpec.interruptPower;
+    const finalDamage = Math.round(
+      baseDamage *
+        (mode === 'HEAVY' && stepSpec.isHeavyFinisher
+          ? 1.35
+          : stepSpec.damageMultiplier)
+    );
+    const finalRange = Math.round(meleeSpec.rangePx * stepSpec.rangeMultiplier);
+    const cooldownMs = isHeavyFinisher
+      ? Math.max(meleeSpec.lightCooldownMs, Math.round(meleeSpec.heavyCooldownMs * 0.92))
+      : meleeSpec.lightCooldownMs;
+    const knockbackPx = Math.round(
+      meleeSpec.knockbackPx *
+        (isHeavyFinisher ? Math.max(1.65, stepSpec.knockbackMultiplier) : stepSpec.knockbackMultiplier)
+    );
+    const interruptPower = isHeavyFinisher
+      ? meleeSpec.interruptPower + 2
+      : meleeSpec.interruptPower;
 
     player.economy.pilotComboStep = nextComboStep;
     player.economy.pilotComboWindowRemainingMs =
       nextComboStep >= PILOT_MOVEMENT_COMBAT_CONFIG.comboMaxChainStep
         ? 0
         : PILOT_MOVEMENT_COMBAT_CONFIG.comboChainWindowMs;
-    player.economy.pilotActiveAttackId = `${meleeSpec.id}_${mode}`;
+    player.economy.pilotActiveAttackId = isHeavyFinisher
+      ? `${meleeSpec.id}_FINISHER`
+      : `${meleeSpec.id}_${mode}`;
     player.economy.pilotAttackCooldownRemainingMs = cooldownMs;
     player.economy.pilotAnimState = 'ATTACK';
 
@@ -1176,12 +1216,14 @@ export class ServerPilotCombatSystem {
       state,
       player,
       finalDamage,
-      meleeSpec.rangePx,
+      finalRange,
       meleeSpec.impactArcRad,
       knockbackPx,
       interruptPower,
       meleeSpec.id,
-      openDoorIds
+      openDoorIds,
+      true,
+      isHeavyFinisher
     );
 
     this.hooks.onCombatEvent({
@@ -1190,11 +1232,16 @@ export class ServerPilotCombatSystem {
       x: player.x,
       y: player.y,
       angleRad: player.aimAngle,
-      radiusPx: meleeSpec.rangePx,
+      radiusPx: finalRange,
       amount: finalDamage,
-      colorHex: meleeSpec.bladeColorHex,
+      colorHex: isHeavyFinisher ? '#fbbf24' : meleeSpec.bladeColorHex,
       weaponId: meleeSpec.id,
-      label: `${meleeSpec.name} (${mode === 'HEAVY' ? 'Pesado' : 'Ligero'})`,
+      comboStep: nextComboStep,
+      isHeavyFinisher,
+      isMeleeHit: true,
+      label: isHeavyFinisher
+        ? `${meleeSpec.name} · GOLPE FUERTE (${nextComboStep}/4)`
+        : `${meleeSpec.name} (${nextComboStep}/4)`,
     });
 
     return true;
@@ -1340,7 +1387,9 @@ export class ServerPilotCombatSystem {
     knockbackPx: number,
     interruptPower: number,
     weaponId: string,
-    openDoorIds: ReadonlySet<string>
+    openDoorIds: ReadonlySet<string>,
+    isMeleeHit: boolean = true,
+    isHeavyFinisher: boolean = false
   ): number {
     let hitsCount = 0;
     const halfArc = hitArcRad * 0.5;
@@ -1387,7 +1436,9 @@ export class ServerPilotCombatSystem {
         angleToTarget,
         knockbackPx,
         interruptPower,
-        weaponId
+        weaponId,
+        isMeleeHit,
+        isHeavyFinisher
       );
       hitsCount += 1;
     });
@@ -1467,7 +1518,9 @@ export class ServerPilotCombatSystem {
           knockbackPx,
           interruptPower,
           weaponId,
-          openDoorIds
+          openDoorIds,
+          isMeleeHit,
+          isHeavyFinisher
         );
         hitsCount += 1;
       });
@@ -1484,7 +1537,9 @@ export class ServerPilotCombatSystem {
     hitAngleRad: number,
     knockbackPx: number,
     interruptPower: number,
-    weaponId: string
+    weaponId: string,
+    isMeleeHit: boolean = false,
+    isHeavyFinisher: boolean = false
   ): void {
     const applied = Math.max(1, Math.round(damage));
     target.hp = Math.max(0, target.hp - applied);
@@ -1531,6 +1586,8 @@ export class ServerPilotCombatSystem {
       amount: applied,
       targetKind: 'TRAINING_TARGET',
       weaponId,
+      isMeleeHit,
+      isHeavyFinisher,
       label: `${target.id} -${applied} HP`,
     });
     this.hooks.onTrainingTargetHit?.(state, attackerSessionId);

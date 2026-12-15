@@ -32,6 +32,7 @@ import {
 import {
   CAMPAIGN_HANGAR_DOOR_IDS,
   type CampaignAccessPointSnapshot,
+  type CampaignDropshipSnapshot,
 } from '../../../shared/config/StationCampaignConfig';
 
 export interface StationBayVisualStatus {
@@ -73,6 +74,7 @@ export interface StationRenderUpdateState {
   readonly damagedSystems?: readonly InvasionDamagedSystemSnapshot[];
   readonly lightingBlackoutActive?: boolean;
   readonly campaignAccessPoints?: readonly CampaignAccessPointSnapshot[];
+  readonly campaignDropships?: readonly CampaignDropshipSnapshot[];
   readonly campaignHangarUnlocked?: boolean;
 }
 
@@ -170,6 +172,72 @@ export function getStationSpaceDisplayName(spaceId: StationSpaceId): string {
   }
   return 'Estación Aegis-Hex';
 }
+
+export interface StationFacilityIconSpec {
+  readonly roomId: StationRoomId;
+  readonly symbol: string;
+  readonly shortLabel: string;
+  readonly accentHex: string;
+}
+
+export const STATION_FACILITY_ICON_SPECS: Readonly<
+  Record<StationRoomId, StationFacilityIconSpec>
+> = {
+  ARSENAL: {
+    roomId: 'ARSENAL',
+    symbol: '⚔',
+    shortLabel: 'Arsenal',
+    accentHex: '#f59e0b',
+  },
+  WORKSHOP: {
+    roomId: 'WORKSHOP',
+    symbol: '⚙',
+    shortLabel: 'Taller',
+    accentHex: '#38bdf8',
+  },
+  HANGAR_MAIN: {
+    roomId: 'HANGAR_MAIN',
+    symbol: '▲',
+    shortLabel: 'Hangar',
+    accentHex: '#22d3ee',
+  },
+  INFIRMARY: {
+    roomId: 'INFIRMARY',
+    symbol: '✚',
+    shortLabel: 'Enfermería',
+    accentHex: '#34d399',
+  },
+  REACTOR: {
+    roomId: 'REACTOR',
+    symbol: '⚡',
+    shortLabel: 'Reactor',
+    accentHex: '#fb923c',
+  },
+  COMMUNICATIONS: {
+    roomId: 'COMMUNICATIONS',
+    symbol: '◎',
+    shortLabel: 'Comunicaciones',
+    accentHex: '#a78bfa',
+  },
+  OPERATIONS_CENTER: {
+    roomId: 'OPERATIONS_CENTER',
+    symbol: '✦',
+    shortLabel: 'Operaciones',
+    accentHex: '#fde047',
+  },
+  SECURITY: {
+    roomId: 'SECURITY',
+    symbol: '⛨',
+    shortLabel: 'Seguridad',
+    accentHex: '#f43f5e',
+  },
+  LABORATORY: {
+    roomId: 'LABORATORY',
+    symbol: '⬡',
+    shortLabel: 'Laboratorio',
+    accentHex: '#2dd4bf',
+  },
+};
 
 function getDoorAccentColor(kind: StationDoorKind): number {
   switch (kind) {
@@ -348,12 +416,28 @@ export class SpaceStationRenderer {
         }
       }
 
-      // Emblema geométrico central sutil de cada sala (excepto Hangar que tiene bahías)
+      // Emblema geométrico icónico de cada instalación (reconocible sin leer texto)
       if (room.id !== 'HANGAR_MAIN') {
-        g.lineStyle(1.5, room.accentColor, 0.22);
-        g.strokeCircle(room.centerX, room.centerY, 46);
+        g.lineStyle(1.5, room.accentColor, 0.24);
+        g.strokeCircle(room.centerX, room.centerY, 48);
         g.lineStyle(1, room.accentColor, 0.14);
         g.strokeCircle(room.centerX, room.centerY, 68);
+        this.drawFacilityFloorEmblem(
+          g,
+          room.id,
+          room.centerX,
+          room.centerY,
+          room.accentColor
+        );
+      } else {
+        // Emblema de nave en la zona central del Hangar
+        this.drawFacilityFloorEmblem(
+          g,
+          'HANGAR_MAIN',
+          room.centerX,
+          room.centerY + 42,
+          room.accentColor
+        );
       }
     }
 
@@ -1271,34 +1355,52 @@ export class SpaceStationRenderer {
 
     // 3. Campo energético animado del Escudo Magnético Sur (`D-SHIELD-SUR`) si está en cámara
     const sr = STATION_SOUTH_MAGNETIC_SHIELD.leafRect;
+    const southShieldLockedByCampaign = state.campaignHangarUnlocked === false;
     if (isRectVisible(sr.minX, sr.maxX, sr.minY, sr.maxY, 48)) {
       const sw = sr.maxX - sr.minX;
       const sh = sr.maxY - sr.minY;
 
-      dsG.fillStyle(0x0ea5e9, 0.16 + pulse * 0.14);
-      dsG.fillRect(sr.minX, sr.minY, sw, sh);
+      if (southShieldLockedByCampaign) {
+        // Barrera sellada ámbar-carmesí: bloquea físicamente el paso de naves hasta conseguir la llave
+        dsG.fillStyle(0xdc2626, 0.28 + pulse * 0.16);
+        dsG.fillRect(sr.minX, sr.minY, sw, sh);
 
-      dsG.lineStyle(2.5, 0x38bdf8, 0.65 + pulse * 0.3);
-      dsG.beginPath();
-      dsG.moveTo(sr.minX, sr.minY + 4);
-      dsG.lineTo(sr.maxX, sr.minY + 4);
-      dsG.moveTo(sr.minX, sr.maxY - 4);
-      dsG.lineTo(sr.maxX, sr.maxY - 4);
-      dsG.strokePath();
+        dsG.lineStyle(3, 0xf59e0b, 0.85 + pulse * 0.15);
+        dsG.strokeRect(sr.minX, sr.minY + 2, sw, sh - 4);
 
-      dsG.lineStyle(2, 0xbae6fd, 0.72);
-      dsG.beginPath();
-      const waveMidY = (sr.minY + sr.maxY) / 2;
-      const phase = state.timeMs * 0.008;
-      for (let x = sr.minX; x <= sr.maxX; x += 20) {
-        const y = waveMidY + Math.sin((x - sr.minX) * 0.035 + phase) * 5;
-        if (x === sr.minX) {
-          dsG.moveTo(x, y);
-        } else {
-          dsG.lineTo(x, y);
+        dsG.lineStyle(2.2, 0xfef08a, 0.8);
+        dsG.beginPath();
+        for (let x = sr.minX + 12; x < sr.maxX - 12; x += 36) {
+          dsG.moveTo(x, sr.minY + 3);
+          dsG.lineTo(x + 14, sr.maxY - 3);
         }
+        dsG.strokePath();
+      } else {
+        dsG.fillStyle(0x0ea5e9, 0.16 + pulse * 0.14);
+        dsG.fillRect(sr.minX, sr.minY, sw, sh);
+
+        dsG.lineStyle(2.5, 0x38bdf8, 0.65 + pulse * 0.3);
+        dsG.beginPath();
+        dsG.moveTo(sr.minX, sr.minY + 4);
+        dsG.lineTo(sr.maxX, sr.minY + 4);
+        dsG.moveTo(sr.minX, sr.maxY - 4);
+        dsG.lineTo(sr.maxX, sr.maxY - 4);
+        dsG.strokePath();
+
+        dsG.lineStyle(2, 0xbae6fd, 0.72);
+        dsG.beginPath();
+        const waveMidY = (sr.minY + sr.maxY) / 2;
+        const phase = state.timeMs * 0.008;
+        for (let x = sr.minX; x <= sr.maxX; x += 20) {
+          const y = waveMidY + Math.sin((x - sr.minX) * 0.035 + phase) * 5;
+          if (x === sr.minX) {
+            dsG.moveTo(x, y);
+          } else {
+            dsG.lineTo(x, y);
+          }
+        }
+        dsG.strokePath();
       }
-      dsG.strokePath();
     }
 
     // 4. Etapa 5.2 — Barreras energéticas temporales desplegadas por Ingenieros de Apoyo (sin asignaciones)
@@ -1368,6 +1470,9 @@ export class SpaceStationRenderer {
     const hasCampaignAccessPoints = Boolean(
       state.campaignAccessPoints && state.campaignAccessPoints.length > 0
     );
+    const hasCampaignDropships = Boolean(
+      state.campaignDropships && state.campaignDropships.length > 0
+    );
     const hasCampaignHangarLock = state.campaignHangarUnlocked === false;
     const invG = this.invasionOverlayGraphics;
 
@@ -1376,10 +1481,123 @@ export class SpaceStationRenderer {
       hasSabotage ||
       hasDamaged ||
       hasCampaignAccessPoints ||
+      hasCampaignDropships ||
       hasCampaignHangarLock
     ) {
       invG.clear();
       let drewAnyInvasion = false;
+
+      // Naves enemigas de transporte / desembarque (Fase 3) llegando desde el espacio exterior
+      if (hasCampaignDropships && state.campaignDropships) {
+        for (let i = 0; i < state.campaignDropships.length; i += 1) {
+          const ds = state.campaignDropships[i];
+          if (ds.state === 'DESTROYED') continue;
+          if (!isCircleVisible(ds.x, ds.y, 120) && !isCircleVisible(ds.dockX, ds.dockY, 120)) {
+            continue;
+          }
+          drewAnyInvasion = true;
+
+          // Línea guía de aproximación hacia el punto de desembarque
+          if (ds.state === 'APPROACHING') {
+            invG.lineStyle(2, 0xf97316, 0.45 + pulse * 0.25);
+            invG.beginPath();
+            invG.moveTo(ds.x, ds.y);
+            invG.lineTo(ds.dockX, ds.dockY);
+            invG.strokePath();
+            invG.lineStyle(2, 0xf97316, 0.7);
+            invG.strokeCircle(ds.dockX, ds.dockY, 16 + pulse * 6);
+          }
+
+          const cosA = Math.cos(ds.hullRotation);
+          const sinA = Math.sin(ds.hullRotation);
+          const toWorld = (lx: number, ly: number) => ({
+            x: ds.x + lx * cosA - ly * sinA,
+            y: ds.y + lx * sinA + ly * cosA,
+          });
+
+          // Motores traseros encendidos
+          const thrusterA = toWorld(-46, -18);
+          const thrusterB = toWorld(-46, 18);
+          const thrusterFlame = ds.state === 'APPROACHING' || ds.state === 'RETREATING' ? 12 + pulse * 6 : 6;
+          invG.fillStyle(0xf97316, 0.85);
+          invG.fillCircle(thrusterA.x, thrusterA.y, thrusterFlame * 0.65);
+          invG.fillCircle(thrusterB.x, thrusterB.y, thrusterFlame * 0.65);
+          invG.fillStyle(0xfef08a, 0.9);
+          invG.fillCircle(thrusterA.x, thrusterA.y, thrusterFlame * 0.35);
+          invG.fillCircle(thrusterB.x, thrusterB.y, thrusterFlame * 0.35);
+
+          // Casco blindado de nave de desembarque (silueta distintiva hexagonal alargada)
+          const p0 = toWorld(44, -14);
+          const p1 = toWorld(44, 14);
+          const p2 = toWorld(18, 30);
+          const p3 = toWorld(-38, 28);
+          const p4 = toWorld(-46, 16);
+          const p5 = toWorld(-46, -16);
+          const p6 = toWorld(-38, -28);
+          const p7 = toWorld(18, -30);
+
+          invG.fillStyle(0x27131d, 0.96);
+          invG.beginPath();
+          invG.moveTo(p0.x, p0.y);
+          invG.lineTo(p1.x, p1.y);
+          invG.lineTo(p2.x, p2.y);
+          invG.lineTo(p3.x, p3.y);
+          invG.lineTo(p4.x, p4.y);
+          invG.lineTo(p5.x, p5.y);
+          invG.lineTo(p6.x, p6.y);
+          invG.lineTo(p7.x, p7.y);
+          invG.closePath();
+          invG.fillPath();
+
+          const strokeColor =
+            ds.state === 'DEPLOYING'
+              ? 0xf43f5e
+              : ds.state === 'OPENING_HATCH'
+                ? 0xf59e0b
+                : 0xfb7185;
+          invG.lineStyle(2.8, strokeColor, 0.95);
+          invG.strokePath();
+
+          // Rampa / compuerta frontal animada durante OPENING_HATCH y DEPLOYING
+          if (ds.hatchOpenProgress > 0.02) {
+            const rampLen = 28 * ds.hatchOpenProgress;
+            const r0 = toWorld(40, -13);
+            const r1 = toWorld(40 + rampLen, -16);
+            const r2 = toWorld(40 + rampLen, 16);
+            const r3 = toWorld(40, 13);
+            invG.fillStyle(0xf43f5e, 0.35 + ds.hatchOpenProgress * 0.35);
+            invG.beginPath();
+            invG.moveTo(r0.x, r0.y);
+            invG.lineTo(r1.x, r1.y);
+            invG.lineTo(r2.x, r2.y);
+            invG.lineTo(r3.x, r3.y);
+            invG.closePath();
+            invG.fillPath();
+            invG.lineStyle(2, 0xfef08a, 0.9);
+            invG.strokePath();
+          }
+
+          // Núcleo central de reactor de transporte
+          const corePos = toWorld(-4, 0);
+          invG.fillStyle(strokeColor, 0.7 + pulse * 0.25);
+          invG.fillCircle(corePos.x, corePos.y, 10);
+
+          // Barra de vida compacta y legible sobre la nave
+          const hpRatio = Phaser.Math.Clamp(ds.hp / Math.max(1, ds.maxHp), 0, 1);
+          const barW = 76;
+          const barH = 7;
+          const barX = ds.x - barW * 0.5;
+          const barY = ds.y - 52;
+          invG.fillStyle(0x020617, 0.88);
+          invG.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
+          const hpColor =
+            hpRatio > 0.55 ? 0xf97316 : hpRatio > 0.25 ? 0xf59e0b : 0xf43f5e;
+          invG.fillStyle(hpColor, 0.95);
+          invG.fillRect(barX, barY, Math.max(2, barW * hpRatio), barH);
+          invG.lineStyle(1, 0xfda4af, 0.75);
+          invG.strokeRect(barX - 1, barY - 1, barW + 2, barH + 2);
+        }
+      }
 
       // Sello táctico visible sobre las compuertas del Hangar mientras la llave no haya sido obtenida
       if (hasCampaignHangarLock) {
@@ -1596,6 +1814,141 @@ export class SpaceStationRenderer {
     this.blackoutOverlayGraphics.setVisible(visible);
     for (const label of this.labels) {
       label.setVisible(visible);
+    }
+  }
+
+  private drawFacilityFloorEmblem(
+    g: Phaser.GameObjects.Graphics,
+    roomId: StationRoomId,
+    cx: number,
+    cy: number,
+    color: number
+  ): void {
+    g.lineStyle(2.4, color, 0.36);
+    g.fillStyle(color, 0.14);
+
+    switch (roomId) {
+      case 'ARSENAL': {
+        // Espadas cruzadas + retícula de armas
+        g.beginPath();
+        g.moveTo(cx - 22, cy - 22);
+        g.lineTo(cx + 22, cy + 22);
+        g.moveTo(cx + 22, cy - 22);
+        g.lineTo(cx - 22, cy + 22);
+        g.strokePath();
+        g.strokeCircle(cx, cy, 15);
+        return;
+      }
+      case 'WORKSHOP': {
+        // Engranaje hexagonal de taller
+        const pts: Phaser.Math.Vector2[] = [];
+        for (let i = 0; i < 6; i += 1) {
+          const a = (i * Math.PI) / 3;
+          pts.push(
+            new Phaser.Math.Vector2(cx + Math.cos(a) * 24, cy + Math.sin(a) * 24)
+          );
+        }
+        g.fillPoints(pts, true);
+        g.strokePoints(pts, true);
+        g.strokeCircle(cx, cy, 10);
+        return;
+      }
+      case 'HANGAR_MAIN': {
+        // Silueta de nave / chevrón de despegue
+        g.fillTriangle(cx, cy - 28, cx + 22, cy + 16, cx - 22, cy + 16);
+        g.strokeTriangle(cx, cy - 28, cx + 22, cy + 16, cx - 22, cy + 16);
+        g.beginPath();
+        g.moveTo(cx - 12, cy + 22);
+        g.lineTo(cx + 12, cy + 22);
+        g.strokePath();
+        return;
+      }
+      case 'INFIRMARY': {
+        // Cruz médica limpia
+        g.fillRect(cx - 22, cy - 7, 44, 14);
+        g.fillRect(cx - 7, cy - 22, 14, 44);
+        g.strokeRect(cx - 22, cy - 7, 44, 14);
+        g.strokeRect(cx - 7, cy - 22, 14, 44);
+        return;
+      }
+      case 'REACTOR': {
+        // Rayo de energía + núcleo
+        g.beginPath();
+        g.moveTo(cx + 4, cy - 24);
+        g.lineTo(cx - 12, cy + 2);
+        g.lineTo(cx + 2, cy + 2);
+        g.lineTo(cx - 4, cy + 24);
+        g.lineTo(cx + 12, cy - 2);
+        g.lineTo(cx - 2, cy - 2);
+        g.closePath();
+        g.fillPath();
+        g.strokePath();
+        return;
+      }
+      case 'COMMUNICATIONS': {
+        // Ondas concéntricas de señal + antena central
+        g.fillCircle(cx, cy, 6);
+        g.beginPath();
+        g.arc(cx, cy, 16, -Math.PI * 0.72, -Math.PI * 0.28, false);
+        g.strokePath();
+        g.beginPath();
+        g.arc(cx, cy, 26, -Math.PI * 0.72, -Math.PI * 0.28, false);
+        g.strokePath();
+        g.beginPath();
+        g.arc(cx, cy, 16, Math.PI * 0.28, Math.PI * 0.72, false);
+        g.strokePath();
+        g.beginPath();
+        g.arc(cx, cy, 26, Math.PI * 0.28, Math.PI * 0.72, false);
+        g.strokePath();
+        return;
+      }
+      case 'OPERATIONS_CENTER': {
+        // Estrella táctica de mando / objetivos
+        g.fillPoints(
+          [
+            new Phaser.Math.Vector2(cx, cy - 26),
+            new Phaser.Math.Vector2(cx + 8, cy - 8),
+            new Phaser.Math.Vector2(cx + 26, cy),
+            new Phaser.Math.Vector2(cx + 8, cy + 8),
+            new Phaser.Math.Vector2(cx, cy + 26),
+            new Phaser.Math.Vector2(cx - 8, cy + 8),
+            new Phaser.Math.Vector2(cx - 26, cy),
+            new Phaser.Math.Vector2(cx - 8, cy - 8),
+          ],
+          true
+        );
+        g.strokeCircle(cx, cy, 11);
+        return;
+      }
+      case 'SECURITY': {
+        // Escudo táctico pentagonal
+        const shieldPts = [
+          new Phaser.Math.Vector2(cx, cy - 24),
+          new Phaser.Math.Vector2(cx + 20, cy - 12),
+          new Phaser.Math.Vector2(cx + 15, cy + 12),
+          new Phaser.Math.Vector2(cx, cy + 25),
+          new Phaser.Math.Vector2(cx - 15, cy + 12),
+          new Phaser.Math.Vector2(cx - 20, cy - 12),
+        ];
+        g.fillPoints(shieldPts, true);
+        g.strokePoints(shieldPts, true);
+        return;
+      }
+      case 'LABORATORY': {
+        // Hexágono bio-científico con nodos
+        const hexPts: Phaser.Math.Vector2[] = [];
+        for (let i = 0; i < 6; i += 1) {
+          const a = (i * Math.PI) / 3 - Math.PI / 6;
+          hexPts.push(
+            new Phaser.Math.Vector2(cx + Math.cos(a) * 22, cy + Math.sin(a) * 22)
+          );
+        }
+        g.strokePoints(hexPts, true);
+        g.fillCircle(cx, cy - 9, 4);
+        g.fillCircle(cx - 8, cy + 6, 4);
+        g.fillCircle(cx + 8, cy + 6, 4);
+        return;
+      }
     }
   }
 

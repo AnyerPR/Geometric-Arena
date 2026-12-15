@@ -61,6 +61,8 @@ import {
   type PilotCombatActionKind,
   type PilotCombatActionPayload,
   type ReactorControlActionType,
+  type ShipCombatActionKind,
+  type ShipCombatActionPayload,
   sanitizePlayerName,
 } from '../../shared/protocol/GameProtocol';
 import { CAMPAIGN_ACCESS_POINT_BY_ID } from '../../shared/config/StationCampaignConfig';
@@ -241,6 +243,68 @@ const VALID_PILOT_COMBAT_ACTIONS = new Set<PilotCombatActionKind>([
   'TRIGGER_TRAINING_PULSE',
   'REVIVE_INCAPACITATED',
 ]);
+
+const VALID_SHIP_COMBAT_ACTIONS = new Set<ShipCombatActionKind>([
+  'MELEE_ATTACK',
+  'LAUNCH_STUN_GRENADE',
+  'DEPLOY_STUN_MINE',
+]);
+
+export function validateShipCombatActionPayload(
+  rawPayload: unknown
+): ValidationResult<ShipCombatActionPayload> {
+  if (
+    typeof rawPayload !== 'object' ||
+    rawPayload === null ||
+    Array.isArray(rawPayload)
+  ) {
+    return { ok: false, reason: 'Payload de combate de nave inválido' };
+  }
+
+  const record = rawPayload as Record<string, unknown>;
+  if (hasForbiddenTamperKeys(record)) {
+    return { ok: false, reason: 'Campos no autorizados en combate de nave' };
+  }
+
+  const rawAction = record.action;
+  if (
+    typeof rawAction !== 'string' ||
+    !VALID_SHIP_COMBAT_ACTIONS.has(rawAction as ShipCombatActionKind)
+  ) {
+    return { ok: false, reason: 'Acción de combate de nave inválida' };
+  }
+
+  if (
+    record.aimAngle !== undefined &&
+    (typeof record.aimAngle !== 'number' || !Number.isFinite(record.aimAngle))
+  ) {
+    return { ok: false, reason: 'Ángulo de apuntado inválido en combate de nave' };
+  }
+  const aimAngle =
+    typeof record.aimAngle === 'number'
+      ? normalizeAngleRad(record.aimAngle)
+      : undefined;
+
+  const targetWorldX =
+    typeof record.targetWorldX === 'number' && Number.isFinite(record.targetWorldX)
+      ? clamp(record.targetWorldX, 0, 20000)
+      : undefined;
+
+  const targetWorldY =
+    typeof record.targetWorldY === 'number' && Number.isFinite(record.targetWorldY)
+      ? clamp(record.targetWorldY, 0, 20000)
+      : undefined;
+
+  return {
+    ok: true,
+    data: {
+      action: rawAction as ShipCombatActionKind,
+      aimAngle,
+      targetWorldX,
+      targetWorldY,
+    },
+  };
+}
 
 export function validatePilotCombatActionPayload(
   rawPayload: unknown

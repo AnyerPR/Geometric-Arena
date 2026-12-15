@@ -26,6 +26,12 @@ export interface PilotCombatHudProps {
   ) => void;
   onOpenArsenal?: () => void;
   onHideHud?: () => void;
+  weaponSwitchToast?: {
+    readonly slot: PilotWeaponSlotId;
+    readonly weaponName: string;
+    readonly iconKind: 'RANGED' | 'MELEE' | 'UNARMED';
+    readonly timestampMs: number;
+  } | null;
 }
 
 const PILOT_ANIM_LABELS: Readonly<Record<string, string>> = {
@@ -55,6 +61,7 @@ export const PilotCombatHud: React.FC<PilotCombatHudProps> = ({
   onCombatAction,
   onOpenArsenal,
   onHideHud,
+  weaponSwitchToast = null,
 }) => {
   if (!localPlayer || localPlayer.controlMode !== 'PILOT') {
     return null;
@@ -272,16 +279,57 @@ export const PilotCombatHud: React.FC<PilotCombatHudProps> = ({
               </div>
             )}
 
-            {/* Estado secundario (Incapacitación o Combo) */}
+            {/* Estado secundario (Incapacitación o Combo 4 golpes) */}
             {(isIncapacitated || localPlayer.pilotComboStep > 0) && (
-              <div className="text-[9px] font-mono tabular-nums text-amber-300 truncate">
-                {isIncapacitated
-                  ? `Reanimando · ${recoverySecs}s`
-                  : `Combo ${localPlayer.pilotComboStep}/3`}
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono tabular-nums text-amber-300">
+                <span className="truncate">
+                  {isIncapacitated
+                    ? `Reanimando · ${recoverySecs}s`
+                    : localPlayer.pilotComboStep >= 4
+                      ? '★ GOLPE FUERTE'
+                      : `Combo ${localPlayer.pilotComboStep}/4`}
+                </span>
+                {!isIncapacitated && (
+                  <span className="flex items-center gap-0.5 shrink-0">
+                    {[1, 2, 3, 4].map((step) => (
+                      <span
+                        key={step}
+                        className={`h-1.5 rounded-sm ${
+                          step === 4 ? 'w-3' : 'w-1.5'
+                        } ${
+                          localPlayer.pilotComboStep >= step
+                            ? step === 4
+                              ? 'bg-amber-300'
+                              : 'bg-cyan-300'
+                            : 'bg-slate-700'
+                        }`}
+                      />
+                    ))}
+                  </span>
+                )}
               </div>
             )}
           </div>
         </aside>
+
+        {/* Aviso breve de cambio de arma (rueda / ranura) */}
+        {weaponSwitchToast && (
+          <div
+            key={weaponSwitchToast.timestampMs}
+            className="pointer-events-none fixed top-14 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-cyan-400/70 bg-slate-950/92 px-3 py-1.5 shadow-xl backdrop-blur-md flex items-center gap-2 transition-all duration-150"
+          >
+            <span className="text-xs" aria-hidden="true">
+              {weaponSwitchToast.iconKind === 'RANGED'
+                ? '⌖'
+                : weaponSwitchToast.iconKind === 'MELEE'
+                  ? '⚔'
+                  : '✦'}
+            </span>
+            <span className="text-[11px] font-semibold text-cyan-100 whitespace-nowrap">
+              {weaponSwitchToast.weaponName}
+            </span>
+          </div>
+        )}
 
         {/* Tira ultra-compacta inferior solo si se usa mando físico en pantalla compacta sin controles táctiles */}
         {!isTouchControlsVisible && (
@@ -424,12 +472,12 @@ export const PilotCombatHud: React.FC<PilotCombatHudProps> = ({
           </div>
         </div>
 
-        {/* Información secundaria ordenada (texto limpio sin cápsulas) */}
+        {/* Información secundaria ordenada */}
         <div className="mt-2 pt-1.5 border-t border-slate-800/85 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] text-slate-400 font-mono tabular-nums">
           <span>
             {animLabel}
             {localPlayer.pilotComboStep > 0
-              ? ` · Combo ${localPlayer.pilotComboStep}/3`
+              ? ` · Combo ${localPlayer.pilotComboStep}/4`
               : ''}
             {localPlayer.medkitsCount > 0
               ? ` · Botiquín x${localPlayer.medkitsCount}`
@@ -441,6 +489,39 @@ export const PilotCombatHud: React.FC<PilotCombatHudProps> = ({
           </span>
         </div>
       </aside>
+
+      {/* Aviso breve animado al cambiar arma con rueda del ratón o teclas 1/2/3 */}
+      {weaponSwitchToast && (
+        <div
+          key={weaponSwitchToast.timestampMs}
+          className="pointer-events-none fixed bottom-[5.4rem] left-3 z-20 rounded-lg border border-cyan-400/75 bg-slate-950/94 px-3 py-1.5 shadow-[0_8px_24px_rgba(6,182,212,0.28)] backdrop-blur-md flex items-center gap-2 transition-transform duration-150"
+        >
+          <span
+            className={`w-6 h-6 rounded-md flex items-center justify-center text-xs font-bold border ${
+              weaponSwitchToast.iconKind === 'RANGED'
+                ? 'border-cyan-400/60 bg-cyan-950/80 text-cyan-200'
+                : weaponSwitchToast.iconKind === 'MELEE'
+                  ? 'border-fuchsia-400/60 bg-fuchsia-950/80 text-fuchsia-200'
+                  : 'border-amber-400/60 bg-amber-950/80 text-amber-200'
+            }`}
+            aria-hidden="true"
+          >
+            {weaponSwitchToast.iconKind === 'RANGED'
+              ? '⌖'
+              : weaponSwitchToast.iconKind === 'MELEE'
+                ? '⚔'
+                : '✦'}
+          </span>
+          <div className="leading-tight">
+            <div className="text-[11px] font-semibold text-slate-50 whitespace-nowrap">
+              {weaponSwitchToast.weaponName}
+            </div>
+            <div className="text-[9px] font-mono text-cyan-300/90 whitespace-nowrap">
+              Rueda · 1/2/3
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ZONA 2 — Esquina inferior izquierda: Arma equipada, munición, recarga y selector de ranura */}
       <aside className="pointer-events-auto fixed bottom-3 left-3 w-64 rounded-lg border border-slate-700/75 bg-slate-950/88 px-3 py-2.5 shadow-[0_10px_28px_rgba(2,6,23,0.75)] backdrop-blur-md">
@@ -522,56 +603,105 @@ export const PilotCombatHud: React.FC<PilotCombatHudProps> = ({
           </div>
         )}
 
-        {/* Selector segmentado compacto de las 3 ranuras */}
-        <div className="mt-2 pt-1.5 border-t border-slate-800/85 flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => onCombatAction('SWITCH_SLOT', 'SLOT_1')}
-            className={`flex-1 rounded px-1.5 py-1 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
-              effectiveSlot === 'SLOT_1'
-                ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/55'
-                : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
-            }`}
-            title={equippedFirearm ? `[1] ${equippedFirearm.name}` : '[1] Sin arma de fuego'}
-          >
-            [1] Fuego
-          </button>
-          <button
-            type="button"
-            onClick={() => onCombatAction('SWITCH_SLOT', 'SLOT_2')}
-            className={`flex-1 rounded px-1.5 py-1 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
-              effectiveSlot === 'SLOT_2'
-                ? 'bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/55'
-                : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
-            }`}
-            title={equippedMelee ? `[2] ${equippedMelee.name}` : '[2] Sin arma melee'}
-          >
-            [2] Melee
-          </button>
-          <button
-            type="button"
-            onClick={() => onCombatAction('SWITCH_SLOT', 'UNARMED')}
-            className={`flex-1 rounded px-1.5 py-1 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
-              effectiveSlot === 'UNARMED'
-                ? 'bg-amber-500/20 text-amber-200 border border-amber-400/55'
-                : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
-            }`}
-            title="[3] Combate desarmado"
-          >
-            [3] Puños
-          </button>
-          {onOpenArsenal && (
+        {/* Selector segmentado compacto de las 3 ranuras + señal de rueda */}
+        <div className="mt-2 pt-1.5 border-t border-slate-800/85 space-y-1">
+          <div className="flex items-center justify-between text-[9px] font-mono text-slate-400">
+            <span>Armas equipadas</span>
+            <span className="text-cyan-300/85">⇅ Rueda</span>
+          </div>
+          <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={onOpenArsenal}
-              className="rounded px-1.5 py-1 text-[10px] font-medium text-amber-300 border border-amber-500/40 bg-amber-950/50 hover:bg-amber-900/50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              title="Abrir terminal del Arsenal"
+              onClick={() => onCombatAction('SWITCH_SLOT', 'SLOT_1')}
+              className={`flex-1 rounded px-1.5 py-1 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
+                effectiveSlot === 'SLOT_1'
+                  ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/55'
+                  : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
+              }`}
+              title={equippedFirearm ? `[1] ${equippedFirearm.name}` : '[1] Sin arma de fuego'}
             >
-              Arsenal
+              ⌖ 1
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => onCombatAction('SWITCH_SLOT', 'SLOT_2')}
+              className={`flex-1 rounded px-1.5 py-1 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
+                effectiveSlot === 'SLOT_2'
+                  ? 'bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/55'
+                  : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
+              }`}
+              title={equippedMelee ? `[2] ${equippedMelee.name}` : '[2] Sin arma melee'}
+            >
+              ⚔ 2
+            </button>
+            <button
+              type="button"
+              onClick={() => onCombatAction('SWITCH_SLOT', 'UNARMED')}
+              className={`flex-1 rounded px-1.5 py-1 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
+                effectiveSlot === 'UNARMED'
+                  ? 'bg-amber-500/20 text-amber-200 border border-amber-400/55'
+                  : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
+              }`}
+              title="[3] Combate desarmado"
+            >
+              ✦ 3
+            </button>
+            {onOpenArsenal && (
+              <button
+                type="button"
+                onClick={onOpenArsenal}
+                className="rounded px-1.5 py-1 text-[10px] font-medium text-amber-300 border border-amber-500/40 bg-amber-950/50 hover:bg-amber-900/50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                title="Abrir terminal del Arsenal"
+              >
+                Arsenal
+              </button>
+            )}
+          </div>
         </div>
       </aside>
+
+      {/* Indicador discreto de Combo de 4 golpes (1 → 2 → 3 → ★ GOLPE FUERTE) */}
+      {(effectiveSlot !== 'SLOT_1' || localPlayer.pilotComboStep > 0) && (
+        <div className="pointer-events-none fixed bottom-[4.35rem] left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-md border border-slate-700/75 bg-slate-950/88 px-2.5 py-1 backdrop-blur-md">
+          <span className="text-[9px] font-mono uppercase tracking-wider text-slate-400">
+            Combo
+          </span>
+          <div className="flex items-center gap-1">
+            {[1, 2, 3, 4].map((step) => {
+              const reached = localPlayer.pilotComboStep >= step;
+              const isFinisher = step === 4;
+              return (
+                <span
+                  key={step}
+                  className={`flex items-center justify-center rounded-sm text-[9px] font-mono font-bold transition-transform duration-150 ${
+                    isFinisher ? 'px-1.5 h-4' : 'w-4 h-4'
+                  } ${
+                    reached
+                      ? isFinisher
+                        ? 'bg-amber-400 text-slate-950 scale-105 shadow-[0_0_10px_rgba(251,191,36,0.55)]'
+                        : 'bg-cyan-400 text-slate-950'
+                      : isFinisher
+                        ? 'bg-slate-800/90 text-amber-300/60 border border-amber-500/30'
+                        : 'bg-slate-800/90 text-slate-500'
+                  }`}
+                >
+                  {isFinisher ? '★' : step}
+                </span>
+              );
+            })}
+          </div>
+          {localPlayer.pilotComboStep === 3 && (
+            <span className="text-[9px] font-mono font-bold text-amber-300 whitespace-nowrap">
+              Siguiente: ★ Fuerte
+            </span>
+          )}
+          {localPlayer.pilotComboStep >= 4 && (
+            <span className="text-[9px] font-mono font-bold text-amber-300 whitespace-nowrap">
+              ★ GOLPE FUERTE
+            </span>
+          )}
+        </div>
+      )}
 
       {/* ZONA 3 — Borde inferior central discreto: Habilidades y enfriamientos (sin tapar al personaje) */}
       <div className="pointer-events-auto fixed bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-lg border border-slate-700/75 bg-slate-950/86 px-2 py-1.5 shadow-[0_8px_24px_rgba(2,6,23,0.75)] backdrop-blur-md">
@@ -580,7 +710,7 @@ export const PilotCombatHud: React.FC<PilotCombatHudProps> = ({
           onClick={() => onCombatAction('ATTACK_LIGHT')}
           disabled={isIncapacitated}
           className="flex flex-col items-center justify-center rounded-md border border-slate-700/80 bg-slate-900/85 px-2.5 py-1 min-w-[66px] hover:border-cyan-400/60 disabled:opacity-40 transition-colors cursor-pointer"
-          title="Clic izquierdo: Disparar o ataque ligero"
+          title="Clic izquierdo: Disparar o combo de 4 golpes"
         >
           <span className="text-[9px] font-mono text-cyan-300 leading-none">
             Clic Izq

@@ -120,14 +120,77 @@ export const PILOT_MOVEMENT_COMBAT_CONFIG: PilotMovementCombatConfig = {
   slotSwitchTransitionMs: 140,
   incapacitatedRecoveryDurationMs: 5000,
   incapacitatedReviveHpPct: 0.45,
-  comboMaxChainStep: 3,
-  comboChainWindowMs: 680,
+  comboMaxChainStep: 4,
+  comboChainWindowMs: 880,
   ammoRefillAmount: 60,
   ammoRefillCost: {
     parts: 6,
     modules: 1,
   },
 };
+
+export interface PilotComboStepSpec {
+  readonly step: 1 | 2 | 3 | 4;
+  readonly label: string;
+  readonly damageMultiplier: number;
+  readonly knockbackMultiplier: number;
+  readonly rangeMultiplier: number;
+  readonly hitstopMs: number;
+  readonly isHeavyFinisher: boolean;
+  readonly interruptStunMs: number;
+}
+
+export const PILOT_COMBO_STEP_SPECS: Readonly<
+  Record<1 | 2 | 3 | 4, PilotComboStepSpec>
+> = {
+  1: {
+    step: 1,
+    label: 'Golpe 1',
+    damageMultiplier: 1.0,
+    knockbackMultiplier: 0.92,
+    rangeMultiplier: 1.0,
+    hitstopMs: 22,
+    isHeavyFinisher: false,
+    interruptStunMs: 0,
+  },
+  2: {
+    step: 2,
+    label: 'Golpe 2',
+    damageMultiplier: 1.08,
+    knockbackMultiplier: 1.0,
+    rangeMultiplier: 1.04,
+    hitstopMs: 28,
+    isHeavyFinisher: false,
+    interruptStunMs: 0,
+  },
+  3: {
+    step: 3,
+    label: 'Golpe 3',
+    damageMultiplier: 1.18,
+    knockbackMultiplier: 1.16,
+    rangeMultiplier: 1.08,
+    hitstopMs: 36,
+    isHeavyFinisher: false,
+    interruptStunMs: 120,
+  },
+  4: {
+    step: 4,
+    label: 'Golpe Fuerte',
+    damageMultiplier: 1.75,
+    knockbackMultiplier: 1.85,
+    rangeMultiplier: 1.2,
+    hitstopMs: 72,
+    isHeavyFinisher: true,
+    interruptStunMs: 420,
+  },
+};
+
+export function getPilotComboStepSpec(step: number): PilotComboStepSpec {
+  if (step >= 4) return PILOT_COMBO_STEP_SPECS[4];
+  if (step === 3) return PILOT_COMBO_STEP_SPECS[3];
+  if (step === 2) return PILOT_COMBO_STEP_SPECS[2];
+  return PILOT_COMBO_STEP_SPECS[1];
+}
 
 export interface PilotUnarmedAttackConfig {
   readonly id: PilotUnarmedAttackId;

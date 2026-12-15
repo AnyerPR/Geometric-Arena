@@ -139,10 +139,12 @@ export interface GroundEnemyServerRuntime {
   exteriorHoldY: number;
   infiltrationDelayMs: number;
   activePatrolWaypoints: readonly { readonly x: number; readonly y: number }[];
-  // Campaña cooperativa online (Fase 1, Fase 2 Hangar, Fase 3 Puntos de acceso)
+  // Campaña cooperativa online (Fase 1, Fase 2 Hangar, Fase 3 Puntos de acceso y naves de desembarque)
   isCampaignUnit?: boolean;
   allowInsideHangar?: boolean;
   accessPointAttackCooldownMs?: number;
+  sourceDropshipId?: string;
+  assignedAccessPointId?: string;
 }
 
 export interface GroundEnemyProjectileMeta {
@@ -663,6 +665,10 @@ export class ServerGroundEnemySystem {
       readonly facingAngleRad?: number;
       readonly patrolWaypoints?: readonly { readonly x: number; readonly y: number }[];
       readonly allowInsideHangar: boolean;
+      readonly deploymentZone?: 'EXTERIOR' | 'INTERIOR';
+      readonly sourceDropshipId?: string;
+      readonly assignedAccessPointId?: string;
+      readonly assignedPointId?: string;
     }
   ): GroundEnemySchema | null {
     if (this.enemies.has(options.id) || state.groundEnemies.has(options.id)) {
@@ -689,6 +695,8 @@ export class ServerGroundEnemySystem {
     );
     const facingAngleRad = options.facingAngleRad ?? 0;
     const patrolWaypoints = options.patrolWaypoints ?? [];
+    const deploymentZone = options.deploymentZone ?? 'INTERIOR';
+    const isExteriorDropshipUnit = deploymentZone === 'EXTERIOR';
 
     const schemaEnemy = new GroundEnemySchema();
     schemaEnemy.id = options.id;
@@ -714,7 +722,7 @@ export class ServerGroundEnemySystem {
     schemaEnemy.telegraphAngle = facingAngleRad;
     schemaEnemy.telegraphRangePx = spec.weapon.rangePx;
     schemaEnemy.hasDefensiveBuff = false;
-    schemaEnemy.isInvasionUnit = false;
+    schemaEnemy.isInvasionUnit = Boolean(options.sourceDropshipId);
 
     state.groundEnemies.set(options.id, schemaEnemy);
 
@@ -724,8 +732,10 @@ export class ServerGroundEnemySystem {
       name: options.name,
       sectorLabel: options.allowInsideHangar
         ? 'Hangar Principal (Ocupado)'
-        : 'Corredor Central',
-      deploymentZone: 'INTERIOR',
+        : isExteriorDropshipUnit
+          ? 'Desembarque Exterior'
+          : 'Corredor Central',
+      deploymentZone,
       spawnX: options.spawnX,
       spawnY: options.spawnY,
       guardAngleRad: facingAngleRad,
@@ -775,16 +785,18 @@ export class ServerGroundEnemySystem {
         nextBurstShotAtElapsedMs: 0,
         comboStep: 0,
       },
-      isInvasionUnit: false,
-      invasionId: '',
+      isInvasionUnit: Boolean(options.sourceDropshipId),
+      invasionId: options.sourceDropshipId ?? '',
       hpMultiplier: 1,
       damageMultiplier: 1,
       specialChannelElapsedMs: 0,
       specialCooldownRemainingMs: 0,
-      deploymentRole: 'INTERIOR_PATROL',
-      infiltrationPhase: 'INTERIOR_ADVANCE',
-      assignedBreachId: '',
-      assignedPointId: '',
+      deploymentRole: isExteriorDropshipUnit ? 'BREACH_INFILTRATOR' : 'INTERIOR_PATROL',
+      infiltrationPhase: isExteriorDropshipUnit
+        ? 'EXTERIOR_STAGING'
+        : 'INTERIOR_ADVANCE',
+      assignedBreachId: options.assignedAccessPointId ?? '',
+      assignedPointId: options.assignedPointId ?? options.assignedAccessPointId ?? '',
       exteriorHoldX: options.spawnX,
       exteriorHoldY: options.spawnY,
       infiltrationDelayMs: 0,
@@ -792,6 +804,8 @@ export class ServerGroundEnemySystem {
       isCampaignUnit: true,
       allowInsideHangar: options.allowInsideHangar,
       accessPointAttackCooldownMs: 0,
+      sourceDropshipId: options.sourceDropshipId,
+      assignedAccessPointId: options.assignedAccessPointId,
     };
 
     this.enemies.set(options.id, runtime);
@@ -1059,15 +1073,22 @@ export class ServerGroundEnemySystem {
       }
     }
 
-    // 1. Estado STUNNED (aturdido por parada perfecta [E] o golpe pesado/patada)
+    if (enemy.slowRemainingMs > 0) {
+      enemy.slowRemainingMs = Math.max(0, Math.round(enemy.slowRemainingMs - deltaTimeMs));
+    }
+
+    // 1. Estado STUNNED (aturdido por parada perfecta [E], golpe fuerte o lanzador aturdidor)
     if (rt.stunRemainingMs > 0) {
       rt.stunRemainingMs = Math.max(0, rt.stunRemainingMs - deltaTimeMs);
+      enemy.stunRemainingMs = Math.max(0, Math.ceil(rt.stunRemainingMs));
       this.cancelActiveAttackCycle(rt, enemy);
       this.transitionAIState(rt, enemy, 'STUNNED');
       enemy.animState = 'STUNNED';
       enemy.vx = 0;
       enemy.vy = 0;
       if (rt.stunRemainingMs <= 0) {
+        enemy.stunRemainingMs = 0;
+        enemy.stunTotalMs = 0;
         this.transitionAIState(rt, enemy, 'PATROL');
       }
       return;
@@ -2173,7 +2194,9 @@ export class ServerGroundEnemySystem {
     knockbackPx: number,
     interruptPower: number,
     weaponId: string,
-    openDoorIds: ReadonlySet<string>
+    openDoorIds: ReadonlySet<string>,
+    isMeleeHit: boolean = false,
+    isHeavyFinisher: boolean = false
   ): { applied: boolean; defeated: boolean; finalDamage: number } {
     const rt = this.enemies.get(enemyId);
     const enemy = state.groundEnemies.get(enemyId);
@@ -2260,6 +2283,8 @@ export class ServerGroundEnemySystem {
       amount: totalApplied,
       targetKind: 'GROUND_ENEMY',
       weaponId,
+      isMeleeHit: isMeleeHit === true,
+      isHeavyFinisher: isHeavyFinisher === true,
       colorHex: rt.spec.accentColorHex,
       label: `${enemy.name} -${totalApplied}`,
     });
@@ -2336,6 +2361,8 @@ export class ServerGroundEnemySystem {
   ): void {
     this.cancelActiveAttackCycle(rt, enemy);
     rt.stunRemainingMs = Math.max(rt.stunRemainingMs, durationMs);
+    enemy.stunRemainingMs = Math.ceil(rt.stunRemainingMs);
+    enemy.stunTotalMs = Math.max(enemy.stunTotalMs, Math.ceil(durationMs));
     this.transitionAIState(rt, enemy, 'STUNNED');
     enemy.animState = 'STUNNED';
     enemy.vx = 0;
@@ -2347,9 +2374,64 @@ export class ServerGroundEnemySystem {
       enemyId: enemy.id,
       x: enemy.x,
       y: enemy.y,
+      stunDurationMs: Math.ceil(durationMs),
       colorHex: '#fbbf24',
       label: `${enemy.name} ATURDIDO`,
     });
+  }
+
+  public applyTacticalStunAndSlow(
+    state: ArenaRoomState,
+    enemyId: string,
+    directDamage: number,
+    baseStunMs: number,
+    baseSlowMs: number,
+    _baseSlowMultiplier: number,
+    attackerSessionId: string,
+    weaponId: string
+  ): boolean {
+    const enemy = state.groundEnemies.get(enemyId);
+    const rt = this.enemies.get(enemyId);
+    if (!enemy || !rt || enemy.hp <= 0) {
+      return false;
+    }
+
+    const isHeavy = rt.spec.id === 'HEAVY' || enemy.maxHp >= 140;
+    const effectiveStunMs = Math.round(
+      isHeavy ? baseStunMs * 0.48 : baseStunMs
+    );
+    const effectiveSlowMs = Math.round(
+      isHeavy ? baseSlowMs * 0.68 : baseSlowMs
+    );
+
+    const res = this.applyDamageToGroundEnemy(
+      state,
+      enemyId,
+      directDamage,
+      attackerSessionId,
+      0,
+      0,
+      0,
+      weaponId,
+      new Set<string>(),
+      false,
+      false
+    );
+    if (!res.defeated && enemy.hp > 0) {
+      if (effectiveStunMs > 0) {
+        this.stunGroundEnemy(
+          state,
+          rt,
+          enemy,
+          effectiveStunMs,
+          attackerSessionId
+        );
+      }
+      if (effectiveSlowMs > 0) {
+        enemy.slowRemainingMs = Math.max(enemy.slowRemainingMs, effectiveSlowMs);
+      }
+    }
+    return res.applied;
   }
 
   private cancelActiveAttackCycle(
@@ -2847,23 +2929,43 @@ export class ServerGroundEnemySystem {
     const enemyIsInside = isPointInsideStationHull(enemy.x, enemy.y);
     let bestTarget: GroundEnemyAccessPointTarget | null = null;
     let bestDist = Number.POSITIVE_INFINITY;
-    for (const ap of targets) {
-      // Unidades exteriores atacan accesos del casco exterior; unidades interiores atacan puertas de seguridad
-      if (enemyIsInside && ap.isExteriorHullAccess) continue;
-      if (!enemyIsInside && !ap.isExteriorHullAccess) continue;
-      const dist = distanceBetween(
-        enemy.x,
-        enemy.y,
-        ap.exteriorApproachX,
-        ap.exteriorApproachY
-      );
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestTarget = ap;
+
+    if (rt.assignedAccessPointId) {
+      const assigned = targets.find((ap) => ap.id === rt.assignedAccessPointId);
+      if (
+        assigned &&
+        ((!enemyIsInside && assigned.isExteriorHullAccess) ||
+          (enemyIsInside && !assigned.isExteriorHullAccess))
+      ) {
+        bestTarget = assigned;
+        bestDist = distanceBetween(
+          enemy.x,
+          enemy.y,
+          assigned.exteriorApproachX,
+          assigned.exteriorApproachY
+        );
       }
     }
 
-    if (!bestTarget || bestDist > 680) {
+    if (!bestTarget) {
+      for (const ap of targets) {
+        // Unidades exteriores atacan accesos del casco exterior; unidades interiores atacan puertas de seguridad
+        if (enemyIsInside && ap.isExteriorHullAccess) continue;
+        if (!enemyIsInside && !ap.isExteriorHullAccess) continue;
+        const dist = distanceBetween(
+          enemy.x,
+          enemy.y,
+          ap.exteriorApproachX,
+          ap.exteriorApproachY
+        );
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestTarget = ap;
+        }
+      }
+    }
+
+    if (!bestTarget || (!rt.assignedAccessPointId && bestDist > 680)) {
       return false;
     }
 

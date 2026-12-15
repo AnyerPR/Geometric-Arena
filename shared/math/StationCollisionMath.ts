@@ -563,6 +563,10 @@ export function resolvePilotStationCollisions(
  *  - Impide atravesar las paredes exteriores del casco o invadir las habitaciones peatonales
  *    al norte de los bolardos del Hangar (`Y = 3890`).
  */
+export interface ShipStationCollisionOptions {
+  readonly hangarShieldLocked?: boolean;
+}
+
 export function resolveShipStationCollisions(
   prevX: number,
   prevY: number,
@@ -570,7 +574,8 @@ export function resolveShipStationCollisions(
   targetY: number,
   shipRadius: number,
   vx: number = 0,
-  vy: number = 0
+  vy: number = 0,
+  options?: ShipStationCollisionOptions
 ): StationCollisionResolutionResult {
   const totalDx = targetX - prevX;
   const totalDy = targetY - prevY;
@@ -583,10 +588,12 @@ export function resolveShipStationCollisions(
   let curVx = vx;
   let curVy = vy;
   let anyCollision = false;
+  let hitShieldBarrier = false;
   let hitWallCount = 0;
 
   const stepDx = totalDx / steps;
   const stepDy = totalDy / steps;
+  const shieldLocked = options?.hangarShieldLocked === true;
 
   for (let s = 0; s < steps; s++) {
     curX += stepDx;
@@ -609,6 +616,27 @@ export function resolveShipStationCollisions(
           }
         }
       }
+      if (shieldLocked) {
+        const shieldRes = resolveCircleAgainstRect(
+          curX,
+          curY,
+          shipRadius,
+          STATION_SOUTH_MAGNETIC_SHIELD.leafRect
+        );
+        if (shieldRes.collided) {
+          curX = shieldRes.x;
+          curY = shieldRes.y;
+          anyCollision = true;
+          hitShieldBarrier = true;
+          hitWallCount += 1;
+          resolvedThisIter = true;
+          const vn = curVx * shieldRes.normalX + curVy * shieldRes.normalY;
+          if (vn < 0) {
+            curVx -= vn * shieldRes.normalX;
+            curVy -= vn * shieldRes.normalY;
+          }
+        }
+      }
       if (!resolvedThisIter) {
         break;
       }
@@ -621,7 +649,7 @@ export function resolveShipStationCollisions(
     vx: curVx,
     vy: curVy,
     collided: anyCollision,
-    hitShieldBarrier: false,
+    hitShieldBarrier,
     hitWallCount,
   };
 }

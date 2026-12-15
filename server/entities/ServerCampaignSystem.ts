@@ -14,6 +14,7 @@
 
 import {
   STATION_INTERIOR_DOORS,
+  STATION_SOUTH_MAGNETIC_SHIELD,
   STATION_TERMINALS,
   type AxisAlignedRect,
   type StationTerminalId,
@@ -21,13 +22,15 @@ import {
 import {
   CAMPAIGN_ACCESS_POINT_BY_ID,
   CAMPAIGN_ACCESS_POINTS,
+  CAMPAIGN_DROPSHIP_CONFIG,
+  CAMPAIGN_DROPSHIP_ROUTES,
   CAMPAIGN_HANGAR_DOOR_IDS,
   CAMPAIGN_HANGAR_INTRUDER_SPECS,
   CAMPAIGN_HANGAR_KEY_ID,
   CAMPAIGN_HANGAR_KEY_NAME,
   CAMPAIGN_ID_ACT_1,
-  CAMPAIGN_PHASE_1_PATROL_SPECS,
   CAMPAIGN_PHASE_1_REQUIRED_KILLS,
+  CAMPAIGN_PHASE_1_SPACE_ENEMY_SPECS,
   CAMPAIGN_PHASE_BY_ID,
   CAMPAIGN_PHASE_DEFINITIONS,
   CAMPAIGN_PRIMARY_HANGAR_DOOR_ID,
@@ -35,12 +38,17 @@ import {
   type CampaignAccessPointSpec,
   type CampaignAccessPointState,
   type CampaignBannerSnapshot,
+  type CampaignDropshipRouteSpec,
+  type CampaignDropshipSnapshot,
+  type CampaignDropshipState,
   type CampaignKeyItemSnapshot,
   type CampaignPhaseId,
   type CampaignPhaseSnapshot,
   type CampaignPhaseStatus,
 } from '../../shared/config/StationCampaignConfig';
-import { distanceBetween } from '../../shared/math/GeometryMath';
+import { distanceBetween, rotateTo } from '../../shared/math/GeometryMath';
+import { normalizeAngleRad } from '../../shared/math/PlayerPhysicsMath';
+import { type EnemyArchetypeId } from '../../shared/types/SimulationTypes';
 import {
   type CampaignActionPayload,
   type OnlineActionFeedbackPayload,
@@ -48,6 +56,7 @@ import {
 } from '../../shared/protocol/GameProtocol';
 import {
   type ArenaRoomState,
+  type EnemySchema,
   type GroundEnemySchema,
   type PlayerSchema,
 } from '../schema/ArenaRoomState';
@@ -55,6 +64,24 @@ import {
   type ActiveOpenBreachAccess,
   type ServerGroundEnemySystem,
 } from './ServerGroundEnemySystem';
+
+export interface CampaignWorldSimulationBridge {
+  spawnCampaignSpaceEnemy(
+    state: ArenaRoomState,
+    options: {
+      readonly id?: string;
+      readonly archetypeId: EnemyArchetypeId;
+      readonly x: number;
+      readonly y: number;
+      readonly initialAngle?: number;
+      readonly customMaxHp?: number;
+      readonly customRadius?: number;
+      readonly disableDefaultAI?: boolean;
+      readonly dropshipId?: string;
+    }
+  ): EnemySchema;
+  removeCampaignSpaceEnemy(state: ArenaRoomState, enemyId: string): void;
+}
 
 export interface CampaignAccessPointTargetForAI {
   readonly id: string;
@@ -116,12 +143,34 @@ export interface ServerCampaignHooks {
   ) => void;
 }
 
+interface DropshipRuntimeRecord {
+  readonly id: string;
+  readonly enemyId: string;
+  readonly name: string;
+  readonly route: CampaignDropshipRouteSpec;
+  readonly targetAccessCode: string;
+  state: CampaignDropshipState;
+  x: number;
+  y: number;
+  hullRotation: number;
+  hp: number;
+  maxHp: number;
+  hatchOpenProgress: number;
+  stateElapsedMs: number;
+  deployAccumulatorMs: number;
+  troopsTotal: number;
+  troopsDeployed: number;
+  linkedEnemyIds: string[];
+  destroyedBeforeDisembark: boolean;
+}
+
 const UNDER_ATTACK_DECAY_MS = 3500;
 const UPGRADE_DAMAGE_RESISTANCE_BY_LEVEL: readonly number[] = [0, 20, 35, 50];
 
 export class ServerCampaignSystem {
   private readonly groundEnemySystem: ServerGroundEnemySystem;
   private readonly hooks: ServerCampaignHooks;
+  private worldSimulation: CampaignWorldSimulationBridge | null = null;
 
   private active: boolean = false;
   private currentPhaseId: CampaignPhaseId = 'PHASE_1_HANGAR_KEY';
@@ -139,13 +188,20 @@ export class ServerCampaignSystem {
   private hangarDoorUnlocked: boolean = false;
   private hangarLiberated: boolean = false;
 
-  // Deduplicación estricta de bajas para Fase 1 y amenazas asignadas de Fase 2
+  // Deduplicación estricta de bajas espaciales de Fase 1 y amenazas asignadas de Fase 2
+  private readonly phase1SpaceEnemyIds = new Set<string>();
   private readonly countedPhase1KillTokens = new Set<string>();
   private readonly assignedHangarThreatIds = new Set<string>();
   private readonly defeatedHangarThreatIds = new Set<string>();
 
-  // Fase 3: Puntos de acceso e infiltración
+  // Fase 3: Puntos de acceso e infiltración + naves enemigas de desembarque desde el espacio exterior
   private readonly accessPoints = new Map<string, AccessPointRuntimeRecord>();
+  private readonly dropships = new Map<string, DropshipRuntimeRecord>();
+  private readonly dropshipsByEnemyId = new Map<string, DropshipRuntimeRecord>();
+  private dropshipSeqCounter: number = 0;
+  private dropshipRouteCursor: number = 0;
+  private dropshipWaveTimerMs: number = CAMPAIGN_DROPSHIP_CONFIG.firstWaveDelayMs;
+
   private cachedOpenAccessBreaches: ActiveOpenBreachAccess[] = [];
   private cachedOpenAccessPassages: AxisAlignedRect[] = [];
   private cachedLockedAccessDoorIds: string[] = [];
@@ -163,6 +219,10 @@ export class ServerCampaignSystem {
     this.groundEnemySystem = groundEnemySystem;
     this.hooks = hooks;
     this.resetInternalState();
+  }
+
+  public attachWorldSimulation(worldSim: CampaignWorldSimulationBridge): void {
+    this.worldSimulation = worldSim;
   }
 
   private resetInternalState(): void {
@@ -188,9 +248,15 @@ export class ServerCampaignSystem {
     };
     this.hangarDoorUnlocked = false;
     this.hangarLiberated = false;
+    this.phase1SpaceEnemyIds.clear();
     this.countedPhase1KillTokens.clear();
     this.assignedHangarThreatIds.clear();
     this.defeatedHangarThreatIds.clear();
+    this.dropships.clear();
+    this.dropshipsByEnemyId.clear();
+    this.dropshipSeqCounter = 0;
+    this.dropshipRouteCursor = 0;
+    this.dropshipWaveTimerMs = CAMPAIGN_DROPSHIP_CONFIG.firstWaveDelayMs;
     this.accessPoints.clear();
     for (const spec of CAMPAIGN_ACCESS_POINTS) {
       this.accessPoints.set(spec.id, {
@@ -225,7 +291,8 @@ export class ServerCampaignSystem {
 
   /**
    * Inicia oficialmente la Campaña Online Cooperativa cuando comienza la partida (START_MATCH).
-   * Activa Fase 1 (Llave del Hangar), sella las compuertas del Hangar y despliega patrulla inicial.
+   * Activa Fase 1 (Llave del Hangar), sella el Escudo Magnético Sur + compuertas del Hangar
+   * y despliega 3 enemigos espaciales en el espacio exterior frente a Aegis-Hex.
    */
   public startCampaignForStation(state: ArenaRoomState): void {
     if (!state.stationLayoutActive) {
@@ -236,25 +303,26 @@ export class ServerCampaignSystem {
     this.currentPhaseId = 'PHASE_1_HANGAR_KEY';
     this.groundEnemySystem.setCampaignHangarCombatActive(false);
 
-    // Desplegar patrulla de bloqueo accesible en pasillos interiores fuera del Hangar
-    for (const patrolSpec of CAMPAIGN_PHASE_1_PATROL_SPECS) {
-      this.groundEnemySystem.spawnCampaignGroundEnemy(state, {
-        id: patrolSpec.id,
-        classId: patrolSpec.classId,
-        name: patrolSpec.name,
-        spawnX: patrolSpec.x,
-        spawnY: patrolSpec.y,
-        facingAngleRad: patrolSpec.facingAngleRad,
-        patrolWaypoints: patrolSpec.patrolWaypoints,
-        allowInsideHangar: false,
-      });
+    // Desplegar los 3 enemigos espaciales de Fase 1 en el espacio exterior cerca de Aegis-Hex
+    if (this.worldSimulation) {
+      for (const spec of CAMPAIGN_PHASE_1_SPACE_ENEMY_SPECS) {
+        const spawned = this.worldSimulation.spawnCampaignSpaceEnemy(state, {
+          id: spec.id,
+          archetypeId: spec.archetypeId,
+          x: spec.x,
+          y: spec.y,
+          initialAngle: spec.initialAngle,
+        });
+        this.phase1SpaceEnemyIds.add(spawned.id);
+      }
     }
 
     this.pushBanner({
       kind: 'PHASE_STARTED',
       kicker: 'FASE 1 · ACTIVA',
       title: 'Consigue la llave del hangar',
-      subtitle: 'Derrota a 3 enemigos terrestres para desbloquear el Hangar Principal.',
+      subtitle:
+        'Derrota a 3 enemigos en el espacio exterior con tu nave para desbloquear el Hangar Principal.',
     });
 
     this.rebuildAccessCaches();
@@ -281,13 +349,25 @@ export class ServerCampaignSystem {
     return !this.active || this.hangarDoorUnlocked;
   }
 
+  /**
+   * True cuando la Campaña mantiene el Escudo Magnético Sur (`D-SHIELD-SUR`) bloqueado
+   * físicamente frente a naves del jugador (Fase 1 antes de obtener `KEY_HANGAR_MAIN`).
+   */
+  public isHangarShieldLockedForShips(): boolean {
+    return this.active && !this.hangarDoorUnlocked;
+  }
+
   public isHangarLiberated(): boolean {
     return this.hangarLiberated;
   }
 
+  public getPhase1SpaceEnemyIds(): ReadonlySet<string> {
+    return this.phase1SpaceEnemyIds;
+  }
+
   /**
    * True cuando el Hangar está en Fase 1 (bloqueado) o Fase 2 (en liberación),
-   * antes de abrir la Fase 3 de invasiones perimetrales automáticas.
+   * antes de abrir la Fase 3 de invasiones perimetrales y naves de desembarque.
    */
   public shouldPauseAutomaticInvasions(): boolean {
     return this.active && !this.hangarLiberated;
@@ -367,12 +447,15 @@ export class ServerCampaignSystem {
   }
 
   /**
-   * Hook invocado por ServerGroundEnemySystem cada vez que un enemigo terrestre es derrotado.
-   * Garantiza contabilización única, progreso cooperativo compartido y transiciones autoritativas.
+   * Hook invocado por ServerWorldSimulation cada vez que un enemigo espacial (o nave de
+   * desembarque de Fase 3) es derrotado.
+   *  - Fase 1: contabiliza 3 bajas espaciales válidas deduplicadas -> concede la llave del Hangar.
+   *  - Fase 3: si la entidad es una nave de desembarque enemiga, la marca DESTROYED y cancela
+   *            de inmediato cualquier despliegue restante de tropas vinculadas.
    */
-  public onGroundEnemyDefeated(
+  public onSpaceEnemyDefeated(
     state: ArenaRoomState,
-    enemy: GroundEnemySchema,
+    enemy: EnemySchema,
     attacker: PlayerSchema | undefined,
     deathToken: string
   ): void {
@@ -380,19 +463,30 @@ export class ServerCampaignSystem {
       return;
     }
 
-    // FASE 1: Conseguir la llave del hangar (3 bajas terrestres válidas deduplicadas)
+    // 1. Comprobar si es una nave de desembarque enemiga de Fase 3
+    const dropship = this.dropshipsByEnemyId.get(enemy.id);
+    if (dropship && dropship.state !== 'DESTROYED') {
+      this.handleDropshipDestroyed(state, dropship, attacker);
+      return;
+    }
+
+    // 2. Fase 1: Conseguir la llave del hangar (3 bajas espaciales válidas deduplicadas con nave)
     if (this.currentPhaseId === 'PHASE_1_HANGAR_KEY' && !this.hangarKey.granted) {
+      // Exigir combate espacial válido (no bajas a pie)
+      if (attacker && attacker.controlMode !== 'SHIP') {
+        return;
+      }
       if (this.countedPhase1KillTokens.has(deathToken)) {
         return;
       }
       this.countedPhase1KillTokens.add(deathToken);
+      this.phase1SpaceEnemyIds.delete(enemy.id);
 
       const phase1 = this.phases.get('PHASE_1_HANGAR_KEY')!;
       phase1.progressCurrent = Math.min(
         CAMPAIGN_PHASE_1_REQUIRED_KILLS,
         this.countedPhase1KillTokens.size
       );
-
       this.dirtySync = true;
 
       if (phase1.progressCurrent >= CAMPAIGN_PHASE_1_REQUIRED_KILLS) {
@@ -400,10 +494,25 @@ export class ServerCampaignSystem {
       } else {
         this.syncSchema(state);
       }
+    }
+  }
+
+  /**
+   * Hook invocado por ServerGroundEnemySystem cada vez que un enemigo terrestre es derrotado.
+   *  - Fase 1: las bajas terrestres NO cuentan para la llave del Hangar (deben ser 3 enemigos espaciales).
+   *  - Fase 2: solo cuentan los 5 invasores asignados dentro de HANGAR_MAIN.
+   */
+  public onGroundEnemyDefeated(
+    state: ArenaRoomState,
+    enemy: GroundEnemySchema,
+    _attacker: PlayerSchema | undefined,
+    _deathToken: string
+  ): void {
+    if (!this.active) {
       return;
     }
 
-    // FASE 2: Liberar el hangar (solo amenazas asignadas al hangar cuentan)
+    // FASE 2: Liberar el hangar (solo los 5 invasores asignados al hangar cuentan)
     if (this.currentPhaseId === 'PHASE_2_LIBERATE_HANGAR' && !this.hangarLiberated) {
       if (!this.assignedHangarThreatIds.has(enemy.id)) {
         return;
@@ -442,11 +551,14 @@ export class ServerCampaignSystem {
       granted: true,
       grantedAtMs: nowMs,
       grantedBySessionId: finalKillerSessionId,
-      unlockedDoorIds: [...CAMPAIGN_HANGAR_DOOR_IDS],
+      unlockedDoorIds: [
+        STATION_SOUTH_MAGNETIC_SHIELD.id,
+        ...CAMPAIGN_HANGAR_DOOR_IDS,
+      ],
     };
     this.hangarDoorUnlocked = true;
 
-    // Activar Fase 2 y desplegar fuerza finita de intrusos dentro del Hangar
+    // Activar Fase 2 y desplegar exactamente 5 invasores dentro del Hangar
     this.currentPhaseId = 'PHASE_2_LIBERATE_HANGAR';
     const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR')!;
     phase2.status = 'ACTIVE';
@@ -482,7 +594,7 @@ export class ServerCampaignSystem {
           scope: 'STATION',
           accepted: true,
           message:
-            'Llave de acceso al hangar obtenida. Compuerta del Hangar desbloqueada.',
+            'Llave de acceso al hangar obtenida. Escudo Sur desbloqueado: entra al Hangar con tu nave y desembarca.',
           partsAdded: p1Def.rewards.parts,
           modulesAdded: p1Def.rewards.modules,
           sourceLabel: p1Def.name,
@@ -490,27 +602,24 @@ export class ServerCampaignSystem {
       }
     });
 
-    const primaryDoor = STATION_INTERIOR_DOORS.find(
-      (d) => d.id === CAMPAIGN_PRIMARY_HANGAR_DOOR_ID
-    );
-    const doorX = primaryDoor?.centerX ?? 3200;
-    const doorY = primaryDoor?.centerY ?? 3750;
+    const shieldX = STATION_SOUTH_MAGNETIC_SHIELD.centerX;
+    const shieldY = STATION_SOUTH_MAGNETIC_SHIELD.centerY;
 
     this.hooks.onCombatEvent({
       kind: 'CAMPAIGN_KEY_OBTAINED',
       sessionId: finalKillerSessionId,
-      x: doorX,
-      y: doorY,
+      x: shieldX,
+      y: shieldY,
       colorHex: '#fbbf24',
       label: 'Llave de acceso al hangar obtenida',
     });
     this.hooks.onCombatEvent({
       kind: 'CAMPAIGN_DOOR_UNLOCKED',
       sessionId: finalKillerSessionId,
-      x: doorX,
-      y: doorY,
+      x: shieldX,
+      y: shieldY,
       colorHex: '#34d399',
-      label: 'Compuerta del Hangar desbloqueada',
+      label: 'Acceso al Hangar desbloqueado',
     });
 
     this.pushBanner({
@@ -518,7 +627,7 @@ export class ServerCampaignSystem {
       kicker: 'OBJETO DE MISIÓN OBTENIDO',
       title: 'Llave de acceso al hangar obtenida',
       subtitle:
-        'La compuerta del Hangar Principal está desbloqueada. Entra y elimina a los intrusos.',
+        'Escudo Magnético Sur desbloqueado. Entra al Hangar con tu nave, desembarca en tu bahía [F] y elimina a los 5 invasores.',
       rewardText: p1Def.rewards.label,
     });
 
@@ -561,12 +670,13 @@ export class ServerCampaignSystem {
     // Asegurar permanentemente el Hangar: impide spawns espontáneos y nuevas oleadas dentro
     this.groundEnemySystem.setCampaignHangarCombatActive(false);
 
-    // Activar Fase 3: Puntos de Acceso e Infiltración
+    // Activar Fase 3: Naves de desembarque desde el espacio exterior y defensa de accesos
     this.currentPhaseId = 'PHASE_3_ACCESS_DEFENSE';
     const phase3 = this.phases.get('PHASE_3_ACCESS_DEFENSE')!;
     phase3.status = 'ACTIVE';
     phase3.progressTarget = this.accessPoints.size;
     phase3.progressCurrent = this.countSecuredAccessPoints();
+    this.dropshipWaveTimerMs = CAMPAIGN_DROPSHIP_CONFIG.firstWaveDelayMs;
 
     // Recompensar a todos los jugadores conectados por liberar el Hangar
     const p2Def = CAMPAIGN_PHASE_BY_ID.PHASE_2_LIBERATE_HANGAR;
@@ -598,13 +708,426 @@ export class ServerCampaignSystem {
       kicker: 'COMPLETADO',
       title: 'Liberar el Hangar',
       subtitle:
-        'El Hangar Principal ha sido asegurado. Ahora defiende y refuerza los puntos de acceso de Aegis-Hex.',
+        'Hangar asegurado. ¡Alerta: naves de desembarque enemigas se aproximan desde el espacio exterior hacia las aberturas de Aegis-Hex!',
       rewardText: p2Def.rewards.label,
     });
 
     this.rebuildAccessCaches();
     this.dirtySync = true;
     return true;
+  }
+
+  // ============================================================================
+  // FASE 3 — NAVES ENEMIGAS DE TRANSPORTE / DESEMBARQUE DESDE EL ESPACIO EXTERIOR
+  // ============================================================================
+
+  /**
+   * Genera una nave enemiga de asalto/transporte en el espacio exterior dirigida a una abertura
+   * real de Aegis-Hex. Sus tropas quedan vinculadas exclusivamente a esta nave.
+   */
+  public spawnPhase3Dropship(
+    state: ArenaRoomState,
+    routeIndex?: number
+  ): CampaignDropshipSnapshot | null {
+    if (
+      !this.active ||
+      this.currentPhaseId !== 'PHASE_3_ACCESS_DEFENSE' ||
+      !this.worldSimulation
+    ) {
+      return null;
+    }
+    if (CAMPAIGN_DROPSHIP_ROUTES.length === 0) {
+      return null;
+    }
+
+    const idx =
+      routeIndex !== undefined
+        ? ((Math.floor(routeIndex) % CAMPAIGN_DROPSHIP_ROUTES.length) +
+            CAMPAIGN_DROPSHIP_ROUTES.length) %
+          CAMPAIGN_DROPSHIP_ROUTES.length
+        : this.dropshipRouteCursor % CAMPAIGN_DROPSHIP_ROUTES.length;
+    if (routeIndex === undefined) {
+      this.dropshipRouteCursor += 1;
+    }
+
+    const route = CAMPAIGN_DROPSHIP_ROUTES[idx];
+    const apSpec = CAMPAIGN_ACCESS_POINT_BY_ID[route.accessPointId];
+    if (!apSpec) {
+      return null;
+    }
+
+    this.dropshipSeqCounter += 1;
+    const dropshipId = `DROPSHIP-${this.dropshipSeqCounter}`;
+    const enemyId = `CAMP-DROPSHIP-${this.dropshipSeqCounter}`;
+    const approachAngle = normalizeAngleRad(
+      Math.atan2(route.dockY - route.spawnY, route.dockX - route.spawnX)
+    );
+    const maxHp = CAMPAIGN_DROPSHIP_CONFIG.baseHp;
+
+    this.worldSimulation.spawnCampaignSpaceEnemy(state, {
+      id: enemyId,
+      archetypeId: 'COLOSO_BLINDADO',
+      x: route.spawnX,
+      y: route.spawnY,
+      initialAngle: approachAngle,
+      customMaxHp: maxHp,
+      customRadius: CAMPAIGN_DROPSHIP_CONFIG.hullRadiusPx,
+      disableDefaultAI: true,
+      dropshipId,
+    });
+
+    const record: DropshipRuntimeRecord = {
+      id: dropshipId,
+      enemyId,
+      name: `Transporte de Asalto ${apSpec.code}`,
+      route,
+      targetAccessCode: apSpec.code,
+      state: 'APPROACHING',
+      x: route.spawnX,
+      y: route.spawnY,
+      hullRotation: approachAngle,
+      hp: maxHp,
+      maxHp,
+      hatchOpenProgress: 0,
+      stateElapsedMs: 0,
+      deployAccumulatorMs: 0,
+      troopsTotal: route.squadClasses.length,
+      troopsDeployed: 0,
+      linkedEnemyIds: [],
+      destroyedBeforeDisembark: false,
+    };
+
+    this.dropships.set(dropshipId, record);
+    this.dropshipsByEnemyId.set(enemyId, record);
+
+    this.hooks.onCombatEvent({
+      kind: 'CAMPAIGN_DROPSHIP_ARRIVING',
+      sessionId: '',
+      enemyId,
+      x: route.spawnX,
+      y: route.spawnY,
+      colorHex: '#f97316',
+      label: `TRANSPORTE HOSTIL → ${apSpec.code}`,
+    });
+
+    this.pushBanner({
+      kind: 'ACCESS_ALERT',
+      kicker: 'NAVE DE ASALTO DETECTADA',
+      title: `${record.name} aproximándose`,
+      subtitle: `Dirigiéndose a ${apSpec.name}. Destrúyela antes de que abra su compuerta para impedir el desembarque.`,
+    });
+
+    this.dirtySync = true;
+    this.syncSchema(state);
+    return this.buildDropshipSnapshot(record);
+  }
+
+  public getDropshipsSnapshots(): CampaignDropshipSnapshot[] {
+    const list: CampaignDropshipSnapshot[] = [];
+    this.dropships.forEach((d) => {
+      list.push(this.buildDropshipSnapshot(d));
+    });
+    return list;
+  }
+
+  public getDropshipById(dropshipId: string): CampaignDropshipSnapshot | null {
+    const rec = this.dropships.get(dropshipId);
+    return rec ? this.buildDropshipSnapshot(rec) : null;
+  }
+
+  private handleDropshipDestroyed(
+    state: ArenaRoomState,
+    dropship: DropshipRuntimeRecord,
+    attacker: PlayerSchema | undefined
+  ): void {
+    const preventedFullDisembark = dropship.troopsDeployed === 0;
+    dropship.state = 'DESTROYED';
+    dropship.hp = 0;
+    dropship.stateElapsedMs = 0;
+    dropship.destroyedBeforeDisembark = preventedFullDisembark;
+    this.dropshipsByEnemyId.delete(dropship.enemyId);
+
+    this.hooks.onCombatEvent({
+      kind: 'CAMPAIGN_DROPSHIP_DESTROYED',
+      sessionId: attacker?.sessionId ?? '',
+      enemyId: dropship.enemyId,
+      x: dropship.x,
+      y: dropship.y,
+      radiusPx: CAMPAIGN_DROPSHIP_CONFIG.hullRadiusPx + 18,
+      colorHex: '#34d399',
+      label: preventedFullDisembark
+        ? `DESEMBARQUE INTERCEPTADO (${dropship.targetAccessCode})`
+        : `TRANSPORTE DESTRUIDO (${dropship.targetAccessCode})`,
+    });
+
+    state.players.forEach((p) => {
+      if (p.connected) {
+        this.hooks.onActionFeedback(p.sessionId, {
+          scope: 'STATION',
+          accepted: true,
+          message: preventedFullDisembark
+            ? `${dropship.name} destruido antes del desembarque: 0 invasores desplegados.`
+            : `${dropship.name} destruido: despliegue restante cancelado (${dropship.troopsDeployed}/${dropship.troopsTotal}).`,
+        });
+      }
+    });
+
+    this.dirtySync = true;
+    this.syncSchema(state);
+  }
+
+  private stepPhase3Dropships(
+    state: ArenaRoomState,
+    deltaTimeMs: number
+  ): void {
+    const dtSec = Math.max(0, Math.min(deltaTimeMs, 150)) / 1000;
+
+    // 1. Temporizador de oleadas de naves de desembarque activas
+    let activeLiveCount = 0;
+    this.dropships.forEach((d) => {
+      if (d.state !== 'DESTROYED' && d.state !== 'RETREATING') {
+        activeLiveCount += 1;
+      }
+    });
+
+    if (
+      activeLiveCount < CAMPAIGN_DROPSHIP_CONFIG.maxConcurrentDropships &&
+      this.worldSimulation
+    ) {
+      this.dropshipWaveTimerMs -= deltaTimeMs;
+      if (this.dropshipWaveTimerMs <= 0) {
+        this.spawnPhase3Dropship(state);
+        this.dropshipWaveTimerMs = CAMPAIGN_DROPSHIP_CONFIG.waveIntervalMs;
+      }
+    }
+
+    // 2. Actualizar ciclo autoritativo de cada nave de desembarque
+    const toRemoveIds: string[] = [];
+    this.dropships.forEach((dropship, dropshipId) => {
+      dropship.stateElapsedMs += deltaTimeMs;
+
+      if (dropship.state === 'DESTROYED') {
+        if (dropship.stateElapsedMs >= CAMPAIGN_DROPSHIP_CONFIG.destroyedRetentionMs) {
+          toRemoveIds.push(dropshipId);
+        }
+        return;
+      }
+
+      const enemyEntity = state.enemies.get(dropship.enemyId);
+      if (!enemyEntity || enemyEntity.hp <= 0) {
+        this.handleDropshipDestroyed(state, dropship, undefined);
+        return;
+      }
+
+      // Sincronizar HP real desde la entidad atacable en state.enemies
+      if (dropship.hp !== enemyEntity.hp) {
+        dropship.hp = enemyEntity.hp;
+        this.dirtySync = true;
+      }
+
+      const route = dropship.route;
+
+      if (dropship.state === 'APPROACHING') {
+        const dx = route.dockX - dropship.x;
+        const dy = route.dockY - dropship.y;
+        const dist = Math.hypot(dx, dy);
+        const stepDist = CAMPAIGN_DROPSHIP_CONFIG.approachSpeedPxPerSec * dtSec;
+        const targetAngle = normalizeAngleRad(Math.atan2(dy, dx));
+        dropship.hullRotation = normalizeAngleRad(
+          rotateTo(dropship.hullRotation, targetAngle, Math.max(0.08, dtSec * 4.5))
+        );
+
+        if (dist <= Math.max(10, stepDist)) {
+          dropship.x = route.dockX;
+          dropship.y = route.dockY;
+          dropship.state = 'POSITIONING';
+          dropship.stateElapsedMs = 0;
+        } else {
+          dropship.x += (dx / dist) * stepDist;
+          dropship.y += (dy / dist) * stepDist;
+        }
+        this.dirtySync = true;
+      } else if (dropship.state === 'POSITIONING') {
+        dropship.x = route.dockX;
+        dropship.y = route.dockY;
+        dropship.hullRotation = normalizeAngleRad(
+          rotateTo(
+            dropship.hullRotation,
+            route.dockAngleRad,
+            Math.max(0.1, dtSec * 5.2)
+          )
+        );
+        if (dropship.stateElapsedMs >= CAMPAIGN_DROPSHIP_CONFIG.positioningDurationMs) {
+          dropship.state = 'OPENING_HATCH';
+          dropship.stateElapsedMs = 0;
+          dropship.hatchOpenProgress = 0;
+        }
+        this.dirtySync = true;
+      } else if (dropship.state === 'OPENING_HATCH') {
+        dropship.x = route.dockX;
+        dropship.y = route.dockY;
+        dropship.hullRotation = route.dockAngleRad;
+        dropship.hatchOpenProgress = Math.min(
+          1,
+          dropship.stateElapsedMs /
+            Math.max(1, CAMPAIGN_DROPSHIP_CONFIG.hatchOpenDurationMs)
+        );
+        if (dropship.stateElapsedMs >= CAMPAIGN_DROPSHIP_CONFIG.hatchOpenDurationMs) {
+          dropship.hatchOpenProgress = 1;
+          dropship.state = 'DEPLOYING';
+          dropship.stateElapsedMs = 0;
+          // Desplegar el primer invasor al abrirse por completo la compuerta
+          dropship.deployAccumulatorMs = CAMPAIGN_DROPSHIP_CONFIG.deployIntervalMs;
+          this.hooks.onCombatEvent({
+            kind: 'CAMPAIGN_DROPSHIP_DEPLOYING',
+            sessionId: '',
+            enemyId: dropship.enemyId,
+            x: dropship.x,
+            y: dropship.y,
+            colorHex: '#f43f5e',
+            label: `DESEMBARQUE EN ${dropship.targetAccessCode}`,
+          });
+        }
+        this.dirtySync = true;
+      } else if (dropship.state === 'DEPLOYING') {
+        dropship.x = route.dockX;
+        dropship.y = route.dockY;
+        dropship.hullRotation = route.dockAngleRad;
+        dropship.hatchOpenProgress = 1;
+        dropship.deployAccumulatorMs += deltaTimeMs;
+
+        while (
+          dropship.troopsDeployed < dropship.troopsTotal &&
+          dropship.deployAccumulatorMs >= CAMPAIGN_DROPSHIP_CONFIG.deployIntervalMs
+        ) {
+          dropship.deployAccumulatorMs -= CAMPAIGN_DROPSHIP_CONFIG.deployIntervalMs;
+          this.deploySingleLinkedTroopFromDropship(state, dropship);
+        }
+
+        if (dropship.troopsDeployed >= dropship.troopsTotal) {
+          dropship.state = 'RETREATING';
+          dropship.stateElapsedMs = 0;
+        }
+        this.dirtySync = true;
+      } else if (dropship.state === 'RETREATING') {
+        if (dropship.hatchOpenProgress > 0) {
+          dropship.hatchOpenProgress = Math.max(
+            0,
+            1 -
+              dropship.stateElapsedMs /
+                Math.max(1, CAMPAIGN_DROPSHIP_CONFIG.hatchCloseDurationMs)
+          );
+        } else {
+          const dx = route.retreatX - dropship.x;
+          const dy = route.retreatY - dropship.y;
+          const dist = Math.hypot(dx, dy);
+          const stepDist = CAMPAIGN_DROPSHIP_CONFIG.retreatSpeedPxPerSec * dtSec;
+          const retreatAngle = normalizeAngleRad(Math.atan2(dy, dx));
+          dropship.hullRotation = normalizeAngleRad(
+            rotateTo(
+              dropship.hullRotation,
+              retreatAngle,
+              Math.max(0.1, dtSec * 4.8)
+            )
+          );
+          if (dist <= Math.max(18, stepDist)) {
+            this.worldSimulation?.removeCampaignSpaceEnemy(state, dropship.enemyId);
+            this.dropshipsByEnemyId.delete(dropship.enemyId);
+            toRemoveIds.push(dropshipId);
+            return;
+          }
+          dropship.x += (dx / dist) * stepDist;
+          dropship.y += (dy / dist) * stepDist;
+        }
+        this.dirtySync = true;
+      }
+
+      // Reflejar posición/orientación autoritativa en la entidad de state.enemies
+      enemyEntity.x = Math.round(dropship.x * 10) / 10;
+      enemyEntity.y = Math.round(dropship.y * 10) / 10;
+      enemyEntity.hullRotation = Math.round(dropship.hullRotation * 1000) / 1000;
+      enemyEntity.aimAngle = enemyEntity.hullRotation;
+    });
+
+    for (const rmId of toRemoveIds) {
+      this.dropships.delete(rmId);
+      this.dirtySync = true;
+    }
+  }
+
+  private deploySingleLinkedTroopFromDropship(
+    state: ArenaRoomState,
+    dropship: DropshipRuntimeRecord
+  ): void {
+    // Seguridad estricta: jamás desplegar tropas desde una nave destruida
+    if (dropship.state !== 'DEPLOYING' || dropship.hp <= 0) {
+      return;
+    }
+    const troopIdx = dropship.troopsDeployed;
+    const classId = dropship.route.squadClasses[troopIdx] ?? 'ASSAULTER';
+    const apSpec = CAMPAIGN_ACCESS_POINT_BY_ID[dropship.route.accessPointId];
+    if (!apSpec) {
+      return;
+    }
+
+    // Separación lateral ligera en la rampa de salida para evitar apilamiento
+    const perpAngle = dropship.route.dockAngleRad + Math.PI / 2;
+    const lateralOffset = (troopIdx - (dropship.troopsTotal - 1) * 0.5) * 26;
+    const spawnX = Math.round(
+      dropship.route.deployX + Math.cos(perpAngle) * lateralOffset
+    );
+    const spawnY = Math.round(
+      dropship.route.deployY + Math.sin(perpAngle) * lateralOffset
+    );
+    const troopId = `${dropship.id}-TROOP-${troopIdx + 1}`;
+
+    const spawned = this.groundEnemySystem.spawnCampaignGroundEnemy(state, {
+      id: troopId,
+      classId,
+      name: `Invasor de ${dropship.targetAccessCode} #${troopIdx + 1}`,
+      spawnX,
+      spawnY,
+      facingAngleRad: dropship.route.dockAngleRad,
+      patrolWaypoints: [
+        { x: apSpec.exteriorApproachX, y: apSpec.exteriorApproachY },
+        ...apSpec.patrolRoute,
+      ],
+      allowInsideHangar: false,
+      deploymentZone: 'EXTERIOR',
+      sourceDropshipId: dropship.id,
+      assignedAccessPointId: apSpec.id,
+      assignedPointId: apSpec.breachPointId ?? apSpec.id,
+    });
+
+    dropship.troopsDeployed += 1;
+    if (spawned) {
+      dropship.linkedEnemyIds.push(spawned.id);
+    }
+  }
+
+  private buildDropshipSnapshot(
+    d: DropshipRuntimeRecord
+  ): CampaignDropshipSnapshot {
+    return {
+      id: d.id,
+      enemyId: d.enemyId,
+      name: d.name,
+      targetAccessPointId: d.route.accessPointId,
+      targetAccessCode: d.targetAccessCode,
+      state: d.state,
+      x: Math.round(d.x * 10) / 10,
+      y: Math.round(d.y * 10) / 10,
+      hullRotation: Math.round(d.hullRotation * 1000) / 1000,
+      hp: Math.max(0, Math.round(d.hp)),
+      maxHp: Math.max(1, Math.round(d.maxHp)),
+      hatchOpenProgress: Math.round(d.hatchOpenProgress * 100) / 100,
+      troopsTotal: d.troopsTotal,
+      troopsDeployed: d.troopsDeployed,
+      linkedEnemyIds: [...d.linkedEnemyIds],
+      destroyedBeforeDisembark: d.destroyedBeforeDisembark,
+      dockX: d.route.dockX,
+      dockY: d.route.dockY,
+    };
   }
 
   /**
@@ -1057,6 +1580,7 @@ export class ServerCampaignSystem {
         }
       });
 
+      this.stepPhase3Dropships(state, deltaTimeMs);
       this.updatePhase3Progress();
     }
 
@@ -1237,12 +1761,17 @@ export class ServerCampaignSystem {
     state.campaign.phasesJson = JSON.stringify(phaseSnapshots);
 
     const apSnapshots: CampaignAccessPointSnapshot[] = [];
+    const dropshipSnapshots: CampaignDropshipSnapshot[] = [];
     if (this.currentPhaseId === 'PHASE_3_ACCESS_DEFENSE') {
       this.accessPoints.forEach((ap) => {
         apSnapshots.push(this.buildAccessPointSnapshot(ap));
       });
+      this.dropships.forEach((d) => {
+        dropshipSnapshots.push(this.buildDropshipSnapshot(d));
+      });
     }
     state.campaign.accessPointsJson = JSON.stringify(apSnapshots);
+    state.campaign.dropshipsJson = JSON.stringify(dropshipSnapshots);
     state.campaign.lastEventBannerJson = this.lastBanner
       ? JSON.stringify(this.lastBanner)
       : '';

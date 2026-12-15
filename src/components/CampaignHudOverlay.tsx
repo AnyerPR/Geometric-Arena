@@ -18,6 +18,8 @@ import {
   type CampaignAccessPointSnapshot,
   type CampaignAccessPointState,
   type CampaignBannerSnapshot,
+  type CampaignDropshipSnapshot,
+  type CampaignDropshipState,
   type CampaignHudStateSnapshot,
 } from '../../shared/config/StationCampaignConfig';
 import type { CampaignActionPayload } from '../../shared/protocol/GameProtocol';
@@ -47,6 +49,18 @@ const ACCESS_KIND_SHORT: Record<CampaignAccessPointKind, string> = {
   SECURITY_DOOR: 'Puerta',
   HULL_BREACH: 'Brecha',
   INFILTRATION_DUCT: 'Conducto',
+};
+
+const DROPSHIP_STATE_META: Record<
+  CampaignDropshipState,
+  { readonly label: string; readonly colorClass: string }
+> = {
+  APPROACHING: { label: 'EN APROXIMACIÓN', colorClass: 'text-orange-300' },
+  POSITIONING: { label: 'POSICIONÁNDOSE', colorClass: 'text-amber-300' },
+  OPENING_HATCH: { label: 'ABRIENDO COMPUERTA', colorClass: 'text-rose-300' },
+  DEPLOYING: { label: 'DESEMBARCANDO', colorClass: 'text-rose-400' },
+  RETREATING: { label: 'RETIRÁNDOSE', colorClass: 'text-slate-400' },
+  DESTROYED: { label: 'DESTRUIDA', colorClass: 'text-emerald-300' },
 };
 
 export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
@@ -342,6 +356,60 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
                       : 'SELLADO'}
                 </span>
               </div>
+
+              {/* Sección Fase 3: Naves de desembarque enemigas */}
+              {isPhase3 && campaign.dropships.length > 0 && (
+                <div className="pt-1 border-t border-slate-800/80 space-y-1">
+                  <div className="text-[10px] font-mono-tabular font-semibold uppercase tracking-wide text-orange-300">
+                    Naves de asalto ({campaign.dropships.length})
+                  </div>
+                  {campaign.dropships.map((ds: CampaignDropshipSnapshot) => {
+                    const dsMeta = DROPSHIP_STATE_META[ds.state];
+                    const hpPct = Math.max(
+                      0,
+                      Math.min(100, Math.round((ds.hp / Math.max(1, ds.maxHp)) * 100))
+                    );
+                    return (
+                      <div
+                        key={ds.id}
+                        className={`rounded-md border px-2 py-1 text-[10px] ${
+                          ds.state === 'DESTROYED'
+                            ? 'bg-emerald-950/40 border-emerald-500/45'
+                            : 'bg-orange-950/45 border-orange-500/50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-medium text-slate-100 truncate">
+                            {ds.name}
+                          </span>
+                          <span
+                            className={`font-mono-tabular font-semibold whitespace-nowrap text-[9px] ${dsMeta.colorClass}`}
+                          >
+                            {dsMeta.label}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <div className="h-1 flex-1 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${
+                                ds.state === 'DESTROYED'
+                                  ? 'bg-emerald-400'
+                                  : 'bg-orange-400'
+                              }`}
+                              style={{ width: `${hpPct}%` }}
+                            />
+                          </div>
+                          <span className="text-[9px] font-mono-tabular text-slate-300">
+                            {ds.destroyedBeforeDisembark
+                              ? '0 tropas'
+                              : `${ds.troopsDeployed}/${ds.troopsTotal} trp`}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Sección Fase 3: Puntos de acceso e infiltración */}
               {isPhase3 && campaign.accessPoints.length > 0 && (

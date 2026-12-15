@@ -885,6 +885,34 @@ export default function App() {
   const [showMobileMenu, setShowMobileMenu] = useState<boolean>(false);
   const [showControlsGuide, setShowControlsGuide] = useState<boolean>(false);
   const [isAudioMuted, setIsAudioMuted] = useState<boolean>(false);
+  const [dismissedShipHint, setDismissedShipHint] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('ga_hint_ship_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [dismissedPilotHint, setDismissedPilotHint] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('ga_hint_pilot_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const dismissContextualHint = useCallback((mode: 'SHIP' | 'PILOT') => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(mode === 'SHIP' ? 'ga_hint_ship_v1' : 'ga_hint_pilot_v1', '1');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    if (mode === 'SHIP') {
+      setDismissedShipHint(true);
+    } else {
+      setDismissedPilotHint(true);
+    }
+  }, []);
   const [showTacticalDetails, setShowTacticalDetails] =
     useState<boolean>(false);
   const [showArchitecturePanel, setShowArchitecturePanel] =
@@ -3395,8 +3423,8 @@ export default function App() {
                 </h2>
                 <p className="text-xs text-teal-200/70">
                   {sessionMode === 'ONLINE_COOP'
-                    ? 'Reconstruyendo unidad en Zona Segura sin perder tu progreso'
-                    : `Sistemas de propulsión, armamento, parry y habilidad desactivados (0 / ${telemetry.maxHp} HP)`}
+                    ? 'Reconstruyendo unidad en Zona Segura · progreso conservado'
+                    : `Integridad agotada (0 / ${telemetry.maxHp} HP)`}
                 </p>
               </div>
             </div>
@@ -4921,6 +4949,96 @@ export default function App() {
                 />
               </button>
             </div>
+
+            {/* Combate en Nave: Láser Melee [Clic Izq] · Cañón [Clic Der] · Lanzadores [Q]/[C] */}
+            {(() => {
+              const sc = telemetry.shipCombat;
+              const meleeReady = !sc || sc.meleeCooldownRemainingMs <= 0;
+              const grenadeCharges = sc ? sc.stunGrenadeCharges : 2;
+              const grenadeMax = sc ? sc.stunGrenadeMaxCharges : 2;
+              const grenadeCd = sc ? sc.stunGrenadeCooldownRemainingMs : 0;
+              const mineCharges = sc ? sc.stunMineCharges : 2;
+              const mineMax = sc ? sc.stunMineMaxCharges : 2;
+              const mineCd = sc ? sc.stunMineCooldownRemainingMs : 0;
+              const activeMines = sc ? sc.activeStunMinesCount : 0;
+              return (
+                <div className="pt-1.5 border-t border-teal-500/20 space-y-1.5">
+                  <div className="flex items-center justify-between text-[9px] text-teal-200/75">
+                    <span className="font-semibold text-cyan-300">⚔ Izq: Láser · ⌖ Der: Cañón</span>
+                    <span className="font-mono-tabular text-amber-200/80">
+                      Minas: {activeMines}/3
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handleTouchAction('SHIP_MELEE');
+                      }}
+                      className={`pointer-events-auto px-1.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer ${
+                        meleeReady
+                          ? 'bg-cyan-950/65 border-cyan-400/60 hover:bg-cyan-900/60'
+                          : 'bg-[#041014]/85 border-slate-700/70 opacity-75'
+                      }`}
+                      title="Láser cuerpo a cuerpo (Clic Izq.)"
+                    >
+                      <div className="flex items-center justify-between font-mono-tabular text-[9px]">
+                        <span className="font-bold text-cyan-300">⚔ IZQ</span>
+                        <span className={meleeReady ? 'text-emerald-300 font-bold' : 'text-slate-400'}>
+                          {meleeReady ? 'OK' : `${(sc!.meleeCooldownRemainingMs / 1000).toFixed(1)}s`}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-semibold text-teal-50 truncate">Láser</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handleTouchAction('STUN_GRENADE');
+                      }}
+                      className={`pointer-events-auto px-1.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer ${
+                        grenadeCharges > 0 && grenadeCd <= 0
+                          ? 'bg-sky-950/65 border-sky-400/60 hover:bg-sky-900/60'
+                          : 'bg-[#041014]/85 border-slate-700/70 opacity-75'
+                      }`}
+                      title="Granada aturdidora [Q]"
+                    >
+                      <div className="flex items-center justify-between font-mono-tabular text-[9px]">
+                        <span className="font-bold text-sky-300">⚡ [Q]</span>
+                        <span className={grenadeCharges > 0 ? 'text-sky-200 font-bold' : 'text-slate-400'}>
+                          {grenadeCd > 0 ? `${(grenadeCd / 1000).toFixed(1)}s` : `${grenadeCharges}/${grenadeMax}`}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-semibold text-teal-50 truncate">Granada</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handleTouchAction('STUN_MINE');
+                      }}
+                      className={`pointer-events-auto px-1.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer ${
+                        mineCharges > 0 && mineCd <= 0
+                          ? 'bg-amber-950/60 border-amber-400/60 hover:bg-amber-900/55'
+                          : 'bg-[#041014]/85 border-slate-700/70 opacity-75'
+                      }`}
+                      title="Mina aturdidora [C]"
+                    >
+                      <div className="flex items-center justify-between font-mono-tabular text-[9px]">
+                        <span className="font-bold text-amber-300">⬡ [C]</span>
+                        <span className={mineCharges > 0 ? 'text-amber-200 font-bold' : 'text-slate-400'}>
+                          {mineCd > 0 ? `${(mineCd / 1000).toFixed(1)}s` : `${mineCharges}/${mineMax}`}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-semibold text-teal-50 truncate">Mina</div>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </SciFiPanel>
         </aside>
       )}
@@ -5153,6 +5271,60 @@ export default function App() {
         </aside>
       )}
 
+      {/* Sugerencia contextual breve de primer uso (descartable, no bloqueante) */}
+      {!isAnyOverlayModalOpen && !telemetry.isDefeated && !isTouchControlsVisible && (
+        isOnlineStationActive && isOnlinePilotMode ? (
+          !dismissedPilotHint && (
+            <div className="pointer-events-none fixed bottom-28 left-1/2 -translate-x-1/2 z-10 px-2">
+              <div className="pointer-events-auto inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#041317]/92 border border-emerald-400/45 shadow-lg text-[11px] text-teal-100 whitespace-nowrap">
+                <span className="text-emerald-300 font-bold">⇅ Rueda</span>
+                <span>Cambiar arma</span>
+                <span className="text-teal-500/60">·</span>
+                <span className="text-amber-300 font-bold">★ 4º golpe</span>
+                <span>Remate fuerte</span>
+                <span className="text-teal-500/60">·</span>
+                <span className="text-cyan-300 font-bold">[Shift]</span>
+                <span>Esquiva</span>
+                <button
+                  type="button"
+                  onClick={() => dismissContextualHint('PILOT')}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-teal-900/60 hover:bg-teal-800/80 text-[10px] font-bold text-teal-200 cursor-pointer"
+                  aria-label="Ocultar pista de combate a pie"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )
+        ) : (
+          !dismissedShipHint && (
+            <div className="pointer-events-none fixed bottom-4 left-1/2 -translate-x-1/2 z-10 px-2">
+              <div className="pointer-events-auto inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#041317]/92 border border-cyan-400/45 shadow-lg text-[11px] text-teal-100 whitespace-nowrap">
+                <span className="text-cyan-300 font-bold">⚔ Clic Izq</span>
+                <span>Láser</span>
+                <span className="text-teal-500/60">·</span>
+                <span className="text-emerald-300 font-bold">⌖ Clic Der</span>
+                <span>Cañón</span>
+                <span className="text-teal-500/60">·</span>
+                <span className="text-sky-300 font-bold">⚡ [Q]</span>
+                <span>Granada</span>
+                <span className="text-teal-500/60">·</span>
+                <span className="text-amber-300 font-bold">⬡ [C]</span>
+                <span>Mina</span>
+                <button
+                  type="button"
+                  onClick={() => dismissContextualHint('SHIP')}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-teal-900/60 hover:bg-teal-800/80 text-[10px] font-bold text-teal-200 cursor-pointer"
+                  aria-label="Ocultar pista de combate en nave"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )
+        )
+      )}
+
       {/* HUD Contextual de Combate Terrestre del Piloto (exclusivo de modo PILOT) */}
       {isOnlineStationActive &&
         isOnlinePilotMode &&
@@ -5167,6 +5339,7 @@ export default function App() {
             assignedBayCode={onlineExtras.assignedBayCode}
             currentSpaceLabel={onlineExtras.currentSpaceLabel}
             isShipPassivelyRepairing={onlineExtras.isShipPassivelyRepairing}
+            weaponSwitchToast={onlineExtras.pilotWeaponSwitchToast ?? null}
             isCompactViewport={isCompactViewport}
             isTouchControlsVisible={isTouchControlsVisible}
             onCombatAction={handlePilotCombatAction}
@@ -5187,6 +5360,7 @@ export default function App() {
         slot1State={slot1State}
         slot2State={slot2State}
         isSlot2Unlocked={economy.isSlot2Unlocked}
+        shipCombat={telemetry.shipCombat}
         nearbyStation={economy.nearbyStation}
         nearbyStationName={economy.nearbyStationName}
         nearbyStationTerminalName={
@@ -5347,31 +5521,62 @@ export default function App() {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-              {[
-                ['Mover tanque', 'Stick Izq. / Cruceta · WASD'],
-                ['Apuntar torreta', 'Stick Der. · Ratón'],
-                ['Disparar', 'RT / R2 / RB · Clic Izq.'],
-                ['Parry', 'LT / L2 / B (○) · [E]'],
-                ['Habilidad Evolución', 'A (✕) · [ESPACIO]'],
-                ['Ranura Auxiliar 1', 'X (□) · [1]'],
-                ['Ranura Auxiliar 2', 'Y (△) · [2]'],
-                ['Abrir Estación', 'LB / L1 / R3 · [F]'],
-                ['Árbol de Evoluciones', 'L3 (Stick Izq.) · [T]'],
-                ['Cerrar Árbol / Menú', 'B (○) · [Esc]'],
-                ['Mostrar/Ocultar Mapa', 'Select / Back · [M]'],
-                ['Mostrar/Ocultar HUD', 'Start / Options · [V]'],
-              ].map(([action, binding]) => (
-                <div
-                  key={action}
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-teal-500/20"
-                >
-                  <span className="text-teal-100/85">{action}</span>
-                  <span className="font-mono-tabular text-[10px] font-semibold text-teal-300 text-right">
-                    {binding}
-                  </span>
+            <div className="space-y-3 text-xs">
+              <div>
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-cyan-300 mb-1.5">
+                  <span>▲</span>
+                  <span>Combate en Nave</span>
                 </div>
-              ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {[
+                    ['⚔ Láser cuerpo a cuerpo', 'Clic Izq. · RB'],
+                    ['⌖ Cañones de energía', 'Clic Der. · RT / R2'],
+                    ['⚡ Granada aturdidora', '[Q] · Botón táctil'],
+                    ['⬡ Mina aturdidora', '[C] · Botón táctil'],
+                    ['⛨ Parry defensivo', '[E] · LT / B (○)'],
+                    ['✦ Habilidad de chasis', '[ESPACIO] · A (✕)'],
+                    ['⚙ Auxiliares 1 / 2', '[1] / [2] · X / Y'],
+                    ['◎ Mapa / HUD / Árbol', '[M] · [V] · [T]'],
+                  ].map(([action, binding]) => (
+                    <div
+                      key={action}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-cyan-500/20"
+                    >
+                      <span className="text-teal-100/90">{action}</span>
+                      <span className="font-mono-tabular text-[10px] font-semibold text-cyan-300 text-right shrink-0">
+                        {binding}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-300 mb-1.5">
+                  <span>⚔</span>
+                  <span>Combate a Pie (Estación)</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {[
+                    ['⇅ Cambiar arma equipada', 'Rueda Ratón · [1][2][3]'],
+                    ['★ Ataque / Combo 4 golpes', 'Clic Izq. (4º = Remate)'],
+                    ['⚡ Ataque pesado / Patada', '[Q]/[Esp] · [C]/[V]'],
+                    ['⛨ Bloqueo / Parry', 'Clic Der. · [E]'],
+                    ['⇢ Esquiva táctica', '[Shift] · A (✕)'],
+                    ['▲ Embarcar / Terminal', '[F] · LB / L1'],
+                  ].map(([action, binding]) => (
+                    <div
+                      key={action}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-emerald-500/20"
+                    >
+                      <span className="text-teal-100/90">{action}</span>
+                      <span className="font-mono-tabular text-[10px] font-semibold text-emerald-300 text-right shrink-0">
+                        {binding}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-teal-500/25 text-[11px]">

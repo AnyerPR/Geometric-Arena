@@ -512,6 +512,21 @@ export class ServerPlayerProgression {
     this.invasionSystem.attachGroundEnemySystem(this.groundEnemySystem);
   }
 
+  public attachWorldSimulation(
+    worldSim: import('./ServerCampaignSystem').CampaignWorldSimulationBridge
+  ): void {
+    this.campaignSystem.attachWorldSimulation(worldSim);
+  }
+
+  public onSpaceEnemyDefeated(
+    state: ArenaRoomState,
+    enemy: import('../schema/ArenaRoomState').EnemySchema,
+    attacker: PlayerSchema | undefined,
+    deathToken: string
+  ): void {
+    this.campaignSystem.onSpaceEnemyDefeated(state, enemy, attacker, deathToken);
+  }
+
   public registerPlayer(player: PlayerSchema, state?: ArenaRoomState): void {
     // Compatibilidad con arneses de prueba que fijan directamente maxHp/currentHp en modo SHIP
     if (player.controlMode !== 'PILOT') {
