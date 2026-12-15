@@ -188,6 +188,7 @@ export interface OnlinePlayerSnapshot {
   readonly maxHp: number;
   readonly isDefeated: boolean;
   readonly respawnRemainingMs: number;
+  readonly initialProtectionRemainingMs: number;
   readonly lastDamageTaken: number;
   readonly lastDamageSourceName: string | null;
   readonly damageSeq: number;
@@ -627,6 +628,7 @@ interface RawColyseusPlayerState {
   maxHp?: number;
   isDefeated?: boolean;
   respawnRemainingMs?: number;
+  initialProtectionRemainingMs?: number;
   lastDamageTaken?: number;
   lastDamageSourceName?: string;
   damageSeq?: number;
@@ -904,6 +906,9 @@ interface RawColyseusArenaState {
       cb: (value: RawColyseusTacticalDeployableState, key: string) => void
     ) => void;
     size?: number;
+  };
+  initialProtectionBySessionId?: {
+    get?: (key: string) => number | undefined;
   };
 }
 
@@ -1782,6 +1787,16 @@ function extractPlayersList(
         typeof player.respawnRemainingMs === 'number'
           ? player.respawnRemainingMs
           : 0,
+      initialProtectionRemainingMs: (() => {
+        const sid = player.sessionId || key;
+        const fromMap = rawState.initialProtectionBySessionId?.get?.(sid);
+        if (typeof fromMap === 'number' && Number.isFinite(fromMap)) {
+          return Math.max(0, fromMap);
+        }
+        return typeof player.initialProtectionRemainingMs === 'number'
+          ? Math.max(0, player.initialProtectionRemainingMs)
+          : 0;
+      })(),
       lastDamageTaken:
         typeof player.lastDamageTaken === 'number' ? player.lastDamageTaken : 0,
       lastDamageSourceName:

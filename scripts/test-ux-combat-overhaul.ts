@@ -581,6 +581,11 @@ async function runTests(): Promise<void> {
     await waitForCondition(() => Boolean(room.state?.players?.get(room.sessionId)), 3000);
     room.send(PHASE1_MESSAGE_TYPES.START_MATCH, {});
     await waitForCondition(() => room.state?.phase === 'IN_GAME', 3000);
+    await waitForCondition(
+      () =>
+        (room.state?.initialProtectionBySessionId?.get?.(room.sessionId) ?? 0) === 0,
+      4500
+    );
     const initialGrenades =
       room.state.players.get(room.sessionId)?.economy?.stunGrenadeCharges ?? -1;
 

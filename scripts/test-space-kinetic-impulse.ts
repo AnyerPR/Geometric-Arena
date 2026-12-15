@@ -601,6 +601,11 @@ async function runOnlineRealSpaceChainTest(
 
     room.send(PHASE1_MESSAGE_TYPES.START_MATCH, {});
     await waitFor(() => room.state.phase === 'IN_GAME', 3000);
+    await waitFor(
+      () =>
+        (room.state?.initialProtectionBySessionId?.get?.(room.sessionId) ?? 0) === 0,
+      4500
+    );
 
     const meBefore = room.state.players.get(room.sessionId);
     const startX = meBefore.x;

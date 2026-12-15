@@ -346,7 +346,7 @@ export class ServerCampaignSystem {
   }
 
   public isHangarDoorUnlocked(): boolean {
-    return !this.active || this.hangarDoorUnlocked;
+    return !this.active || (this.hangarDoorUnlocked && this.hangarKey.granted);
   }
 
   /**
@@ -354,7 +354,7 @@ export class ServerCampaignSystem {
    * físicamente frente a naves del jugador (Fase 1 antes de obtener `KEY_HANGAR_MAIN`).
    */
   public isHangarShieldLockedForShips(): boolean {
-    return this.active && !this.hangarDoorUnlocked;
+    return this.active && (!this.hangarDoorUnlocked || !this.hangarKey.granted);
   }
 
   public isHangarLiberated(): boolean {

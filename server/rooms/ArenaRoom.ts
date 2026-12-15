@@ -48,6 +48,7 @@ import {
 import { ServerWorldSimulation } from '../entities/ServerWorldSimulation';
 import {
   ArenaRoomState,
+  getInitialProtectionRemainingMs,
   PlayerEconomySchema,
   PlayerSchema,
 } from '../schema/ArenaRoomState';
@@ -468,6 +469,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           Math.max(0, player.assignedBayIndex)
         );
       }
+      // Protección inicial autoritativa de 3s al entrar por primera vez a una partida activa
+      this.progression.grantInitialEntryProtectionOnce(this.state, player);
+      this.simulation.clearInput(player.sessionId);
       client.send(PHASE1_MESSAGE_TYPES.MATCH_STARTED, {
         roomCode: this.state.roomCode,
         startedAtMs: Date.now(),
@@ -594,6 +598,11 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         } else {
           this.rebalanceWaitingSpawnPositions();
         }
+        // Protección inicial autoritativa de 3s para cada jugador que entra por primera vez a la partida
+        this.state.players.forEach((p) => {
+          this.progression.grantInitialEntryProtectionOnce(this.state, p);
+          this.simulation.clearInput(p.sessionId);
+        });
         // No bloquear la sala al iniciar: se permite la entrada de nuevos jugadores
         // durante la partida mientras haya menos de maxPlayers (8 jugadores).
         await this.syncRoomMetadata();
@@ -626,6 +635,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           return;
         }
 
+        if (getInitialProtectionRemainingMs(this.state, player.sessionId) > 0) {
+          this.simulation.acknowledgeSeqOnly(client.sessionId, validated.data.seq);
+          if (validated.data.seq > player.lastProcessedSeq) {
+            player.lastProcessedSeq = validated.data.seq;
+          }
+          return;
+        }
+
         this.simulation.recordInput(client.sessionId, validated.data);
       }
     );
@@ -651,7 +668,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.onMessage(PHASE1_MESSAGE_TYPES.ACTIVATE_PARRY, (client: Client) => {
       if (this.state.phase !== 'IN_GAME') return;
       const player = this.state.players.get(client.sessionId);
-      if (!player || !player.connected) return;
+      if (
+        !player ||
+        !player.connected ||
+        getInitialProtectionRemainingMs(this.state, player.sessionId) > 0
+      ) {
+        return;
+      }
       if (player.controlMode === 'PILOT') {
         this.progression.pilotCombatSystem.tryActivateParry(player);
       } else {
@@ -664,7 +687,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       (client: Client, rawMessage: unknown) => {
         if (this.state.phase !== 'IN_GAME') return;
         const player = this.state.players.get(client.sessionId);
-        if (!player || !player.connected) return;
+        if (
+          !player ||
+          !player.connected ||
+          getInitialProtectionRemainingMs(this.state, player.sessionId) > 0
+        ) {
+          return;
+        }
         const validated = validateActivateAbilityPayload(rawMessage);
         if (!validated.ok || !validated.data) return;
         const input = this.simulation.getInputState(client.sessionId);
@@ -682,7 +711,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       (client: Client, rawMessage: unknown) => {
         if (this.state.phase !== 'IN_GAME') return;
         const player = this.state.players.get(client.sessionId);
-        if (!player || !player.connected) return;
+        if (
+          !player ||
+          !player.connected ||
+          getInitialProtectionRemainingMs(this.state, player.sessionId) > 0
+        ) {
+          return;
+        }
 
         const validated = validateActivateAuxSkillPayload(rawMessage);
         if (!validated.ok || !validated.data) return;
@@ -801,6 +836,15 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         if (this.state.phase !== 'IN_GAME') return;
         const player = this.state.players.get(client.sessionId);
         if (!player || !player.connected) return;
+        if (getInitialProtectionRemainingMs(this.state, player.sessionId) > 0) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'STATION',
+            accepted: false,
+            message:
+              'Protección inicial activa: espera a que finalice el bloqueo de entrada.',
+          });
+          return;
+        }
 
         const validated = validateHangarRealignShipPayload(rawMessage);
         if (!validated.ok || !validated.data) {
@@ -1093,7 +1137,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       (client: Client, rawMessage: unknown) => {
         if (this.state.phase !== 'IN_GAME') return;
         const player = this.state.players.get(client.sessionId);
-        if (!player || !player.connected) return;
+        if (
+          !player ||
+          !player.connected ||
+          getInitialProtectionRemainingMs(this.state, player.sessionId) > 0
+        ) {
+          return;
+        }
 
         const validated = validatePilotCombatActionPayload(rawMessage);
         if (!validated.ok || !validated.data) {
@@ -1120,7 +1170,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       (client: Client, rawMessage: unknown) => {
         if (this.state.phase !== 'IN_GAME') return;
         const player = this.state.players.get(client.sessionId);
-        if (!player || !player.connected) return;
+        if (
+          !player ||
+          !player.connected ||
+          getInitialProtectionRemainingMs(this.state, player.sessionId) > 0
+        ) {
+          return;
+        }
 
         const validated = validateShipCombatActionPayload(rawMessage);
         if (!validated.ok || !validated.data) {
@@ -1303,6 +1359,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       return;
     }
 
+    if (getInitialProtectionRemainingMs(this.state, player.sessionId) > 0) {
+      sendReject(
+        'COMBAT_BLOCKED',
+        'Protección inicial activa: espera a que finalice el bloqueo de entrada.'
+      );
+      return;
+    }
+
     if (player.combatBlocked) {
       sendReject(
         'COMBAT_BLOCKED',
@@ -1337,7 +1401,10 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     const bay = getHangarBayByIndex(bayIndex);
 
     if (currentMode === 'SHIP') {
-      if (this.progression.campaignSystem.isHangarShieldLockedForShips()) {
+      if (
+        !this.progression.campaignSystem.isHangarKeyGranted() ||
+        this.progression.campaignSystem.isHangarShieldLockedForShips()
+      ) {
         sendReject(
           'SHIP_OUT_OF_BAY_RANGE',
           'El Hangar está sellado: derrota a 3 enemigos en el espacio exterior para conseguir la llave.'
@@ -1550,7 +1617,10 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         worldHeight: this.state.worldHeight,
         stationLayoutActive: this.state.stationLayoutActive,
         hangarShieldLocked:
+          !this.progression.campaignSystem.isHangarKeyGranted() ||
           this.progression.campaignSystem.isHangarShieldLockedForShips(),
+        initialProtectionActive:
+          getInitialProtectionRemainingMs(this.state, player.sessionId) > 0,
         openDoorIds,
         kineticBurst: activeKinetic
           ? {

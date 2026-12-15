@@ -512,9 +512,33 @@ export const ArenaRoomState = schema(
     groundEnemies: t.map(GroundEnemySchema),
     projectiles: t.map(ProjectileSchema),
     tacticalDeployables: t.map(TacticalDeployableSchema),
+    initialProtectionBySessionId: t.map('uint16'),
   },
   'ArenaRoomState'
 );
 
 export type ArenaRoomState = SchemaType<typeof ArenaRoomState>;
+
+export function getInitialProtectionRemainingMs(
+  state: ArenaRoomState | undefined | null,
+  sessionId: string
+): number {
+  return state?.initialProtectionBySessionId?.get(sessionId) ?? 0;
+}
+
+export function setInitialProtectionRemainingMs(
+  state: ArenaRoomState | undefined | null,
+  sessionId: string,
+  remainingMs: number
+): void {
+  if (!state?.initialProtectionBySessionId) return;
+  const clamped = Math.max(0, Math.min(65535, Math.ceil(remainingMs)));
+  if (clamped <= 0) {
+    if (state.initialProtectionBySessionId.has(sessionId)) {
+      state.initialProtectionBySessionId.set(sessionId, 0);
+    }
+  } else {
+    state.initialProtectionBySessionId.set(sessionId, clamped);
+  }
+}
 

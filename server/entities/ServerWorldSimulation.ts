@@ -45,6 +45,7 @@ import {
 import {
   type ArenaRoomState,
   EnemySchema,
+  getInitialProtectionRemainingMs,
   type PlayerSchema,
   PolygonSchema,
   TacticalDeployableSchema,
@@ -982,6 +983,13 @@ export class ServerWorldSimulation {
 
           resolvedAgainstPlayer = true;
 
+          // Protección inicial autoritativa (3s al entrar por primera vez): absorbe el impacto sin daño
+          if (getInitialProtectionRemainingMs(state, player.sessionId) > 0) {
+            rt.consumed = true;
+            toRemoveProjectiles.push(projId);
+            return;
+          }
+
           // Parry Perfecto [E]: refleja el proyectil enemigo en lugar de recibir daño
           if (player.parryStatus === 'WINDOW_ACTIVE') {
             progression.reflectEnemyProjectileWithParry(state, player, proj, rt);
@@ -1133,6 +1141,7 @@ export class ServerWorldSimulation {
     // 2. Daño por contacto de enemigos y polígonos a jugadores fuera de Zona Segura / casco estación
     state.players.forEach((player) => {
       if (!player.connected || player.isDefeated) return;
+      if (getInitialProtectionRemainingMs(state, player.sessionId) > 0) return;
       if (isPlayerProtectedFromExteriorThreat(state, player)) return;
       if (!progression.canTakeContactDamage(player.sessionId)) return;
 
@@ -1414,6 +1423,7 @@ export class ServerWorldSimulation {
       player.controlMode !== 'SHIP' ||
       player.isDefeated ||
       player.combatBlocked ||
+      getInitialProtectionRemainingMs(state, player.sessionId) > 0 ||
       !player.economy
     ) {
       return false;

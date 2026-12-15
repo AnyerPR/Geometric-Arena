@@ -11,12 +11,15 @@ import {
 
 export type GameSessionMode = 'OFFLINE' | 'ONLINE_COOP';
 
+export const ONLINE_INITIAL_ENTRY_PROTECTION_MS = 3000;
+
 /**
  * Reglas confirmadas para el modo Multijugador PvE Cooperativo.
  */
 export interface OnlineCoopRulesSpec {
   readonly friendlyFireEnabled: false;
   readonly respawnDelayMs: number;
+  readonly initialEntryProtectionMs: number;
   readonly preserveProgressOnRespawn: true;
   readonly respawnInSafeZone: true;
 }
@@ -24,6 +27,7 @@ export interface OnlineCoopRulesSpec {
 export const ONLINE_COOP_RULES: OnlineCoopRulesSpec = {
   friendlyFireEnabled: false,
   respawnDelayMs: 5000,
+  initialEntryProtectionMs: ONLINE_INITIAL_ENTRY_PROTECTION_MS,
   preserveProgressOnRespawn: true,
   respawnInSafeZone: true,
 };

@@ -835,6 +835,7 @@ export default function App() {
       playerCount: 0,
       maxPlayers: 8,
       respawnRemainingMs: 0,
+      initialProtectionRemainingMs: 0,
       players: [],
       stationLayoutActive: false,
       controlMode: 'SHIP',
@@ -3474,14 +3475,16 @@ export default function App() {
             {sessionMode === 'ONLINE_COOP' ? (
               <div className="p-3.5 rounded-xl bg-cyan-950/55 border border-cyan-400/45 text-center space-y-1.5">
                 <div className="text-sm font-mono-tabular font-bold text-cyan-200">
-                  Reaparición en Zona Segura en{' '}
+                  {onlineExtras.stationLayoutActive
+                    ? 'Reaparición táctica en '
+                    : 'Reaparición en Zona Segura en '}
                   {Math.max(0.1, onlineExtras.respawnRemainingMs / 1000).toFixed(
                     1
                   )}
                   s
                 </div>
                 <p className="text-[11px] text-teal-200/75">
-                  Conservarás tu nivel, evolución, habilidades y recursos.
+                  Conservarás tu progreso de campaña, nivel, evolución y recursos.
                 </p>
               </div>
             ) : (
@@ -3509,6 +3512,43 @@ export default function App() {
           </SciFiPanel>
         </section>
       )}
+
+      {/* Indicador de Protección Inicial de Entrada (3 segundos autoritativos Online) */}
+      {sessionMode === 'ONLINE_COOP' &&
+        !telemetry.isDefeated &&
+        onlineExtras.initialProtectionRemainingMs > 0 && (
+          <div
+            data-testid="online-initial-protection-banner"
+            className="fixed top-20 left-1/2 -translate-x-1/2 z-40 pointer-events-none select-none"
+          >
+            <div className="px-5 py-2.5 rounded-xl bg-slate-950/90 border border-cyan-400/75 shadow-[0_0_24px_rgba(56,189,248,0.35)] backdrop-blur-md min-w-[280px] text-center space-y-1.5">
+              <div className="flex items-center justify-center gap-2 text-cyan-200 text-xs font-bold uppercase tracking-wider">
+                <span className="inline-block w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
+                <span>Protección inicial activa</span>
+                <span className="font-mono-tabular text-amber-300 text-sm">
+                  {(onlineExtras.initialProtectionRemainingMs / 1000).toFixed(1)}s
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-300/90">
+                Invencible · Controles bloqueados temporalmente
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800/90 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-400 to-amber-300 transition-[width] duration-75"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.max(
+                        0,
+                        (onlineExtras.initialProtectionRemainingMs / 3000) * 100
+                      )
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
 
       {/* Terminales Funcionales de Aegis-Hex (Etapa 4.1: Hangar y Taller · Etapa 4.2: Reactor y Seguridad) */}
       {isOnlineStationActive &&

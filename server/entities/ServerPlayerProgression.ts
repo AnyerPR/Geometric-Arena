@@ -104,6 +104,7 @@ import {
   type LaboratoryActionPayload,
   type MissionProgressionActionPayload,
   ONLINE_COOP_RULES,
+  ONLINE_INITIAL_ENTRY_PROTECTION_MS,
   type EvolutionResultPayload,
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventInput,
@@ -124,8 +125,10 @@ import {
 } from '../../shared/types/SimulationTypes';
 import {
   type ArenaRoomState,
+  getInitialProtectionRemainingMs,
   type PlayerSchema,
   ProjectileSchema,
+  setInitialProtectionRemainingMs,
 } from '../schema/ArenaRoomState';
 import {
   computeHangarBaySpawnPosition,
@@ -137,6 +140,10 @@ import { ServerGroundEnemySystem } from './ServerGroundEnemySystem';
 import { ServerInvasionSystem } from './ServerInvasionSystem';
 import { ServerMissionProgressionSystem } from './ServerMissionProgressionSystem';
 import { ServerCampaignSystem } from './ServerCampaignSystem';
+import {
+  CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS,
+  getCampaignExteriorShipSpawn,
+} from '../../shared/config/StationCampaignConfig';
 import type { AnyGroundEnemyClassId } from '../../shared/config/StationInvasionConfig';
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
@@ -183,6 +190,8 @@ interface PlayerCombatRuntime {
   kineticKnockbackForcePxPerSec: number;
   kineticCollisionDamage: number;
   kineticHitEntityIds: Set<string>;
+  hasGrantedInitialEntryProtection: boolean;
+  initialProtectionRemainingPreciseMs: number;
   slot1: PlayerAuxSlotRuntime;
   slot2: PlayerAuxSlotRuntime;
 }
@@ -608,6 +617,8 @@ export class ServerPlayerProgression {
       kineticKnockbackForcePxPerSec: 0,
       kineticCollisionDamage: 0,
       kineticHitEntityIds: new Set<string>(),
+      hasGrantedInitialEntryProtection: false,
+      initialProtectionRemainingPreciseMs: 0,
       slot1: {
         activeDurationMs: 0,
         cooldownDurationMs: 0,
@@ -624,9 +635,305 @@ export class ServerPlayerProgression {
     this.refreshEvolutionAvailability(player);
   }
 
+  /**
+   * Concede exactamente una vez por sesión la protección inicial autoritativa de 3 segundos
+   * al entrar por primera vez en una partida Online activa.
+   * Idempotente: nunca se reinicia al evolucionar, cambiar de modo, reaparecer o abrir menús.
+   */
+  public grantInitialEntryProtectionOnce(
+    state: ArenaRoomState,
+    player: PlayerSchema
+  ): boolean {
+    const rt = this.runtimeBySession.get(player.sessionId);
+    if (!rt || rt.hasGrantedInitialEntryProtection) {
+      return false;
+    }
+    rt.hasGrantedInitialEntryProtection = true;
+    rt.initialProtectionRemainingPreciseMs = ONLINE_INITIAL_ENTRY_PROTECTION_MS;
+    setInitialProtectionRemainingMs(
+      state,
+      player.sessionId,
+      ONLINE_INITIAL_ENTRY_PROTECTION_MS
+    );
+    player.vx = 0;
+    player.vy = 0;
+    return true;
+  }
+
+  public isPlayerInitiallyProtected(
+    sessionId: string,
+    state?: ArenaRoomState
+  ): boolean {
+    const rt = this.runtimeBySession.get(sessionId);
+    if (rt && rt.initialProtectionRemainingPreciseMs > 0) {
+      return true;
+    }
+    return state ? getInitialProtectionRemainingMs(state, sessionId) > 0 : false;
+  }
+
+  /**
+   * Calcula una posición de reaparición autoritativa tras morir que:
+   * - Respeta estrictamente la fase actual de campaña:
+   *   * Antes de conseguir la llave del Hangar: SIEMPRE en el espacio exterior pilotando la nave,
+   *     fuera del casco de Aegis-Hex y alejado de enemigos, proyectiles, obstáculos y bordes.
+   *   * Con el Hangar desbloqueado: respeta el progreso seleccionando una bahía segura y libre
+   *     del Hangar (con fallback seguro al acceso exterior frente al escudo abierto si todas las
+   *     bahías estuvieran ocupadas por enemigos encima).
+   * - Nunca reaparece dentro de paredes, obstáculos ni encima de enemigos.
+   */
+  public computeAuthoritativeRespawnPosition(
+    state: ArenaRoomState,
+    player: PlayerSchema
+  ): {
+    x: number;
+    y: number;
+    initialAngle: number;
+    zone: 'EXTERIOR_SHIP' | 'HANGAR_BAY' | 'SAFE_ZONE';
+  } {
+    if (!state.stationLayoutActive) {
+      const safeSpawn = computeSafeZoneSpawnPosition(
+        player.joinedAtOrder,
+        Math.max(1, state.players.size),
+        72
+      );
+      return { ...safeSpawn, zone: 'SAFE_ZONE' };
+    }
+
+    const worldWidth = state.worldWidth || 6400;
+    const worldHeight = state.worldHeight || 6400;
+    const edgeMargin = 160;
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const shipRadius = evo.hull.radius;
+    const hullClearanceRadius = shipRadius + 48;
+
+    const evaluateExteriorCandidate = (
+      x: number,
+      y: number
+    ): { valid: boolean; clean: boolean; score: number } => {
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        x < edgeMargin ||
+        x > worldWidth - edgeMargin ||
+        y < edgeMargin ||
+        y > worldHeight - edgeMargin
+      ) {
+        return { valid: false, clean: false, score: -Infinity };
+      }
+      if (isPointInsideStationHull(x, y, hullClearanceRadius)) {
+        return { valid: false, clean: false, score: -Infinity };
+      }
+
+      let minEnemyDist = Number.POSITIVE_INFINITY;
+      state.enemies.forEach((enemy) => {
+        if (enemy.hp <= 0) return;
+        const d = distanceBetween(x, y, enemy.x, enemy.y);
+        if (d < minEnemyDist) minEnemyDist = d;
+      });
+
+      let minEnemyProjDist = Number.POSITIVE_INFINITY;
+      state.projectiles.forEach((proj) => {
+        if (proj.faction !== 'ENEMY') return;
+        const d = distanceBetween(x, y, proj.x, proj.y);
+        if (d < minEnemyProjDist) minEnemyProjDist = d;
+      });
+
+      let minPolyDist = Number.POSITIVE_INFINITY;
+      state.polygons.forEach((poly) => {
+        if (poly.hp <= 0) return;
+        const d = distanceBetween(x, y, poly.x, poly.y);
+        if (d < minPolyDist) minPolyDist = d;
+      });
+
+      let minOtherPlayerDist = Number.POSITIVE_INFINITY;
+      state.players.forEach((other) => {
+        if (
+          other.sessionId === player.sessionId ||
+          !other.connected ||
+          other.isDefeated
+        ) {
+          return;
+        }
+        const d = distanceBetween(x, y, other.x, other.y);
+        if (d < minOtherPlayerDist) minOtherPlayerDist = d;
+      });
+
+      const clean =
+        minEnemyDist >= 260 &&
+        minEnemyProjDist >= 180 &&
+        minPolyDist >= 110 &&
+        minOtherPlayerDist >= 110;
+      const score = Math.min(
+        minEnemyDist,
+        minEnemyProjDist * 1.35,
+        minPolyDist * 2.0,
+        minOtherPlayerDist * 1.8
+      );
+      return { valid: true, clean, score };
+    };
+
+    const pickSafestExteriorSpawn = (): {
+      x: number;
+      y: number;
+      initialAngle: number;
+      zone: 'EXTERIOR_SHIP';
+    } => {
+      const preferredSlot = Math.max(0, player.assignedBayIndex);
+      const candidates: Array<{ x: number; y: number; initialAngle: number }> = [];
+      const seenKeys = new Set<string>();
+      const pushCandidate = (x: number, y: number, initialAngle: number): void => {
+        const key = `${Math.round(x)}:${Math.round(y)}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        candidates.push({ x, y, initialAngle });
+      };
+
+      // 1. Punto exterior asignado del jugador y los demás puntos exteriores de campaña
+      const primary = getCampaignExteriorShipSpawn(preferredSlot);
+      pushCandidate(primary.x, primary.y, primary.initialAngle);
+      for (let i = 0; i < CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS.length; i++) {
+        const pt = getCampaignExteriorShipSpawn(preferredSlot + i);
+        pushCandidate(pt.x, pt.y, pt.initialAngle);
+      }
+
+      // 2. Anillo exterior adicional de respaldo (sur, suroeste, sureste, oeste, este)
+      const fallbackRing: ReadonlyArray<{ x: number; y: number; angle: number }> = [
+        { x: 2680, y: 4620, angle: -Math.PI / 2 },
+        { x: 3720, y: 4620, angle: -Math.PI / 2 },
+        { x: 2520, y: 4780, angle: -Math.PI / 2 },
+        { x: 3880, y: 4780, angle: -Math.PI / 2 },
+        { x: 3200, y: 4840, angle: -Math.PI / 2 },
+        { x: 2420, y: 4460, angle: -Math.PI / 3 },
+        { x: 3980, y: 4460, angle: (-2 * Math.PI) / 3 },
+        { x: 1850, y: 3800, angle: 0 },
+        { x: 4550, y: 3800, angle: Math.PI },
+      ];
+      for (const pt of fallbackRing) {
+        pushCandidate(pt.x, pt.y, pt.angle);
+      }
+
+      let best = primary;
+      let bestScore = -Infinity;
+      for (const candidate of candidates) {
+        const evalRes = evaluateExteriorCandidate(candidate.x, candidate.y);
+        if (!evalRes.valid) continue;
+        if (evalRes.clean) {
+          return { ...candidate, zone: 'EXTERIOR_SHIP' };
+        }
+        if (evalRes.score > bestScore) {
+          bestScore = evalRes.score;
+          best = candidate;
+        }
+      }
+
+      return { ...best, zone: 'EXTERIOR_SHIP' };
+    };
+
+    // FASE 1 (antes de conseguir la llave del Hangar): prohibido reaparecer dentro del Hangar.
+    // Solo permitir reaparición en bahía del Hangar si la llave real fue concedida y el acceso está desbloqueado.
+    const isHangarUnlockedByCampaign =
+      this.campaignSystem.isHangarKeyGranted() &&
+      this.campaignSystem.isHangarDoorUnlocked() &&
+      !this.campaignSystem.isHangarShieldLockedForShips() &&
+      Boolean(state.campaign?.hangarKeyGranted) &&
+      Boolean(state.campaign?.hangarDoorUnlocked);
+
+    if (!isHangarUnlockedByCampaign) {
+      return pickSafestExteriorSpawn();
+    }
+
+    // FASE 2 / FASE 3 (Hangar desbloqueado): respetar el progreso de campaña
+    // Buscar una bahía despejada dentro del Hangar empezando por la bahía asignada del jugador
+    const evaluateHangarBay = (
+      bayIndex: number
+    ): {
+      baySpawn: { x: number; y: number; initialAngle: number };
+      clean: boolean;
+      nonOverlapping: boolean;
+      score: number;
+    } => {
+      const baySpawn = computeHangarBaySpawnPosition(bayIndex);
+      let minGroundEnemyDist = Number.POSITIVE_INFINITY;
+      state.groundEnemies.forEach((ge) => {
+        if (ge.hp <= 0 || ge.aiState === 'DEAD') return;
+        const d = distanceBetween(baySpawn.x, baySpawn.y, ge.x, ge.y);
+        if (d < minGroundEnemyDist) minGroundEnemyDist = d;
+      });
+
+      let minOtherPlayerDist = Number.POSITIVE_INFINITY;
+      state.players.forEach((other) => {
+        if (
+          other.sessionId === player.sessionId ||
+          !other.connected ||
+          other.isDefeated
+        ) {
+          return;
+        }
+        const d = distanceBetween(baySpawn.x, baySpawn.y, other.x, other.y);
+        if (d < minOtherPlayerDist) minOtherPlayerDist = d;
+      });
+
+      let minEnemyProjDist = Number.POSITIVE_INFINITY;
+      state.projectiles.forEach((proj) => {
+        if (proj.faction !== 'ENEMY') return;
+        const d = distanceBetween(baySpawn.x, baySpawn.y, proj.x, proj.y);
+        if (d < minEnemyProjDist) minEnemyProjDist = d;
+      });
+
+      const clean =
+        minGroundEnemyDist >= 165 &&
+        minOtherPlayerDist >= 95 &&
+        minEnemyProjDist >= 140;
+      const nonOverlapping =
+        minGroundEnemyDist >= 95 &&
+        minOtherPlayerDist >= 64 &&
+        minEnemyProjDist >= 80;
+      const score = Math.min(
+        minGroundEnemyDist,
+        minOtherPlayerDist * 1.6,
+        minEnemyProjDist * 1.4
+      );
+      return { baySpawn, clean, nonOverlapping, score };
+    };
+
+    const totalBays = HANGAR_BAYS.length;
+    const preferredBay =
+      ((Math.floor(player.assignedBayIndex) % totalBays) + totalBays) % totalBays;
+    let bestFallbackBay: {
+      baySpawn: { x: number; y: number; initialAngle: number };
+      score: number;
+    } | null = null;
+
+    for (let offset = 0; offset < totalBays; offset++) {
+      const bayIdx = (preferredBay + offset) % totalBays;
+      const evalRes = evaluateHangarBay(bayIdx);
+      if (evalRes.clean) {
+        return { ...evalRes.baySpawn, zone: 'HANGAR_BAY' };
+      }
+      if (
+        evalRes.nonOverlapping &&
+        (!bestFallbackBay || evalRes.score > bestFallbackBay.score)
+      ) {
+        bestFallbackBay = {
+          baySpawn: evalRes.baySpawn,
+          score: evalRes.score,
+        };
+      }
+    }
+
+    if (bestFallbackBay) {
+      return { ...bestFallbackBay.baySpawn, zone: 'HANGAR_BAY' };
+    }
+
+    // Si todas las bahías del Hangar estuvieran cubiertas por enemigos encima,
+    // reaparecer en un punto exterior seguro frente al acceso abierto del Hangar
+    return pickSafestExteriorSpawn();
+  }
+
   public removePlayer(sessionId: string, state?: ArenaRoomState): void {
     const leavingPlayer = state?.players.get(sessionId);
     this.runtimeBySession.delete(sessionId);
+    state?.initialProtectionBySessionId?.delete(sessionId);
     this.stage44Systems.removePlayer(sessionId);
     this.pilotCombatSystem.removePlayer(sessionId);
     if (state) {
@@ -908,7 +1215,12 @@ export class ServerPlayerProgression {
     const rt = this.runtimeBySession.get(player.sessionId);
     if (!rt) return;
 
-    if (player.isDefeated || player.combatBlocked || player.controlMode === 'PILOT') {
+    if (
+      player.isDefeated ||
+      player.combatBlocked ||
+      rt.initialProtectionRemainingPreciseMs > 0 ||
+      player.controlMode === 'PILOT'
+    ) {
       return;
     }
 
@@ -955,6 +1267,8 @@ export class ServerPlayerProgression {
     if (
       player.isDefeated ||
       player.combatBlocked ||
+      rt.initialProtectionRemainingPreciseMs > 0 ||
+      getInitialProtectionRemainingMs(state, player.sessionId) > 0 ||
       player.controlMode === 'PILOT'
     ) {
       return;
@@ -1088,7 +1402,13 @@ export class ServerPlayerProgression {
     slotKey: AuxiliarySkillSlotKey
   ): void {
     const rt = this.runtimeBySession.get(player.sessionId);
-    if (!rt || player.isDefeated || player.combatBlocked) {
+    if (
+      !rt ||
+      player.isDefeated ||
+      player.combatBlocked ||
+      rt.initialProtectionRemainingPreciseMs > 0 ||
+      getInitialProtectionRemainingMs(state, player.sessionId) > 0
+    ) {
       return;
     }
 
@@ -1654,6 +1974,19 @@ export class ServerPlayerProgression {
         scope: 'STATION',
         accepted: false,
         message: 'No es posible realinear la nave en este momento.',
+      });
+      return false;
+    }
+
+    if (
+      !this.campaignSystem.isHangarKeyGranted() ||
+      this.campaignSystem.isHangarShieldLockedForShips()
+    ) {
+      this.hooks.onActionFeedback(player.sessionId, {
+        scope: 'STATION',
+        accepted: false,
+        message:
+          'El Hangar está bloqueado: consigue primero la llave derrotando a 3 enemigos en el espacio exterior.',
       });
       return false;
     }
@@ -4084,7 +4417,13 @@ export class ServerPlayerProgression {
       attackerTargetId?: string;
     }
   ): boolean {
-    if (player.isDefeated || rawDamage <= 0) return false;
+    if (
+      player.isDefeated ||
+      this.isPlayerInitiallyProtected(player.sessionId, state) ||
+      rawDamage <= 0
+    ) {
+      return false;
+    }
 
     const damageOrigin = options?.damageOrigin ?? 'EXTERIOR';
     if (
@@ -4361,7 +4700,27 @@ export class ServerPlayerProgression {
 
     const dtSec = deltaMs / 1000;
 
-    // 1. Reaparición cooperativa automática (5s conservando nivel, XP, evolución y recursos)
+    // 0. Protección inicial autoritativa de 3s al entrar por primera vez en la partida Online
+    if (rt.initialProtectionRemainingPreciseMs > 0) {
+      rt.initialProtectionRemainingPreciseMs = Math.max(
+        0,
+        rt.initialProtectionRemainingPreciseMs - deltaMs
+      );
+      setInitialProtectionRemainingMs(
+        state,
+        player.sessionId,
+        rt.initialProtectionRemainingPreciseMs
+      );
+    } else if (getInitialProtectionRemainingMs(state, player.sessionId) > 0) {
+      setInitialProtectionRemainingMs(state, player.sessionId, 0);
+    }
+    const isInitiallyProtected = rt.initialProtectionRemainingPreciseMs > 0;
+    if (isInitiallyProtected) {
+      player.vx = 0;
+      player.vy = 0;
+    }
+
+    // 1. Reaparición cooperativa automática (5s conservando nivel, XP, evolución, recursos y progreso de campaña)
     if (player.isDefeated) {
       if (player.respawnRemainingMs > deltaMs) {
         player.respawnRemainingMs = Math.max(
@@ -4371,19 +4730,24 @@ export class ServerPlayerProgression {
       } else {
         player.isDefeated = false;
         player.respawnRemainingMs = 0;
+        // La reaparición tras morir NO otorga ni reinicia la protección inicial de entrada
+        rt.initialProtectionRemainingPreciseMs = 0;
+        setInitialProtectionRemainingMs(state, player.sessionId, 0);
         player.controlMode = 'SHIP';
         player.isShipDocked = false;
         player.shipCurrentHp = player.shipMaxHp;
         player.pilotCurrentHp = player.pilotMaxHp;
+        if (player.economy) {
+          player.economy.pilotIncapacitated = false;
+          player.economy.pilotRecoveryRemainingMs = 0;
+          player.economy.pilotIsBlocking = false;
+          player.economy.pilotDodgeRemainingMs = 0;
+          player.economy.pilotAnimState = 'IDLE';
+        }
         rt.shipHpPrecise = player.shipCurrentHp;
+        rt.pilotHpPrecise = player.pilotCurrentHp;
         syncActiveHealthToHud(player);
-        const spawn = state.stationLayoutActive
-          ? computeHangarBaySpawnPosition(player.assignedBayIndex)
-          : computeSafeZoneSpawnPosition(
-              player.joinedAtOrder,
-              Math.max(1, state.players.size),
-              72
-            );
+        const spawn = this.computeAuthoritativeRespawnPosition(state, player);
         player.x = spawn.x;
         player.y = spawn.y;
         player.shipX = spawn.x;
@@ -4425,13 +4789,14 @@ export class ServerPlayerProgression {
       evo.requiredLevel
     );
 
-    // 2. Disparo primario autoritativo (solo en modo SHIP, bloqueado en Zona Segura / casco estación / Árbol / sobrecalentado)
+    // 2. Disparo primario autoritativo (solo en modo SHIP, bloqueado en protección inicial / Zona Segura / casco estación / Árbol / sobrecalentado)
     let firedThisTick = false;
     if (
       player.controlMode === 'SHIP' &&
       isPrimaryFirePressed &&
       player.connected &&
       !player.combatBlocked &&
+      !isInitiallyProtected &&
       !player.weaponHeatOverheated &&
       rt.fireCooldownRemainingMs <= 0
     ) {

@@ -783,6 +783,15 @@ async function runLiveMultiplayerRoomTest(): Promise<void> {
       '11d. En vivo: los 3 enemigos espaciales de Fase 1 existen en state.enemies y el Hangar está bloqueado'
     );
 
+    // Esperar a que finalice la protección inicial de 3s para probar el vuelo real contra el Escudo Sur sellado
+    await waitForCondition(
+      () =>
+        ((roomA?.state as ArenaRoomState | undefined)?.initialProtectionBySessionId?.get(
+          roomA!.sessionId
+        ) ?? 0) === 0,
+      4500
+    );
+
     // Probar intento de vuelo hacia el norte contra el Escudo Sur sellado en el servidor real
     for (let seq = 1; seq <= 25; seq += 1) {
       roomA.send(PHASE1_MESSAGE_TYPES.PLAYER_INPUT, {

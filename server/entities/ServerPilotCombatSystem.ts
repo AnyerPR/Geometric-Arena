@@ -46,6 +46,7 @@ import {
 } from '../../shared/protocol/GameProtocol';
 import {
   ArenaRoomState,
+  getInitialProtectionRemainingMs,
   PlayerSchema,
   ProjectileSchema,
 } from '../schema/ArenaRoomState';
@@ -374,6 +375,13 @@ export class ServerPilotCombatSystem {
     if (player.controlMode !== 'PILOT' || player.isDefeated) {
       return;
     }
+    if (getInitialProtectionRemainingMs(state, player.sessionId) > 0) {
+      player.vx = 0;
+      player.vy = 0;
+      player.economy.pilotIsBlocking = false;
+      player.economy.pilotAnimState = 'IDLE';
+      return;
+    }
 
     const rt = this.getOrCreateRuntime(player);
     const dtSec = deltaTimeMs / 1000;
@@ -626,7 +634,11 @@ export class ServerPilotCombatSystem {
     payload: PilotCombatActionPayload,
     openDoorIds?: ReadonlySet<string>
   ): boolean {
-    if (player.isDefeated || player.controlMode !== 'PILOT') {
+    if (
+      player.isDefeated ||
+      player.controlMode !== 'PILOT' ||
+      getInitialProtectionRemainingMs(state, player.sessionId) > 0
+    ) {
       return false;
     }
 
@@ -1807,6 +1819,7 @@ export class ServerPilotCombatSystem {
   } {
     if (
       player.isDefeated ||
+      getInitialProtectionRemainingMs(state, player.sessionId) > 0 ||
       player.controlMode !== 'PILOT' ||
       player.economy.pilotIncapacitated ||
       rawDamage <= 0

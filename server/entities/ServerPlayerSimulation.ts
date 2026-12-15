@@ -43,6 +43,7 @@ export interface ServerPlayerStepContext {
   readonly worldHeight?: number;
   readonly stationLayoutActive?: boolean;
   readonly hangarShieldLocked?: boolean;
+  readonly initialProtectionActive?: boolean;
   readonly openDoorIds?: ReadonlySet<string>;
   readonly kineticBurst?: {
     readonly dirX: number;
@@ -134,6 +135,15 @@ export class ServerPlayerSimulation {
     existing.isReloadJustPressed = false;
   }
 
+  public acknowledgeSeqOnly(sessionId: string, seq: number): void {
+    const existing = this.inputsBySessionId.get(sessionId);
+    if (!existing) return;
+    this.clearInput(sessionId);
+    if (seq > existing.lastSeq) {
+      existing.lastSeq = seq;
+    }
+  }
+
   public isPrimaryFirePressed(sessionId: string): boolean {
     const existing = this.inputsBySessionId.get(sessionId);
     return Boolean(existing?.isPrimaryFirePressed);
@@ -185,7 +195,11 @@ export class ServerPlayerSimulation {
   ): void {
     const input = this.inputsBySessionId.get(player.sessionId);
 
-    const canAct = player.connected && !player.isDefeated && !player.combatBlocked;
+    const canAct =
+      player.connected &&
+      !player.isDefeated &&
+      !player.combatBlocked &&
+      !(context?.initialProtectionActive === true);
     if (!canAct) {
       player.vx = 0;
       player.vy = 0;

@@ -528,7 +528,17 @@ async function runLiveOnlineColyseusTest(): Promise<void> {
       }
     });
 
-    const beforeX = pA.x;
+    const protectionExpired = await waitFor(
+      () =>
+        (roomA.state?.initialProtectionBySessionId?.get?.(roomA.sessionId) ?? 0) === 0,
+      4500
+    );
+    assert(
+      protectionExpired,
+      '11b2. Protección inicial de 3s finaliza antes de activar habilidades en partida en vivo'
+    );
+
+    const beforeX = roomA.state.players.get(roomA.sessionId).x;
     roomA.send(PHASE1_MESSAGE_TYPES.ACTIVATE_ABILITY, { moveX: 1, moveY: 0 });
 
     const becameActive = await waitFor(
