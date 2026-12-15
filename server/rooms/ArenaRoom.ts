@@ -91,6 +91,9 @@ export interface ArenaRoomMetadata {
 
 export interface ArenaRoomCreateOptions {
   readonly stationMode?: boolean;
+  readonly campaignPersistencePath?: string;
+  readonly campaignProfileKey?: string;
+  readonly disableCampaignDiskPersistence?: boolean;
 }
 
 const ALLOWED_EMBARK_ACTIONS = new Set(['TOGGLE', 'DISEMBARK', 'EMBARK']);
@@ -230,6 +233,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       state.safeZoneCenterX = STATION_CENTER_X;
       state.safeZoneCenterY = STATION_CENTER_Y;
       state.stationLayoutActive = true;
+      // Cargar estado persistente de campaña ANTES de inicializar generadores enemigos
+      this.progression.campaignSystem.configurePersistence({
+        enabled: options?.disableCampaignDiskPersistence !== true,
+        filePath: options?.campaignPersistencePath,
+        profileKey: options?.campaignProfileKey ?? 'default',
+      });
+      this.progression.campaignSystem.initializeForStation(state);
       this.progression.groundEnemySystem.initializeStationGroundEnemies(state);
       this.progression.invasionSystem.initializeForStation(state);
       this.progression.missionProgressionSystem.setPersistenceMode(
@@ -238,7 +248,6 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           : 'SESSION_MEMORY_ONLY'
       );
       this.progression.missionProgressionSystem.initializeForStation(state);
-      this.progression.campaignSystem.initializeForStation(state);
     }
 
     this.worldSimulation.initializeWorldOnce(state);
@@ -1609,6 +1618,17 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         );
         this.simulation.consumeOneShotFlags(player.sessionId);
       }
+      // Pasajes de brechas abiertas + obstáculos sólidos dinámicos (barreras) + polígonos sólidos
+      const openBreachPassagesForStep = [
+        ...this.progression.invasionSystem.getOpenBreachPassages(),
+        ...this.progression.campaignSystem.getBrokenHullPassages(),
+      ];
+      const activeBarrierSolidRects =
+        this.progression.groundEnemySystem.getActiveBarrierSolidRects();
+      const solidPolygonObstacles =
+        player.controlMode === 'SHIP'
+          ? this.worldSimulation.buildSolidPolygonObstacles(this.state)
+          : undefined;
       const activeKinetic = this.progression.getActiveKineticImpulse(
         player.sessionId
       );
@@ -1622,6 +1642,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         initialProtectionActive:
           getInitialProtectionRemainingMs(this.state, player.sessionId) > 0,
         openDoorIds,
+        openBreachPassages: openBreachPassagesForStep,
+        extraSolidRects: activeBarrierSolidRects,
+        solidPolygons: solidPolygonObstacles,
         kineticBurst: activeKinetic
           ? {
               dirX: activeKinetic.dirX,

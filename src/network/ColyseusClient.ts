@@ -851,6 +851,9 @@ interface RawColyseusCampaignState {
   campaignId?: string;
   currentPhaseId?: string;
   currentPhaseOrder?: number;
+  keyMissionCompleted?: boolean;
+  hangarCleared?: boolean;
+  hangarRespawnDisabled?: boolean;
   hangarKeyGranted?: boolean;
   hangarDoorUnlocked?: boolean;
   hangarLiberated?: boolean;
@@ -1681,6 +1684,9 @@ function extractCampaignSnapshot(
       typeof raw.currentPhaseOrder === 'number' && raw.currentPhaseOrder >= 1
         ? raw.currentPhaseOrder
         : 1,
+    keyMissionCompleted: Boolean(raw.keyMissionCompleted),
+    hangarCleared: Boolean(raw.hangarCleared),
+    hangarRespawnDisabled: Boolean(raw.hangarRespawnDisabled),
     hangarKeyGranted: Boolean(raw.hangarKeyGranted),
     hangarDoorUnlocked: Boolean(raw.hangarDoorUnlocked),
     hangarLiberated: Boolean(raw.hangarLiberated),

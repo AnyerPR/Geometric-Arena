@@ -2,6 +2,7 @@ import { ARENA_CONFIG } from '../../shared/config/ArenaConfig';
 import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import {
+  AxisAlignedRect,
   getHangarBayByIndex,
   PILOT_MOVEMENT_COMBAT_CONFIG,
   PILOT_RADIUS_PX,
@@ -16,6 +17,8 @@ import {
 import {
   resolvePilotStationCollisions,
   resolveShipStationCollisions,
+  resolveSweptCircleAgainstSolidCircles,
+  type SolidCircleObstacle,
 } from '../../shared/math/StationCollisionMath';
 import { Phase1PlayerInputPayload } from '../../shared/protocol/GameProtocol';
 import { PlayerSchema } from '../schema/ArenaRoomState';
@@ -45,6 +48,9 @@ export interface ServerPlayerStepContext {
   readonly hangarShieldLocked?: boolean;
   readonly initialProtectionActive?: boolean;
   readonly openDoorIds?: ReadonlySet<string>;
+  readonly openBreachPassages?: readonly AxisAlignedRect[];
+  readonly extraSolidRects?: readonly AxisAlignedRect[];
+  readonly solidPolygons?: readonly SolidCircleObstacle[];
   readonly kineticBurst?: {
     readonly dirX: number;
     readonly dirY: number;
@@ -294,7 +300,9 @@ export class ServerPlayerSimulation {
         PILOT_RADIUS_PX,
         context?.openDoorIds ?? new Set<string>(),
         nextVx,
-        nextVy
+        nextVy,
+        context?.openBreachPassages,
+        context?.extraSolidRects
       );
 
       player.x = Math.round(resolved.x * 100) / 100;
@@ -419,29 +427,63 @@ export class ServerPlayerSimulation {
           curX = nextX;
           curY = nextY;
         }
+        if (context.solidPolygons && context.solidPolygons.length > 0) {
+          const polySweep = resolveSweptCircleAgainstSolidCircles(
+            curX,
+            curY,
+            curX,
+            curY,
+            evo.hull.radius,
+            curVx,
+            curVy,
+            context.solidPolygons
+          );
+          curX = polySweep.x;
+          curY = polySweep.y;
+          curVx = polySweep.vx;
+          curVy = polySweep.vy;
+        }
       }
 
       finalX = Math.max(minBound, Math.min(worldWidth - minBound, curX));
       finalY = Math.max(minBound, Math.min(worldHeight - minBound, curY));
       finalVx = curVx;
       finalVy = curVy;
-    } else if (context?.stationLayoutActive) {
-      // En modo estación Aegis-Hex, la nave atraviesa el Escudo Magnético Sur hacia el Hangar
-      // solo cuando está desbloqueado; si la Campaña lo mantiene sellado, bloquea físicamente el paso.
-      const shipCollision = resolveShipStationCollisions(
-        player.x,
-        player.y,
-        finalX,
-        finalY,
-        evo.hull.radius,
-        finalVx,
-        finalVy,
-        { hangarShieldLocked: context.hangarShieldLocked }
-      );
-      finalX = shipCollision.x;
-      finalY = shipCollision.y;
-      finalVx = shipCollision.vx;
-      finalVy = shipCollision.vy;
+    } else {
+      if (context?.stationLayoutActive) {
+        // En modo estación Aegis-Hex, la nave atraviesa el Escudo Magnético Sur hacia el Hangar
+        // solo cuando está desbloqueado; si la Campaña lo mantiene sellado, bloquea físicamente el paso.
+        const shipCollision = resolveShipStationCollisions(
+          player.x,
+          player.y,
+          finalX,
+          finalY,
+          evo.hull.radius,
+          finalVx,
+          finalVy,
+          { hangarShieldLocked: context.hangarShieldLocked }
+        );
+        finalX = shipCollision.x;
+        finalY = shipCollision.y;
+        finalVx = shipCollision.vx;
+        finalVy = shipCollision.vy;
+      }
+      if (context?.solidPolygons && context.solidPolygons.length > 0) {
+        const polySweep = resolveSweptCircleAgainstSolidCircles(
+          player.x,
+          player.y,
+          finalX,
+          finalY,
+          evo.hull.radius,
+          finalVx,
+          finalVy,
+          context.solidPolygons
+        );
+        finalX = polySweep.x;
+        finalY = polySweep.y;
+        finalVx = polySweep.vx;
+        finalVy = polySweep.vy;
+      }
     }
 
     // Cuantizar ligeramente para ahorrar ancho de banda de parches binarios sin perder suavidad

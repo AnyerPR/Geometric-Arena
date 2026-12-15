@@ -732,6 +732,114 @@ export const STATION_WALLS: readonly StationWallSegmentSpec[] = [
   ...STATION_INTERIOR_WALLS,
 ];
 
+export interface StationSolidBlockSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly roomId: StationSpaceId;
+  readonly kind: 'COVER_CRATE' | 'STRUCTURAL_PILLAR' | 'ARMORED_BARRICADE';
+  readonly rect: AxisAlignedRect;
+  readonly blocksPilots: boolean;
+  readonly blocksShips: boolean;
+  readonly blocksProjectiles: boolean;
+  readonly blocksEnemies: boolean;
+}
+
+/**
+ * Bloques sólidos físicos dentro de la estación (coberturas blindadas, pilares estructurales
+ * y barricadas tácticas). Impiden atravesarlos o pasar por encima a pilotos, naves, enemigos
+ * y proyectiles, y están colocados fuera de bahías, puertas, terminales y puntos de spawn.
+ */
+export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
+  {
+    id: 'BLK-HAN-COVER-SW',
+    label: 'Cobertura Blindada Sur-Oeste',
+    roomId: 'HANGAR_MAIN',
+    kind: 'COVER_CRATE',
+    rect: { minX: 2920, maxX: 2990, minY: 4048, maxY: 4100 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-HAN-COVER-SE',
+    label: 'Cobertura Blindada Sur-Este',
+    roomId: 'HANGAR_MAIN',
+    kind: 'COVER_CRATE',
+    rect: { minX: 3410, maxX: 3480, minY: 4048, maxY: 4100 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-HAN-BULK-NW',
+    label: 'Contenedor Blindado Norte-Oeste',
+    roomId: 'HANGAR_MAIN',
+    kind: 'COVER_CRATE',
+    rect: { minX: 2570, maxX: 2635, minY: 3788, maxY: 3844 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-HAN-BULK-NE',
+    label: 'Contenedor Blindado Norte-Este',
+    roomId: 'HANGAR_MAIN',
+    kind: 'COVER_CRATE',
+    rect: { minX: 3695, maxX: 3760, minY: 3792, maxY: 3844 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-ROT-PILLAR-W',
+    label: 'Pilar Estructural Rotonda Oeste',
+    roomId: 'CENTRAL_ROTUNDA',
+    kind: 'STRUCTURAL_PILLAR',
+    rect: { minX: 2890, maxX: 2955, minY: 3110, maxY: 3166 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-ROT-PILLAR-E',
+    label: 'Pilar Estructural Rotonda Este',
+    roomId: 'CENTRAL_ROTUNDA',
+    kind: 'STRUCTURAL_PILLAR',
+    rect: { minX: 3445, maxX: 3510, minY: 3110, maxY: 3166 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-AVE-BARRICADE-W',
+    label: 'Barricada Táctica Avenida Oeste',
+    roomId: 'CENTRAL_SOUTH_AVENUE',
+    kind: 'ARMORED_BARRICADE',
+    rect: { minX: 2900, maxX: 2968, minY: 3610, maxY: 3666 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+  {
+    id: 'BLK-AVE-BARRICADE-E',
+    label: 'Barricada Táctica Avenida Este',
+    roomId: 'CENTRAL_SOUTH_AVENUE',
+    kind: 'ARMORED_BARRICADE',
+    rect: { minX: 3432, maxX: 3500, minY: 3610, maxY: 3666 },
+    blocksPilots: true,
+    blocksShips: true,
+    blocksProjectiles: true,
+    blocksEnemies: true,
+  },
+];
+
 // ============================================================================
 // LAS 8 BAHÍAS DEL HANGAR PRINCIPAL Y PUERTOS DE EXPANSIÓN
 // ============================================================================

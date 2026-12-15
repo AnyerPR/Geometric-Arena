@@ -2,6 +2,11 @@ import {
   circleIntersection,
   computeCircleOverlap,
 } from '../../../shared/math';
+import {
+  resolveCircleAgainstSolidCircle,
+  resolveSweptCircleAgainstSolidCircles,
+  type SolidCircleObstacle,
+} from '../../../shared/math/StationCollisionMath';
 import { EnemyTankEntity } from '../entities/EnemyTankEntity';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import { PolygonEntity } from '../entities/PolygonEntity';
@@ -97,6 +102,8 @@ export class CollisionSystem {
     this.onPlayerEnemyKilled = onPlayerEnemyKilled;
   }
 
+  private lastPlayerPos: Vector2D | null = null;
+
   public update(player: PlayerEntity, currentTimeMs: number): void {
     this.resolveEnemyProjectilesAgainstSafeZone(currentTimeMs);
     this.resolveProjectileToBossCollisions(player, currentTimeMs);
@@ -108,6 +115,8 @@ export class CollisionSystem {
     this.resolvePlayerToPolygonCollisions(player, currentTimeMs);
     this.resolveEnemySeparationCollisions(currentTimeMs);
     this.resolvePolygonToPolygonCollisions();
+    const finalPos = player.getPosition();
+    this.lastPlayerPos = { x: finalPos.x, y: finalPos.y };
   }
 
   /**
@@ -1355,70 +1364,137 @@ export class CollisionSystem {
     const polygons = this.polygonSystem.getActivePolygons();
     const processedPolygonIdsThisStep: Set<string> = new Set();
 
+    // 1. Sub-stepping continuo (anti-tunelización) contra polígonos sólidos para movimientos rápidos e Impulso Cinético
+    const curPos = player.getPosition();
+    if (!this.healthSystem.isDefeated() && this.lastPlayerPos && polygons.length > 0) {
+      const solidObstacles: SolidCircleObstacle[] = [];
+      for (let i = 0; i < polygons.length; i++) {
+        const poly = polygons[i];
+        if (!poly.isAlive() || poly.isDestroyed()) continue;
+        const pPos = poly.getPosition();
+        solidObstacles.push({
+          id: poly.id,
+          x: pPos.x,
+          y: pPos.y,
+          radius: poly.getRadius(),
+        });
+      }
+      if (solidObstacles.length > 0) {
+        const swept = resolveSweptCircleAgainstSolidCircles(
+          this.lastPlayerPos.x,
+          this.lastPlayerPos.y,
+          curPos.x,
+          curPos.y,
+          playerRadius,
+          playerBody.velocity.x,
+          playerBody.velocity.y,
+          solidObstacles
+        );
+        if (swept.collided) {
+          player.setPosition(swept.x, swept.y);
+          playerBody.setVelocity(swept.vx, swept.vy);
+          for (const hitId of swept.hitObstacleIds) {
+            const hitPoly = polygons.find((p) => p.id === hitId);
+            if (!hitPoly || processedPolygonIdsThisStep.has(hitPoly.id)) continue;
+            processedPolygonIdsThisStep.add(hitPoly.id);
+            const pPos = hitPoly.getPosition();
+            const dx = pPos.x - swept.x;
+            const dy = pPos.y - swept.y;
+            const d = Math.hypot(dx, dy) || 1;
+            const nx = dx / d;
+            const ny = dy / d;
+
+            const polyBody = hitPoly.getPhysicsBody();
+            if (polyBody && polyBody.enable) {
+              polyBody.setVelocity(
+                polyBody.velocity.x + nx * 55,
+                polyBody.velocity.y + ny * 55
+              );
+            }
+
+            if (
+              this.onTryParryContactAttack &&
+              this.onTryParryContactAttack({ x: swept.x, y: swept.y }, currentTimeMs)
+            ) {
+              continue;
+            }
+
+            const contactResult = this.healthSystem.tryApplyContactDamage(
+              hitPoly.id,
+              hitPoly.config.displayName,
+              hitPoly.config.contactDamage,
+              hitPoly.config.contactCooldownMs,
+              currentTimeMs
+            );
+            this.applyPlayerDamageFeedback(
+              player,
+              { x: swept.x, y: swept.y },
+              playerRadius,
+              nx,
+              ny,
+              contactResult,
+              currentTimeMs
+            );
+          }
+        }
+      }
+    }
+
+    // 2. Separación física sólida residual + anulación de velocidad entrante
     for (let i = 0; i < polygons.length; i++) {
       const polygon = polygons[i];
-      if (
-        !polygon.isAlive() ||
-        polygon.isDestroyed() ||
-        processedPolygonIdsThisStep.has(polygon.id)
-      ) {
+      if (!polygon.isAlive() || polygon.isDestroyed()) {
         continue;
       }
 
       const playerPos = player.getPosition();
       const polyPos = polygon.getPosition();
-      const contact = computeCircleOverlap(
-        polyPos.x,
-        polyPos.y,
-        polygon.getRadius(),
+      const solidRes = resolveCircleAgainstSolidCircle(
         playerPos.x,
         playerPos.y,
         playerRadius,
-        1,
-        false
+        playerBody.velocity.x,
+        playerBody.velocity.y,
+        polyPos.x,
+        polyPos.y,
+        polygon.getRadius(),
+        0.22
       );
 
-      if (contact.intersects) {
-        processedPolygonIdsThisStep.add(polygon.id);
-
-        const overlap = contact.overlap;
-        const nx = contact.normalX;
-        const ny = contact.normalY;
-
-        if (overlap > 0) {
-          const polyContainer = polygon.getContainer();
+      if (solidRes.collided) {
+        const polyContainer = polygon.getContainer();
+        if (solidRes.obstacleDeltaX !== 0 || solidRes.obstacleDeltaY !== 0) {
           polyContainer.setPosition(
-            polyPos.x + nx * overlap * 0.7,
-            polyPos.y + ny * overlap * 0.7
+            polyPos.x + solidRes.obstacleDeltaX,
+            polyPos.y + solidRes.obstacleDeltaY
           );
-          if (!this.healthSystem.isDefeated()) {
-            player.setPosition(
-              playerPos.x - nx * overlap * 0.3,
-              playerPos.y - ny * overlap * 0.3
-            );
-          }
+        }
+        if (!this.healthSystem.isDefeated()) {
+          player.setPosition(solidRes.x, solidRes.y);
+          playerBody.setVelocity(solidRes.vx, solidRes.vy);
         }
 
+        const nx = -solidRes.normalX;
+        const ny = -solidRes.normalY;
         const polyBody = polygon.getPhysicsBody();
         if (polyBody && polyBody.enable) {
           polyBody.setVelocity(
-            polyBody.velocity.x + nx * 65,
-            polyBody.velocity.y + ny * 65
+            polyBody.velocity.x + nx * 55,
+            polyBody.velocity.y + ny * 55
           );
         }
 
-        if (!this.healthSystem.isDefeated()) {
+        if (
+          !this.healthSystem.isDefeated() &&
+          !processedPolygonIdsThisStep.has(polygon.id)
+        ) {
+          processedPolygonIdsThisStep.add(polygon.id);
           if (
             this.onTryParryContactAttack &&
-            this.onTryParryContactAttack(playerPos, currentTimeMs)
+            this.onTryParryContactAttack({ x: solidRes.x, y: solidRes.y }, currentTimeMs)
           ) {
             continue;
           }
-
-          playerBody.setVelocity(
-            playerBody.velocity.x - nx * 24,
-            playerBody.velocity.y - ny * 24
-          );
 
           const contactResult = this.healthSystem.tryApplyContactDamage(
             polygon.id,
@@ -1430,7 +1506,7 @@ export class CollisionSystem {
 
           this.applyPlayerDamageFeedback(
             player,
-            playerPos,
+            { x: solidRes.x, y: solidRes.y },
             playerRadius,
             nx,
             ny,
@@ -1531,41 +1607,42 @@ export class CollisionSystem {
       }
     }
 
-    // Separación suave enemigo-polígono
+    // Separación física sólida enemigo-polígono (impide que enemigos pasen sobre bloques)
     const polygons = this.polygonSystem.getActivePolygons();
     for (let i = 0; i < enemyCount; i++) {
       const enemy = enemies[i];
       if (!enemy.isAlive()) continue;
-      const ePos = enemy.getPosition();
+      let ePos = enemy.getPosition();
       const eRad = enemy.getRadius();
+      const eBody = enemy.getPhysicsBody();
 
       for (let j = 0; j < polygons.length; j++) {
         const poly = polygons[j];
         if (!poly.isAlive()) continue;
         const pPos = poly.getPosition();
-        const sep = computeCircleOverlap(
-          pPos.x,
-          pPos.y,
-          poly.getRadius(),
+        const solidRes = resolveCircleAgainstSolidCircle(
           ePos.x,
           ePos.y,
           eRad,
-          0,
-          true
+          eBody ? eBody.velocity.x : 0,
+          eBody ? eBody.velocity.y : 0,
+          pPos.x,
+          pPos.y,
+          poly.getRadius(),
+          0.2
         );
-
-        if (sep.intersects) {
-          const overlap = sep.overlap;
-          const nx = sep.normalX;
-          const ny = sep.normalY;
-          poly.getContainer().setPosition(
-            pPos.x + nx * overlap * 0.72,
-            pPos.y + ny * overlap * 0.72
-          );
-          enemy.setPosition(
-            ePos.x - nx * overlap * 0.28,
-            ePos.y - ny * overlap * 0.28
-          );
+        if (solidRes.collided) {
+          enemy.setPosition(solidRes.x, solidRes.y);
+          ePos = { x: solidRes.x, y: solidRes.y };
+          if (eBody && eBody.enable) {
+            eBody.setVelocity(solidRes.vx, solidRes.vy);
+          }
+          if (solidRes.obstacleDeltaX !== 0 || solidRes.obstacleDeltaY !== 0) {
+            poly.getContainer().setPosition(
+              pPos.x + solidRes.obstacleDeltaX,
+              pPos.y + solidRes.obstacleDeltaY
+            );
+          }
         }
       }
 

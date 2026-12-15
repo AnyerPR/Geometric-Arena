@@ -10,6 +10,7 @@ import {
   STATION_CORRIDORS,
   STATION_HULL_RECT,
   STATION_INTERIOR_DOORS,
+  STATION_INTERIOR_SOLID_BLOCKS,
   STATION_PILOT_CONFIG,
   STATION_ROOMS,
   STATION_SECURITY_CONFIG,
@@ -55,6 +56,209 @@ export interface StationHullRepelResult {
 export interface NearestHangarBayResult {
   readonly bay: HangarBaySpec;
   readonly distancePx: number;
+}
+
+export interface SolidCircleObstacle {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+}
+
+export interface CircleSolidCollisionResult {
+  readonly collided: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly normalX: number;
+  readonly normalY: number;
+  readonly overlap: number;
+  readonly obstacleDeltaX: number;
+  readonly obstacleDeltaY: number;
+}
+
+export interface SweptCircleSolidCollisionResult {
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly collided: boolean;
+  readonly hitObstacleIds: readonly string[];
+}
+
+/**
+ * Resuelve la colisión física sólida entre un móvil circular (nave, enemigo o piloto)
+ * y un bloque/obstáculo circular sólido (polígono/asteroide):
+ *  - Empuja completamente fuera del solapamiento (con epsilon anti-repenetración).
+ *  - Elimina la componente de velocidad dirigida hacia el interior del bloque (`vn < 0`),
+ *    permitiendo deslizarse por el borde sin atravesarlo ni pasar por encima.
+ */
+export function resolveCircleAgainstSolidCircle(
+  moverX: number,
+  moverY: number,
+  moverRadius: number,
+  moverVx: number,
+  moverVy: number,
+  obstacleX: number,
+  obstacleY: number,
+  obstacleRadius: number,
+  obstacleShare: number = 0
+): CircleSolidCollisionResult {
+  const minDist = moverRadius + obstacleRadius;
+  const dx = moverX - obstacleX;
+  const dy = moverY - obstacleY;
+  const distSq = dx * dx + dy * dy;
+
+  if (distSq >= minDist * minDist) {
+    return {
+      collided: false,
+      x: moverX,
+      y: moverY,
+      vx: moverVx,
+      vy: moverVy,
+      normalX: 0,
+      normalY: 0,
+      overlap: 0,
+      obstacleDeltaX: 0,
+      obstacleDeltaY: 0,
+    };
+  }
+
+  let dist = Math.sqrt(distSq);
+  let nx: number;
+  let ny: number;
+  if (dist > 1e-4) {
+    nx = dx / dist;
+    ny = dy / dist;
+  } else {
+    const vMag = Math.hypot(moverVx, moverVy);
+    if (vMag > 1e-4) {
+      nx = -moverVx / vMag;
+      ny = -moverVy / vMag;
+    } else {
+      nx = 1;
+      ny = 0;
+    }
+    dist = 0;
+  }
+
+  const clampedShare = clamp(obstacleShare, 0, 0.5);
+  const moverShare = 1 - clampedShare;
+  const overlap = minDist - dist;
+  const pushTotal = overlap + 0.05;
+
+  const resolvedX = moverX + nx * pushTotal * moverShare;
+  const resolvedY = moverY + ny * pushTotal * moverShare;
+  const obstacleDeltaX = -nx * pushTotal * clampedShare;
+  const obstacleDeltaY = -ny * pushTotal * clampedShare;
+
+  let resolvedVx = moverVx;
+  let resolvedVy = moverVy;
+  const vn = resolvedVx * nx + resolvedVy * ny;
+  if (vn < 0) {
+    resolvedVx -= vn * nx;
+    resolvedVy -= vn * ny;
+  }
+
+  return {
+    collided: true,
+    x: resolvedX,
+    y: resolvedY,
+    vx: resolvedVx,
+    vy: resolvedVy,
+    normalX: nx,
+    normalY: ny,
+    overlap,
+    obstacleDeltaX,
+    obstacleDeltaY,
+  };
+}
+
+/**
+ * Resolución continua (sub-stepping) de un móvil circular contra bloques circulares sólidos
+ * (polígonos/obstáculos espaciales) para impedir tunelización en movimientos rápidos o Impulso Cinético.
+ */
+export function resolveSweptCircleAgainstSolidCircles(
+  prevX: number,
+  prevY: number,
+  targetX: number,
+  targetY: number,
+  moverRadius: number,
+  vx: number,
+  vy: number,
+  obstacles: readonly SolidCircleObstacle[]
+): SweptCircleSolidCollisionResult {
+  if (obstacles.length === 0) {
+    return {
+      x: targetX,
+      y: targetY,
+      vx,
+      vy,
+      collided: false,
+      hitObstacleIds: [],
+    };
+  }
+
+  const totalDx = targetX - prevX;
+  const totalDy = targetY - prevY;
+  const totalDist = Math.hypot(totalDx, totalDy);
+  const maxStepPx = Math.max(4, moverRadius * 0.45);
+  const steps = Math.max(1, Math.ceil(totalDist / maxStepPx));
+
+  const stepDx = totalDx / steps;
+  const stepDy = totalDy / steps;
+
+  let curX = prevX;
+  let curY = prevY;
+  let curVx = vx;
+  let curVy = vy;
+  let anyCollision = false;
+  const hitIds = new Set<string>();
+
+  for (let s = 0; s < steps; s += 1) {
+    curX += stepDx;
+    curY += stepDy;
+
+    for (let iter = 0; iter < 3; iter += 1) {
+      let resolvedThisIter = false;
+      for (let i = 0; i < obstacles.length; i += 1) {
+        const obs = obstacles[i];
+        const res = resolveCircleAgainstSolidCircle(
+          curX,
+          curY,
+          moverRadius,
+          curVx,
+          curVy,
+          obs.x,
+          obs.y,
+          obs.radius,
+          0
+        );
+        if (res.collided) {
+          curX = res.x;
+          curY = res.y;
+          curVx = res.vx;
+          curVy = res.vy;
+          anyCollision = true;
+          resolvedThisIter = true;
+          hitIds.add(obs.id);
+        }
+      }
+      if (!resolvedThisIter) {
+        break;
+      }
+    }
+  }
+
+  return {
+    x: curX,
+    y: curY,
+    vx: curVx,
+    vy: curVy,
+    collided: anyCollision,
+    hitObstacleIds: Array.from(hitIds),
+  };
 }
 
 // ============================================================================
@@ -439,7 +643,8 @@ export function resolvePilotStationCollisions(
   openDoorIds: ReadonlySet<string> = new Set(),
   vx: number = 0,
   vy: number = 0,
-  openBreachPassages?: readonly AxisAlignedRect[]
+  openBreachPassages?: readonly AxisAlignedRect[],
+  extraSolidRects?: readonly AxisAlignedRect[]
 ): StationCollisionResolutionResult {
   const totalDx = targetX - prevX;
   const totalDy = targetY - prevY;
@@ -532,6 +737,53 @@ export function resolvePilotStationCollisions(
         if (vn < 0) {
           curVx -= vn * shieldRes.normalX;
           curVy -= vn * shieldRes.normalY;
+        }
+      }
+
+      // 4. Bloques sólidos interiores (pilares, coberturas blindadas y barricadas)
+      for (const solidBlock of STATION_INTERIOR_SOLID_BLOCKS) {
+        if (!solidBlock.blocksPilots) continue;
+        const blockRes = resolveCircleAgainstRect(
+          curX,
+          curY,
+          pilotRadius,
+          solidBlock.rect
+        );
+        if (blockRes.collided) {
+          curX = blockRes.x;
+          curY = blockRes.y;
+          anyCollision = true;
+          hitWallCount += 1;
+          resolvedThisIter = true;
+          const vn = curVx * blockRes.normalX + curVy * blockRes.normalY;
+          if (vn < 0) {
+            curVx -= vn * blockRes.normalX;
+            curVy -= vn * blockRes.normalY;
+          }
+        }
+      }
+
+      // 5. Obstáculos sólidos dinámicos (ej. barreras energéticas desplegadas)
+      if (extraSolidRects && extraSolidRects.length > 0) {
+        for (const solidRect of extraSolidRects) {
+          const extraRes = resolveCircleAgainstRect(
+            curX,
+            curY,
+            pilotRadius,
+            solidRect
+          );
+          if (extraRes.collided) {
+            curX = extraRes.x;
+            curY = extraRes.y;
+            anyCollision = true;
+            hitWallCount += 1;
+            resolvedThisIter = true;
+            const vn = curVx * extraRes.normalX + curVy * extraRes.normalY;
+            if (vn < 0) {
+              curVx -= vn * extraRes.normalX;
+              curVy -= vn * extraRes.normalY;
+            }
+          }
         }
       }
 
@@ -634,6 +886,28 @@ export function resolveShipStationCollisions(
           if (vn < 0) {
             curVx -= vn * shieldRes.normalX;
             curVy -= vn * shieldRes.normalY;
+          }
+        }
+      }
+      // Bloques sólidos interiores del Hangar (coberturas blindadas) también sólidos para naves
+      for (const solidBlock of STATION_INTERIOR_SOLID_BLOCKS) {
+        if (!solidBlock.blocksShips || solidBlock.roomId !== 'HANGAR_MAIN') continue;
+        const blockRes = resolveCircleAgainstRect(
+          curX,
+          curY,
+          shipRadius,
+          solidBlock.rect
+        );
+        if (blockRes.collided) {
+          curX = blockRes.x;
+          curY = blockRes.y;
+          anyCollision = true;
+          hitWallCount += 1;
+          resolvedThisIter = true;
+          const vn = curVx * blockRes.normalX + curVy * blockRes.normalY;
+          if (vn < 0) {
+            curVx -= vn * blockRes.normalX;
+            curVy -= vn * blockRes.normalY;
           }
         }
       }

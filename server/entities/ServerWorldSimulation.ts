@@ -34,7 +34,10 @@ import {
   isPointInsideStationHull,
   isSegmentIntersectingStationHull,
   repelCircleFromStationHull,
+  resolveCircleAgainstSolidCircle,
+  resolveSweptCircleAgainstSolidCircles,
   signedDistanceToStationHull,
+  type SolidCircleObstacle,
 } from '../../shared/math/StationCollisionMath';
 import {
   type EnemyAIState,
@@ -484,6 +487,27 @@ export class ServerWorldSimulation {
   }
 
   /**
+   * Devuelve la lista actual de bloques/polígonos sólidos para resolución continua de colisiones.
+   */
+  public buildSolidPolygonObstacles(state: ArenaRoomState): SolidCircleObstacle[] {
+    const obstacles: SolidCircleObstacle[] = [];
+    state.polygons.forEach((poly, polyId) => {
+      if (poly.hp <= 0) return;
+      const motion = this.polygonMotion.get(polyId);
+      const polySpec =
+        POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+        POLYGON_ARCHETYPES.SQUARE;
+      obstacles.push({
+        id: polyId,
+        x: poly.x,
+        y: poly.y,
+        radius: motion?.radius ?? polySpec.radius,
+      });
+    });
+    return obstacles;
+  }
+
+  /**
    * Actualiza la deriva y rotación de polígonos del mundo (10 Hz).
    */
   public stepWorld(state: ArenaRoomState, deltaMs: number): void {
@@ -791,6 +815,25 @@ export class ServerWorldSimulation {
         }
       }
 
+      // Colisión física sólida contra bloques/polígonos espaciales (evita atravesar o pasar por encima)
+      const solidPolygons = this.buildSolidPolygonObstacles(state);
+      if (solidPolygons.length > 0) {
+        const sweptEnemy = resolveSweptCircleAgainstSolidCircles(
+          enemy.x,
+          enemy.y,
+          nextX,
+          nextY,
+          spec.radius,
+          ai.vx,
+          ai.vy,
+          solidPolygons
+        );
+        nextX = sweptEnemy.x;
+        nextY = sweptEnemy.y;
+        ai.vx = sweptEnemy.vx;
+        ai.vy = sweptEnemy.vy;
+      }
+
       enemy.x = Math.round(nextX * 10) / 10;
       enemy.y = Math.round(nextY * 10) / 10;
 
@@ -883,7 +926,7 @@ export class ServerWorldSimulation {
     const toRemoveProjectiles: string[] = [];
 
     state.projectiles.forEach((proj, projId) => {
-      if (proj.faction === 'PILOT') {
+      if (proj.faction === 'PILOT' || proj.faction === 'GROUND_ENEMY') {
         return;
       }
       const rt = progression.getProjectileRuntime(projId);
@@ -1138,51 +1181,105 @@ export class ServerWorldSimulation {
       progression.removeProjectile(state, id);
     }
 
-    // 2. Daño por contacto de enemigos y polígonos a jugadores fuera de Zona Segura / casco estación
+    // 2. Separación física sólida nave-polígono (siempre activa en exterior, incluso en cooldown/protección)
+    //    + daño por contacto con control de frecuencia cuando corresponda
     state.players.forEach((player) => {
       if (!player.connected || player.isDefeated) return;
-      if (getInitialProtectionRemainingMs(state, player.sessionId) > 0) return;
-      if (isPlayerProtectedFromExteriorThreat(state, player)) return;
-      if (!progression.canTakeContactDamage(player.sessionId)) return;
+      if (player.controlMode !== 'SHIP' || player.isShipDocked) return;
 
       const evo = getEvolutionDefinition(player.currentEvolutionId);
       const playerRadius = evo.hull.radius;
+      const canReceiveExteriorContactDamage =
+        getInitialProtectionRemainingMs(state, player.sessionId) <= 0 &&
+        !isPlayerProtectedFromExteriorThreat(state, player) &&
+        progression.canTakeContactDamage(player.sessionId);
 
-      // Comprobar enemigos primero
+      // Comprobar daño de contacto con enemigos espaciales si está habilitado
       let tookHit = false;
-      state.enemies.forEach((enemy, enemyId) => {
-        if (tookHit) return;
-        const ai = this.enemyAI.get(enemyId);
-        const enemySpec =
-          ENEMY_ARCHETYPES[enemy.archetypeId as EnemyArchetypeId] ??
-          ENEMY_ARCHETYPES.SENTINEL_SCOUT;
-        const dist = distanceBetween(player.x, player.y, enemy.x, enemy.y);
-        if (dist <= playerRadius + (ai?.radius ?? enemySpec.radius)) {
-          tookHit = true;
-          progression.markContactDamageCooldown(
-            player.sessionId,
-            enemySpec.contactCooldownMs
-          );
-          progression.applyDamageToPlayer(
-            state,
-            player,
-            enemySpec.contactDamage,
-            enemySpec.displayName
-          );
-        }
-      });
+      if (canReceiveExteriorContactDamage) {
+        state.enemies.forEach((enemy, enemyId) => {
+          if (tookHit) return;
+          const ai = this.enemyAI.get(enemyId);
+          const enemySpec =
+            ENEMY_ARCHETYPES[enemy.archetypeId as EnemyArchetypeId] ??
+            ENEMY_ARCHETYPES.SENTINEL_SCOUT;
+          const dist = distanceBetween(player.x, player.y, enemy.x, enemy.y);
+          if (dist <= playerRadius + (ai?.radius ?? enemySpec.radius)) {
+            tookHit = true;
+            progression.markContactDamageCooldown(
+              player.sessionId,
+              enemySpec.contactCooldownMs
+            );
+            progression.applyDamageToPlayer(
+              state,
+              player,
+              enemySpec.contactDamage,
+              enemySpec.displayName
+            );
+          }
+        });
+      }
 
-      if (tookHit) return;
-
-      // Comprobar polígonos
+      // Comprobar polígonos: separación física sólida + eliminación de velocidad entrante SIEMPRE;
+      // daño por contacto solo si corresponde y no está en cooldown/protección
       state.polygons.forEach((poly, polyId) => {
-        if (tookHit) return;
+        if (poly.hp <= 0) return;
         const motion = this.polygonMotion.get(polyId);
         const polySpec =
           POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
           POLYGON_ARCHETYPES.SQUARE;
-        const dist = distanceBetween(player.x, player.y, poly.x, poly.y);
-        if (dist <= playerRadius + (motion?.radius ?? polySpec.radius)) {
+        const polyRadius = motion?.radius ?? polySpec.radius;
+        const solidRes = resolveCircleAgainstSolidCircle(
+          player.x,
+          player.y,
+          playerRadius,
+          player.vx,
+          player.vy,
+          poly.x,
+          poly.y,
+          polyRadius,
+          0.2
+        );
+        if (!solidRes.collided) return;
+
+        // Mantener a la nave físicamente fuera del bloque sólido y anular velocidad entrante
+        const clampedPlayer = clampCircleWithinRect(
+          solidRes.x,
+          solidRes.y,
+          playerRadius + 10,
+          worldWidth,
+          worldHeight,
+          solidRes.vx,
+          solidRes.vy
+        );
+        player.x = Math.round(clampedPlayer.x * 100) / 100;
+        player.y = Math.round(clampedPlayer.y * 100) / 100;
+        player.vx = Math.round(clampedPlayer.vx * 100) / 100;
+        player.vy = Math.round(clampedPlayer.vy * 100) / 100;
+        player.shipX = player.x;
+        player.shipY = player.y;
+
+        if (solidRes.obstacleDeltaX !== 0 || solidRes.obstacleDeltaY !== 0) {
+          const pushedPoly = clampCircleWithinRect(
+            poly.x + solidRes.obstacleDeltaX,
+            poly.y + solidRes.obstacleDeltaY,
+            polyRadius + 16,
+            worldWidth,
+            worldHeight
+          );
+          const polyExclusion = enforceExteriorEntityBoundaries(
+            state,
+            pushedPoly.x,
+            pushedPoly.y,
+            polyRadius,
+            24,
+            24
+          );
+          poly.x = Math.round(polyExclusion.position.x * 10) / 10;
+          poly.y = Math.round(polyExclusion.position.y * 10) / 10;
+        }
+
+        if (canReceiveExteriorContactDamage && !tookHit) {
           tookHit = true;
           progression.markContactDamageCooldown(
             player.sessionId,
@@ -1194,6 +1291,40 @@ export class ServerWorldSimulation {
             polySpec.contactDamage,
             polySpec.displayName
           );
+        }
+      });
+    });
+
+    // Asegurar separación física sólida entre naves enemigas espaciales y polígonos
+    state.enemies.forEach((enemy, enemyId) => {
+      if (enemy.hp <= 0) return;
+      const ai = this.enemyAI.get(enemyId);
+      if (ai?.disableDefaultAI) return;
+      const enemyRadius = ai?.radius ?? 26;
+      state.polygons.forEach((poly, polyId) => {
+        if (poly.hp <= 0) return;
+        const motion = this.polygonMotion.get(polyId);
+        const polySpec =
+          POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+          POLYGON_ARCHETYPES.SQUARE;
+        const polyRadius = motion?.radius ?? polySpec.radius;
+        const res = resolveCircleAgainstSolidCircle(
+          enemy.x,
+          enemy.y,
+          enemyRadius,
+          ai?.vx ?? 0,
+          ai?.vy ?? 0,
+          poly.x,
+          poly.y,
+          polyRadius,
+          0
+        );
+        if (!res.collided) return;
+        enemy.x = Math.round(res.x * 10) / 10;
+        enemy.y = Math.round(res.y * 10) / 10;
+        if (ai) {
+          ai.vx = res.vx;
+          ai.vy = res.vy;
         }
       });
     });
@@ -2795,6 +2926,39 @@ export class ServerWorldSimulation {
             1000
         ) / 1000;
     });
+
+    // Separación física sólida polígono-polígono para evitar solapamientos entre bloques
+    const polyEntries: Array<{ id: string; poly: PolygonSchema; motion: PolygonMotionState }> = [];
+    state.polygons.forEach((poly, id) => {
+      const motion = this.polygonMotion.get(id);
+      if (motion && poly.hp > 0) {
+        polyEntries.push({ id, poly, motion });
+      }
+    });
+    for (let i = 0; i < polyEntries.length; i += 1) {
+      const a = polyEntries[i];
+      for (let j = i + 1; j < polyEntries.length; j += 1) {
+        const b = polyEntries[j];
+        const res = resolveCircleAgainstSolidCircle(
+          a.poly.x,
+          a.poly.y,
+          a.motion.radius,
+          a.motion.vx,
+          a.motion.vy,
+          b.poly.x,
+          b.poly.y,
+          b.motion.radius,
+          0.5
+        );
+        if (!res.collided) continue;
+        a.poly.x = Math.round(res.x * 10) / 10;
+        a.poly.y = Math.round(res.y * 10) / 10;
+        b.poly.x = Math.round((b.poly.x + res.obstacleDeltaX) * 10) / 10;
+        b.poly.y = Math.round((b.poly.y + res.obstacleDeltaY) * 10) / 10;
+        a.motion.vx = res.vx;
+        a.motion.vy = res.vy;
+      }
+    }
   }
 
   private pickWeightedPolygonType(): PolygonType {

@@ -10,6 +10,7 @@ import {
   isPointInsideAnyBreachPassage,
   isPointInsideGroundCombatBounds,
   isPointInsideStationHull,
+  resolveCircleAgainstSolidCircle,
   resolvePilotStationCollisions,
 } from '../../shared/math/StationCollisionMath';
 import {
@@ -54,6 +55,7 @@ import {
 } from '../schema/ArenaRoomState';
 import {
   isSegmentBlockedByStationObstacle,
+  pointToSegmentDistanceSq2D,
   type ServerPilotCombatSystem,
 } from './ServerPilotCombatSystem';
 
@@ -277,6 +279,7 @@ export class ServerGroundEnemySystem {
   private nextDeathSeq = 1;
   private lastScaledPlayerCount = 1;
   private campaignHangarCombatActive = false;
+  private hangarRespawnDisabled = false;
   private openBreachAccessProvider:
     | (() => readonly ActiveOpenBreachAccess[])
     | null = null;
@@ -298,12 +301,51 @@ export class ServerGroundEnemySystem {
     this.hooks = hooks;
   }
 
+  public setHangarRespawnDisabled(disabled: boolean): void {
+    if (disabled) {
+      this.hangarRespawnDisabled = true;
+      this.campaignHangarCombatActive = false;
+    }
+  }
+
+  public isHangarRespawnDisabled(): boolean {
+    return this.hangarRespawnDisabled;
+  }
+
   public setCampaignHangarCombatActive(active: boolean): void {
+    if (this.hangarRespawnDisabled && active) {
+      this.campaignHangarCombatActive = false;
+      return;
+    }
     this.campaignHangarCombatActive = active;
   }
 
   public isCampaignHangarCombatActive(): boolean {
-    return this.campaignHangarCombatActive;
+    return this.campaignHangarCombatActive && !this.hangarRespawnDisabled;
+  }
+
+  /**
+   * Devuelve rectángulos sólidos AABB de todas las barreras energéticas activas
+   * desplegadas por Ingenieros de Apoyo para bloquear físicamente el paso de pilotos.
+   */
+  public getActiveBarrierSolidRects(): AxisAlignedRect[] {
+    const rects: AxisAlignedRect[] = [];
+    this.barriers.forEach((b) => {
+      if (b.hp <= 0 || b.remainingMs <= 0) return;
+      const cos = Math.abs(Math.cos(b.angleRad));
+      const sin = Math.abs(Math.sin(b.angleRad));
+      const halfThick = Math.max(8, b.thicknessPx * 0.55);
+      const halfWidth = Math.max(16, b.widthPx * 0.5);
+      const halfX = halfThick * cos + halfWidth * sin;
+      const halfY = halfThick * sin + halfWidth * cos;
+      rects.push({
+        minX: b.x - halfX,
+        maxX: b.x + halfX,
+        minY: b.y - halfY,
+        maxY: b.y + halfY,
+      });
+    });
+    return rects;
   }
 
   public setCampaignAccessPointHooks(
@@ -570,6 +612,12 @@ export class ServerGroundEnemySystem {
         ? 'EXTERIOR_HOLD'
         : 'EXTERIOR_STAGING';
 
+    const resolvedPatrolWaypoints =
+      options.patrolWaypoints && options.patrolWaypoints.length > 0
+        ? options.patrolWaypoints
+        : [{ x: options.spawnX, y: options.spawnY }];
+    const resolvedEntryAngle = options.entryAngleRad ?? 0;
+
     const slot: GroundEnemySpawnSlotSpec = {
       id: options.id,
       classId:
@@ -581,9 +629,9 @@ export class ServerGroundEnemySystem {
       deploymentZone: startsInsideHull ? 'INTERIOR' : 'EXTERIOR',
       spawnX: options.spawnX,
       spawnY: options.spawnY,
-      guardAngleRad: options.entryAngleRad,
-      patrolWaypoints: options.patrolWaypoints,
-      coverPoints: options.patrolWaypoints.slice(0, 2),
+      guardAngleRad: resolvedEntryAngle,
+      patrolWaypoints: resolvedPatrolWaypoints,
+      coverPoints: resolvedPatrolWaypoints.slice(0, 2),
     };
 
     const runtime: GroundEnemyServerRuntime = {
@@ -622,7 +670,7 @@ export class ServerGroundEnemySystem {
         startupMs: spec.weapon.startupMs,
         activeWindowMs: spec.weapon.activeWindowMs,
         recoveryMs: spec.weapon.recoveryMs,
-        lockedAimAngleRad: options.entryAngleRad,
+        lockedAimAngleRad: resolvedEntryAngle,
         damageAppliedInWindow: false,
         burstShotsFired: 0,
         nextBurstShotAtElapsedMs: 0,
@@ -643,7 +691,7 @@ export class ServerGroundEnemySystem {
       exteriorHoldX: options.exteriorHoldX ?? options.spawnX,
       exteriorHoldY: options.exteriorHoldY ?? options.spawnY,
       infiltrationDelayMs: Math.max(0, options.infiltrationDelayMs ?? 0),
-      activePatrolWaypoints: options.patrolWaypoints,
+      activePatrolWaypoints: resolvedPatrolWaypoints,
     };
 
     this.enemies.set(options.id, runtime);
@@ -683,7 +731,16 @@ export class ServerGroundEnemySystem {
     ) {
       return null;
     }
-    if (options.allowInsideHangar && !this.campaignHangarCombatActive) {
+    if (
+      options.allowInsideHangar &&
+      (this.hangarRespawnDisabled || !this.campaignHangarCombatActive)
+    ) {
+      return null;
+    }
+    if (
+      this.hangarRespawnDisabled &&
+      isPointInGroundProtectedZone(options.spawnX, options.spawnY)
+    ) {
       return null;
     }
 
@@ -1004,6 +1061,9 @@ export class ServerGroundEnemySystem {
       );
     });
 
+    // 3b. Separación física sólida enemigo-enemigo y enemigo-piloto (sin atravesar ni solaparse)
+    this.resolveGroundEntitySolidSeparation(state, openDoorIds);
+
     // 4. Actualizar proyectiles disparados por enemigos terrestres
     this.stepGroundEnemyProjectiles(
       state,
@@ -1018,6 +1078,128 @@ export class ServerGroundEnemySystem {
       deltaTimeMs,
       openDoorIds
     );
+  }
+
+  /**
+   * Resuelve colisiones físicas sólidas entre enemigos terrestres y contra pilotos a pie,
+   * evitando que se solapen o se atraviesen y respetando siempre muros y bloques sólidos.
+   */
+  private resolveGroundEntitySolidSeparation(
+    state: ArenaRoomState,
+    openDoorIds: ReadonlySet<string>
+  ): void {
+    const aliveList: Array<{ rt: GroundEnemyServerRuntime; enemy: GroundEnemySchema }> = [];
+    this.enemies.forEach((rt) => {
+      const enemy = state.groundEnemies.get(rt.id);
+      if (enemy && enemy.hp > 0) {
+        aliveList.push({ rt, enemy });
+      }
+    });
+
+    // Enemigo <-> Enemigo
+    for (let i = 0; i < aliveList.length; i += 1) {
+      const a = aliveList[i];
+      for (let j = i + 1; j < aliveList.length; j += 1) {
+        const b = aliveList[j];
+        const res = resolveCircleAgainstSolidCircle(
+          a.enemy.x,
+          a.enemy.y,
+          a.rt.spec.radiusPx,
+          a.enemy.vx,
+          a.enemy.vy,
+          b.enemy.x,
+          b.enemy.y,
+          b.rt.spec.radiusPx,
+          0.5
+        );
+        if (!res.collided) continue;
+        const allowA = Boolean(this.campaignHangarCombatActive && a.rt.allowInsideHangar);
+        const allowB = Boolean(this.campaignHangarCombatActive && b.rt.allowInsideHangar);
+        const resA = resolvePilotStationCollisions(
+          a.enemy.x,
+          a.enemy.y,
+          res.x,
+          res.y,
+          a.rt.spec.radiusPx,
+          openDoorIds,
+          res.vx,
+          res.vy,
+          this.activeOpenBreachPassages
+        );
+        if (
+          isPointInsideGroundCombatBounds(resA.x, resA.y) &&
+          (allowA || !isPointInGroundProtectedZone(resA.x, resA.y))
+        ) {
+          a.enemy.x = Math.round(resA.x * 100) / 100;
+          a.enemy.y = Math.round(resA.y * 100) / 100;
+        }
+        const resB = resolvePilotStationCollisions(
+          b.enemy.x,
+          b.enemy.y,
+          b.enemy.x + res.obstacleDeltaX,
+          b.enemy.y + res.obstacleDeltaY,
+          b.rt.spec.radiusPx,
+          openDoorIds,
+          b.enemy.vx,
+          b.enemy.vy,
+          this.activeOpenBreachPassages
+        );
+        if (
+          isPointInsideGroundCombatBounds(resB.x, resB.y) &&
+          (allowB || !isPointInGroundProtectedZone(resB.x, resB.y))
+        ) {
+          b.enemy.x = Math.round(resB.x * 100) / 100;
+          b.enemy.y = Math.round(resB.y * 100) / 100;
+        }
+      }
+    }
+
+    // Enemigo <-> Piloto a pie (el enemigo se detiene físicamente en el borde del piloto)
+    state.players.forEach((player) => {
+      if (
+        !player.connected ||
+        player.isDefeated ||
+        player.controlMode !== 'PILOT' ||
+        player.economy?.pilotIncapacitated
+      ) {
+        return;
+      }
+      for (const item of aliveList) {
+        const res = resolveCircleAgainstSolidCircle(
+          item.enemy.x,
+          item.enemy.y,
+          item.rt.spec.radiusPx,
+          item.enemy.vx,
+          item.enemy.vy,
+          player.x,
+          player.y,
+          16,
+          0
+        );
+        if (!res.collided) continue;
+        const allowH = Boolean(this.campaignHangarCombatActive && item.rt.allowInsideHangar);
+        const wallChecked = resolvePilotStationCollisions(
+          item.enemy.x,
+          item.enemy.y,
+          res.x,
+          res.y,
+          item.rt.spec.radiusPx,
+          openDoorIds,
+          res.vx,
+          res.vy,
+          this.activeOpenBreachPassages
+        );
+        if (
+          isPointInsideGroundCombatBounds(wallChecked.x, wallChecked.y) &&
+          (allowH || !isPointInGroundProtectedZone(wallChecked.x, wallChecked.y))
+        ) {
+          item.enemy.x = Math.round(wallChecked.x * 100) / 100;
+          item.enemy.y = Math.round(wallChecked.y * 100) / 100;
+          item.enemy.vx = Math.round(wallChecked.vx * 100) / 100;
+          item.enemy.vy = Math.round(wallChecked.vy * 100) / 100;
+        }
+      }
+    });
   }
 
   private stepSingleGroundEnemy(
@@ -1772,8 +1954,8 @@ export class ServerGroundEnemySystem {
     enemy.magAmmo = Math.max(0, enemy.magAmmo - 1);
     const baseAngle = rt.attackCycle.lockedAimAngleRad;
     const muzzleDist = rt.spec.radiusPx + 8;
-    const spawnX = enemy.x + Math.cos(baseAngle) * muzzleDist;
-    const spawnY = enemy.y + Math.sin(baseAngle) * muzzleDist;
+    let spawnX = enemy.x + Math.cos(baseAngle) * muzzleDist;
+    let spawnY = enemy.y + Math.sin(baseAngle) * muzzleDist;
 
     if (
       !isPointInsideGroundCombatBounds(spawnX, spawnY) ||
@@ -1786,7 +1968,22 @@ export class ServerGroundEnemySystem {
         this.activeOpenBreachPassages
       )
     ) {
-      return;
+      // Fallback cercano al centro del enemigo si el cañón rozaba una esquina al asomar desde cobertura
+      spawnX = enemy.x + Math.cos(baseAngle) * 4;
+      spawnY = enemy.y + Math.sin(baseAngle) * 4;
+      if (
+        !isPointInsideGroundCombatBounds(spawnX, spawnY) ||
+        isSegmentBlockedByStationObstacle(
+          enemy.x,
+          enemy.y,
+          spawnX,
+          spawnY,
+          openDoorIds,
+          this.activeOpenBreachPassages
+        )
+      ) {
+        return;
+      }
     }
 
     const count = Math.max(1, w.projectileCount);
@@ -1922,8 +2119,16 @@ export class ServerGroundEnemySystem {
         ) {
           return;
         }
-        const dist = distanceBetween(proj.x, proj.y, player.x, player.y);
-        if (dist <= 16 + proj.radius) {
+        const hitRadius = 16 + proj.radius;
+        const distSq = pointToSegmentDistanceSq2D(
+          player.x,
+          player.y,
+          prevX,
+          prevY,
+          nextX,
+          nextY
+        );
+        if (distSq <= hitRadius * hitRadius) {
           hitPilot = true;
           const shooterEnemy = state.groundEnemies.get(meta.ownerEnemyId);
           const shooterRt = this.enemies.get(meta.ownerEnemyId);
@@ -2062,9 +2267,13 @@ export class ServerGroundEnemySystem {
         const by =
           enemy.y + Math.sin(targetInfo.angleToTarget) * deployDist;
 
+        const allowHangarBarrier = Boolean(
+          this.campaignHangarCombatActive && rt.allowInsideHangar
+        );
+
         if (
           isPointInsideGroundCombatBounds(bx, by) &&
-          !isPointInGroundProtectedZone(bx, by) &&
+          (allowHangarBarrier || !isPointInGroundProtectedZone(bx, by)) &&
           !isSegmentBlockedByStationObstacle(
             enemy.x,
             enemy.y,

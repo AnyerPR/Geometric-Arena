@@ -33,6 +33,7 @@ import {
   DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS,
   PILOT_RADIUS_PX,
   STATION_INTERIOR_DOORS,
+  STATION_INTERIOR_SOLID_BLOCKS,
   STATION_MEDICAL_PODS,
   STATION_PILOT_CONFIG,
   STATION_SOUTH_MAGNETIC_SHIELD,
@@ -175,8 +176,46 @@ export function isSegmentBlockedByStationObstacle(
     ) {
       return true;
     }
+
+    for (let bIdx = 0; bIdx < STATION_INTERIOR_SOLID_BLOCKS.length; bIdx += 1) {
+      const block = STATION_INTERIOR_SOLID_BLOCKS[bIdx];
+      if (!block.blocksProjectiles) continue;
+      const rect = block.rect;
+      if (
+        px >= rect.minX &&
+        px <= rect.maxX &&
+        py >= rect.minY &&
+        py <= rect.maxY
+      ) {
+        return true;
+      }
+    }
   }
   return false;
+}
+
+export function pointToSegmentDistanceSq2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-6) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  const t = clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0, 1);
+  const cx = ax + abx * t;
+  const cy = ay + aby * t;
+  const dx = px - cx;
+  const dy = py - cy;
+  return dx * dx + dy * dy;
 }
 
 export class ServerPilotCombatSystem {
@@ -1740,8 +1779,16 @@ export class ServerPilotCombatSystem {
         if (hitTarget || target.status === 'RECONSTRUCTING' || target.hp <= 0) {
           return;
         }
-        const dist = distanceBetween(proj.x, proj.y, target.x, target.y);
-        if (dist <= target.radiusPx + proj.radius) {
+        const hitRad = target.radiusPx + proj.radius;
+        const distSq = pointToSegmentDistanceSq2D(
+          target.x,
+          target.y,
+          prevX,
+          prevY,
+          nextX,
+          nextY
+        );
+        if (distSq <= hitRad * hitRad) {
           hitTarget = true;
           const hitAngle = Math.atan2(proj.vy, proj.vx);
           this.damageTrainingTarget(
@@ -1757,15 +1804,23 @@ export class ServerPilotCombatSystem {
         }
       });
 
-      // Etapa 5.2 — Impacto de proyectil de piloto contra enemigos terrestres
+      // Etapa 5.2 — Impacto continuo (swept) de proyectil de piloto contra enemigos terrestres
       if (!hitTarget && this.groundEnemySystem) {
         const groundSystem = this.groundEnemySystem;
         state.groundEnemies.forEach((enemy) => {
           if (hitTarget || enemy.hp <= 0) return;
           const rt = groundSystem.getEnemyRuntimes().get(enemy.id);
           const enemyRadius = rt?.spec.radiusPx ?? 16;
-          const dist = distanceBetween(proj.x, proj.y, enemy.x, enemy.y);
-          if (dist <= enemyRadius + proj.radius) {
+          const hitRad = enemyRadius + proj.radius;
+          const distSq = pointToSegmentDistanceSq2D(
+            enemy.x,
+            enemy.y,
+            prevX,
+            prevY,
+            nextX,
+            nextY
+          );
+          if (distSq <= hitRad * hitRad) {
             hitTarget = true;
             const hitAngle = Math.atan2(proj.vy, proj.vx);
             groundSystem.applyDamageToGroundEnemy(

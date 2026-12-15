@@ -20,6 +20,8 @@ import {
   type StationTerminalId,
 } from '../../shared/config/SpaceStationConfig';
 import {
+  CAMPAIGN_ACCESS_MAX_LEVEL,
+  CAMPAIGN_ACCESS_MIN_LEVEL,
   CAMPAIGN_ACCESS_POINT_BY_ID,
   CAMPAIGN_ACCESS_POINTS,
   CAMPAIGN_DROPSHIP_CONFIG,
@@ -34,6 +36,7 @@ import {
   CAMPAIGN_PHASE_BY_ID,
   CAMPAIGN_PHASE_DEFINITIONS,
   CAMPAIGN_PRIMARY_HANGAR_DOOR_ID,
+  computeAccessPointStatsForLevel,
   type CampaignAccessPointSnapshot,
   type CampaignAccessPointSpec,
   type CampaignAccessPointState,
@@ -54,6 +57,10 @@ import {
   type OnlineActionFeedbackPayload,
   type OnlineCombatEventInput,
 } from '../../shared/protocol/GameProtocol';
+import {
+  CampaignStateStore,
+  type PersistedCampaignStateRecord,
+} from '../persistence/CampaignStateStore';
 import {
   type ArenaRoomState,
   type EnemySchema,
@@ -108,10 +115,12 @@ interface PhaseRuntimeRecord {
 interface AccessPointRuntimeRecord {
   readonly spec: CampaignAccessPointSpec;
   state: CampaignAccessPointState;
+  level: number;
   integrity: number;
   maxIntegrity: number;
   upgradeLevel: number;
   damageResistancePct: number;
+  containmentRating: number;
   repairingRemainingMs: number;
   repairingTotalMs: number;
   repairInitiatorSessionId: string;
@@ -165,16 +174,28 @@ interface DropshipRuntimeRecord {
 }
 
 const UNDER_ATTACK_DECAY_MS = 3500;
-const UPGRADE_DAMAGE_RESISTANCE_BY_LEVEL: readonly number[] = [0, 20, 35, 50];
+
+export interface CampaignPersistenceOptions {
+  readonly enabled: boolean;
+  readonly filePath?: string;
+  readonly profileKey?: string;
+}
 
 export class ServerCampaignSystem {
   private readonly groundEnemySystem: ServerGroundEnemySystem;
   private readonly hooks: ServerCampaignHooks;
   private worldSimulation: CampaignWorldSimulationBridge | null = null;
+  private persistenceStore: CampaignStateStore = new CampaignStateStore({ enabled: false });
+  private persistenceProfileKey: string = 'default';
 
   private active: boolean = false;
   private currentPhaseId: CampaignPhaseId = 'PHASE_1_HANGAR_KEY';
   private phases = new Map<CampaignPhaseId, PhaseRuntimeRecord>();
+
+  // Estados persistentes independientes de limpieza del hangar (autoridad de servidor)
+  private keyMissionCompleted: boolean = false;
+  private hangarCleared: boolean = false;
+  private hangarRespawnDisabled: boolean = false;
 
   // Objeto de misión real validado en servidor: Llave de acceso al Hangar
   private hangarKey: CampaignKeyItemSnapshot = {
@@ -221,6 +242,14 @@ export class ServerCampaignSystem {
     this.resetInternalState();
   }
 
+  public configurePersistence(options: CampaignPersistenceOptions): void {
+    this.persistenceStore = new CampaignStateStore({
+      enabled: options.enabled,
+      filePath: options.filePath,
+    });
+    this.persistenceProfileKey = options.profileKey?.trim() || 'default';
+  }
+
   public attachWorldSimulation(worldSim: CampaignWorldSimulationBridge): void {
     this.worldSimulation = worldSim;
   }
@@ -238,6 +267,9 @@ export class ServerCampaignSystem {
         completedAtMs: 0,
       });
     }
+    this.keyMissionCompleted = false;
+    this.hangarCleared = false;
+    this.hangarRespawnDisabled = false;
     this.hangarKey = {
       id: CAMPAIGN_HANGAR_KEY_ID,
       name: CAMPAIGN_HANGAR_KEY_NAME,
@@ -259,13 +291,16 @@ export class ServerCampaignSystem {
     this.dropshipWaveTimerMs = CAMPAIGN_DROPSHIP_CONFIG.firstWaveDelayMs;
     this.accessPoints.clear();
     for (const spec of CAMPAIGN_ACCESS_POINTS) {
+      const stats = computeAccessPointStatsForLevel(spec, CAMPAIGN_ACCESS_MIN_LEVEL);
       this.accessPoints.set(spec.id, {
         spec,
         state: 'INTACT',
-        integrity: spec.baseMaxIntegrity,
-        maxIntegrity: spec.baseMaxIntegrity,
-        upgradeLevel: 0,
-        damageResistancePct: 0,
+        level: stats.level,
+        integrity: stats.maxIntegrity,
+        maxIntegrity: stats.maxIntegrity,
+        upgradeLevel: stats.upgradeLevel,
+        damageResistancePct: stats.damageResistancePct,
+        containmentRating: stats.containmentRating,
         repairingRemainingMs: 0,
         repairingTotalMs: spec.repairDurationMs,
         repairInitiatorSessionId: '',
@@ -279,27 +314,181 @@ export class ServerCampaignSystem {
     this.rebuildAccessCaches();
   }
 
+  private exportPersistedRecord(): PersistedCampaignStateRecord {
+    const accessPointLevels: Record<string, number> = {};
+    const accessPointIntegrity: Record<string, number> = {};
+    this.accessPoints.forEach((ap, id) => {
+      accessPointLevels[id] = ap.level;
+      accessPointIntegrity[id] = Math.round(ap.integrity);
+    });
+    const phase1 = this.phases.get('PHASE_1_HANGAR_KEY');
+    const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR');
+    return {
+      version: 1,
+      campaignId: CAMPAIGN_ID_ACT_1,
+      keyMissionCompleted: this.keyMissionCompleted,
+      hangarCleared: this.hangarCleared,
+      hangarRespawnDisabled: this.hangarRespawnDisabled,
+      hangarKeyGranted: this.hangarKey.granted,
+      hangarDoorUnlocked: this.hangarDoorUnlocked,
+      hangarLiberated: this.hangarLiberated,
+      currentPhaseId: this.currentPhaseId,
+      phase1ValidKills: phase1?.progressCurrent ?? 0,
+      phase2HangarKills: phase2?.progressCurrent ?? 0,
+      accessPointLevels,
+      accessPointIntegrity,
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  private persistCurrentState(): void {
+    if (!this.persistenceStore.isEnabled()) return;
+    this.persistenceStore.save(this.exportPersistedRecord(), this.persistenceProfileKey);
+  }
+
+  private applyPersistedRecordIfPresent(): boolean {
+    if (!this.persistenceStore.isEnabled()) return false;
+    const loaded = this.persistenceStore.load(this.persistenceProfileKey);
+    if (!loaded) return false;
+
+    this.keyMissionCompleted = loaded.keyMissionCompleted;
+    this.hangarCleared = loaded.hangarCleared;
+    this.hangarRespawnDisabled =
+      loaded.hangarRespawnDisabled || (loaded.keyMissionCompleted && loaded.hangarCleared);
+
+    if (this.keyMissionCompleted || loaded.hangarKeyGranted) {
+      this.hangarKey = {
+        id: CAMPAIGN_HANGAR_KEY_ID,
+        name: CAMPAIGN_HANGAR_KEY_NAME,
+        granted: true,
+        grantedAtMs: loaded.updatedAtMs,
+        grantedBySessionId: 'PERSISTED',
+        unlockedDoorIds: [...CAMPAIGN_HANGAR_DOOR_IDS],
+      };
+      this.hangarDoorUnlocked = true;
+      const phase1 = this.phases.get('PHASE_1_HANGAR_KEY');
+      if (phase1) {
+        phase1.status = 'COMPLETED';
+        phase1.progressCurrent = CAMPAIGN_PHASE_1_REQUIRED_KILLS;
+        phase1.completedAtMs = loaded.updatedAtMs;
+      }
+    }
+
+    if (this.hangarCleared || loaded.hangarLiberated || this.hangarRespawnDisabled) {
+      this.hangarCleared = true;
+      this.hangarLiberated = true;
+      const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR');
+      if (phase2) {
+        phase2.status = 'COMPLETED';
+        phase2.progressCurrent = CAMPAIGN_HANGAR_INTRUDER_SPECS.length;
+        phase2.progressTarget = CAMPAIGN_HANGAR_INTRUDER_SPECS.length;
+        phase2.completedAtMs = loaded.updatedAtMs;
+      }
+    }
+
+    // Restaurar niveles 1..50 e integridad de cada acceso registrado
+    this.accessPoints.forEach((ap, id) => {
+      const savedLevel = loaded.accessPointLevels[id];
+      if (typeof savedLevel === 'number') {
+        const stats = computeAccessPointStatsForLevel(ap.spec, savedLevel);
+        ap.level = stats.level;
+        ap.upgradeLevel = stats.upgradeLevel;
+        ap.maxIntegrity = stats.maxIntegrity;
+        ap.damageResistancePct = stats.damageResistancePct;
+        ap.containmentRating = stats.containmentRating;
+        const savedIntegrity = loaded.accessPointIntegrity[id];
+        ap.integrity =
+          typeof savedIntegrity === 'number'
+            ? Math.max(0, Math.min(stats.maxIntegrity, savedIntegrity))
+            : stats.maxIntegrity;
+        if (ap.integrity <= 0) {
+          ap.state = 'BROKEN';
+        } else if (ap.integrity < ap.maxIntegrity) {
+          ap.state = 'DAMAGED';
+        } else {
+          ap.state = ap.level > CAMPAIGN_ACCESS_MIN_LEVEL ? 'UPGRADED' : 'INTACT';
+        }
+      }
+    });
+
+    if (this.hangarRespawnDisabled) {
+      this.currentPhaseId = 'PHASE_3_ACCESS_DEFENSE';
+      const phase3 = this.phases.get('PHASE_3_ACCESS_DEFENSE');
+      if (phase3) {
+        phase3.status = 'ACTIVE';
+        phase3.progressTarget = this.accessPoints.size;
+        phase3.progressCurrent = this.countSecuredAccessPoints();
+      }
+      this.groundEnemySystem.setHangarRespawnDisabled(true);
+      this.groundEnemySystem.setCampaignHangarCombatActive(false);
+    } else if (this.keyMissionCompleted) {
+      this.currentPhaseId = 'PHASE_2_LIBERATE_HANGAR';
+      const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR');
+      if (phase2) {
+        phase2.status = 'ACTIVE';
+      }
+    }
+
+    this.rebuildAccessCaches();
+    return true;
+  }
+
   /**
-   * Inicializa el esquema de campaña para una sala de estación (en fase WAITING, aún inactiva
-   * hasta que el anfitrión pulse START_MATCH).
+   * Inicializa el esquema de campaña para una sala de estación (en fase WAITING).
+   * Carga el estado persistente del servidor ANTES de que se activen generadores enemigos.
    */
   public initializeForStation(state: ArenaRoomState): void {
     this.resetInternalState();
+    this.applyPersistedRecordIfPresent();
+    this.groundEnemySystem.setHangarRespawnDisabled(this.hangarRespawnDisabled);
     this.groundEnemySystem.setCampaignHangarCombatActive(false);
     this.syncSchema(state);
   }
 
   /**
    * Inicia oficialmente la Campaña Online Cooperativa cuando comienza la partida (START_MATCH).
-   * Activa Fase 1 (Llave del Hangar), sella el Escudo Magnético Sur + compuertas del Hangar
-   * y despliega 3 enemigos espaciales en el espacio exterior frente a Aegis-Hex.
+   * Respeta el estado persistente cargado: si `keyMissionCompleted` y `hangarCleared` ya están
+   * completados, activa permanentemente `hangarRespawnDisabled` y NUNCA vuelve a generar
+   * enemigos en el Hangar.
    */
   public startCampaignForStation(state: ArenaRoomState): void {
     if (!state.stationLayoutActive) {
       return;
     }
     this.resetInternalState();
+    this.applyPersistedRecordIfPresent();
     this.active = true;
+
+    // Caso 1: Ambos hitos ya completados (o hangarRespawnDisabled persistente) -> NUNCA respawnear en Hangar
+    if (this.hangarRespawnDisabled || (this.keyMissionCompleted && this.hangarCleared)) {
+      this.keyMissionCompleted = true;
+      this.hangarCleared = true;
+      this.hangarRespawnDisabled = true;
+      this.hangarDoorUnlocked = true;
+      this.hangarLiberated = true;
+      this.currentPhaseId = 'PHASE_3_ACCESS_DEFENSE';
+      this.groundEnemySystem.setHangarRespawnDisabled(true);
+      this.groundEnemySystem.setCampaignHangarCombatActive(false);
+      this.dropshipWaveTimerMs = CAMPAIGN_DROPSHIP_CONFIG.firstWaveDelayMs;
+      this.updatePhase3Progress();
+      this.rebuildAccessCaches();
+      this.syncSchema(state);
+      return;
+    }
+
+    // Caso 2: Misión de la llave ya completada, pero Hangar aún pendiente de limpiar
+    if (this.keyMissionCompleted && !this.hangarCleared) {
+      this.currentPhaseId = 'PHASE_2_LIBERATE_HANGAR';
+      const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR')!;
+      phase2.status = 'ACTIVE';
+      phase2.progressCurrent = 0;
+      this.spawnPhase2HangarIntrudersIfAllowed(state);
+      this.rebuildAccessCaches();
+      this.syncSchema(state);
+      return;
+    }
+
+    // Caso 3: Inicio normal en Fase 1 (Llave del Hangar)
     this.currentPhaseId = 'PHASE_1_HANGAR_KEY';
     this.groundEnemySystem.setCampaignHangarCombatActive(false);
 
@@ -329,12 +518,55 @@ export class ServerCampaignSystem {
     this.syncSchema(state);
   }
 
+  private spawnPhase2HangarIntrudersIfAllowed(state: ArenaRoomState): void {
+    if (this.hangarRespawnDisabled || this.hangarCleared) {
+      this.groundEnemySystem.setHangarRespawnDisabled(true);
+      this.groundEnemySystem.setCampaignHangarCombatActive(false);
+      return;
+    }
+    this.assignedHangarThreatIds.clear();
+    this.defeatedHangarThreatIds.clear();
+    this.groundEnemySystem.setCampaignHangarCombatActive(true);
+
+    for (const intruderSpec of CAMPAIGN_HANGAR_INTRUDER_SPECS) {
+      const spawned = this.groundEnemySystem.spawnCampaignGroundEnemy(state, {
+        id: intruderSpec.id,
+        classId: intruderSpec.classId,
+        name: intruderSpec.name,
+        spawnX: intruderSpec.x,
+        spawnY: intruderSpec.y,
+        facingAngleRad: intruderSpec.facingAngleRad,
+        patrolWaypoints: intruderSpec.patrolWaypoints,
+        allowInsideHangar: true,
+      });
+      if (spawned) {
+        this.assignedHangarThreatIds.add(spawned.id);
+      }
+    }
+    const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR');
+    if (phase2) {
+      phase2.progressTarget = this.assignedHangarThreatIds.size;
+    }
+  }
+
   public isActive(): boolean {
     return this.active;
   }
 
   public getCurrentPhaseId(): CampaignPhaseId {
     return this.currentPhaseId;
+  }
+
+  public isKeyMissionCompleted(): boolean {
+    return this.keyMissionCompleted;
+  }
+
+  public isHangarCleared(): boolean {
+    return this.hangarCleared;
+  }
+
+  public isHangarRespawnDisabled(): boolean {
+    return this.hangarRespawnDisabled;
   }
 
   public isHangarKeyGranted(): boolean {
@@ -558,32 +790,24 @@ export class ServerCampaignSystem {
     };
     this.hangarDoorUnlocked = true;
 
-    // Activar Fase 2 y desplegar exactamente 5 invasores dentro del Hangar
-    this.currentPhaseId = 'PHASE_2_LIBERATE_HANGAR';
-    const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR')!;
-    phase2.status = 'ACTIVE';
-    phase2.progressCurrent = 0;
+    this.keyMissionCompleted = true;
 
-    this.assignedHangarThreatIds.clear();
-    this.defeatedHangarThreatIds.clear();
-    this.groundEnemySystem.setCampaignHangarCombatActive(true);
-
-    for (const intruderSpec of CAMPAIGN_HANGAR_INTRUDER_SPECS) {
-      const spawned = this.groundEnemySystem.spawnCampaignGroundEnemy(state, {
-        id: intruderSpec.id,
-        classId: intruderSpec.classId,
-        name: intruderSpec.name,
-        spawnX: intruderSpec.x,
-        spawnY: intruderSpec.y,
-        facingAngleRad: intruderSpec.facingAngleRad,
-        patrolWaypoints: intruderSpec.patrolWaypoints,
-        allowInsideHangar: true,
-      });
-      if (spawned) {
-        this.assignedHangarThreatIds.add(spawned.id);
-      }
+    // Si el Hangar ya fue limpiado anteriormente (persistido), habilitar hangarRespawnDisabled permanentemente
+    if (this.hangarCleared || this.hangarRespawnDisabled) {
+      this.hangarRespawnDisabled = true;
+      this.hangarLiberated = true;
+      this.currentPhaseId = 'PHASE_3_ACCESS_DEFENSE';
+      this.groundEnemySystem.setHangarRespawnDisabled(true);
+      this.groundEnemySystem.setCampaignHangarCombatActive(false);
+    } else {
+      // Activar Fase 2 y desplegar exactamente 5 invasores dentro del Hangar
+      this.currentPhaseId = 'PHASE_2_LIBERATE_HANGAR';
+      const phase2 = this.phases.get('PHASE_2_LIBERATE_HANGAR')!;
+      phase2.status = 'ACTIVE';
+      phase2.progressCurrent = 0;
+      this.spawnPhase2HangarIntrudersIfAllowed(state);
     }
-    phase2.progressTarget = this.assignedHangarThreatIds.size;
+    this.persistCurrentState();
 
     // Otorgar recompensa de Fase 1 a todos los jugadores conectados
     const p1Def = CAMPAIGN_PHASE_BY_ID.PHASE_1_HANGAR_KEY;
@@ -666,7 +890,13 @@ export class ServerCampaignSystem {
     phase2.progressCurrent = this.assignedHangarThreatIds.size;
     phase2.completedAtMs = nowMs;
 
+    this.hangarCleared = true;
     this.hangarLiberated = true;
+    // Regla obligatoria: cuando keyMissionCompleted y hangarCleared son verdaderos -> deshabilitar respawn permanentemente
+    if (this.keyMissionCompleted && this.hangarCleared) {
+      this.hangarRespawnDisabled = true;
+      this.groundEnemySystem.setHangarRespawnDisabled(true);
+    }
     // Asegurar permanentemente el Hangar: impide spawns espontáneos y nuevas oleadas dentro
     this.groundEnemySystem.setCampaignHangarCombatActive(false);
 
@@ -677,6 +907,7 @@ export class ServerCampaignSystem {
     phase3.progressTarget = this.accessPoints.size;
     phase3.progressCurrent = this.countSecuredAccessPoints();
     this.dropshipWaveTimerMs = CAMPAIGN_DROPSHIP_CONFIG.firstWaveDelayMs;
+    this.persistCurrentState();
 
     // Recompensar a todos los jugadores conectados por liberar el Hangar
     const p2Def = CAMPAIGN_PHASE_BY_ID.PHASE_2_LIBERATE_HANGAR;
@@ -1153,9 +1384,10 @@ export class ServerCampaignSystem {
     }
 
     const safeDamage = Math.max(1, Math.round(rawDamage));
+    const containmentScale = 1 / Math.max(1, ap.containmentRating * 0.55 + 0.45);
     const mitigated = Math.max(
       1,
-      Math.round(safeDamage * (1 - ap.damageResistancePct / 100))
+      Math.round(safeDamage * (1 - ap.damageResistancePct / 100) * containmentScale)
     );
     const wasUnderAttack = ap.underAttack;
 
@@ -1361,22 +1593,23 @@ export class ServerCampaignSystem {
       return false;
     }
 
+    const curStats = computeAccessPointStatsForLevel(ap.spec, ap.level);
     if (
-      player.economy.parts < ap.spec.repairPartsCost ||
-      player.economy.modules < ap.spec.repairModulesCost
+      player.economy.parts < curStats.repairPartsCost ||
+      player.economy.modules < curStats.repairModulesCost
     ) {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'STATION',
         accepted: false,
-        message: `Recursos insuficientes para reparar ${ap.spec.code} (${ap.spec.repairPartsCost} Pzs. y ${ap.spec.repairModulesCost} Mód.).`,
+        message: `Recursos insuficientes para reparar ${ap.spec.code} (${curStats.repairPartsCost} Pzs. y ${curStats.repairModulesCost} Mód.).`,
       });
       return false;
     }
 
-    player.economy.parts -= ap.spec.repairPartsCost;
-    player.economy.modules -= ap.spec.repairModulesCost;
-    player.economy.totalPartsSpent += ap.spec.repairPartsCost;
-    player.economy.totalModulesSpent += ap.spec.repairModulesCost;
+    player.economy.parts -= curStats.repairPartsCost;
+    player.economy.modules -= curStats.repairModulesCost;
+    player.economy.totalPartsSpent += curStats.repairPartsCost;
+    player.economy.totalModulesSpent += curStats.repairModulesCost;
 
     ap.state = 'REPAIRING';
     ap.repairingTotalMs = ap.spec.repairDurationMs;
@@ -1388,7 +1621,7 @@ export class ServerCampaignSystem {
     this.hooks.onActionFeedback(player.sessionId, {
       scope: 'STATION',
       accepted: true,
-      message: `Reparando ${ap.spec.name} (${ap.spec.code})... (-${ap.spec.repairPartsCost} Pzs., -${ap.spec.repairModulesCost} Mód.).`,
+      message: `Reparando ${ap.spec.name} (${ap.spec.code})... (-${curStats.repairPartsCost} Pzs., -${curStats.repairModulesCost} Mód.).`,
     });
     return true;
   }
@@ -1426,11 +1659,12 @@ export class ServerCampaignSystem {
       return false;
     }
 
-    if (ap.upgradeLevel >= ap.spec.maxUpgradeLevel) {
+    // Validación estricta en servidor: nivel máximo 50 (rechazar cualquier intento 50 -> 51)
+    if (ap.level >= CAMPAIGN_ACCESS_MAX_LEVEL) {
       this.hooks.onActionFeedback(player.sessionId, {
         scope: 'STATION',
         accepted: false,
-        message: `${ap.spec.name} ya alcanzó el nivel máximo de refuerzo (Nv.${ap.spec.maxUpgradeLevel}).`,
+        message: `${ap.spec.name} ya alcanzó el nivel máximo permitido (Nv.${CAMPAIGN_ACCESS_MAX_LEVEL}/${CAMPAIGN_ACCESS_MAX_LEVEL}).`,
       });
       return false;
     }
@@ -1444,8 +1678,9 @@ export class ServerCampaignSystem {
       return false;
     }
 
-    const costParts = ap.spec.upgradePartsCost + ap.upgradeLevel * 10;
-    const costModules = ap.spec.upgradeModulesCost + ap.upgradeLevel * 6;
+    const currentStats = computeAccessPointStatsForLevel(ap.spec, ap.level);
+    const costParts = currentStats.upgradePartsCost;
+    const costModules = currentStats.upgradeModulesCost;
     if (
       player.economy.parts < costParts ||
       player.economy.modules < costModules
@@ -1463,20 +1698,21 @@ export class ServerCampaignSystem {
     player.economy.totalPartsSpent += costParts;
     player.economy.totalModulesSpent += costModules;
 
-    ap.upgradeLevel += 1;
-    ap.maxIntegrity =
-      ap.spec.baseMaxIntegrity + ap.upgradeLevel * ap.spec.upgradeIntegrityBonus;
-    ap.integrity = ap.maxIntegrity;
-    ap.damageResistancePct =
-      UPGRADE_DAMAGE_RESISTANCE_BY_LEVEL[
-        Math.min(ap.upgradeLevel, UPGRADE_DAMAGE_RESISTANCE_BY_LEVEL.length - 1)
-      ] ?? 50;
+    const nextLevel = Math.min(CAMPAIGN_ACCESS_MAX_LEVEL, ap.level + 1);
+    const nextStats = computeAccessPointStatsForLevel(ap.spec, nextLevel);
+    ap.level = nextStats.level;
+    ap.upgradeLevel = nextStats.upgradeLevel;
+    ap.maxIntegrity = nextStats.maxIntegrity;
+    ap.integrity = nextStats.maxIntegrity;
+    ap.damageResistancePct = nextStats.damageResistancePct;
+    ap.containmentRating = nextStats.containmentRating;
     ap.state = 'UPGRADED';
     ap.underAttack = false;
     ap.attackerIds.clear();
 
     this.updatePhase3Progress();
     this.rebuildAccessCaches();
+    this.persistCurrentState();
     this.dirtySync = true;
     this.syncSchema(state);
 
@@ -1486,12 +1722,12 @@ export class ServerCampaignSystem {
       x: ap.spec.x,
       y: ap.spec.y,
       colorHex: '#38bdf8',
-      label: `MEJORADO Nv.${ap.upgradeLevel}: ${ap.spec.code}`,
+      label: `MEJORADO Nv.${ap.level}/${CAMPAIGN_ACCESS_MAX_LEVEL}: ${ap.spec.code}`,
     });
     this.hooks.onActionFeedback(player.sessionId, {
       scope: 'STATION',
       accepted: true,
-      message: `${ap.spec.name} reforzado a Nv.${ap.upgradeLevel} (${ap.maxIntegrity} HP, ${ap.damageResistancePct}% resistencia).`,
+      message: `${ap.spec.name} reforzado a Nv.${ap.level}/${CAMPAIGN_ACCESS_MAX_LEVEL} (${ap.maxIntegrity} HP, ${ap.damageResistancePct}% resistencia, contención ${ap.containmentRating}x).`,
     });
     return true;
   }
@@ -1555,10 +1791,11 @@ export class ServerCampaignSystem {
           this.dirtySync = true;
           if (ap.repairingRemainingMs <= 0) {
             ap.integrity = ap.maxIntegrity;
-            ap.state = ap.upgradeLevel > 0 ? 'UPGRADED' : 'INTACT';
+            ap.state = ap.level > CAMPAIGN_ACCESS_MIN_LEVEL ? 'UPGRADED' : 'INTACT';
             ap.underAttack = false;
             ap.attackerIds.clear();
             accessCachesDirty = true;
+            this.persistCurrentState();
 
             this.hooks.onCombatEvent({
               kind: 'CAMPAIGN_ACCESS_REPAIRED',
@@ -1680,9 +1917,28 @@ export class ServerCampaignSystem {
     return this.buildAccessPointSnapshot(ap);
   }
 
+  private resolveEntryGeometry(spec: CampaignAccessPointSpec): AxisAlignedRect {
+    if (spec.hullOpeningRect) {
+      return spec.hullOpeningRect;
+    }
+    if (spec.doorId) {
+      const door = STATION_INTERIOR_DOORS.find((d) => d.id === spec.doorId);
+      if (door) {
+        return door.leafRect;
+      }
+    }
+    return {
+      minX: spec.x - 24,
+      maxX: spec.x + 24,
+      minY: spec.y - 24,
+      maxY: spec.y + 24,
+    };
+  }
+
   private buildAccessPointSnapshot(
     ap: AccessPointRuntimeRecord
   ): CampaignAccessPointSnapshot {
+    const stats = computeAccessPointStatsForLevel(ap.spec, ap.level);
     const repairProgressPct =
       ap.state === 'REPAIRING' && ap.repairingTotalMs > 0
         ? Math.min(
@@ -1697,6 +1953,9 @@ export class ServerCampaignSystem {
             )
           )
         : 0;
+    const roundedHp = Math.round(ap.integrity);
+    const roundedMaxHp = Math.round(ap.maxIntegrity);
+    const allowsEnemyEntry = ap.state === 'BROKEN';
 
     return {
       id: ap.spec.id,
@@ -1705,22 +1964,30 @@ export class ServerCampaignSystem {
       kind: ap.spec.kind,
       sectorLabel: ap.spec.sectorLabel,
       state: ap.state,
-      integrity: Math.round(ap.integrity),
-      maxIntegrity: Math.round(ap.maxIntegrity),
+      level: ap.level,
+      maxLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
+      hp: roundedHp,
+      maxHp: roundedMaxHp,
+      integrity: roundedHp,
+      maxIntegrity: roundedMaxHp,
       integrityPct: Math.round((ap.integrity / Math.max(1, ap.maxIntegrity)) * 100),
       upgradeLevel: ap.upgradeLevel,
-      maxUpgradeLevel: ap.spec.maxUpgradeLevel,
+      maxUpgradeLevel: stats.maxUpgradeLevel,
       damageResistancePct: ap.damageResistancePct,
+      containmentRating: ap.containmentRating,
+      isLocked: !allowsEnemyEntry,
+      allowsEnemyEntry,
+      entryGeometry: this.resolveEntryGeometry(ap.spec),
       repairProgressPct,
       underAttack: ap.underAttack,
       lastAttackedAtMs: ap.lastAttackedAtMs,
       attackerCount: ap.attackerIds.size,
       x: ap.spec.x,
       y: ap.spec.y,
-      repairPartsCost: ap.spec.repairPartsCost,
-      repairModulesCost: ap.spec.repairModulesCost,
-      upgradePartsCost: ap.spec.upgradePartsCost + ap.upgradeLevel * 10,
-      upgradeModulesCost: ap.spec.upgradeModulesCost + ap.upgradeLevel * 6,
+      repairPartsCost: stats.repairPartsCost,
+      repairModulesCost: stats.repairModulesCost,
+      upgradePartsCost: stats.upgradePartsCost,
+      upgradeModulesCost: stats.upgradeModulesCost,
     };
   }
 
@@ -1733,6 +2000,9 @@ export class ServerCampaignSystem {
     state.campaign.campaignId = CAMPAIGN_ID_ACT_1;
     state.campaign.currentPhaseId = this.currentPhaseId;
     state.campaign.currentPhaseOrder = currentDef?.order ?? 1;
+    state.campaign.keyMissionCompleted = this.keyMissionCompleted;
+    state.campaign.hangarCleared = this.hangarCleared;
+    state.campaign.hangarRespawnDisabled = this.hangarRespawnDisabled;
     state.campaign.hangarKeyGranted = this.hangarKey.granted;
     state.campaign.hangarDoorUnlocked = this.hangarDoorUnlocked;
     state.campaign.hangarLiberated = this.hangarLiberated;
@@ -1761,11 +2031,11 @@ export class ServerCampaignSystem {
     state.campaign.phasesJson = JSON.stringify(phaseSnapshots);
 
     const apSnapshots: CampaignAccessPointSnapshot[] = [];
+    this.accessPoints.forEach((ap) => {
+      apSnapshots.push(this.buildAccessPointSnapshot(ap));
+    });
     const dropshipSnapshots: CampaignDropshipSnapshot[] = [];
     if (this.currentPhaseId === 'PHASE_3_ACCESS_DEFENSE') {
-      this.accessPoints.forEach((ap) => {
-        apSnapshots.push(this.buildAccessPointSnapshot(ap));
-      });
       this.dropships.forEach((d) => {
         dropshipSnapshots.push(this.buildDropshipSnapshot(d));
       });

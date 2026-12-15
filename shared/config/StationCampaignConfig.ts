@@ -116,6 +116,70 @@ export interface CampaignAccessPointSpec {
   readonly patrolRoute: ReadonlyArray<{ readonly x: number; readonly y: number }>;
 }
 
+export const CAMPAIGN_ACCESS_MIN_LEVEL = 1;
+export const CAMPAIGN_ACCESS_MAX_LEVEL = 50;
+
+export interface CampaignAccessPointLevelStats {
+  readonly level: number;
+  readonly maxLevel: number;
+  readonly upgradeLevel: number;
+  readonly maxUpgradeLevel: number;
+  readonly maxIntegrity: number;
+  readonly damageResistancePct: number;
+  readonly containmentRating: number;
+  readonly repairPartsCost: number;
+  readonly repairModulesCost: number;
+  readonly upgradePartsCost: number;
+  readonly upgradeModulesCost: number;
+}
+
+/**
+ * Calcula de forma determinista la durabilidad, resistencia, capacidad de contención
+ * y costes de reparación/mejora de un acceso de la estación para cualquier nivel 1..50.
+ */
+export function computeAccessPointStatsForLevel(
+  spec: CampaignAccessPointSpec,
+  rawLevel: number
+): CampaignAccessPointLevelStats {
+  const level = Math.max(
+    CAMPAIGN_ACCESS_MIN_LEVEL,
+    Math.min(CAMPAIGN_ACCESS_MAX_LEVEL, Math.floor(rawLevel))
+  );
+  const upgradeSteps = level - CAMPAIGN_ACCESS_MIN_LEVEL;
+  const maxUpgradeSteps = CAMPAIGN_ACCESS_MAX_LEVEL - CAMPAIGN_ACCESS_MIN_LEVEL;
+  const perLevelHpBonus = Math.max(40, Math.round(spec.upgradeIntegrityBonus * 0.6));
+  const maxIntegrity = Math.round(spec.baseMaxIntegrity + upgradeSteps * perLevelHpBonus);
+  const damageResistancePct =
+    upgradeSteps === 0
+      ? 0
+      : Math.min(78, Math.round((upgradeSteps / maxUpgradeSteps) * 78 * 10) / 10);
+  const containmentRating =
+    Math.round((1 + (upgradeSteps / maxUpgradeSteps) * 3.5) * 100) / 100;
+  const repairPartsCost = Math.round(spec.repairPartsCost + upgradeSteps * 1.5);
+  const repairModulesCost = Math.round(spec.repairModulesCost + upgradeSteps * 1.0);
+  const atMaxLevel = level >= CAMPAIGN_ACCESS_MAX_LEVEL;
+  const upgradePartsCost = atMaxLevel
+    ? 0
+    : Math.round(spec.upgradePartsCost + upgradeSteps * 6);
+  const upgradeModulesCost = atMaxLevel
+    ? 0
+    : Math.round(spec.upgradeModulesCost + upgradeSteps * 4);
+
+  return {
+    level,
+    maxLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
+    upgradeLevel: upgradeSteps,
+    maxUpgradeLevel: maxUpgradeSteps,
+    maxIntegrity,
+    damageResistancePct,
+    containmentRating,
+    repairPartsCost,
+    repairModulesCost,
+    upgradePartsCost,
+    upgradeModulesCost,
+  };
+}
+
 export interface CampaignAccessPointSnapshot {
   readonly id: string;
   readonly code: string;
@@ -123,12 +187,20 @@ export interface CampaignAccessPointSnapshot {
   readonly kind: CampaignAccessPointKind;
   readonly sectorLabel: string;
   readonly state: CampaignAccessPointState;
+  readonly level: number;
+  readonly maxLevel: number;
+  readonly hp: number;
+  readonly maxHp: number;
   readonly integrity: number;
   readonly maxIntegrity: number;
   readonly integrityPct: number;
   readonly upgradeLevel: number;
   readonly maxUpgradeLevel: number;
   readonly damageResistancePct: number;
+  readonly containmentRating: number;
+  readonly isLocked: boolean;
+  readonly allowsEnemyEntry: boolean;
+  readonly entryGeometry: AxisAlignedRect;
   readonly repairProgressPct: number;
   readonly underAttack: boolean;
   readonly lastAttackedAtMs: number;
@@ -185,6 +257,9 @@ export interface CampaignHudStateSnapshot {
   readonly campaignId: string;
   readonly currentPhaseId: CampaignPhaseId;
   readonly currentPhaseOrder: number;
+  readonly keyMissionCompleted: boolean;
+  readonly hangarCleared: boolean;
+  readonly hangarRespawnDisabled: boolean;
   readonly hangarKeyGranted: boolean;
   readonly hangarDoorUnlocked: boolean;
   readonly hangarLiberated: boolean;
@@ -550,7 +625,7 @@ export const CAMPAIGN_ACCESS_POINTS: readonly CampaignAccessPointSpec[] = [
     interactRadiusPx: 145,
     baseMaxIntegrity: 240,
     upgradeIntegrityBonus: 110,
-    maxUpgradeLevel: 3,
+    maxUpgradeLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
     repairDurationMs: 2200,
     repairPartsCost: 12,
     repairModulesCost: 6,
@@ -579,7 +654,7 @@ export const CAMPAIGN_ACCESS_POINTS: readonly CampaignAccessPointSpec[] = [
     interactRadiusPx: 145,
     baseMaxIntegrity: 240,
     upgradeIntegrityBonus: 110,
-    maxUpgradeLevel: 3,
+    maxUpgradeLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
     repairDurationMs: 2200,
     repairPartsCost: 12,
     repairModulesCost: 6,
@@ -608,7 +683,7 @@ export const CAMPAIGN_ACCESS_POINTS: readonly CampaignAccessPointSpec[] = [
     interactRadiusPx: 165,
     baseMaxIntegrity: 260,
     upgradeIntegrityBonus: 120,
-    maxUpgradeLevel: 3,
+    maxUpgradeLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
     repairDurationMs: 2400,
     repairPartsCost: 14,
     repairModulesCost: 8,
@@ -639,7 +714,7 @@ export const CAMPAIGN_ACCESS_POINTS: readonly CampaignAccessPointSpec[] = [
     interactRadiusPx: 165,
     baseMaxIntegrity: 260,
     upgradeIntegrityBonus: 120,
-    maxUpgradeLevel: 3,
+    maxUpgradeLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
     repairDurationMs: 2400,
     repairPartsCost: 14,
     repairModulesCost: 8,
@@ -670,7 +745,7 @@ export const CAMPAIGN_ACCESS_POINTS: readonly CampaignAccessPointSpec[] = [
     interactRadiusPx: 165,
     baseMaxIntegrity: 220,
     upgradeIntegrityBonus: 100,
-    maxUpgradeLevel: 3,
+    maxUpgradeLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
     repairDurationMs: 2000,
     repairPartsCost: 10,
     repairModulesCost: 6,
@@ -700,7 +775,7 @@ export const CAMPAIGN_ACCESS_POINTS: readonly CampaignAccessPointSpec[] = [
     interactRadiusPx: 165,
     baseMaxIntegrity: 220,
     upgradeIntegrityBonus: 100,
-    maxUpgradeLevel: 3,
+    maxUpgradeLevel: CAMPAIGN_ACCESS_MAX_LEVEL,
     repairDurationMs: 2000,
     repairPartsCost: 10,
     repairModulesCost: 6,
@@ -851,6 +926,9 @@ export const INITIAL_CAMPAIGN_HUD_STATE: CampaignHudStateSnapshot = {
   campaignId: CAMPAIGN_ID_ACT_1,
   currentPhaseId: 'PHASE_1_HANGAR_KEY',
   currentPhaseOrder: 1,
+  keyMissionCompleted: false,
+  hangarCleared: false,
+  hangarRespawnDisabled: false,
   hangarKeyGranted: false,
   hangarDoorUnlocked: false,
   hangarLiberated: false,

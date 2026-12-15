@@ -147,10 +147,12 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
       ap.state === 'DAMAGED' ||
       ap.state === 'BROKEN' ||
       ap.integrityPct < 100;
+    const currentLevel = ap.level ?? ap.upgradeLevel + 1;
+    const maxLevel = ap.maxLevel ?? 50;
     const canUpgrade =
       ap.state !== 'BROKEN' &&
       ap.state !== 'REPAIRING' &&
-      ap.upgradeLevel < ap.maxUpgradeLevel;
+      currentLevel < maxLevel;
     const hasUpgradeFunds =
       playerModules >= ap.upgradeModulesCost &&
       playerParts >= ap.upgradePartsCost;
@@ -191,9 +193,7 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
           >
             {ap.state === 'REPAIRING'
               ? `${ap.repairProgressPct}%`
-              : ap.state === 'UPGRADED'
-                ? `Nv.${ap.upgradeLevel}`
-                : meta.label}
+              : `Nv.${currentLevel}/${maxLevel}`}
           </span>
         </div>
 
@@ -212,7 +212,11 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
           </span>
         </div>
 
-        <div className="mt-1.5 flex items-center justify-end gap-1">
+        <div className="mt-1.5 flex items-center justify-between gap-1">
+          <span className="text-[9px] font-mono-tabular text-slate-400">
+            {ap.allowsEnemyEntry ? 'ABIERTO' : 'SELLADO'} · {ap.damageResistancePct}% RES
+          </span>
+          <div className="flex items-center gap-1">
           {canRepair && ap.state !== 'REPAIRING' && (
             <button
               type="button"
@@ -232,7 +236,7 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
             <button
               type="button"
               disabled={!hasUpgradeFunds}
-              title={`Mejorar resistencia (${ap.upgradeModulesCost} Mód · ${ap.upgradePartsCost} Pz)`}
+              title={`Mejorar a Nv.${currentLevel + 1}/${maxLevel} (${ap.upgradeModulesCost} Mód · ${ap.upgradePartsCost} Pz)`}
               onClick={() =>
                 onCampaignAction({
                   action: 'UPGRADE_ACCESS_POINT',
@@ -251,6 +255,12 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
               </span>
             </button>
           )}
+          {!canUpgrade && currentLevel >= maxLevel && (
+            <span className="text-[9px] font-mono-tabular font-semibold text-cyan-300">
+              MAX
+            </span>
+          )}
+          </div>
         </div>
       </div>
     );

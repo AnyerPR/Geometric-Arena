@@ -9,6 +9,7 @@ import {
   STATION_EXPANSION_PORTS,
   STATION_HULL_RECT,
   STATION_INTERIOR_DOORS,
+  STATION_INTERIOR_SOLID_BLOCKS,
   STATION_INTERIOR_TURRETS,
   STATION_MEDICAL_PODS,
   STATION_ROOMS,
@@ -655,6 +656,36 @@ export class SpaceStationRenderer {
           break;
         }
       }
+    }
+
+    // Bloques sólidos interiores (coberturas blindadas, pilares estructurales y barricadas tácticas)
+    for (const block of STATION_INTERIOR_SOLID_BLOCKS) {
+      const { minX, maxX, minY, maxY } = block.rect;
+      const w = maxX - minX;
+      const h = maxY - minY;
+      const fillCol =
+        block.kind === 'STRUCTURAL_PILLAR'
+          ? 0x1e293b
+          : block.kind === 'ARMORED_BARRICADE'
+            ? 0x262f3f
+            : 0x1c2836;
+      const strokeCol =
+        block.kind === 'STRUCTURAL_PILLAR'
+          ? 0x64748b
+          : block.kind === 'ARMORED_BARRICADE'
+            ? 0xf59e0b
+            : 0x38bdf8;
+      g.fillStyle(fillCol, 0.98);
+      g.fillRect(minX, minY, w, h);
+      g.lineStyle(2, strokeCol, 0.82);
+      g.strokeRect(minX, minY, w, h);
+      g.lineStyle(1, strokeCol, 0.28);
+      g.beginPath();
+      g.moveTo(minX + 6, minY + 6);
+      g.lineTo(maxX - 6, maxY - 6);
+      g.moveTo(maxX - 6, minY + 6);
+      g.lineTo(minX + 6, maxY - 6);
+      g.strokePath();
     }
 
     // Marcos fijos en los extremos de cada abertura de las 30 puertas interiores
