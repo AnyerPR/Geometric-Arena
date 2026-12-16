@@ -210,6 +210,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 
   return (
     <div
+      data-touch-combat-control="true"
       aria-label="Controles táctiles de movimiento, apuntado y habilidades"
       className="pointer-events-none fixed inset-0 z-15 select-none"
     >

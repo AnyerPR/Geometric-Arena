@@ -48,6 +48,7 @@ import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
 import { CampaignHudOverlay } from './components/CampaignHudOverlay';
+import { uiAudioController } from './game/systems/UiAudioController';
 import {
   type PilotWeaponSlotId,
 } from '../shared/config/PilotCombatConfig';
@@ -1192,11 +1193,114 @@ export default function App() {
     };
   }, [sessionMode, isInMainMenu]);
 
-  // Sincronizar estado de silencio de audio tanto en modo OFFLINE como en ONLINE_COOP
+  // Sincronizar estado de silencio de audio tanto en modo OFFLINE, ONLINE_COOP como en la UI global
   useEffect(() => {
     sceneRef.current?.setAudioMuted(isAudioMuted);
     onlineSceneRef.current?.setAudioMuted(isAudioMuted);
+    uiAudioController.setMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode, isInMainMenu]);
+
+  // Instalar sonidos globales de botones de UI y desbloqueo de música del menú
+  useEffect(() => {
+    return uiAudioController.installGlobalInteractionListeners();
+  }, []);
+
+  // Música de piano en bucle para el Menú Principal y la sala de espera (WAITING)
+  useEffect(() => {
+    const shouldPlayMenuMusic =
+      isInMainMenu ||
+      (sessionMode === 'ONLINE_COOP' && onlineSession.phase === 'WAITING');
+    uiAudioController.setMenuMusicActive(shouldPlayMenuMusic);
+  }, [isInMainMenu, sessionMode, onlineSession.phase]);
+
+  // Sonido de apertura de ventana/panel (pop-up) al abrir modales o terminales de estación
+  const prevOpenModalCountRef = useRef<number>(0);
+  useEffect(() => {
+    const openCount =
+      (showOnlineModal ? 1 : 0) +
+      (showAccountModal ? 1 : 0) +
+      (showEvolutionTree ? 1 : 0) +
+      (showControlsGuide ? 1 : 0) +
+      (showMobileMenu ? 1 : 0) +
+      (showOnlineSquadPanel ? 1 : 0) +
+      (showReturnToMainMenuConfirm ? 1 : 0) +
+      (telemetry.economy.activeStationModal !== null ? 1 : 0) +
+      (onlineExtras.activeStationTerminal !== null ? 1 : 0);
+    if (openCount > prevOpenModalCountRef.current) {
+      uiAudioController.playPopupOpen();
+    }
+    prevOpenModalCountRef.current = openCount;
+  }, [
+    showOnlineModal,
+    showAccountModal,
+    showEvolutionTree,
+    showControlsGuide,
+    showMobileMenu,
+    showOnlineSquadPanel,
+    showReturnToMainMenuConfirm,
+    telemetry.economy.activeStationModal,
+    onlineExtras.activeStationTerminal,
+  ]);
+
+  // Sonido de subida de nivel (Level Up) en partidas activas de Aegis-Hex (Online y Offline)
+  const prevOnlineLevelRef = useRef<number>(1);
+  useEffect(() => {
+    if (isInMainMenu || sessionMode !== 'ONLINE_COOP') {
+      prevOnlineLevelRef.current = 1;
+      return;
+    }
+    if (telemetry.level > prevOnlineLevelRef.current && prevOnlineLevelRef.current >= 1) {
+      uiAudioController.playLevelUp();
+    }
+    prevOnlineLevelRef.current = telemetry.level;
+  }, [telemetry.level, isInMainMenu, sessionMode]);
+
+  // Sonido de éxito / rechazo en feedback de evolución y acciones autoritativas de estación
+  useEffect(() => {
+    if (!evolutionTreeFeedback) return;
+    if (evolutionTreeFeedback.kind === 'SUCCESS') {
+      uiAudioController.playSuccess();
+    } else {
+      uiAudioController.playDiscard();
+    }
+  }, [evolutionTreeFeedback]);
+
+  useEffect(() => {
+    return onlineRoomService.subscribeActionFeedback((feedback) => {
+      if (feedback.accepted) {
+        uiAudioController.playSuccess();
+      } else {
+        uiAudioController.playDiscard();
+      }
+    });
+  }, []);
+
+  // Sonido de notificación de texto para avisos de campaña, sala y copiado de código
+  const prevCampaignBannerSeqRef = useRef<number>(0);
+  useEffect(() => {
+    const seq = onlineSession.campaign.lastBanner?.seq ?? 0;
+    if (seq > 0 && seq !== prevCampaignBannerSeqRef.current) {
+      uiAudioController.playNotification();
+    }
+    prevCampaignBannerSeqRef.current = seq;
+  }, [onlineSession.campaign.lastBanner?.seq]);
+
+  const prevNoticeMessageRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      onlineSession.noticeMessage &&
+      onlineSession.noticeMessage !== prevNoticeMessageRef.current
+    ) {
+      uiAudioController.playNotification();
+    }
+    prevNoticeMessageRef.current = onlineSession.noticeMessage;
+  }, [onlineSession.noticeMessage]);
+
+  useEffect(() => {
+    if (copiedRoomCode) {
+      uiAudioController.playNotification();
+    }
+  }, [copiedRoomCode]);
 
   // Suscripción al servicio de cuentas propias y verificación inicial de estado del servidor
   useEffect(() => {

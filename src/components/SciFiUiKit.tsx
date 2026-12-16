@@ -34,6 +34,7 @@ export const UiIcon: React.FC<UiIconProps> = ({
       src={UI_ICON_ASSETS[name]}
       alt={alt}
       aria-hidden={alt === ''}
+      data-ui-hover="true"
       referrerPolicy="no-referrer"
       draggable={false}
       width={size}
@@ -89,6 +90,7 @@ export const GreenBadgeIcon: React.FC<GreenBadgeIconProps> = ({
       src={GREEN_PACK_BADGE_ICONS[name]}
       alt={alt}
       aria-hidden={alt === ''}
+      data-ui-hover="true"
       referrerPolicy="no-referrer"
       draggable={false}
       width={size}

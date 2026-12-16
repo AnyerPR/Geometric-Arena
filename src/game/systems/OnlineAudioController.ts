@@ -330,10 +330,9 @@ export class OnlineAudioController {
       }
 
       case 'EVOLUTION_CONFIRMED': {
-        const vol = isLocal ? 0.72 : 0.38 * spatialGain;
-        if (!this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
+        const vol = isLocal ? 0.68 : 0.36 * spatialGain;
+        if (!this.tryPlayKey(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, {
           volume: vol,
-          detune: 180,
         })) {
           this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
             volume: vol * 0.8,
@@ -526,9 +525,8 @@ export class OnlineAudioController {
 
       case 'STATION_USED': {
         if (isLocal) {
-          this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
-            volume: 0.55,
-            detune: 320,
+          this.tryPlayKey(TANK_AUDIO_ASSETS.UI_CONFIRM.key, {
+            volume: 0.56,
           });
         }
         return;
@@ -568,17 +566,16 @@ export class OnlineAudioController {
       }
 
       case 'INVASION_PHASE_CHANGED': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
-          volume: 0.52,
-          detune: -240,
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_TEXT_NOTIFICATION.key, {
+          volume: 0.56,
         });
         return;
       }
 
       case 'INVASION_BREACH_WARNING': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_ABILITY_CHARGE.key, {
-          volume: 0.56,
-          detune: 180,
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_TEXT_NOTIFICATION.key, {
+          volume: 0.6,
+          detune: -120,
         });
         return;
       }
@@ -619,34 +616,30 @@ export class OnlineAudioController {
       case 'CONTRACT_COMPLETED':
       case 'OPERATION_PHASE_COMPLETED':
       case 'OPERATION_COMPLETED': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
-          volume: 0.62,
-          detune: 240,
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_SUCCESS_NOTIFICATION.key, {
+          volume: 0.58,
         });
         return;
       }
 
       case 'REPUTATION_RANK_UP': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
-          volume: 0.72,
-          detune: 420,
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, {
+          volume: 0.64,
         });
         return;
       }
 
       case 'CAMPAIGN_KEY_OBTAINED':
       case 'CAMPAIGN_DOOR_UNLOCKED': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
-          volume: 0.74,
-          detune: 320,
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_SUCCESS_NOTIFICATION.key, {
+          volume: 0.64,
         });
         return;
       }
 
       case 'CAMPAIGN_PHASE_COMPLETED': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, {
-          volume: 0.85,
-          detune: 140,
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_SUCCESS_NOTIFICATION.key, {
+          volume: 0.7,
         });
         return;
       }
@@ -662,9 +655,8 @@ export class OnlineAudioController {
 
       case 'CAMPAIGN_ACCESS_REPAIRED':
       case 'CAMPAIGN_ACCESS_UPGRADED': {
-        this.tryPlayKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+        this.tryPlayKey(TANK_AUDIO_ASSETS.UI_CONFIRM.key, {
           volume: 0.56,
-          detune: event.kind === 'CAMPAIGN_ACCESS_UPGRADED' ? 420 : 240,
         });
         return;
       }

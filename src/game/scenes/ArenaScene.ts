@@ -396,11 +396,12 @@ export class ArenaScene extends Phaser.Scene {
     // 8. Inicializar sistema modular de proyectiles
     this.projectileSystem = new ProjectileSystem(this, ARENA_CONFIG);
 
-    // Conectar eventos de subida de nivel de ExperienceSystem con EvolutionSystem
+    // Conectar eventos de subida de nivel de ExperienceSystem con EvolutionSystem y audio de subida de nivel
     this.unsubscribeLevelUp = this.experienceSystem.subscribeToLevelUp(
       (levelUpEvent) => {
         if (!this.healthSystem.isDefeated()) {
           this.evolutionSystem.handleLevelReached(levelUpEvent.newLevel);
+          this.playSoloSafeAudio(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, 0.56);
         }
       }
     );

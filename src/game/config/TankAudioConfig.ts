@@ -138,6 +138,57 @@ export const TANK_AUDIO_ASSETS = {
     key: 'pilot-melee-finisher-sfx',
     url: 'assets/aistudio/floraphonic-punch-3-166696_batazo_final__81429463.mp3',
   },
+  UI_POPUP_OPEN: {
+    key: 'ui-popup-open-sfx',
+    url: 'assets/aistudio/chisper-ui-pop-up-open-634801_806b6e38.mp3',
+  },
+  UI_DIGITAL_CLICK: {
+    key: 'ui-digital-click-sfx',
+    url: 'assets/aistudio/creatorshome-digital-click-357350_293d8433.mp3',
+  },
+  UI_TEXT_NOTIFICATION: {
+    key: 'ui-text-notification-sfx',
+    url: 'assets/aistudio/freesound_community-text-notification-96707_7046a5bc.mp3',
+  },
+  UI_CONFIRM: {
+    key: 'ui-confirm-sfx',
+    url: 'assets/aistudio/lesiakower-confirm-notification-choice-or-pop-up-sound-effect-221449_130b4d18.mp3',
+  },
+  UI_DISCARD: {
+    key: 'ui-discard-sfx',
+    url: 'assets/aistudio/lesiakower-discard-sound-effect-221455_1483233a.mp3',
+  },
+  UI_LEVEL_UP_CHIME: {
+    key: 'ui-level-up-chime-sfx',
+    url: 'assets/aistudio/universfield-level-up-chime-132474_5d329d70.mp3',
+  },
+  UI_SUCCESS_NOTIFICATION: {
+    key: 'ui-success-notification-sfx',
+    url: 'assets/aistudio/universfield-success-notification-132473_24998c64.mp3',
+  },
+  UI_HOVER: {
+    key: 'ui-hover-sfx',
+    url: 'assets/aistudio/juniorsoundays-ui-sound-40-527798_2c69191e.mp3',
+  },
+} as const satisfies Readonly<Record<string, AudioAssetSpec>>;
+
+/**
+ * Catálogo de música y efectos de interfaz (reproducidos globalmente en menús,
+ * modales, notificaciones y transiciones fuera y dentro de Phaser).
+ */
+export const UI_AUDIO_ASSETS = {
+  POPUP_OPEN: TANK_AUDIO_ASSETS.UI_POPUP_OPEN,
+  DIGITAL_CLICK: TANK_AUDIO_ASSETS.UI_DIGITAL_CLICK,
+  HOVER: TANK_AUDIO_ASSETS.UI_HOVER,
+  TEXT_NOTIFICATION: TANK_AUDIO_ASSETS.UI_TEXT_NOTIFICATION,
+  CONFIRM: TANK_AUDIO_ASSETS.UI_CONFIRM,
+  DISCARD: TANK_AUDIO_ASSETS.UI_DISCARD,
+  LEVEL_UP_CHIME: TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME,
+  SUCCESS_NOTIFICATION: TANK_AUDIO_ASSETS.UI_SUCCESS_NOTIFICATION,
+  MENU_MUSIC_LOOP: {
+    key: 'menu-music-piano-loop-bgm',
+    url: 'assets/aistudio/ncprime-noncopyright-music-pianos-musica_del_menu-293541_9c0cdf61.mp3',
+  },
 } as const satisfies Readonly<Record<string, AudioAssetSpec>>;
 
 export const ALL_TANK_AUDIO_ASSETS: readonly AudioAssetSpec[] = Object.values(
