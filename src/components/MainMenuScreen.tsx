@@ -21,6 +21,8 @@ import { type AccountClientSnapshot } from '../network/AccountClient';
 import { TankPreviewSvg } from './TankPreviewSvg';
 
 interface MainMenuScreenProps {
+  readonly onSelectOfflineAegis: () => void;
+  readonly hasOfflineAegisSave?: boolean;
   readonly onSelectSurvival: () => void;
   readonly onSelectOnlineCoop: () => void;
   readonly isAudioMuted: boolean;
@@ -68,6 +70,8 @@ const SHOWCASE_TANKS = [
 ] as const;
 
 export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
+  onSelectOfflineAegis,
+  hasOfflineAegisSave = false,
   onSelectSurvival,
   onSelectOnlineCoop,
   isAudioMuted,
@@ -354,270 +358,356 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
           </div>
         </SciFiPanel>
 
-        {/* Grid de 4 Opciones de Modo de Juego */}
+        {/* Grid de Modos Activos: OFFLINE, ONLINE y SUPERVIVENCIA claramente diferenciados */}
         <section
           aria-label="Selección de modos de juego"
-          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4"
+          className="space-y-3.5 sm:space-y-4"
         >
-          {/* 1. MODO HISTORIA (PRÓXIMAMENTE) */}
-          <SciFiPanel
-            variant="hud"
-            className="p-4 sm:p-5 flex flex-col justify-between gap-4 opacity-85 border border-slate-700/50"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/45 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-amber-300">
-                  <GreenBadgeIcon name="PADLOCK" tone="amber" size={14} />
-                  <span>PRÓXIMAMENTE</span>
-                </span>
-                <TacticalPips
-                  filled={0}
-                  total={4}
-                  variant="stars"
-                  tone="slate"
-                  size={12}
-                />
-              </div>
-
-              <div className="flex items-center gap-3">
-                <GreenBadgeIcon
-                  name="STAR"
-                  tone="slate"
-                  size={44}
-                  className="shrink-0 opacity-85"
-                />
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-100/90">
-                    MODO HISTORIA
-                  </h2>
-                  <p className="text-[11px] font-mono-tabular text-teal-300/65">
-                    Campaña · Sectores
-                  </p>
-                </div>
-              </div>
-
-              <p className="text-xs text-teal-100/75 leading-snug">
-                Capítulos tácticos y guardianes de sector.
-              </p>
-
-              <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                  <span>Capítulos narrativos</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                  <span>Jefes de sector exclusivos</span>
-                </li>
-              </ul>
-            </div>
-
-            <SciFiButton
-              size="md"
-              tone="amber"
-              disabled
-              className="w-full"
-              aria-label="Modo Historia Próximamente"
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4">
+            {/* 1. OFFLINE — AEGIS-HEX 1 JUGADOR LOCAL (SIN INTERNET) */}
+            <SciFiPanel
+              variant="modal"
+              className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-emerald-400/75 shadow-[0_0_32px_rgba(16,185,129,0.28)] transition-transform duration-200 hover:-translate-y-0.5"
+              data-testid="main-menu-offline-aegis-card"
             >
-              <GreenBadgeIcon name="PADLOCK" tone="slate" size={16} />
-              <span>PRÓXIMAMENTE</span>
-            </SciFiButton>
-          </SciFiPanel>
-
-          {/* 2. SUPERVIVENCIA (MODO OFFLINE ACTUAL DISPONIBLE) */}
-          <SciFiPanel
-            variant="modal"
-            className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-emerald-400/65 shadow-[0_0_30px_rgba(16,185,129,0.22)] transition-transform duration-200 hover:-translate-y-0.5"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-950/90 border border-emerald-400/60 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-emerald-300">
-                  <GreenBadgeIcon name="CHECK" tone="emerald" size={14} />
-                  <span>DISPONIBLE</span>
-                </span>
-                <TacticalPips
-                  filled={4}
-                  total={4}
-                  variant="stars"
-                  tone="emerald"
-                  size={13}
-                  ariaLabel="4 niveles de evolución disponibles"
-                />
-              </div>
-
-              <div className="flex items-center gap-3">
-                <GreenBadgeIcon
-                  name="SHIELD"
-                  tone="emerald"
-                  size={44}
-                  className="shrink-0"
-                />
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
-                    SUPERVIVENCIA
-                  </h2>
-                  <p className="text-[11px] font-mono-tabular text-emerald-300">
-                    1 Jugador · Offline
-                  </p>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-950/95 border border-emerald-400/70 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-emerald-200">
+                    <GreenBadgeIcon name="CHECK" tone="emerald" size={14} />
+                    <span>SIN CONEXIÓN</span>
+                  </span>
+                  <TacticalPips
+                    filled={4}
+                    total={4}
+                    variant="stars"
+                    tone="emerald"
+                    size={13}
+                    ariaLabel="Estación Aegis-Hex completa disponible sin conexión"
+                  />
                 </div>
-              </div>
 
-              <p className="text-xs text-teal-100/90 leading-snug">
-                Arena completa offline: evoluciona tu nave, derrota jefes y mejora en Zona Segura.
-              </p>
-
-              <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="EXPERIENCE" tone="emerald" size={16} />
-                  <span>Árbol de 13 tanques y habilidades</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="SHOP" tone="amber" size={16} />
-                  <span>Estaciones, economía y botín de jefes</span>
-                </li>
-              </ul>
-            </div>
-
-            <SciFiButton
-              size="md"
-              tone="mint"
-              onClick={onSelectSurvival}
-              className="w-full"
-            >
-              <GreenBadgeIcon name="ENERGY" tone="emerald" size={18} />
-              <span>JUGAR SUPERVIVENCIA</span>
-            </SciFiButton>
-          </SciFiPanel>
-
-          {/* 3. ONLINE COOP (MULTIJUGADOR COOPERATIVO ACTUAL DISPONIBLE) */}
-          <SciFiPanel
-            variant="modal"
-            className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-cyan-400/65 shadow-[0_0_30px_rgba(34,211,238,0.22)] transition-transform duration-200 hover:-translate-y-0.5"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-950/90 border border-cyan-400/60 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-cyan-200">
-                  <GreenBadgeIcon name="CHECK" tone="cyan" size={14} />
-                  <span>DISPONIBLE</span>
-                </span>
-                <TacticalPips
-                  filled={8}
-                  total={8}
-                  variant="dots"
-                  tone="cyan"
-                  size={8}
-                  ariaLabel="Hasta 8 pilotos cooperativos"
-                />
-              </div>
-
-              <div className="flex items-center gap-3">
-                <GreenBadgeIcon
-                  name="DISCORD"
-                  tone="cyan"
-                  size={44}
-                  className="shrink-0"
-                />
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
-                    ONLINE COOP
-                  </h2>
-                  <p className="text-[11px] font-mono-tabular text-cyan-300">
-                    1-8 Pilotos · PvE Tiempo Real
-                  </p>
+                <div className="flex items-center gap-3">
+                  <GreenBadgeIcon
+                    name="STAR"
+                    tone="emerald"
+                    size={44}
+                    className="shrink-0"
+                  />
+                  <div>
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
+                      OFFLINE
+                    </h2>
+                    <p className="text-[11px] font-mono-tabular text-emerald-300">
+                      Aegis-Hex · 1 Jugador Local
+                    </p>
+                  </div>
                 </div>
+
+                <p className="text-xs text-teal-100/90 leading-snug">
+                  Estación Aegis-Hex y hangar completos en local: nave, combate a pie, campaña y guardado en tu dispositivo.
+                </p>
+
+                <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="SHIELD" tone="emerald" size={16} />
+                    <span>Mismo mapa y hangar sin Internet</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
+                    <span>
+                      {hasOfflineAegisSave
+                        ? 'Progreso local guardado detectado'
+                        : 'Guardado local independiente'}
+                    </span>
+                  </li>
+                </ul>
               </div>
 
-              <p className="text-xs text-teal-100/90 leading-snug">
-                Campaña cooperativa en Aegis-Hex: nave + combate a pie con sala por código.
-              </p>
-
-              <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="SHARE" tone="cyan" size={16} />
-                  <span>Hasta 8 pilotos aliados por sala</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="ENERGY" tone="amber" size={16} />
-                  <span>Servidor autoritativo sincronizado</span>
-                </li>
-              </ul>
-            </div>
-
-            <SciFiButton
-              size="md"
-              tone="amber"
-              onClick={onSelectOnlineCoop}
-              className="w-full"
-            >
-              <GreenBadgeIcon name="DISCORD" tone="amber" size={18} />
-              <span>ENTRAR A ONLINE COOP</span>
-            </SciFiButton>
-          </SciFiPanel>
-
-          {/* 4. ONLINE PVP (PRÓXIMAMENTE) */}
-          <SciFiPanel
-            variant="hud"
-            className="p-4 sm:p-5 flex flex-col justify-between gap-4 opacity-85 border border-slate-700/50"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/45 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-amber-300">
-                  <GreenBadgeIcon name="PADLOCK" tone="amber" size={14} />
-                  <span>PRÓXIMAMENTE</span>
+              <SciFiButton
+                size="md"
+                tone="mint"
+                onClick={onSelectOfflineAegis}
+                className="w-full"
+                data-testid="main-menu-offline-aegis-btn"
+              >
+                <GreenBadgeIcon name="ENERGY" tone="emerald" size={18} />
+                <span>
+                  {hasOfflineAegisSave ? 'CONTINUAR OFFLINE' : 'JUGAR OFFLINE'}
                 </span>
-                <TacticalPips
-                  filled={0}
-                  total={4}
-                  variant="dots"
-                  tone="slate"
-                  size={9}
-                />
-              </div>
+              </SciFiButton>
+            </SciFiPanel>
 
-              <div className="flex items-center gap-3">
-                <GreenBadgeIcon
-                  name="ATTACK_COMBAT"
-                  tone="slate"
-                  size={44}
-                  className="shrink-0 opacity-85"
-                />
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-100/90">
-                    ONLINE PVP
-                  </h2>
-                  <p className="text-[11px] font-mono-tabular text-teal-300/65">
-                    Competitivo · Pilotos
-                  </p>
-                </div>
-              </div>
-
-              <p className="text-xs text-teal-100/75 leading-snug">
-                Duelos competitivos y clasificación de pilotos.
-              </p>
-
-              <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                  <span>Arena todos contra todos y equipos</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                  <span>Clasificación competitiva</span>
-                </li>
-              </ul>
-            </div>
-
-            <SciFiButton
-              size="md"
-              tone="rose"
-              disabled
-              className="w-full"
-              aria-label="Online PvP Próximamente"
+            {/* 2. ONLINE — MULTIJUGADOR COOPERATIVO AEGIS-HEX */}
+            <SciFiPanel
+              variant="modal"
+              className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-cyan-400/75 shadow-[0_0_32px_rgba(34,211,238,0.26)] transition-transform duration-200 hover:-translate-y-0.5"
+              data-testid="main-menu-online-coop-card"
             >
-              <GreenBadgeIcon name="PADLOCK" tone="slate" size={16} />
-              <span>PRÓXIMAMENTE</span>
-            </SciFiButton>
-          </SciFiPanel>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-950/95 border border-cyan-400/70 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-cyan-200">
+                    <GreenBadgeIcon name="CHECK" tone="cyan" size={14} />
+                    <span>MULTIJUGADOR</span>
+                  </span>
+                  <TacticalPips
+                    filled={8}
+                    total={8}
+                    variant="dots"
+                    tone="cyan"
+                    size={8}
+                    ariaLabel="Hasta 8 pilotos cooperativos"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <GreenBadgeIcon
+                    name="DISCORD"
+                    tone="cyan"
+                    size={44}
+                    className="shrink-0"
+                  />
+                  <div>
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
+                      ONLINE
+                    </h2>
+                    <p className="text-[11px] font-mono-tabular text-cyan-300">
+                      Aegis-Hex · 1-8 Pilotos Coop
+                    </p>
+                  </div>
+                </div>
+
+                <p className="text-xs text-teal-100/90 leading-snug">
+                  Campaña cooperativa en Aegis-Hex en tiempo real: nave + combate a pie con sala por código.
+                </p>
+
+                <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="SHARE" tone="cyan" size={16} />
+                    <span>Hasta 8 pilotos aliados por sala</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="ENERGY" tone="amber" size={16} />
+                    <span>Servidor autoritativo sincronizado</span>
+                  </li>
+                </ul>
+              </div>
+
+              <SciFiButton
+                size="md"
+                tone="amber"
+                onClick={onSelectOnlineCoop}
+                className="w-full"
+                data-testid="main-menu-online-coop-btn"
+              >
+                <GreenBadgeIcon name="DISCORD" tone="amber" size={18} />
+                <span>JUGAR ONLINE</span>
+              </SciFiButton>
+            </SciFiPanel>
+
+            {/* 3. SUPERVIVENCIA (ARENA CLÁSICA OFFLINE) */}
+            <SciFiPanel
+              variant="modal"
+              className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-teal-400/50 shadow-[0_0_24px_rgba(20,184,166,0.16)] transition-transform duration-200 hover:-translate-y-0.5"
+              data-testid="main-menu-survival-card"
+            >
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-teal-950/90 border border-teal-400/55 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-teal-200">
+                    <GreenBadgeIcon name="CHECK" tone="emerald" size={14} />
+                    <span>ARENA CLÁSICA</span>
+                  </span>
+                  <TacticalPips
+                    filled={4}
+                    total={4}
+                    variant="stars"
+                    tone="emerald"
+                    size={13}
+                    ariaLabel="4 niveles de evolución disponibles"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <GreenBadgeIcon
+                    name="SHIELD"
+                    tone="emerald"
+                    size={44}
+                    className="shrink-0"
+                  />
+                  <div>
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
+                      SUPERVIVENCIA
+                    </h2>
+                    <p className="text-[11px] font-mono-tabular text-teal-300">
+                      1 Jugador · Arena Abierta
+                    </p>
+                  </div>
+                </div>
+
+                <p className="text-xs text-teal-100/90 leading-snug">
+                  Arena clásica offline: evoluciona tu nave, derrota jefes y mejora en Zona Segura.
+                </p>
+
+                <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="EXPERIENCE" tone="emerald" size={16} />
+                    <span>Árbol de 13 tanques y habilidades</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="SHOP" tone="amber" size={16} />
+                    <span>Estaciones, economía y botín de jefes</span>
+                  </li>
+                </ul>
+              </div>
+
+              <SciFiButton
+                size="md"
+                tone="mint"
+                onClick={onSelectSurvival}
+                className="w-full"
+                data-testid="main-menu-survival-btn"
+              >
+                <GreenBadgeIcon name="ENERGY" tone="emerald" size={18} />
+                <span>JUGAR SUPERVIVENCIA</span>
+              </SciFiButton>
+            </SciFiPanel>
+          </div>
+
+          {/* Modos independientes conservados intactos: MODO HISTORIA y ONLINE PVP */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4">
+            {/* 4. MODO HISTORIA (CONSERVADO INDEPENDIENTE) */}
+            <SciFiPanel
+              variant="hud"
+              className="p-4 sm:p-5 flex flex-col justify-between gap-4 opacity-85 border border-slate-700/50"
+              data-testid="main-menu-story-card"
+            >
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/45 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-amber-300">
+                    <GreenBadgeIcon name="PADLOCK" tone="amber" size={14} />
+                    <span>PRÓXIMAMENTE</span>
+                  </span>
+                  <TacticalPips
+                    filled={0}
+                    total={4}
+                    variant="dots"
+                    tone="slate"
+                    size={9}
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <GreenBadgeIcon
+                    name="STAR"
+                    tone="slate"
+                    size={44}
+                    className="shrink-0 opacity-85"
+                  />
+                  <div>
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-100/90">
+                      MODO HISTORIA
+                    </h2>
+                    <p className="text-[11px] font-mono-tabular text-teal-300/65">
+                      Campaña · Misiones
+                    </p>
+                  </div>
+                </div>
+
+                <p className="text-xs text-teal-100/75 leading-snug">
+                  Capítulos narrativos, misiones tácticas y jefes de sector.
+                </p>
+
+                <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
+                    <span>Campaña narrativa por capítulos</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
+                    <span>Objetivos progresivos y recompensas</span>
+                  </li>
+                </ul>
+              </div>
+
+              <SciFiButton
+                size="md"
+                tone="mint"
+                disabled
+                className="w-full"
+                aria-label="Modo Historia Próximamente"
+                data-testid="main-menu-story-btn"
+              >
+                <GreenBadgeIcon name="PADLOCK" tone="slate" size={16} />
+                <span>PRÓXIMAMENTE</span>
+              </SciFiButton>
+            </SciFiPanel>
+
+            {/* 5. ONLINE PVP (PRÓXIMAMENTE) */}
+            <SciFiPanel
+              variant="hud"
+              className="p-4 sm:p-5 flex flex-col justify-between gap-4 opacity-85 border border-slate-700/50"
+              data-testid="main-menu-pvp-card"
+            >
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/45 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-amber-300">
+                    <GreenBadgeIcon name="PADLOCK" tone="amber" size={14} />
+                    <span>PRÓXIMAMENTE</span>
+                  </span>
+                  <TacticalPips
+                    filled={0}
+                    total={4}
+                    variant="dots"
+                    tone="slate"
+                    size={9}
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <GreenBadgeIcon
+                    name="ATTACK_COMBAT"
+                    tone="slate"
+                    size={44}
+                    className="shrink-0 opacity-85"
+                  />
+                  <div>
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-100/90">
+                      ONLINE PVP
+                    </h2>
+                    <p className="text-[11px] font-mono-tabular text-teal-300/65">
+                      Competitivo · Pilotos
+                    </p>
+                  </div>
+                </div>
+
+                <p className="text-xs text-teal-100/75 leading-snug">
+                  Duelos competitivos y clasificación de pilotos.
+                </p>
+
+                <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
+                    <span>Arena todos contra todos y equipos</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
+                    <span>Clasificación competitiva</span>
+                  </li>
+                </ul>
+              </div>
+
+              <SciFiButton
+                size="md"
+                tone="rose"
+                disabled
+                className="w-full"
+                aria-label="Online PvP Próximamente"
+                data-testid="main-menu-pvp-btn"
+              >
+                <GreenBadgeIcon name="PADLOCK" tone="slate" size={16} />
+                <span>PRÓXIMAMENTE</span>
+              </SciFiButton>
+            </SciFiPanel>
+          </div>
         </section>
       </div>
 

@@ -45,6 +45,7 @@ export interface StationCollisionResolutionResult {
   readonly collided: boolean;
   readonly hitShieldBarrier: boolean;
   readonly hitWallCount: number;
+  readonly hitSolidBlockIds?: readonly string[];
 }
 
 export interface StationHullRepelResult {
@@ -518,20 +519,21 @@ export function repelCircleFromStationHull(
 }
 
 /**
- * Comprueba si un segmento de línea (ej. rayo o paso de proyectil exterior) intersecta
- * el perímetro rectangular de la estación (`STATION_HULL_RECT` expandido opcionalmente).
+ * Comprueba mediante slab-test continuo si un segmento `(ax, ay) -> (bx, by)` intersecta
+ * un rectángulo AABB expandido por `marginPx`. Impide tunelización de proyectiles rápidos.
  */
-export function isSegmentIntersectingStationHull(
+export function isSegmentIntersectingRect(
   ax: number,
   ay: number,
   bx: number,
   by: number,
+  rect: AxisAlignedRect,
   marginPx: number = 0
 ): boolean {
-  const minX = STATION_HULL_RECT.minX - marginPx;
-  const maxX = STATION_HULL_RECT.maxX + marginPx;
-  const minY = STATION_HULL_RECT.minY - marginPx;
-  const maxY = STATION_HULL_RECT.maxY + marginPx;
+  const minX = rect.minX - marginPx;
+  const maxX = rect.maxX + marginPx;
+  const minY = rect.minY - marginPx;
+  const maxY = rect.maxY + marginPx;
 
   let tMin = 0;
   let tMax = 1;
@@ -563,6 +565,72 @@ export function isSegmentIntersectingStationHull(
   }
 
   return tMax >= tMin && tMax >= 0 && tMin <= 1;
+}
+
+/**
+ * Comprueba si un segmento de línea (ej. rayo o paso de proyectil exterior) intersecta
+ * el perímetro rectangular de la estación (`STATION_HULL_RECT` expandido opcionalmente).
+ */
+export function isSegmentIntersectingStationHull(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  marginPx: number = 0
+): boolean {
+  return isSegmentIntersectingRect(ax, ay, bx, by, STATION_HULL_RECT, marginPx);
+}
+
+/**
+ * Comprueba mediante intersección continua (sin tunelización) si un segmento de proyectil
+ * impacta contra algún bloque sólido interior (`STATION_INTERIOR_SOLID_BLOCKS`).
+ */
+export function isSegmentIntersectingSolidBlocks(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  marginPx: number = 0
+): boolean {
+  for (let i = 0; i < STATION_INTERIOR_SOLID_BLOCKS.length; i += 1) {
+    const block = STATION_INTERIOR_SOLID_BLOCKS[i];
+    if (!block.blocksProjectiles) continue;
+    if (isSegmentIntersectingRect(ax, ay, bx, by, block.rect, marginPx)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Empuja cualquier posición de spawn/restauración fuera de todos los bloques sólidos
+ * aplicables para garantizar que ningún piloto, nave o enemigo nazca incrustado.
+ */
+export function findSafePositionOutsideSolidBlocks(
+  x: number,
+  y: number,
+  radius: number,
+  entityKind: 'PILOT' | 'SHIP' | 'ENEMY' = 'PILOT'
+): Vector2D {
+  let curX = x;
+  let curY = y;
+  for (let iter = 0; iter < 4; iter += 1) {
+    let moved = false;
+    for (let i = 0; i < STATION_INTERIOR_SOLID_BLOCKS.length; i += 1) {
+      const block = STATION_INTERIOR_SOLID_BLOCKS[i];
+      if (entityKind === 'PILOT' && !block.blocksPilots) continue;
+      if (entityKind === 'SHIP' && !block.blocksShips) continue;
+      if (entityKind === 'ENEMY' && !block.blocksEnemies) continue;
+      const res = resolveCircleAgainstRect(curX, curY, radius + 2, block.rect);
+      if (res.collided) {
+        curX = res.x;
+        curY = res.y;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  return { x: curX, y: curY };
 }
 
 // ============================================================================
@@ -667,6 +735,7 @@ export function resolvePilotStationCollisions(
   let anyCollision = false;
   let hitShieldBarrier = false;
   let hitWallCount = 0;
+  let hitSolidBlockIds: Set<string> | null = null;
 
   const stepDx = totalDx / steps;
   const stepDy = totalDy / steps;
@@ -755,6 +824,8 @@ export function resolvePilotStationCollisions(
           anyCollision = true;
           hitWallCount += 1;
           resolvedThisIter = true;
+          if (!hitSolidBlockIds) hitSolidBlockIds = new Set<string>();
+          hitSolidBlockIds.add(solidBlock.id);
           const vn = curVx * blockRes.normalX + curVy * blockRes.normalY;
           if (vn < 0) {
             curVx -= vn * blockRes.normalX;
@@ -801,6 +872,7 @@ export function resolvePilotStationCollisions(
     collided: anyCollision,
     hitShieldBarrier,
     hitWallCount,
+    hitSolidBlockIds: hitSolidBlockIds ? Array.from(hitSolidBlockIds) : undefined,
   };
 }
 
@@ -842,6 +914,7 @@ export function resolveShipStationCollisions(
   let anyCollision = false;
   let hitShieldBarrier = false;
   let hitWallCount = 0;
+  let hitSolidBlockIds: Set<string> | null = null;
 
   const stepDx = totalDx / steps;
   const stepDy = totalDy / steps;
@@ -889,9 +962,9 @@ export function resolveShipStationCollisions(
           }
         }
       }
-      // Bloques sólidos interiores del Hangar (coberturas blindadas) también sólidos para naves
+      // Todos los bloques sólidos marcados con blocksShips impiden el paso de naves sin excepciones
       for (const solidBlock of STATION_INTERIOR_SOLID_BLOCKS) {
-        if (!solidBlock.blocksShips || solidBlock.roomId !== 'HANGAR_MAIN') continue;
+        if (!solidBlock.blocksShips) continue;
         const blockRes = resolveCircleAgainstRect(
           curX,
           curY,
@@ -904,6 +977,8 @@ export function resolveShipStationCollisions(
           anyCollision = true;
           hitWallCount += 1;
           resolvedThisIter = true;
+          if (!hitSolidBlockIds) hitSolidBlockIds = new Set<string>();
+          hitSolidBlockIds.add(solidBlock.id);
           const vn = curVx * blockRes.normalX + curVy * blockRes.normalY;
           if (vn < 0) {
             curVx -= vn * blockRes.normalX;
@@ -925,6 +1000,7 @@ export function resolveShipStationCollisions(
     collided: anyCollision,
     hitShieldBarrier,
     hitWallCount,
+    hitSolidBlockIds: hitSolidBlockIds ? Array.from(hitSolidBlockIds) : undefined,
   };
 }
 

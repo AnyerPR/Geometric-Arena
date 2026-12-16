@@ -17,9 +17,13 @@ import {
 import {
   resolvePilotStationCollisions,
   resolveShipStationCollisions,
-  resolveSweptCircleAgainstSolidCircles,
   type SolidCircleObstacle,
 } from '../../shared/math/StationCollisionMath';
+import {
+  resolveEntityAgainstSpaceBlocks,
+  SPACE_BLOCK_PHYSICS_CONSTANTS,
+  type SpaceBlockImpactEvent,
+} from '../../shared/math/SolidBlockPhysics';
 import { Phase1PlayerInputPayload } from '../../shared/protocol/GameProtocol';
 import { PlayerSchema } from '../schema/ArenaRoomState';
 import { getEvolutionDefinition } from './ServerPlayerProgression';
@@ -57,6 +61,14 @@ export interface ServerPlayerStepContext {
     readonly speedPxPerSec: number;
   } | null;
 }
+
+export interface ServerPlayerStepResult {
+  readonly hitSolidBlockIds: readonly string[];
+  readonly hitSpaceBlockImpacts: readonly SpaceBlockImpactEvent[];
+}
+
+const EMPTY_SOLID_BLOCK_IDS: readonly string[] = [];
+const EMPTY_SPACE_BLOCK_IMPACTS: readonly SpaceBlockImpactEvent[] = [];
 
 /**
  * Calcula una posición inicial distribuida en anillo dentro de la Zona Segura
@@ -198,7 +210,7 @@ export class ServerPlayerSimulation {
     player: PlayerSchema,
     deltaMs: number,
     context?: ServerPlayerStepContext
-  ): void {
+  ): ServerPlayerStepResult {
     const input = this.inputsBySessionId.get(player.sessionId);
 
     const canAct =
@@ -212,7 +224,10 @@ export class ServerPlayerSimulation {
       if (input) {
         player.lastProcessedSeq = input.lastSeq;
       }
-      return;
+      return {
+        hitSolidBlockIds: EMPTY_SOLID_BLOCK_IDS,
+        hitSpaceBlockImpacts: EMPTY_SPACE_BLOCK_IMPACTS,
+      };
     }
 
     const motionInput: TankMotionInput = input
@@ -236,7 +251,10 @@ export class ServerPlayerSimulation {
         if (input) {
           player.lastProcessedSeq = input.lastSeq;
         }
-        return;
+        return {
+          hitSolidBlockIds: EMPTY_SOLID_BLOCK_IDS,
+          hitSpaceBlockImpacts: EMPTY_SPACE_BLOCK_IMPACTS,
+        };
       }
 
       const nextAim = normalizeAngleRad(motionInput.aimAngle);
@@ -248,7 +266,10 @@ export class ServerPlayerSimulation {
         if (input) {
           player.lastProcessedSeq = input.lastSeq;
         }
-        return;
+        return {
+          hitSolidBlockIds: EMPTY_SOLID_BLOCK_IDS,
+          hitSpaceBlockImpacts: EMPTY_SPACE_BLOCK_IMPACTS,
+        };
       }
 
       const dtSec = Math.max(0, Math.min(deltaMs, 150)) / 1000;
@@ -305,15 +326,44 @@ export class ServerPlayerSimulation {
         context?.extraSolidRects
       );
 
-      player.x = Math.round(resolved.x * 100) / 100;
-      player.y = Math.round(resolved.y * 100) / 100;
-      player.vx = Math.round(resolved.vx * 100) / 100;
-      player.vy = Math.round(resolved.vy * 100) / 100;
-      const currentSpeed = Math.hypot(resolved.vx, resolved.vy);
+      let pilotFinalX = resolved.x;
+      let pilotFinalY = resolved.y;
+      let pilotFinalVx = resolved.vx;
+      let pilotFinalVy = resolved.vy;
+      let pilotSpaceBlockImpacts: readonly SpaceBlockImpactEvent[] =
+        EMPTY_SPACE_BLOCK_IMPACTS;
+
+      if (context?.solidPolygons && context.solidPolygons.length > 0) {
+        const spaceRes = resolveEntityAgainstSpaceBlocks(
+          player.x,
+          player.y,
+          pilotFinalX,
+          pilotFinalY,
+          PILOT_RADIUS_PX,
+          pilotFinalVx,
+          pilotFinalVy,
+          context.solidPolygons,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.PLAYER_TO_BLOCK_OBSTACLE_SHARE,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE
+        );
+        if (spaceRes.collided) {
+          pilotFinalX = spaceRes.x;
+          pilotFinalY = spaceRes.y;
+          pilotFinalVx = spaceRes.vx;
+          pilotFinalVy = spaceRes.vy;
+          pilotSpaceBlockImpacts = spaceRes.impacts;
+        }
+      }
+
+      player.x = Math.round(pilotFinalX * 100) / 100;
+      player.y = Math.round(pilotFinalY * 100) / 100;
+      player.vx = Math.round(pilotFinalVx * 100) / 100;
+      player.vy = Math.round(pilotFinalVy * 100) / 100;
+      const currentSpeed = Math.hypot(pilotFinalVx, pilotFinalVy);
       if (currentSpeed > 5) {
         player.hullRotation =
           Math.round(
-            normalizeAngleRad(Math.atan2(resolved.vy, resolved.vx)) * 10000
+            normalizeAngleRad(Math.atan2(pilotFinalVy, pilotFinalVx)) * 10000
           ) / 10000;
       }
 
@@ -336,7 +386,10 @@ export class ServerPlayerSimulation {
       if (input) {
         player.lastProcessedSeq = input.lastSeq;
       }
-      return;
+      return {
+        hitSolidBlockIds: resolved.hitSolidBlockIds ?? EMPTY_SOLID_BLOCK_IDS,
+        hitSpaceBlockImpacts: pilotSpaceBlockImpacts,
+      };
     }
 
     // Modo NAVE (SHIP)
@@ -379,6 +432,8 @@ export class ServerPlayerSimulation {
     let finalY = next.y;
     let finalVx = next.vx;
     let finalVy = next.vy;
+    let shipHitSolidBlockIds: Set<string> | null = null;
+    let shipSpaceBlockImpactsMap: Map<string, SpaceBlockImpactEvent> | null = null;
 
     // Impulso Cinético (tanque base): ráfaga corta en la dirección de movimiento respetando límites y colisiones
     if (context?.kineticBurst) {
@@ -388,11 +443,10 @@ export class ServerPlayerSimulation {
       const burstVy =
         context.kineticBurst.dirY * context.kineticBurst.speedPxPerSec;
       const minBound = evo.hull.radius + 10;
-      const totalDx = burstVx * dtSec;
-      const totalDy = burstVy * dtSec;
-      const totalDist = Math.hypot(totalDx, totalDy);
+      const totalDist = Math.hypot(burstVx * dtSec, burstVy * dtSec);
       const maxSubStep = Math.max(8, evo.hull.radius * 0.45);
       const subSteps = Math.max(1, Math.ceil(totalDist / maxSubStep));
+      const subDtSec = dtSec / subSteps;
 
       let curX = player.x;
       let curY = player.y;
@@ -400,18 +454,20 @@ export class ServerPlayerSimulation {
       let curVy = burstVy;
 
       for (let stepIdx = 0; stepIdx < subSteps; stepIdx += 1) {
+        const prevSubX = curX;
+        const prevSubY = curY;
         const nextX = Math.max(
           minBound,
-          Math.min(worldWidth - minBound, curX + totalDx / subSteps)
+          Math.min(worldWidth - minBound, curX + curVx * subDtSec)
         );
         const nextY = Math.max(
           minBound,
-          Math.min(worldHeight - minBound, curY + totalDy / subSteps)
+          Math.min(worldHeight - minBound, curY + curVy * subDtSec)
         );
         if (context.stationLayoutActive) {
           const shipCollision = resolveShipStationCollisions(
-            curX,
-            curY,
+            prevSubX,
+            prevSubY,
             nextX,
             nextY,
             evo.hull.radius,
@@ -423,25 +479,57 @@ export class ServerPlayerSimulation {
           curY = shipCollision.y;
           curVx = shipCollision.vx;
           curVy = shipCollision.vy;
+          if (shipCollision.hitSolidBlockIds && shipCollision.hitSolidBlockIds.length > 0) {
+            if (!shipHitSolidBlockIds) shipHitSolidBlockIds = new Set<string>();
+            for (const bid of shipCollision.hitSolidBlockIds) {
+              shipHitSolidBlockIds.add(bid);
+            }
+          }
         } else {
           curX = nextX;
           curY = nextY;
         }
         if (context.solidPolygons && context.solidPolygons.length > 0) {
-          const polySweep = resolveSweptCircleAgainstSolidCircles(
-            curX,
-            curY,
+          // Barrido continuo exacto [prevSub -> cur] (anti-tunelización durante Impulso Cinético)
+          const polyRes = resolveEntityAgainstSpaceBlocks(
+            prevSubX,
+            prevSubY,
             curX,
             curY,
             evo.hull.radius,
             curVx,
             curVy,
-            context.solidPolygons
+            context.solidPolygons,
+            SPACE_BLOCK_PHYSICS_CONSTANTS.PLAYER_TO_BLOCK_OBSTACLE_SHARE,
+            SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE
           );
-          curX = polySweep.x;
-          curY = polySweep.y;
-          curVx = polySweep.vx;
-          curVy = polySweep.vy;
+          if (polyRes.collided) {
+            curX = polyRes.x;
+            curY = polyRes.y;
+            curVx = polyRes.vx;
+            curVy = polyRes.vy;
+            if (polyRes.impacts.length > 0) {
+              if (!shipSpaceBlockImpactsMap) {
+                shipSpaceBlockImpactsMap = new Map<string, SpaceBlockImpactEvent>();
+              }
+              for (const imp of polyRes.impacts) {
+                const prevImp = shipSpaceBlockImpactsMap.get(imp.blockId);
+                if (prevImp) {
+                  shipSpaceBlockImpactsMap.set(imp.blockId, {
+                    blockId: imp.blockId,
+                    normalX: imp.normalX,
+                    normalY: imp.normalY,
+                    blockDeltaX: prevImp.blockDeltaX + imp.blockDeltaX,
+                    blockDeltaY: prevImp.blockDeltaY + imp.blockDeltaY,
+                    blockImpulseVx: imp.blockImpulseVx,
+                    blockImpulseVy: imp.blockImpulseVy,
+                  });
+                } else {
+                  shipSpaceBlockImpactsMap.set(imp.blockId, imp);
+                }
+              }
+            }
+          }
         }
       }
 
@@ -467,9 +555,15 @@ export class ServerPlayerSimulation {
         finalY = shipCollision.y;
         finalVx = shipCollision.vx;
         finalVy = shipCollision.vy;
+        if (shipCollision.hitSolidBlockIds && shipCollision.hitSolidBlockIds.length > 0) {
+          if (!shipHitSolidBlockIds) shipHitSolidBlockIds = new Set<string>();
+          for (const bid of shipCollision.hitSolidBlockIds) {
+            shipHitSolidBlockIds.add(bid);
+          }
+        }
       }
       if (context?.solidPolygons && context.solidPolygons.length > 0) {
-        const polySweep = resolveSweptCircleAgainstSolidCircles(
+        const polyRes = resolveEntityAgainstSpaceBlocks(
           player.x,
           player.y,
           finalX,
@@ -477,12 +571,24 @@ export class ServerPlayerSimulation {
           evo.hull.radius,
           finalVx,
           finalVy,
-          context.solidPolygons
+          context.solidPolygons,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.PLAYER_TO_BLOCK_OBSTACLE_SHARE,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE
         );
-        finalX = polySweep.x;
-        finalY = polySweep.y;
-        finalVx = polySweep.vx;
-        finalVy = polySweep.vy;
+        if (polyRes.collided) {
+          finalX = polyRes.x;
+          finalY = polyRes.y;
+          finalVx = polyRes.vx;
+          finalVy = polyRes.vy;
+          if (polyRes.impacts.length > 0) {
+            if (!shipSpaceBlockImpactsMap) {
+              shipSpaceBlockImpactsMap = new Map<string, SpaceBlockImpactEvent>();
+            }
+            for (const imp of polyRes.impacts) {
+              shipSpaceBlockImpactsMap.set(imp.blockId, imp);
+            }
+          }
+        }
       }
     }
 
@@ -502,6 +608,14 @@ export class ServerPlayerSimulation {
     if (input) {
       player.lastProcessedSeq = input.lastSeq;
     }
+    return {
+      hitSolidBlockIds: shipHitSolidBlockIds
+        ? Array.from(shipHitSolidBlockIds)
+        : EMPTY_SOLID_BLOCK_IDS,
+      hitSpaceBlockImpacts: shipSpaceBlockImpactsMap
+        ? Array.from(shipSpaceBlockImpactsMap.values())
+        : EMPTY_SPACE_BLOCK_IMPACTS,
+    };
   }
 
   public clear(): void {

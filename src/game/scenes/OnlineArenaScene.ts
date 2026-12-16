@@ -44,6 +44,17 @@ import {
   resolveStationSpaceAtPosition,
 } from '../../../shared/math/StationCollisionMath';
 import {
+  type SpaceBlockObstacle,
+} from '../../../shared/math/SolidBlockPhysics';
+import {
+  reconcileOnlinePredictionState,
+  resolveOnlinePolygonVisualSync,
+  stepOnlinePredictedKinematics,
+  type OnlineKineticBurstSnapshot,
+  type OnlinePendingInput,
+  type OnlineSolidCollisionContext,
+} from '../../../shared/math/OnlineClientReconciliation';
+import {
   ONLINE_PLAYER_COLOR_PRESETS,
   type EmbarkResultPayload,
   type OnlineActionFeedbackPayload,
@@ -194,14 +205,7 @@ export type OnlineArenaTelemetryListener = (
   extras: OnlineArenaExtraState
 ) => void;
 
-interface PendingPredictedInput {
-  readonly seq: number;
-  readonly mode: PlayerControlMode;
-  readonly moveX: number;
-  readonly moveY: number;
-  readonly aimAngle: number;
-  readonly dtMs: number;
-}
+type PendingPredictedInput = OnlinePendingInput;
 
 interface SyncedTankActor {
   readonly sessionId: string;
@@ -543,6 +547,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     string,
     { stunRemainingMs: number; stunTotalMs: number; slowRemainingMs: number }
   >();
+  private readonly solidSpaceBlocksBuf: SpaceBlockObstacle[] = [];
 
   constructor(onTelemetryUpdate?: OnlineArenaTelemetryListener) {
     super({ key: 'OnlineArenaScene' });
@@ -706,6 +711,8 @@ export class OnlineArenaScene extends Phaser.Scene {
     if (
       (this.actors.size === 0 &&
         this.latestSessionSnapshot.players.length > 0) ||
+      (this.polygonActors.size === 0 &&
+        this.latestSessionSnapshot.polygons.length > 0) ||
       (this.groundEnemyActors.size === 0 &&
         this.latestSessionSnapshot.groundEnemies.length > 0)
     ) {
@@ -986,6 +993,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
 
       const localPhysicsParams = this.buildLocalPhysicsParams(localPlayerSnap);
+      const isLocalOffline = onlineRoomService.isLocalOfflineActive();
 
       if (isInitialEntryProtected) {
         // Durante la protección inicial de 3s, fijar estrictamente la nave/piloto a la posición autoritativa
@@ -1002,20 +1010,62 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.lastSentMoveY = 0;
         this.lastSentFirePressed = false;
         this.lastSentSecondaryFirePressed = false;
+      } else if (isLocalOffline) {
+        // MODO OFFLINE LOCAL 60 FPS: enviar input y ejecutar simulación en lockstep exacto con el frame
+        // Sin colas pendingInputs, sin reconciliación con latencia ni tirones de 20 Hz
+        this.inputSeqCounter += 1;
+        onlineRoomService.sendPlayerInput({
+          seq: this.inputSeqCounter,
+          moveX: Math.round(moveX * 1000) / 1000,
+          moveY: Math.round(moveY * 1000) / 1000,
+          aimAngle: Math.round(desiredAimAngle * 10000) / 10000,
+          isPrimaryFirePressed,
+          isSecondaryFirePressed,
+        });
+        this.lastSentMoveX = moveX;
+        this.lastSentMoveY = moveY;
+        this.lastSentAimAngle = desiredAimAngle;
+        this.lastSentFirePressed = isPrimaryFirePressed;
+        this.lastSentSecondaryFirePressed = isSecondaryFirePressed;
+        this.pendingInputs.length = 0;
+
+        onlineRoomService.stepLocalOfflineFrame(safeDeltaMs);
+
+        // Leer la transformada autoritativa recién calculada en este mismo frame
+        this.localPredicted = {
+          x: localActor.serverX,
+          y: localActor.serverY,
+          vx: localActor.serverVx,
+          vy: localActor.serverVy,
+          hullRotation: localActor.serverHullRotation,
+          aimAngle: localActor.serverAimAngle,
+        };
       } else {
+        const activeKineticBurst: OnlineKineticBurstSnapshot | null =
+          localMode === 'SHIP' &&
+          this.currentFrameTimeMs < this.localKineticBurstUntilMs
+            ? {
+                dirX: this.localKineticBurstDirX,
+                dirY: this.localKineticBurstDirY,
+                speedPxPerSec: this.localKineticBurstSpeedPxPerSec,
+              }
+            : null;
+        const currentFrameInput = {
+          moveX,
+          moveY,
+          aimAngle: desiredAimAngle,
+        };
+
         // 1. Predicción visual local coherente con la física autoritativa (SHIP o PILOT)
         this.localPredicted = this.stepLocalPrediction(
           this.localPredicted,
-          {
-            moveX,
-            moveY,
-            aimAngle: desiredAimAngle,
-          },
+          currentFrameInput,
           safeDeltaMs,
           localPhysicsParams,
           localMode,
           openDoorIds,
-          localActor
+          localActor,
+          activeKineticBurst
         );
 
         // 2. Enviar entrada al servidor (~30 Hz o al cambiar de movimiento/apuntado/disparo/bloqueo)
@@ -1035,6 +1085,11 @@ export class OnlineArenaScene extends Phaser.Scene {
           aimChanged ||
           fireChanged
         ) {
+          // Registrar el intervalo REAL cubierto por este envío (evita el error del 50% en pendingInputs)
+          const elapsedSinceLastSendMs =
+            this.lastInputSendMs > 0
+              ? Math.min(100, Math.max(8, timeMs - this.lastInputSendMs))
+              : safeDeltaMs;
           this.inputSeqCounter += 1;
           const payload: Phase1PlayerInputPayload = {
             seq: this.inputSeqCounter,
@@ -1051,7 +1106,8 @@ export class OnlineArenaScene extends Phaser.Scene {
             moveX: payload.moveX,
             moveY: payload.moveY,
             aimAngle: payload.aimAngle,
-            dtMs: safeDeltaMs,
+            dtMs: elapsedSinceLastSendMs,
+            kineticBurst: activeKineticBurst,
           });
           if (this.pendingInputs.length > 60) {
             this.pendingInputs.shift();
@@ -1064,12 +1120,14 @@ export class OnlineArenaScene extends Phaser.Scene {
           this.lastSentSecondaryFirePressed = isSecondaryFirePressed;
         }
 
-        // 3. Reconciliación suave con el estado autoritativo del servidor
+        // 3. Reconciliación autoritativa con barrera física sólida incondicional
         this.reconcileLocalPrediction(
           localActor,
           localPhysicsParams,
-          dtSec,
-          openDoorIds
+          safeDeltaMs,
+          openDoorIds,
+          currentFrameInput,
+          activeKineticBurst
         );
       }
 
@@ -1131,6 +1189,9 @@ export class OnlineArenaScene extends Phaser.Scene {
         safeDeltaMs
       );
     } else {
+      if (onlineRoomService.isLocalOfflineActive()) {
+        onlineRoomService.stepLocalOfflineFrame(safeDeltaMs);
+      }
       this.safeZoneSystem?.update(
         {
           x: SAFE_ZONE_CONFIG.centerX,
@@ -1315,9 +1376,17 @@ export class OnlineArenaScene extends Phaser.Scene {
         stationStartMs;
     }
 
-    // 6. Interpolación suave y frustum culling para polígonos y naves enemigas del espacio exterior
+    // 6. Sincronización 1:1 en OFFLINE (cero desfase visual/físico) y visual responsiva anti-solapamiento en ONLINE
+    const isLocalOfflineVisual = onlineRoomService.isLocalOfflineActive();
     const worldPosAlpha = 1 - Math.exp(-10 * dtSec);
     const worldRotAlpha = 1 - Math.exp(-10 * dtSec);
+    const onlinePolyRotAlpha = 1 - Math.exp(-18 * dtSec);
+    const localHullRadiusForVisual =
+      localActor && localPlayerSnap
+        ? localActor.controlMode === 'PILOT'
+          ? PILOT_RADIUS_PX
+          : this.buildLocalPhysicsParams(localPlayerSnap).hullRadius
+        : undefined;
 
     this.polygonActors.forEach((poly) => {
       const inCamera =
@@ -1338,14 +1407,32 @@ export class OnlineArenaScene extends Phaser.Scene {
         container.setVisible(true);
       }
       poly.entity.update(timeMs, safeDeltaMs);
-      const curPos = poly.entity.getPosition();
-      poly.entity.setPosition(
-        curPos.x + (poly.serverX - curPos.x) * worldPosAlpha,
-        curPos.y + (poly.serverY - curPos.y) * worldPosAlpha
-      );
-      poly.entity.setRotation(
-        lerpAngleRad(poly.entity.getRotation(), poly.serverRotation, worldRotAlpha)
-      );
+      if (isLocalOfflineVisual) {
+        // En modo OFFLINE frame-driven, posición visual === posición física exacta sin retardo de lerp
+        poly.entity.setPosition(poly.serverX, poly.serverY);
+        poly.entity.setRotation(poly.serverRotation);
+      } else {
+        const curPos = poly.entity.getPosition();
+        const syncedVis = resolveOnlinePolygonVisualSync({
+          currentVisualX: curPos.x,
+          currentVisualY: curPos.y,
+          serverX: poly.serverX,
+          serverY: poly.serverY,
+          polyRadius: poly.entity.getRadius(),
+          dtSec,
+          localEntityX: this.localPredicted?.x,
+          localEntityY: this.localPredicted?.y,
+          localEntityRadius: localHullRadiusForVisual,
+        });
+        poly.entity.setPosition(syncedVis.x, syncedVis.y);
+        poly.entity.setRotation(
+          lerpAngleRad(
+            poly.entity.getRotation(),
+            poly.serverRotation,
+            onlinePolyRotAlpha
+          )
+        );
+      }
     });
 
     this.enemyActors.forEach((enemy) => {
@@ -1863,6 +1950,23 @@ export class OnlineArenaScene extends Phaser.Scene {
       : null;
   }
 
+  private buildOnlineSolidCollisionContext(
+    openDoorIds: ReadonlySet<string>
+  ): OnlineSolidCollisionContext {
+    const campaign = this.latestSessionSnapshot.campaign;
+    return {
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      stationLayoutActive: this.stationLayoutActive,
+      hangarShieldLocked: Boolean(
+        !campaign.hangarKeyGranted || !campaign.hangarDoorUnlocked
+      ),
+      openDoorIds,
+      openBreachPassages: this.getOpenCampaignBreachPassages(),
+      spaceBlocks: this.collectLiveSpaceBlockObstacles(),
+    };
+  }
+
   private stepLocalPrediction(
     state: TankKinematicsState,
     input: { readonly moveX: number; readonly moveY: number; readonly aimAngle: number },
@@ -1870,186 +1974,42 @@ export class OnlineArenaScene extends Phaser.Scene {
     physicsParams: TankPhysicsWorldParams,
     mode: PlayerControlMode,
     openDoorIds: ReadonlySet<string>,
-    actor?: SyncedTankActor
+    actor?: SyncedTankActor,
+    kineticBurst: OnlineKineticBurstSnapshot | null = null
   ): TankKinematicsState {
-    if (this.stationLayoutActive && mode === 'PILOT') {
-      const dtSec = Math.max(0, dtMs / 1000);
-      const nextAim = lerpAngleRad(
-        state.aimAngle,
-        input.aimAngle,
-        Math.min(1, 0.35 * (dtMs / 16.67))
-      );
-
-      if (actor?.pilotIncapacitated) {
-        return {
-          x: state.x,
-          y: state.y,
-          vx: 0,
-          vy: 0,
-          hullRotation: nextAim,
-          aimAngle: nextAim,
-        };
-      }
-
-      const openBreachPassages = this.getOpenCampaignBreachPassages();
-      if (actor && actor.pilotDodgeRemainingMs > 0) {
-        const targetX = state.x + state.vx * dtSec;
-        const targetY = state.y + state.vy * dtSec;
-        const resolvedDodge = resolvePilotStationCollisions(
-          state.x,
-          state.y,
-          targetX,
-          targetY,
-          PILOT_RADIUS_PX,
-          openDoorIds,
-          state.vx,
-          state.vy,
-          openBreachPassages
-        );
-        return {
-          x: Phaser.Math.Clamp(
-            resolvedDodge.x,
-            PILOT_RADIUS_PX,
-            this.worldWidth - PILOT_RADIUS_PX
-          ),
-          y: Phaser.Math.Clamp(
-            resolvedDodge.y,
-            PILOT_RADIUS_PX,
-            this.worldHeight - PILOT_RADIUS_PX
-          ),
-          vx: resolvedDodge.vx,
-          vy: resolvedDodge.vy,
-          hullRotation: nextAim,
-          aimAngle: nextAim,
-        };
-      }
-
-      const rawMag = Math.hypot(input.moveX, input.moveY);
-      const dirX = rawMag > 1 ? input.moveX / rawMag : input.moveX;
-      const dirY = rawMag > 1 ? input.moveY / rawMag : input.moveY;
-
-      let speedMult = 1;
-      if (actor?.pilotIsBlocking) {
-        speedMult *= PILOT_MOVEMENT_COMBAT_CONFIG.blockingMoveSpeedMultiplier;
-      }
-      if (actor && actor.pilotAttackCooldownRemainingMs > 90) {
-        speedMult *= PILOT_MOVEMENT_COMBAT_CONFIG.attackingMoveSpeedMultiplier;
-      }
-
-      const maxSpeed = PILOT_WALK_SPEED_PX_PER_SEC * speedMult;
-      const targetVx = dirX * maxSpeed;
-      const targetVy = dirY * maxSpeed;
-      const rate =
-        rawMag > 0.05
-          ? PILOT_MOVEMENT_COMBAT_CONFIG.accelerationPxPerSec2
-          : PILOT_MOVEMENT_COMBAT_CONFIG.decelerationPxPerSec2;
-      const maxDeltaV = rate * dtSec;
-
-      const dvx = targetVx - state.vx;
-      const dvy = targetVy - state.vy;
-      const dvMag = Math.hypot(dvx, dvy);
-      const nextVx =
-        dvMag <= maxDeltaV || dvMag === 0
-          ? targetVx
-          : state.vx + (dvx / dvMag) * maxDeltaV;
-      const nextVy =
-        dvMag <= maxDeltaV || dvMag === 0
-          ? targetVy
-          : state.vy + (dvy / dvMag) * maxDeltaV;
-
-      const targetX = state.x + nextVx * dtSec;
-      const targetY = state.y + nextVy * dtSec;
-
-      const resolved = resolvePilotStationCollisions(
-        state.x,
-        state.y,
-        targetX,
-        targetY,
-        PILOT_RADIUS_PX,
-        openDoorIds,
-        nextVx,
-        nextVy,
-        openBreachPassages
-      );
-      const clampedX = Phaser.Math.Clamp(
-        resolved.x,
-        PILOT_RADIUS_PX,
-        this.worldWidth - PILOT_RADIUS_PX
-      );
-      const clampedY = Phaser.Math.Clamp(
-        resolved.y,
-        PILOT_RADIUS_PX,
-        this.worldHeight - PILOT_RADIUS_PX
-      );
-      return {
-        x: clampedX,
-        y: clampedY,
-        vx: resolved.vx,
-        vy: resolved.vy,
-        hullRotation: nextAim,
-        aimAngle: nextAim,
-      };
-    }
-
-    let stepped = stepTankMovement(state, input, dtMs, physicsParams);
-    if (this.currentFrameTimeMs < this.localKineticBurstUntilMs) {
-      const dtSec = Math.max(0, Math.min(dtMs, 150)) / 1000;
-      const burstVx =
-        this.localKineticBurstDirX * this.localKineticBurstSpeedPxPerSec;
-      const burstVy =
-        this.localKineticBurstDirY * this.localKineticBurstSpeedPxPerSec;
-      const minBound = physicsParams.hullRadius + 10;
-      stepped = {
-        ...stepped,
-        x: Phaser.Math.Clamp(
-          state.x + burstVx * dtSec,
-          minBound,
-          this.worldWidth - minBound
-        ),
-        y: Phaser.Math.Clamp(
-          state.y + burstVy * dtSec,
-          minBound,
-          this.worldHeight - minBound
-        ),
-        vx: burstVx,
-        vy: burstVy,
-      };
-    }
-
-    if (!this.stationLayoutActive) {
-      return stepped;
-    }
-
-    const campaign = this.latestSessionSnapshot.campaign;
-    const col = resolveShipStationCollisions(
-      state.x,
-      state.y,
-      stepped.x,
-      stepped.y,
-      physicsParams.hullRadius,
-      stepped.vx,
-      stepped.vy,
-      {
-        hangarShieldLocked: Boolean(
-          !campaign.hangarKeyGranted || !campaign.hangarDoorUnlocked
-        ),
-      }
+    const ctx = this.buildOnlineSolidCollisionContext(openDoorIds);
+    return stepOnlinePredictedKinematics(
+      state,
+      input,
+      dtMs,
+      physicsParams,
+      mode,
+      ctx,
+      kineticBurst,
+      actor
+        ? {
+            pilotIncapacitated: actor.pilotIncapacitated,
+            pilotDodgeRemainingMs: actor.pilotDodgeRemainingMs,
+            pilotIsBlocking: actor.pilotIsBlocking,
+            pilotAttackCooldownRemainingMs: actor.pilotAttackCooldownRemainingMs,
+          }
+        : undefined
     );
-    return {
-      ...stepped,
-      x: Phaser.Math.Clamp(
-        col.x,
-        physicsParams.hullRadius,
-        this.worldWidth - physicsParams.hullRadius
-      ),
-      y: Phaser.Math.Clamp(
-        col.y,
-        physicsParams.hullRadius,
-        this.worldHeight - physicsParams.hullRadius
-      ),
-      vx: col.vx,
-      vy: col.vy,
-    };
+  }
+
+  private collectLiveSpaceBlockObstacles(): readonly SpaceBlockObstacle[] {
+    const buf = this.solidSpaceBlocksBuf;
+    buf.length = 0;
+    this.polygonActors.forEach((poly) => {
+      if (poly.hp <= 0) return;
+      buf.push({
+        id: poly.id,
+        x: poly.serverX,
+        y: poly.serverY,
+        radius: poly.entity.getRadius(),
+      });
+    });
+    return buf;
   }
 
   private handleServerEmbarkResult(result: EmbarkResultPayload): void {
@@ -2719,6 +2679,10 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
 
       case 'PLAYER_DAMAGED': {
+        const damagedActor = this.actors.get(event.sessionId);
+        if (damagedActor && damagedActor.controlMode === 'SHIP') {
+          damagedActor.entity.triggerDamageImpactVisual(now);
+        }
         if ((event.amount ?? 0) > 0) {
           this.vfxSystem?.spawnFloatingLabel(
             event.x,
@@ -3469,8 +3433,14 @@ export class OnlineArenaScene extends Phaser.Scene {
   private reconcileLocalPrediction(
     localActor: SyncedTankActor,
     physicsParams: TankPhysicsWorldParams,
-    dtSec: number,
-    openDoorIds: ReadonlySet<string>
+    frameDtMs: number,
+    openDoorIds: ReadonlySet<string>,
+    currentFrameInput: {
+      readonly moveX: number;
+      readonly moveY: number;
+      readonly aimAngle: number;
+    },
+    currentFrameKineticBurst: OnlineKineticBurstSnapshot | null
   ): void {
     if (!this.localPredicted) return;
 
@@ -3478,78 +3448,41 @@ export class OnlineArenaScene extends Phaser.Scene {
       return;
     }
 
-    if (this.hasNewServerStateForReconcile || !this.cachedAuthoritativeTarget) {
-      this.hasNewServerStateForReconcile = false;
-      while (
-        this.pendingInputs.length > 0 &&
-        this.pendingInputs[0].seq <= localActor.serverLastProcessedSeq
-      ) {
-        this.pendingInputs.shift();
-      }
+    const hadNewServerState = this.hasNewServerStateForReconcile;
+    this.hasNewServerStateForReconcile = false;
 
-      let authoritativeTarget: TankKinematicsState = {
+    const ctx = this.buildOnlineSolidCollisionContext(openDoorIds);
+    const result = reconcileOnlinePredictionState({
+      currentPredicted: this.localPredicted,
+      serverState: {
         x: localActor.serverX,
         y: localActor.serverY,
         vx: localActor.serverVx,
         vy: localActor.serverVy,
         hullRotation: localActor.serverHullRotation,
         aimAngle: localActor.serverAimAngle,
-      };
+        lastProcessedSeq: localActor.serverLastProcessedSeq,
+        controlMode: localActor.controlMode,
+      },
+      pendingInputs: this.pendingInputs,
+      hasNewServerState: hadNewServerState,
+      cachedAuthoritativeTarget: this.cachedAuthoritativeTarget,
+      currentFrameInput,
+      currentFrameKineticBurst,
+      frameDtMs,
+      physicsParams,
+      ctx,
+      pilotFlags: {
+        pilotIncapacitated: localActor.pilotIncapacitated,
+        pilotDodgeRemainingMs: localActor.pilotDodgeRemainingMs,
+        pilotIsBlocking: localActor.pilotIsBlocking,
+        pilotAttackCooldownRemainingMs: localActor.pilotAttackCooldownRemainingMs,
+      },
+    });
 
-      for (let i = 0; i < this.pendingInputs.length; i += 1) {
-        const pending = this.pendingInputs[i];
-        if (pending.mode !== localActor.controlMode) {
-          continue;
-        }
-        authoritativeTarget = this.stepLocalPrediction(
-          authoritativeTarget,
-          {
-            moveX: pending.moveX,
-            moveY: pending.moveY,
-            aimAngle: pending.aimAngle,
-          },
-          pending.dtMs,
-          physicsParams,
-          localActor.controlMode,
-          openDoorIds,
-          localActor
-        );
-      }
-      this.cachedAuthoritativeTarget = authoritativeTarget;
-    }
-
-    const authoritativeTarget = this.cachedAuthoritativeTarget;
-    const dx = authoritativeTarget.x - this.localPredicted.x;
-    const dy = authoritativeTarget.y - this.localPredicted.y;
-    const errorDist = Math.hypot(dx, dy);
-    const snapThreshold = localActor.controlMode === 'PILOT' ? 96 : 180;
-
-    if (errorDist > snapThreshold) {
-      this.localPredicted = {
-        ...this.localPredicted,
-        x: authoritativeTarget.x,
-        y: authoritativeTarget.y,
-        vx: authoritativeTarget.vx,
-        vy: authoritativeTarget.vy,
-      };
-      this.reconcileBlendingActive = false;
-    } else if (errorDist > 2.5) {
-      const blend = 1 - Math.exp(-10 * dtSec);
-      this.localPredicted = {
-        ...this.localPredicted,
-        x: this.localPredicted.x + dx * blend,
-        y: this.localPredicted.y + dy * blend,
-        vx:
-          this.localPredicted.vx +
-          (authoritativeTarget.vx - this.localPredicted.vx) * blend * 0.5,
-        vy:
-          this.localPredicted.vy +
-          (authoritativeTarget.vy - this.localPredicted.vy) * blend * 0.5,
-      };
-      this.reconcileBlendingActive = true;
-    } else {
-      this.reconcileBlendingActive = false;
-    }
+    this.localPredicted = result.predicted;
+    this.cachedAuthoritativeTarget = result.cachedAuthoritativeTarget;
+    this.reconcileBlendingActive = result.blendingActive;
   }
 
   private applyWorldModeFromSnapshot(snapshot: OnlineSessionSnapshot): void {
@@ -3643,6 +3576,8 @@ export class OnlineArenaScene extends Phaser.Scene {
           isLocal &&
           (existing.serverX !== player.x ||
             existing.serverY !== player.y ||
+            existing.serverVx !== player.vx ||
+            existing.serverVy !== player.vy ||
             existing.serverLastProcessedSeq !== player.lastProcessedSeq ||
             prevMode !== player.controlMode)
         ) {
@@ -3857,6 +3792,9 @@ export class OnlineArenaScene extends Phaser.Scene {
       } else {
         if (poly.hp < existing.hp && poly.hp > 0) {
           existing.entity.triggerNetworkHitVisual(this.currentFrameTimeMs);
+        }
+        if (existing.serverX !== poly.x || existing.serverY !== poly.y) {
+          this.hasNewServerStateForReconcile = true;
         }
         existing.serverX = poly.x;
         existing.serverY = poly.y;

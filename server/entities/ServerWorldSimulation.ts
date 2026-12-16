@@ -32,13 +32,19 @@ import { normalizeAngleRad } from '../../shared/math/PlayerPhysicsMath';
 import {
   isCircleExcludedFromStationHull,
   isPointInsideStationHull,
+  isSegmentIntersectingSolidBlocks,
   isSegmentIntersectingStationHull,
   repelCircleFromStationHull,
   resolveCircleAgainstSolidCircle,
-  resolveSweptCircleAgainstSolidCircles,
   signedDistanceToStationHull,
   type SolidCircleObstacle,
 } from '../../shared/math/StationCollisionMath';
+import {
+  checkProjectileAgainstSpaceBlocks,
+  resolveEntityAgainstSpaceBlocks,
+  SPACE_BLOCK_PHYSICS_CONSTANTS,
+  type SpaceBlockImpactEvent,
+} from '../../shared/math/SolidBlockPhysics';
 import {
   type EnemyAIState,
   type EnemyArchetypeConfigSpec,
@@ -265,6 +271,45 @@ export class ServerWorldSimulation {
    */
   public markInitializedForCustomWorld(): void {
     this.initialized = true;
+  }
+
+  /**
+   * Crea un bloque espacial geométrico (Cuadrado/Triángulo/Pentágono) con su registro
+   * de movimiento físico completo en `polygonMotion`.
+   */
+  public spawnPolygonForSimulation(
+    state: ArenaRoomState,
+    polygonType: PolygonType,
+    x: number,
+    y: number,
+    options?: {
+      id?: string;
+      vx?: number;
+      vy?: number;
+      hp?: number;
+      rotationSpeedRadPerSec?: number;
+    }
+  ): PolygonSchema {
+    const spec = POLYGON_ARCHETYPES[polygonType] ?? POLYGON_ARCHETYPES.SQUARE;
+    this.polygonSeqCounter += 1;
+    const id = options?.id ?? `poly-${this.polygonSeqCounter}`;
+    const poly = new PolygonSchema();
+    poly.id = id;
+    poly.polygonType = polygonType;
+    poly.x = Math.round(x * 10) / 10;
+    poly.y = Math.round(y * 10) / 10;
+    poly.rotation = 0;
+    poly.hp = options?.hp ?? spec.maxHealth;
+    poly.maxHp = options?.hp ?? spec.maxHealth;
+    state.polygons.set(id, poly);
+    this.polygonMotion.set(id, {
+      vx: options?.vx ?? 0,
+      vy: options?.vy ?? 0,
+      rotationSpeedRadPerSec:
+        options?.rotationSpeedRadPerSec ?? spec.rotationSpeedRadPerSec,
+      radius: spec.radius,
+    });
+    return poly;
   }
 
   /**
@@ -508,7 +553,201 @@ export class ServerWorldSimulation {
   }
 
   /**
-   * Actualiza la deriva y rotación de polígonos del mundo (10 Hz).
+   * Aplica inmediatamente los efectos físicos y de daño por contacto de los bloques espaciales
+   * impactados durante el barrido de movimiento de un jugador (idéntico a Supervivencia):
+   *  - Empuja el bloque (desplazamiento + impulso de velocidad de 55 px/s).
+   *  - Aplica daño por contacto respetando cooldown individual por bloque, Parry y Escudo.
+   *  - Jamás interrumpe ni revierte la separación física sólida.
+   */
+  public applyPlayerSpaceBlockImpacts(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    impacts: readonly SpaceBlockImpactEvent[],
+    progression: ServerPlayerProgression
+  ): void {
+    if (!impacts || impacts.length === 0 || !player.connected || player.isDefeated) {
+      return;
+    }
+
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+
+    for (let i = 0; i < impacts.length; i += 1) {
+      const impact = impacts[i];
+      const poly = state.polygons.get(impact.blockId);
+      if (!poly || poly.hp <= 0) continue;
+
+      const motion = this.polygonMotion.get(impact.blockId);
+      const polySpec =
+        POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+        POLYGON_ARCHETYPES.SQUARE;
+      const polyRadius = motion?.radius ?? polySpec.radius;
+
+      // 1. Separación física e impulso al bloque (idéntico a CollisionSystem de Supervivencia)
+      if (impact.blockDeltaX !== 0 || impact.blockDeltaY !== 0) {
+        const pushedPoly = clampCircleWithinRect(
+          poly.x + impact.blockDeltaX,
+          poly.y + impact.blockDeltaY,
+          polyRadius + 16,
+          worldWidth,
+          worldHeight
+        );
+        const polyExclusion = enforceExteriorEntityBoundaries(
+          state,
+          pushedPoly.x,
+          pushedPoly.y,
+          polyRadius,
+          24,
+          24
+        );
+        poly.x = Math.round(polyExclusion.position.x * 10) / 10;
+        poly.y = Math.round(polyExclusion.position.y * 10) / 10;
+      }
+
+      if (motion) {
+        motion.vx = clamp(motion.vx + impact.blockImpulseVx, -220, 220);
+        motion.vy = clamp(motion.vy + impact.blockImpulseVy, -220, 220);
+      }
+
+      // 2. Daño por contacto con cooldown independiente por bloque (nunca daño infinito)
+      const canTakePolyContact =
+        getInitialProtectionRemainingMs(state, player.sessionId) <= 0 &&
+        !isPlayerProtectedFromExteriorThreat(state, player) &&
+        progression.canTakeContactDamageFromSource(player.sessionId, impact.blockId);
+
+      if (canTakePolyContact) {
+        const applied = progression.applyDamageToPlayer(
+          state,
+          player,
+          polySpec.contactDamage,
+          polySpec.displayName
+        );
+        if (applied) {
+          progression.markContactDamageCooldownForSource(
+            player.sessionId,
+            impact.blockId,
+            polySpec.contactCooldownMs
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Pasada final tras la deriva de polígonos (`stepWorld`) para garantizar que ningún bloque
+   * a la deriva termine el tick superpuesto sobre un jugador o enemigo estacionario.
+   */
+  public resolvePostDriftSolidBlockContacts(
+    state: ArenaRoomState,
+    progression: ServerPlayerProgression
+  ): void {
+    if (!this.initialized || state.polygons.size === 0) return;
+
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+    const solidPolygons = this.buildSolidPolygonObstacles(state);
+    if (solidPolygons.length === 0) return;
+
+    // 1. Jugadores (nave o piloto expuesto fuera del casco) contra bloques espaciales
+    state.players.forEach((player) => {
+      if (!player.connected || player.isDefeated || player.isShipDocked) return;
+      if (state.stationLayoutActive && isPointInsideStationHull(player.x, player.y)) {
+        return;
+      }
+      const playerRadius =
+        player.controlMode === 'PILOT'
+          ? 16
+          : getEvolutionDefinition(player.currentEvolutionId).hull.radius;
+
+      const res = resolveEntityAgainstSpaceBlocks(
+        player.x,
+        player.y,
+        player.x,
+        player.y,
+        playerRadius,
+        player.vx,
+        player.vy,
+        solidPolygons,
+        SPACE_BLOCK_PHYSICS_CONSTANTS.PLAYER_TO_BLOCK_OBSTACLE_SHARE,
+        SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE
+      );
+      if (!res.collided) return;
+
+      const clampedPlayer = clampCircleWithinRect(
+        res.x,
+        res.y,
+        playerRadius + 10,
+        worldWidth,
+        worldHeight,
+        res.vx,
+        res.vy
+      );
+      player.x = Math.round(clampedPlayer.x * 100) / 100;
+      player.y = Math.round(clampedPlayer.y * 100) / 100;
+      player.vx = Math.round(clampedPlayer.vx * 100) / 100;
+      player.vy = Math.round(clampedPlayer.vy * 100) / 100;
+      if (player.controlMode === 'SHIP') {
+        player.shipX = player.x;
+        player.shipY = player.y;
+      }
+      this.applyPlayerSpaceBlockImpacts(state, player, res.impacts, progression);
+    });
+
+    // 2. Enemigos espaciales contra bloques espaciales
+    state.enemies.forEach((enemy, enemyId) => {
+      if (enemy.hp <= 0) return;
+      const ai = this.enemyAI.get(enemyId);
+      if (ai?.disableDefaultAI) return;
+      const enemyRadius = ai?.radius ?? 26;
+
+      const res = resolveEntityAgainstSpaceBlocks(
+        enemy.x,
+        enemy.y,
+        enemy.x,
+        enemy.y,
+        enemyRadius,
+        ai?.vx ?? 0,
+        ai?.vy ?? 0,
+        solidPolygons,
+        SPACE_BLOCK_PHYSICS_CONSTANTS.ENEMY_TO_BLOCK_OBSTACLE_SHARE,
+        0
+      );
+      if (!res.collided) return;
+
+      enemy.x = Math.round(res.x * 10) / 10;
+      enemy.y = Math.round(res.y * 10) / 10;
+      if (ai) {
+        ai.vx = res.vx;
+        ai.vy = res.vy;
+      }
+      for (let i = 0; i < res.impacts.length; i += 1) {
+        const impact = res.impacts[i];
+        if (impact.blockDeltaX === 0 && impact.blockDeltaY === 0) continue;
+        const poly = state.polygons.get(impact.blockId);
+        if (!poly || poly.hp <= 0) continue;
+        const motion = this.polygonMotion.get(impact.blockId);
+        const polyRadius = motion?.radius ?? 24;
+        const pushedPoly = clampCircleWithinRect(
+          poly.x + impact.blockDeltaX,
+          poly.y + impact.blockDeltaY,
+          polyRadius + 16,
+          worldWidth,
+          worldHeight
+        );
+        const excl = enforceExteriorEntityBoundaries(
+          state,
+          pushedPoly.x,
+          pushedPoly.y,
+          polyRadius,
+          24,
+          24
+        );
+        poly.x = Math.round(excl.position.x * 10) / 10;
+        poly.y = Math.round(excl.position.y * 10) / 10;
+      }
+    });
+  }
+
+  /**
+   * Actualiza la deriva y rotación de polígonos del mundo.
    */
   public stepWorld(state: ArenaRoomState, deltaMs: number): void {
     if (!this.initialized || deltaMs <= 0) {
@@ -560,6 +799,9 @@ export class ServerWorldSimulation {
       }
     });
 
+    // Construir lista de bloques espaciales una sola vez por tick (eficiencia O(P) en lugar de O(E*P))
+    const solidPolygons = this.buildSolidPolygonObstacles(state);
+
     for (const { id, enemy, ai } of enemyEntries) {
       if (ai.disableDefaultAI) {
         continue;
@@ -581,8 +823,8 @@ export class ServerWorldSimulation {
         ai.vx *= Math.max(0, 1 - dtSec * 8);
         ai.vy *= Math.max(0, 1 - dtSec * 8);
         if (Math.hypot(ai.vx, ai.vy) > 4) {
-          const nextX = enemy.x + ai.vx * dtSec;
-          const nextY = enemy.y + ai.vy * dtSec;
+          let nextX = enemy.x + ai.vx * dtSec;
+          let nextY = enemy.y + ai.vy * dtSec;
           const clampedPos = clampCircleWithinRect(
             nextX,
             nextY,
@@ -600,8 +842,28 @@ export class ServerWorldSimulation {
             SAFE_ZONE_CONFIG.enemyRepelMarginPx,
             STATION_PILOT_CONFIG.enemyHullRepelMarginPx
           );
-          enemy.x = Math.round(excl.position.x * 10) / 10;
-          enemy.y = Math.round(excl.position.y * 10) / 10;
+          nextX = excl.position.x;
+          nextY = excl.position.y;
+          if (solidPolygons.length > 0) {
+            const stunnedBlockRes = resolveEntityAgainstSpaceBlocks(
+              enemy.x,
+              enemy.y,
+              nextX,
+              nextY,
+              ai.radius,
+              ai.vx,
+              ai.vy,
+              solidPolygons,
+              SPACE_BLOCK_PHYSICS_CONSTANTS.ENEMY_TO_BLOCK_OBSTACLE_SHARE,
+              0
+            );
+            nextX = stunnedBlockRes.x;
+            nextY = stunnedBlockRes.y;
+            ai.vx = stunnedBlockRes.vx;
+            ai.vy = stunnedBlockRes.vy;
+          }
+          enemy.x = Math.round(nextX * 10) / 10;
+          enemy.y = Math.round(nextY * 10) / 10;
         }
         continue;
       }
@@ -815,10 +1077,9 @@ export class ServerWorldSimulation {
         }
       }
 
-      // Colisión física sólida contra bloques/polígonos espaciales (evita atravesar o pasar por encima)
-      const solidPolygons = this.buildSolidPolygonObstacles(state);
+      // Colisión física sólida unificada contra bloques/polígonos espaciales (evita atravesar o pasar por encima)
       if (solidPolygons.length > 0) {
-        const sweptEnemy = resolveSweptCircleAgainstSolidCircles(
+        const sweptEnemy = resolveEntityAgainstSpaceBlocks(
           enemy.x,
           enemy.y,
           nextX,
@@ -826,12 +1087,26 @@ export class ServerWorldSimulation {
           spec.radius,
           ai.vx,
           ai.vy,
-          solidPolygons
+          solidPolygons,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.ENEMY_TO_BLOCK_OBSTACLE_SHARE,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE * 0.65
         );
-        nextX = sweptEnemy.x;
-        nextY = sweptEnemy.y;
-        ai.vx = sweptEnemy.vx;
-        ai.vy = sweptEnemy.vy;
+        if (sweptEnemy.collided) {
+          nextX = sweptEnemy.x;
+          nextY = sweptEnemy.y;
+          ai.vx = sweptEnemy.vx;
+          ai.vy = sweptEnemy.vy;
+          for (let k = 0; k < sweptEnemy.impacts.length; k += 1) {
+            const impact = sweptEnemy.impacts[k];
+            const poly = state.polygons.get(impact.blockId);
+            if (!poly || poly.hp <= 0) continue;
+            const motion = this.polygonMotion.get(impact.blockId);
+            if (motion) {
+              motion.vx = clamp(motion.vx + impact.blockImpulseVx, -200, 200);
+              motion.vy = clamp(motion.vy + impact.blockImpulseVy, -200, 200);
+            }
+          }
+        }
       }
 
       enemy.x = Math.round(nextX * 10) / 10;
@@ -924,6 +1199,7 @@ export class ServerWorldSimulation {
     const { worldWidth, worldHeight, safeCenterX, safeCenterY, safeRadius } =
       getWorldDimensions(state);
     const toRemoveProjectiles: string[] = [];
+    const solidPolygonsForProj = this.buildSolidPolygonObstacles(state);
 
     state.projectiles.forEach((proj, projId) => {
       if (proj.faction === 'PILOT' || proj.faction === 'GROUND_ENEMY') {
@@ -958,11 +1234,12 @@ export class ServerWorldSimulation {
       proj.x = Math.round(nextX * 10) / 10;
       proj.y = Math.round(nextY * 10) / 10;
 
-      // RAMA A: Proyectiles ENEMIGOS exteriores -> bloqueados por casco STATION_HULL_RECT o Zona Segura, o impactan jugadores
+      // RAMA A: Proyectiles ENEMIGOS exteriores -> bloqueados por bloques sólidos, casco STATION_HULL_RECT o Zona Segura, o impactan jugadores
       if (rt.faction === 'ENEMY') {
         if (
           state.stationLayoutActive &&
-          isSegmentIntersectingStationHull(prevX, prevY, nextX, nextY, rt.radius)
+          (isSegmentIntersectingSolidBlocks(prevX, prevY, nextX, nextY, rt.radius) ||
+            isSegmentIntersectingStationHull(prevX, prevY, nextX, nextY, rt.radius))
         ) {
           rt.consumed = true;
           progression.emitCombatEvent({
@@ -999,6 +1276,44 @@ export class ServerWorldSimulation {
             y: proj.y,
             radiusPx: rt.radius + 6,
             colorHex: '#34d399',
+          });
+          toRemoveProjectiles.push(projId);
+          return;
+        }
+
+        // Colisión de proyectiles ENEMIGOS contra bloques sólidos del espacio (idéntico a Supervivencia:
+        // detienen el proyectil y dañan el bloque sin otorgar XP al jugador)
+        const enemyBlockHit = checkProjectileAgainstSpaceBlocks(
+          prevX,
+          prevY,
+          nextX,
+          nextY,
+          rt.radius,
+          solidPolygonsForProj
+        );
+        if (enemyBlockHit) {
+          const hitPoly = state.polygons.get(enemyBlockHit.blockId);
+          rt.consumed = true;
+          if (hitPoly && hitPoly.hp > 0) {
+            this.damagePolygon(
+              state,
+              enemyBlockHit.blockId,
+              hitPoly,
+              rt.damage,
+              undefined,
+              progression
+            );
+          }
+          progression.emitCombatEvent({
+            kind: 'PROJECTILE_IMPACT',
+            sessionId: '',
+            enemyId: rt.ownerSessionId,
+            x: enemyBlockHit.hitX,
+            y: enemyBlockHit.hitY,
+            radiusPx: rt.radius,
+            amount: rt.damage,
+            colorHex: proj.colorHex,
+            targetKind: 'POLYGON',
           });
           toRemoveProjectiles.push(projId);
           return;
@@ -1063,7 +1378,24 @@ export class ServerWorldSimulation {
         return;
       }
 
-      // RAMA B: Proyectiles de JUGADORES (o reflejados con Parry) -> bloqueados por casco exterior, o impactan polígonos y enemigos
+      // RAMA B: Proyectiles de JUGADORES (o reflejados con Parry) -> bloqueados por bloques sólidos interiores y casco exterior, o impactan polígonos y enemigos
+      if (
+        state.stationLayoutActive &&
+        isSegmentIntersectingSolidBlocks(prevX, prevY, nextX, nextY, rt.radius)
+      ) {
+        rt.consumed = true;
+        progression.emitCombatEvent({
+          kind: 'PROJECTILE_IMPACT',
+          sessionId: rt.ownerSessionId,
+          x: proj.x,
+          y: proj.y,
+          radiusPx: rt.radius + 4,
+          colorHex: '#94a3b8',
+        });
+        toRemoveProjectiles.push(projId);
+        return;
+      }
+
       if (
         state.stationLayoutActive &&
         isSegmentIntersectingStationHull(prevX, prevY, nextX, nextY, rt.radius)
@@ -1085,29 +1417,33 @@ export class ServerWorldSimulation {
       let hit = false;
       let hitTargetKind: 'POLYGON' | 'ENEMY' = 'POLYGON';
 
-      // Colisión contra polígonos
-      state.polygons.forEach((poly, polyId) => {
-        if (hit || rt.consumed) return;
-        const motion = this.polygonMotion.get(polyId);
-        const polyRadius = motion?.radius ?? 22;
-        const hitRadius = rt.radius + polyRadius;
-        if (
-          pointToSegmentDistanceSq(
-            poly.x,
-            poly.y,
-            prevX,
-            prevY,
-            nextX,
-            nextY
-          ) <=
-          hitRadius * hitRadius
-        ) {
+      // Colisión continua contra polígonos (impacta el primer bloque en la trayectoria sin tunelizar)
+      const playerBlockHit = checkProjectileAgainstSpaceBlocks(
+        prevX,
+        prevY,
+        nextX,
+        nextY,
+        rt.radius,
+        solidPolygonsForProj
+      );
+      if (playerBlockHit) {
+        const hitPoly = state.polygons.get(playerBlockHit.blockId);
+        if (hitPoly && hitPoly.hp > 0) {
           hit = true;
           rt.consumed = true;
           hitTargetKind = 'POLYGON';
-          this.damagePolygon(state, polyId, poly, rt.damage, owner, progression);
+          proj.x = Math.round(playerBlockHit.hitX * 10) / 10;
+          proj.y = Math.round(playerBlockHit.hitY * 10) / 10;
+          this.damagePolygon(
+            state,
+            playerBlockHit.blockId,
+            hitPoly,
+            rt.damage,
+            owner,
+            progression
+          );
         }
-      });
+      }
 
       // Colisión contra enemigos IA
       if (!hit && !rt.consumed) {
@@ -1220,103 +1556,63 @@ export class ServerWorldSimulation {
         });
       }
 
-      // Comprobar polígonos: separación física sólida + eliminación de velocidad entrante SIEMPRE;
-      // daño por contacto solo si corresponde y no está en cooldown/protección
-      state.polygons.forEach((poly, polyId) => {
-        if (poly.hp <= 0) return;
-        const motion = this.polygonMotion.get(polyId);
-        const polySpec =
-          POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
-          POLYGON_ARCHETYPES.SQUARE;
-        const polyRadius = motion?.radius ?? polySpec.radius;
-        const solidRes = resolveCircleAgainstSolidCircle(
+      // Separación física sólida residual + daño por contacto (respaldo si un polígono deriva sobre el jugador)
+      if (solidPolygonsForProj.length > 0) {
+        const blockRes = resolveEntityAgainstSpaceBlocks(
+          player.x,
+          player.y,
           player.x,
           player.y,
           playerRadius,
           player.vx,
           player.vy,
-          poly.x,
-          poly.y,
-          polyRadius,
-          0.2
+          solidPolygonsForProj,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.PLAYER_TO_BLOCK_OBSTACLE_SHARE,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE
         );
-        if (!solidRes.collided) return;
-
-        // Mantener a la nave físicamente fuera del bloque sólido y anular velocidad entrante
-        const clampedPlayer = clampCircleWithinRect(
-          solidRes.x,
-          solidRes.y,
-          playerRadius + 10,
-          worldWidth,
-          worldHeight,
-          solidRes.vx,
-          solidRes.vy
-        );
-        player.x = Math.round(clampedPlayer.x * 100) / 100;
-        player.y = Math.round(clampedPlayer.y * 100) / 100;
-        player.vx = Math.round(clampedPlayer.vx * 100) / 100;
-        player.vy = Math.round(clampedPlayer.vy * 100) / 100;
-        player.shipX = player.x;
-        player.shipY = player.y;
-
-        if (solidRes.obstacleDeltaX !== 0 || solidRes.obstacleDeltaY !== 0) {
-          const pushedPoly = clampCircleWithinRect(
-            poly.x + solidRes.obstacleDeltaX,
-            poly.y + solidRes.obstacleDeltaY,
-            polyRadius + 16,
+        if (blockRes.collided) {
+          const clampedPlayer = clampCircleWithinRect(
+            blockRes.x,
+            blockRes.y,
+            playerRadius + 10,
             worldWidth,
-            worldHeight
+            worldHeight,
+            blockRes.vx,
+            blockRes.vy
           );
-          const polyExclusion = enforceExteriorEntityBoundaries(
-            state,
-            pushedPoly.x,
-            pushedPoly.y,
-            polyRadius,
-            24,
-            24
-          );
-          poly.x = Math.round(polyExclusion.position.x * 10) / 10;
-          poly.y = Math.round(polyExclusion.position.y * 10) / 10;
-        }
-
-        if (canReceiveExteriorContactDamage && !tookHit) {
-          tookHit = true;
-          progression.markContactDamageCooldown(
-            player.sessionId,
-            polySpec.contactCooldownMs
-          );
-          progression.applyDamageToPlayer(
+          player.x = Math.round(clampedPlayer.x * 100) / 100;
+          player.y = Math.round(clampedPlayer.y * 100) / 100;
+          player.vx = Math.round(clampedPlayer.vx * 100) / 100;
+          player.vy = Math.round(clampedPlayer.vy * 100) / 100;
+          player.shipX = player.x;
+          player.shipY = player.y;
+          this.applyPlayerSpaceBlockImpacts(
             state,
             player,
-            polySpec.contactDamage,
-            polySpec.displayName
+            blockRes.impacts,
+            progression
           );
         }
-      });
+      }
     });
 
     // Asegurar separación física sólida entre naves enemigas espaciales y polígonos
-    state.enemies.forEach((enemy, enemyId) => {
-      if (enemy.hp <= 0) return;
-      const ai = this.enemyAI.get(enemyId);
-      if (ai?.disableDefaultAI) return;
-      const enemyRadius = ai?.radius ?? 26;
-      state.polygons.forEach((poly, polyId) => {
-        if (poly.hp <= 0) return;
-        const motion = this.polygonMotion.get(polyId);
-        const polySpec =
-          POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
-          POLYGON_ARCHETYPES.SQUARE;
-        const polyRadius = motion?.radius ?? polySpec.radius;
-        const res = resolveCircleAgainstSolidCircle(
+    if (solidPolygonsForProj.length > 0) {
+      state.enemies.forEach((enemy, enemyId) => {
+        if (enemy.hp <= 0) return;
+        const ai = this.enemyAI.get(enemyId);
+        if (ai?.disableDefaultAI) return;
+        const enemyRadius = ai?.radius ?? 26;
+        const res = resolveEntityAgainstSpaceBlocks(
+          enemy.x,
+          enemy.y,
           enemy.x,
           enemy.y,
           enemyRadius,
           ai?.vx ?? 0,
           ai?.vy ?? 0,
-          poly.x,
-          poly.y,
-          polyRadius,
+          solidPolygonsForProj,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.ENEMY_TO_BLOCK_OBSTACLE_SHARE,
           0
         );
         if (!res.collided) return;
@@ -1327,7 +1623,7 @@ export class ServerWorldSimulation {
           ai.vy = res.vy;
         }
       });
-    });
+    }
   }
 
   /**
@@ -2879,6 +3175,21 @@ export class ServerWorldSimulation {
     state.polygons.forEach((poly, id) => {
       const motion = this.polygonMotion.get(id);
       if (!motion) return;
+
+      // Fricción suave idéntica a PolygonEntity de Supervivencia (drag=18 px/s² sobre empujes)
+      const polySpec =
+        POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+        POLYGON_ARCHETYPES.SQUARE;
+      const currentSpeed = Math.hypot(motion.vx, motion.vy);
+      if (currentSpeed > polySpec.driftSpeed) {
+        const nextSpeed = Math.max(
+          polySpec.driftSpeed,
+          currentSpeed - SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_DRAG_PX_PER_SEC2 * dtSec * 3.2
+        );
+        const scale = nextSpeed / currentSpeed;
+        motion.vx *= scale;
+        motion.vy *= scale;
+      }
 
       let nextX = poly.x + motion.vx * dtSec;
       let nextY = poly.y + motion.vy * dtSec;

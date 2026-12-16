@@ -26,6 +26,7 @@ import {
   findPilotEquipmentById,
   getHangarBayByIndex,
   getShipCalibrationProfileById,
+  getStationSolidBlockById,
   HANGAR_BAYS,
   isPointInsideInfirmaryRoom,
   isValidMedicalEmergencyProtocolId,
@@ -176,6 +177,7 @@ interface PlayerAuxSlotRuntime {
 interface PlayerCombatRuntime {
   fireCooldownRemainingMs: number;
   contactDamageCooldownMs: number;
+  contactCooldownBySourceId: Map<string, number>;
   devastatorChargePending: boolean;
   parryBannerRemainingMs: number;
   lastKilledEnemyArchetype: EnemyArchetypeId | null;
@@ -604,6 +606,7 @@ export class ServerPlayerProgression {
     this.runtimeBySession.set(player.sessionId, {
       fireCooldownRemainingMs: 0,
       contactDamageCooldownMs: 0,
+      contactCooldownBySourceId: new Map<string, number>(),
       devastatorChargePending: false,
       parryBannerRemainingMs: 0,
       lastKilledEnemyArchetype: null,
@@ -4782,6 +4785,16 @@ export class ServerPlayerProgression {
         rt.contactDamageCooldownMs - deltaMs
       );
     }
+    if (rt.contactCooldownBySourceId.size > 0) {
+      rt.contactCooldownBySourceId.forEach((remaining, sourceId) => {
+        const next = remaining - deltaMs;
+        if (next <= 0) {
+          rt.contactCooldownBySourceId.delete(sourceId);
+        } else {
+          rt.contactCooldownBySourceId.set(sourceId, next);
+        }
+      });
+    }
 
     const evo = getEvolutionDefinition(player.currentEvolutionId);
     const thermal = resolveThermalConfigForEvolution(
@@ -4938,6 +4951,81 @@ export class ServerPlayerProgression {
     if (rt) {
       rt.contactDamageCooldownMs = cooldownMs;
     }
+  }
+
+  /**
+   * Comprueba cooldown de daño por contacto independiente por fuente/bloque,
+   * exactamente igual que `HealthSystem.tryApplyContactDamage` en Supervivencia.
+   */
+  public canTakeContactDamageFromSource(
+    sessionId: string,
+    sourceId: string
+  ): boolean {
+    const rt = this.runtimeBySession.get(sessionId);
+    if (!rt) return false;
+    return (rt.contactCooldownBySourceId.get(sourceId) ?? 0) <= 0;
+  }
+
+  public markContactDamageCooldownForSource(
+    sessionId: string,
+    sourceId: string,
+    cooldownMs: number
+  ): void {
+    const rt = this.runtimeBySession.get(sessionId);
+    if (rt && cooldownMs > 0) {
+      rt.contactCooldownBySourceId.set(sourceId, cooldownMs);
+    }
+  }
+
+  /**
+   * Aplica daño por contacto de bloques sólidos interiores de Aegis-Hex tras haber resuelto
+   * incondicionalmente la colisión física. Respeta cooldown por bloque (nunca daño infinito por frame)
+   * y jamás interrumpe la separación física cuando el cooldown está activo.
+   */
+  public applySolidBlockContactDamage(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    hitSolidBlockIds: readonly string[]
+  ): boolean {
+    if (
+      !hitSolidBlockIds ||
+      hitSolidBlockIds.length === 0 ||
+      player.isDefeated ||
+      this.isPlayerInitiallyProtected(player.sessionId, state)
+    ) {
+      return false;
+    }
+
+    let appliedAny = false;
+    for (let i = 0; i < hitSolidBlockIds.length; i += 1) {
+      const blockId = hitSolidBlockIds[i];
+      const block = getStationSolidBlockById(blockId);
+      if (!block || block.contactDamage <= 0) continue;
+      if (!this.canTakeContactDamageFromSource(player.sessionId, block.id)) {
+        continue;
+      }
+
+      const applied = this.applyDamageToPlayer(
+        state,
+        player,
+        block.contactDamage,
+        block.label,
+        {
+          damageOrigin: 'INTERIOR_INVASION',
+          bypassSafeZone: true,
+          bypassParry: true,
+        }
+      );
+      if (applied) {
+        this.markContactDamageCooldownForSource(
+          player.sessionId,
+          block.id,
+          block.contactCooldownMs
+        );
+        appliedAny = true;
+      }
+    }
+    return appliedAny;
   }
 
   private stepAuxSlot(

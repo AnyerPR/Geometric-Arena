@@ -3,10 +3,10 @@ import {
   computeCircleOverlap,
 } from '../../../shared/math';
 import {
-  resolveCircleAgainstSolidCircle,
-  resolveSweptCircleAgainstSolidCircles,
-  type SolidCircleObstacle,
-} from '../../../shared/math/StationCollisionMath';
+  resolveEntityAgainstSpaceBlocks,
+  SPACE_BLOCK_PHYSICS_CONSTANTS,
+  type SpaceBlockObstacle,
+} from '../../../shared/math/SolidBlockPhysics';
 import { EnemyTankEntity } from '../entities/EnemyTankEntity';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import { PolygonEntity } from '../entities/PolygonEntity';
@@ -1362,159 +1362,96 @@ export class CollisionSystem {
     const playerRadius = player.getHullRadius();
     const playerBody = player.getPhysicsBody();
     const polygons = this.polygonSystem.getActivePolygons();
-    const processedPolygonIdsThisStep: Set<string> = new Set();
+    if (polygons.length === 0) return;
 
-    // 1. Sub-stepping continuo (anti-tunelización) contra polígonos sólidos para movimientos rápidos e Impulso Cinético
     const curPos = player.getPosition();
-    if (!this.healthSystem.isDefeated() && this.lastPlayerPos && polygons.length > 0) {
-      const solidObstacles: SolidCircleObstacle[] = [];
-      for (let i = 0; i < polygons.length; i++) {
-        const poly = polygons[i];
-        if (!poly.isAlive() || poly.isDestroyed()) continue;
-        const pPos = poly.getPosition();
-        solidObstacles.push({
-          id: poly.id,
-          x: pPos.x,
-          y: pPos.y,
-          radius: poly.getRadius(),
-        });
-      }
-      if (solidObstacles.length > 0) {
-        const swept = resolveSweptCircleAgainstSolidCircles(
-          this.lastPlayerPos.x,
-          this.lastPlayerPos.y,
-          curPos.x,
-          curPos.y,
-          playerRadius,
-          playerBody.velocity.x,
-          playerBody.velocity.y,
-          solidObstacles
-        );
-        if (swept.collided) {
-          player.setPosition(swept.x, swept.y);
-          playerBody.setVelocity(swept.vx, swept.vy);
-          for (const hitId of swept.hitObstacleIds) {
-            const hitPoly = polygons.find((p) => p.id === hitId);
-            if (!hitPoly || processedPolygonIdsThisStep.has(hitPoly.id)) continue;
-            processedPolygonIdsThisStep.add(hitPoly.id);
-            const pPos = hitPoly.getPosition();
-            const dx = pPos.x - swept.x;
-            const dy = pPos.y - swept.y;
-            const d = Math.hypot(dx, dy) || 1;
-            const nx = dx / d;
-            const ny = dy / d;
+    const prevX = this.lastPlayerPos ? this.lastPlayerPos.x : curPos.x;
+    const prevY = this.lastPlayerPos ? this.lastPlayerPos.y : curPos.y;
 
-            const polyBody = hitPoly.getPhysicsBody();
-            if (polyBody && polyBody.enable) {
-              polyBody.setVelocity(
-                polyBody.velocity.x + nx * 55,
-                polyBody.velocity.y + ny * 55
-              );
-            }
+    const solidBlocks: SpaceBlockObstacle[] = [];
+    const polygonById = new Map<string, PolygonEntity>();
+    for (let i = 0; i < polygons.length; i++) {
+      const poly = polygons[i];
+      if (!poly.isAlive() || poly.isDestroyed()) continue;
+      const pPos = poly.getPosition();
+      solidBlocks.push({
+        id: poly.id,
+        x: pPos.x,
+        y: pPos.y,
+        radius: poly.getRadius(),
+      });
+      polygonById.set(poly.id, poly);
+    }
+    if (solidBlocks.length === 0) return;
 
-            if (
-              this.onTryParryContactAttack &&
-              this.onTryParryContactAttack({ x: swept.x, y: swept.y }, currentTimeMs)
-            ) {
-              continue;
-            }
+    // Motor físico unificado de bloques espaciales (barrido anti-tunelización + separación residual incondicional)
+    const resolution = resolveEntityAgainstSpaceBlocks(
+      prevX,
+      prevY,
+      curPos.x,
+      curPos.y,
+      playerRadius,
+      playerBody.velocity.x,
+      playerBody.velocity.y,
+      solidBlocks,
+      SPACE_BLOCK_PHYSICS_CONSTANTS.PLAYER_TO_BLOCK_OBSTACLE_SHARE,
+      SPACE_BLOCK_PHYSICS_CONSTANTS.BLOCK_CONTACT_KNOCKBACK_IMPULSE
+    );
 
-            const contactResult = this.healthSystem.tryApplyContactDamage(
-              hitPoly.id,
-              hitPoly.config.displayName,
-              hitPoly.config.contactDamage,
-              hitPoly.config.contactCooldownMs,
-              currentTimeMs
-            );
-            this.applyPlayerDamageFeedback(
-              player,
-              { x: swept.x, y: swept.y },
-              playerRadius,
-              nx,
-              ny,
-              contactResult,
-              currentTimeMs
-            );
-          }
-        }
-      }
+    if (!resolution.collided) return;
+
+    if (!this.healthSystem.isDefeated()) {
+      player.setPosition(resolution.x, resolution.y);
+      playerBody.setVelocity(resolution.vx, resolution.vy);
     }
 
-    // 2. Separación física sólida residual + anulación de velocidad entrante
-    for (let i = 0; i < polygons.length; i++) {
-      const polygon = polygons[i];
-      if (!polygon.isAlive() || polygon.isDestroyed()) {
+    for (let i = 0; i < resolution.impacts.length; i += 1) {
+      const impact = resolution.impacts[i];
+      const polygon = polygonById.get(impact.blockId);
+      if (!polygon || !polygon.isAlive() || polygon.isDestroyed()) continue;
+
+      if (impact.blockDeltaX !== 0 || impact.blockDeltaY !== 0) {
+        const pPos = polygon.getPosition();
+        polygon.getContainer().setPosition(
+          pPos.x + impact.blockDeltaX,
+          pPos.y + impact.blockDeltaY
+        );
+      }
+
+      const polyBody = polygon.getPhysicsBody();
+      if (polyBody && polyBody.enable) {
+        polyBody.setVelocity(
+          polyBody.velocity.x + impact.blockImpulseVx,
+          polyBody.velocity.y + impact.blockImpulseVy
+        );
+      }
+
+      if (this.healthSystem.isDefeated()) continue;
+
+      if (
+        this.onTryParryContactAttack &&
+        this.onTryParryContactAttack({ x: resolution.x, y: resolution.y }, currentTimeMs)
+      ) {
         continue;
       }
 
-      const playerPos = player.getPosition();
-      const polyPos = polygon.getPosition();
-      const solidRes = resolveCircleAgainstSolidCircle(
-        playerPos.x,
-        playerPos.y,
-        playerRadius,
-        playerBody.velocity.x,
-        playerBody.velocity.y,
-        polyPos.x,
-        polyPos.y,
-        polygon.getRadius(),
-        0.22
+      const contactResult = this.healthSystem.tryApplyContactDamage(
+        polygon.id,
+        polygon.config.displayName,
+        polygon.config.contactDamage,
+        polygon.config.contactCooldownMs,
+        currentTimeMs
       );
 
-      if (solidRes.collided) {
-        const polyContainer = polygon.getContainer();
-        if (solidRes.obstacleDeltaX !== 0 || solidRes.obstacleDeltaY !== 0) {
-          polyContainer.setPosition(
-            polyPos.x + solidRes.obstacleDeltaX,
-            polyPos.y + solidRes.obstacleDeltaY
-          );
-        }
-        if (!this.healthSystem.isDefeated()) {
-          player.setPosition(solidRes.x, solidRes.y);
-          playerBody.setVelocity(solidRes.vx, solidRes.vy);
-        }
-
-        const nx = -solidRes.normalX;
-        const ny = -solidRes.normalY;
-        const polyBody = polygon.getPhysicsBody();
-        if (polyBody && polyBody.enable) {
-          polyBody.setVelocity(
-            polyBody.velocity.x + nx * 55,
-            polyBody.velocity.y + ny * 55
-          );
-        }
-
-        if (
-          !this.healthSystem.isDefeated() &&
-          !processedPolygonIdsThisStep.has(polygon.id)
-        ) {
-          processedPolygonIdsThisStep.add(polygon.id);
-          if (
-            this.onTryParryContactAttack &&
-            this.onTryParryContactAttack({ x: solidRes.x, y: solidRes.y }, currentTimeMs)
-          ) {
-            continue;
-          }
-
-          const contactResult = this.healthSystem.tryApplyContactDamage(
-            polygon.id,
-            polygon.config.displayName,
-            polygon.config.contactDamage,
-            polygon.config.contactCooldownMs,
-            currentTimeMs
-          );
-
-          this.applyPlayerDamageFeedback(
-            player,
-            { x: solidRes.x, y: solidRes.y },
-            playerRadius,
-            nx,
-            ny,
-            contactResult,
-            currentTimeMs
-          );
-        }
-      }
+      this.applyPlayerDamageFeedback(
+        player,
+        { x: resolution.x, y: resolution.y },
+        playerRadius,
+        -impact.normalX,
+        -impact.normalY,
+        contactResult,
+        currentTimeMs
+      );
     }
   }
 
@@ -1607,55 +1544,74 @@ export class CollisionSystem {
       }
     }
 
-    // Separación física sólida enemigo-polígono (impide que enemigos pasen sobre bloques)
+    // Separación física sólida enemigo-polígono mediante el motor unificado de bloques
     const polygons = this.polygonSystem.getActivePolygons();
-    for (let i = 0; i < enemyCount; i++) {
-      const enemy = enemies[i];
-      if (!enemy.isAlive()) continue;
-      let ePos = enemy.getPosition();
-      const eRad = enemy.getRadius();
-      const eBody = enemy.getPhysicsBody();
-
+    if (polygons.length > 0 && enemyCount > 0) {
+      const solidBlocks: SpaceBlockObstacle[] = [];
+      const polygonById = new Map<string, PolygonEntity>();
       for (let j = 0; j < polygons.length; j++) {
         const poly = polygons[j];
-        if (!poly.isAlive()) continue;
+        if (!poly.isAlive() || poly.isDestroyed()) continue;
         const pPos = poly.getPosition();
-        const solidRes = resolveCircleAgainstSolidCircle(
+        solidBlocks.push({
+          id: poly.id,
+          x: pPos.x,
+          y: pPos.y,
+          radius: poly.getRadius(),
+        });
+        polygonById.set(poly.id, poly);
+      }
+
+      for (let i = 0; i < enemyCount; i++) {
+        const enemy = enemies[i];
+        if (!enemy.isAlive()) continue;
+        const ePos = enemy.getPosition();
+        const eRad = enemy.getRadius();
+        const eBody = enemy.getPhysicsBody();
+
+        const res = resolveEntityAgainstSpaceBlocks(
+          ePos.x,
+          ePos.y,
           ePos.x,
           ePos.y,
           eRad,
           eBody ? eBody.velocity.x : 0,
           eBody ? eBody.velocity.y : 0,
-          pPos.x,
-          pPos.y,
-          poly.getRadius(),
-          0.2
+          solidBlocks,
+          SPACE_BLOCK_PHYSICS_CONSTANTS.ENEMY_TO_BLOCK_OBSTACLE_SHARE,
+          0
         );
-        if (solidRes.collided) {
-          enemy.setPosition(solidRes.x, solidRes.y);
-          ePos = { x: solidRes.x, y: solidRes.y };
+        if (res.collided) {
+          enemy.setPosition(res.x, res.y);
           if (eBody && eBody.enable) {
-            eBody.setVelocity(solidRes.vx, solidRes.vy);
+            eBody.setVelocity(res.vx, res.vy);
           }
-          if (solidRes.obstacleDeltaX !== 0 || solidRes.obstacleDeltaY !== 0) {
-            poly.getContainer().setPosition(
-              pPos.x + solidRes.obstacleDeltaX,
-              pPos.y + solidRes.obstacleDeltaY
-            );
+          for (let k = 0; k < res.impacts.length; k += 1) {
+            const impact = res.impacts[k];
+            if (impact.blockDeltaX !== 0 || impact.blockDeltaY !== 0) {
+              const poly = polygonById.get(impact.blockId);
+              if (poly && poly.isAlive()) {
+                const pPos = poly.getPosition();
+                poly.getContainer().setPosition(
+                  pPos.x + impact.blockDeltaX,
+                  pPos.y + impact.blockDeltaY
+                );
+              }
+            }
           }
         }
-      }
 
-      // Reafirmar límite externo de la Zona Segura tras cualquier separación física
-      if (this.safeZoneSystem) {
-        const clamp = this.safeZoneSystem.enforceEnemyOutsideBoundary(
-          enemy.id,
-          enemy.getPosition(),
-          eRad,
-          currentTimeMs
-        );
-        if (clamp.clamped) {
-          enemy.setPosition(clamp.position.x, clamp.position.y);
+        // Reafirmar límite externo de la Zona Segura tras cualquier separación física
+        if (this.safeZoneSystem) {
+          const clamp = this.safeZoneSystem.enforceEnemyOutsideBoundary(
+            enemy.id,
+            enemy.getPosition(),
+            eRad,
+            currentTimeMs
+          );
+          if (clamp.clamped) {
+            enemy.setPosition(clamp.position.x, clamp.position.y);
+          }
         }
       }
     }

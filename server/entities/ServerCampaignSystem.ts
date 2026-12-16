@@ -58,9 +58,26 @@ import {
   type OnlineCombatEventInput,
 } from '../../shared/protocol/GameProtocol';
 import {
-  CampaignStateStore,
+  NOOP_CAMPAIGN_PERSISTENCE_STORE,
+  type CampaignPersistenceOptions,
+  type ICampaignPersistenceStore,
   type PersistedCampaignStateRecord,
-} from '../persistence/CampaignStateStore';
+} from '../../shared/types/CampaignPersistenceTypes';
+
+export type { CampaignPersistenceOptions };
+
+type CampaignPersistenceFactory = (options: {
+  readonly enabled: boolean;
+  readonly filePath?: string;
+}) => ICampaignPersistenceStore;
+
+let registeredPersistenceFactory: CampaignPersistenceFactory | null = null;
+
+export function registerCampaignPersistenceFactory(
+  factory: CampaignPersistenceFactory
+): void {
+  registeredPersistenceFactory = factory;
+}
 import {
   type ArenaRoomState,
   type EnemySchema,
@@ -175,17 +192,11 @@ interface DropshipRuntimeRecord {
 
 const UNDER_ATTACK_DECAY_MS = 3500;
 
-export interface CampaignPersistenceOptions {
-  readonly enabled: boolean;
-  readonly filePath?: string;
-  readonly profileKey?: string;
-}
-
 export class ServerCampaignSystem {
   private readonly groundEnemySystem: ServerGroundEnemySystem;
   private readonly hooks: ServerCampaignHooks;
   private worldSimulation: CampaignWorldSimulationBridge | null = null;
-  private persistenceStore: CampaignStateStore = new CampaignStateStore({ enabled: false });
+  private persistenceStore: ICampaignPersistenceStore = NOOP_CAMPAIGN_PERSISTENCE_STORE;
   private persistenceProfileKey: string = 'default';
 
   private active: boolean = false;
@@ -243,10 +254,16 @@ export class ServerCampaignSystem {
   }
 
   public configurePersistence(options: CampaignPersistenceOptions): void {
-    this.persistenceStore = new CampaignStateStore({
-      enabled: options.enabled,
-      filePath: options.filePath,
-    });
+    if (options.store) {
+      this.persistenceStore = options.store;
+    } else if (options.enabled && registeredPersistenceFactory) {
+      this.persistenceStore = registeredPersistenceFactory({
+        enabled: options.enabled,
+        filePath: options.filePath,
+      });
+    } else {
+      this.persistenceStore = NOOP_CAMPAIGN_PERSISTENCE_STORE;
+    }
     this.persistenceProfileKey = options.profileKey?.trim() || 'default';
   }
 

@@ -11,8 +11,15 @@ import {
   isPointInsideAnyBreachPassage,
   isPointInsideGroundCombatBounds,
   isPointInsideStationHull,
+  isSegmentIntersectingSolidBlocks,
   resolvePilotStationCollisions,
 } from '../../shared/math/StationCollisionMath';
+import {
+  resolveEntityAgainstSpaceBlocks,
+  type SpaceBlockObstacle,
+} from '../../shared/math/SolidBlockPhysics';
+import { POLYGON_ARCHETYPES } from '../../shared/config/PolygonConfig';
+import { type PolygonType } from '../../shared/types/SimulationTypes';
 import {
   getPilotAmmoCombatModifierById,
   getPilotComboStepSpec,
@@ -124,6 +131,11 @@ export function isSegmentBlockedByStationObstacle(
   openDoorIds: ReadonlySet<string>,
   openBreachPassages?: readonly AxisAlignedRect[]
 ): boolean {
+  // Comprobación continua exacta contra bloques sólidos interiores (cero tunelización)
+  if (isSegmentIntersectingSolidBlocks(x1, y1, x2, y2, 0)) {
+    return true;
+  }
+
   const hasBreaches =
     openBreachPassages !== undefined && openBreachPassages.length > 0;
   const dist = distanceBetween(x1, y1, x2, y2);
@@ -621,10 +633,51 @@ export class ServerPilotCombatSystem {
         dodgeVx,
         dodgeVy
       );
-      player.x = Math.round(resolved.x * 100) / 100;
-      player.y = Math.round(resolved.y * 100) / 100;
-      player.vx = Math.round(resolved.vx * 100) / 100;
-      player.vy = Math.round(resolved.vy * 100) / 100;
+      let finalX = resolved.x;
+      let finalY = resolved.y;
+      let finalVx = resolved.vx;
+      let finalVy = resolved.vy;
+      if (
+        state.polygons.size > 0 &&
+        (!state.stationLayoutActive || !isPointInsideStationHull(finalX, finalY))
+      ) {
+        const spaceBlocks: SpaceBlockObstacle[] = [];
+        state.polygons.forEach((poly) => {
+          if (poly.hp > 0) {
+            const polySpec =
+              POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+              POLYGON_ARCHETYPES.SQUARE;
+            spaceBlocks.push({
+              id: poly.id,
+              x: poly.x,
+              y: poly.y,
+              radius: polySpec.radius,
+            });
+          }
+        });
+        if (spaceBlocks.length > 0) {
+          const blockRes = resolveEntityAgainstSpaceBlocks(
+            player.x,
+            player.y,
+            finalX,
+            finalY,
+            PILOT_RADIUS_PX,
+            finalVx,
+            finalVy,
+            spaceBlocks,
+            0,
+            0
+          );
+          finalX = blockRes.x;
+          finalY = blockRes.y;
+          finalVx = blockRes.vx;
+          finalVy = blockRes.vy;
+        }
+      }
+      player.x = Math.round(finalX * 100) / 100;
+      player.y = Math.round(finalY * 100) / 100;
+      player.vx = Math.round(finalVx * 100) / 100;
+      player.vy = Math.round(finalVy * 100) / 100;
       player.hullRotation =
         Math.round(
           normalizeAngleRad(Math.atan2(rt.dodgeDirY, rt.dodgeDirX)) * 10000

@@ -13,6 +13,7 @@ import {
 import {
   getAutoOpenedDoorIdsForPilots,
   isPilotNearAssignedBay,
+  isPointInsideStationHull,
   isShipInDisembarkRangeOfBay,
 } from '../../shared/math/StationCollisionMath';
 import { getCampaignExteriorShipSpawn } from '../../shared/config/StationCampaignConfig';
@@ -36,6 +37,7 @@ import {
   type VerifiedSessionContext,
 } from '../auth/AccountAuthService';
 import { ServerAccountAutosave } from '../entities/ServerAccountAutosave';
+import '../persistence/CampaignStateStore';
 import {
   ServerPlayerProgression,
   syncActiveHealthToHud,
@@ -163,7 +165,6 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   private readonly bayOwnerByIndex = new Map<number, string>();
 
   private nextPlayerOrder: number = 0;
-  private worldStepAccumulatorMs: number = 0;
   private combatEventCounter: number = 0;
 
   constructor() {
@@ -224,9 +225,10 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     state.phase = 'WAITING';
 
     const shouldActivateStation =
-      options?.stationMode === true ||
-      (ARENA_CONFIG.worldWidth >= STATION_TARGET_WORLD_WIDTH &&
-        ARENA_CONFIG.worldHeight >= STATION_TARGET_WORLD_HEIGHT);
+      options?.stationMode !== false &&
+      (options?.stationMode === true ||
+        (ARENA_CONFIG.worldWidth >= STATION_TARGET_WORLD_WIDTH &&
+          ARENA_CONFIG.worldHeight >= STATION_TARGET_WORLD_HEIGHT));
     if (shouldActivateStation) {
       state.worldWidth = STATION_TARGET_WORLD_WIDTH;
       state.worldHeight = STATION_TARGET_WORLD_HEIGHT;
@@ -1626,13 +1628,15 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       const activeBarrierSolidRects =
         this.progression.groundEnemySystem.getActiveBarrierSolidRects();
       const solidPolygonObstacles =
-        player.controlMode === 'SHIP'
+        this.state.polygons.size > 0 &&
+        (!this.state.stationLayoutActive ||
+          !isPointInsideStationHull(player.x, player.y))
           ? this.worldSimulation.buildSolidPolygonObstacles(this.state)
           : undefined;
       const activeKinetic = this.progression.getActiveKineticImpulse(
         player.sessionId
       );
-      this.simulation.stepPlayer(player, deltaTimeMs, {
+      const stepResult = this.simulation.stepPlayer(player, deltaTimeMs, {
         worldWidth: this.state.worldWidth,
         worldHeight: this.state.worldHeight,
         stationLayoutActive: this.state.stationLayoutActive,
@@ -1653,6 +1657,21 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
             }
           : null,
       });
+      if (stepResult.hitSolidBlockIds.length > 0) {
+        this.progression.applySolidBlockContactDamage(
+          this.state,
+          player,
+          stepResult.hitSolidBlockIds
+        );
+      }
+      if (stepResult.hitSpaceBlockImpacts.length > 0) {
+        this.worldSimulation.applyPlayerSpaceBlockImpacts(
+          this.state,
+          player,
+          stepResult.hitSpaceBlockImpacts,
+          this.progression
+        );
+      }
       if (activeKinetic && player.controlMode === 'SHIP') {
         this.worldSimulation.applyKineticImpulseCollisionSweep(
           this.state,
@@ -1740,13 +1759,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       deltaTimeMs
     );
 
-    // Deriva de polígonos a ~10 Hz para ahorrar ancho de banda
-    this.worldStepAccumulatorMs += deltaTimeMs;
-    if (this.worldStepAccumulatorMs >= 100) {
-      const stepMs = this.worldStepAccumulatorMs;
-      this.worldStepAccumulatorMs = 0;
-      this.worldSimulation.stepWorld(this.state, stepMs);
-    }
+    // Deriva continua de bloques espaciales (30 Hz) y pasada final anti-solapamiento tras deriva
+    // (sin acumulador de 100 ms: empuje, fricción y deriva se sincronizan suavemente en cada parche)
+    this.worldSimulation.stepWorld(this.state, deltaTimeMs);
+    this.worldSimulation.resolvePostDriftSolidBlockContacts(
+      this.state,
+      this.progression
+    );
   }
 
   private removePlayerCompletely(sessionId: string): void {

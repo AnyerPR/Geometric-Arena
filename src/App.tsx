@@ -132,6 +132,7 @@ import {
   onlineRoomService,
   type OnlineSessionSnapshot,
 } from './network/ColyseusClient';
+import { defaultOfflineProgressStore } from './offline/OfflineProgressStore';
 import {
   accountClient,
   type AccountClientSnapshot,
@@ -1421,6 +1422,15 @@ export default function App() {
   ]);
 
   const syncAccountAfterLeavingSession = useCallback(() => {
+    // El modo OFFLINE de Aegis-Hex persiste exclusivamente en almacenamiento local
+    // y nunca realiza llamadas a cuentas, Render, Colyseus ni Firebase.
+    if (
+      onlineRoomService.getSnapshot().isLocalOffline ||
+      onlineSession.isLocalOffline
+    ) {
+      return;
+    }
+
     const accSnap = accountClient.getSnapshot();
     if (sessionMode === 'OFFLINE') {
       flushSoloProgressCheckpoint(true);
@@ -1467,10 +1477,47 @@ export default function App() {
   }, [
     sessionMode,
     flushSoloProgressCheckpoint,
+    onlineSession.isLocalOffline,
     onlineSession.players,
     onlineSession.localSessionId,
     onlineSession.missionsProgression.playersByPlayerId,
   ]);
+
+  const handleSelectOfflineAegisFromMainMenu = useCallback(async () => {
+    onlineRoomService.clearFeedback();
+    setShowOnlineModal(false);
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowArchitecturePanel(false);
+    await onlineRoomService.startOfflineStationSession({
+      playerName: 'Piloto Local',
+    });
+    setSessionMode('ONLINE_COOP');
+    setIsInMainMenu(false);
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && typeof activeEl.blur === 'function') {
+        activeEl.blur();
+      }
+    }
+  }, []);
+
+  const handleResetOfflineAegisProgress = useCallback(async () => {
+    await onlineRoomService.leaveRoom();
+    await onlineRoomService.resetOfflineStationProgress();
+    await onlineRoomService.startOfflineStationSession({
+      playerName: 'Piloto Local',
+    });
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowArchitecturePanel(false);
+    setSessionMode('ONLINE_COOP');
+    setIsInMainMenu(false);
+  }, []);
 
   const handleSelectSurvivalFromMainMenu = useCallback(async () => {
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
@@ -2023,6 +2070,8 @@ export default function App() {
     [sessionMode]
   );
 
+  const isLocalOfflineStation =
+    sessionMode === 'ONLINE_COOP' && Boolean(onlineSession.isLocalOffline);
   const isOnlineStationActive =
     sessionMode === 'ONLINE_COOP' && onlineExtras.stationLayoutActive;
   const localOnlinePlayerSnapshot = useMemo(
@@ -2216,6 +2265,8 @@ export default function App() {
       {/* Menú Principal al abrir la aplicación (no inicia partida hasta elegir modo) */}
       {isInMainMenu && (
         <MainMenuScreen
+          onSelectOfflineAegis={() => void handleSelectOfflineAegisFromMainMenu()}
+          hasOfflineAegisSave={defaultOfflineProgressStore.hasSavedProgress()}
           onSelectSurvival={() => void handleSelectSurvivalFromMainMenu()}
           onSelectOnlineCoop={handleSelectOnlineCoopFromMainMenu}
           isAudioMuted={isAudioMuted}
@@ -2238,43 +2289,55 @@ export default function App() {
             <span className="sm:hidden">G. Arena</span>
             <span className="hidden sm:inline">Geometric Arena</span>
           </span>
-          <button
-            type="button"
-            onClick={() => setShowAccountModal(true)}
-            className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono-tabular transition-colors cursor-pointer shrink-0 ${
-              accountSnapshot.isAuthenticated
-                ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-200 hover:bg-emerald-900/60'
-                : 'bg-[#05181c]/90 border-teal-500/35 text-teal-200/80 hover:border-amber-300/60'
-            }`}
-            title={
-              accountSnapshot.isAuthenticated && accountSnapshot.account
-                ? `Cuenta @${accountSnapshot.account.username} · ${
-                    accountSnapshot.syncState === 'SAVED'
-                      ? 'Guardado en Firestore'
-                      : accountSnapshot.syncState === 'SYNCING'
-                        ? 'Sincronizando...'
-                        : 'Sesión activa'
-                  }`
-                : 'Jugando como Invitado · Pulsa para iniciar sesión o crear cuenta'
-            }
-          >
-            <span>
-              {accountSnapshot.isAuthenticated && accountSnapshot.account
-                ? `@${accountSnapshot.account.username}`
-                : 'Invitado'}
-            </span>
-            {accountSnapshot.isAuthenticated && (
-              <span className="text-[9px] opacity-80">
-                ·{' '}
-                {accountSnapshot.syncState === 'SYNCING'
-                  ? 'Guardando'
-                  : accountSnapshot.firestoreConfigured
-                    ? 'Cloud'
-                    : 'Sesión'}
+          {!isLocalOfflineStation && (
+            <button
+              type="button"
+              onClick={() => setShowAccountModal(true)}
+              className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono-tabular transition-colors cursor-pointer shrink-0 ${
+                accountSnapshot.isAuthenticated
+                  ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-200 hover:bg-emerald-900/60'
+                  : 'bg-[#05181c]/90 border-teal-500/35 text-teal-200/80 hover:border-amber-300/60'
+              }`}
+              title={
+                accountSnapshot.isAuthenticated && accountSnapshot.account
+                  ? `Cuenta @${accountSnapshot.account.username} · ${
+                      accountSnapshot.syncState === 'SAVED'
+                        ? 'Guardado en Firestore'
+                        : accountSnapshot.syncState === 'SYNCING'
+                          ? 'Sincronizando...'
+                          : 'Sesión activa'
+                    }`
+                  : 'Jugando como Invitado · Pulsa para iniciar sesión o crear cuenta'
+              }
+            >
+              <span>
+                {accountSnapshot.isAuthenticated && accountSnapshot.account
+                  ? `@${accountSnapshot.account.username}`
+                  : 'Invitado'}
               </span>
-            )}
-          </button>
-          {sessionMode === 'ONLINE_COOP' && (
+              {accountSnapshot.isAuthenticated && (
+                <span className="text-[9px] opacity-80">
+                  ·{' '}
+                  {accountSnapshot.syncState === 'SYNCING'
+                    ? 'Guardando'
+                    : accountSnapshot.firestoreConfigured
+                      ? 'Cloud'
+                      : 'Sesión'}
+                </span>
+              )}
+            </button>
+          )}
+          {isLocalOfflineStation && (
+            <span
+              data-testid="hud-offline-local-badge"
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/60 text-[10px] font-mono-tabular font-bold text-emerald-200 shrink-0"
+              title="Modo OFFLINE local · Sin conexión a servidor · Guardado automático en este dispositivo"
+            >
+              <ShieldCheck className="w-3 h-3 text-emerald-300" />
+              <span>OFFLINE · LOCAL</span>
+            </span>
+          )}
+          {sessionMode === 'ONLINE_COOP' && !isLocalOfflineStation && (
             <>
               <button
                 type="button"
@@ -2560,7 +2623,9 @@ export default function App() {
       </header>
 
       {/* Popover compacto del Escuadrón Aliado en modo ONLINE_COOP */}
-      {sessionMode === 'ONLINE_COOP' && showOnlineSquadPanel && (
+      {sessionMode === 'ONLINE_COOP' &&
+        !isLocalOfflineStation &&
+        showOnlineSquadPanel && (
         <SciFiPanel
           variant="hud"
           className="pointer-events-auto fixed top-12 left-3 z-30 w-64 max-h-72 overflow-y-auto p-3 space-y-2 text-xs"
@@ -2678,7 +2743,26 @@ export default function App() {
             )}
           </div>
 
-          {sessionMode === 'ONLINE_COOP' ? (
+          {isLocalOfflineStation ? (
+            <div className="grid grid-cols-2 gap-1.5">
+              <SciFiButton
+                size="sm"
+                tone="amber"
+                onClick={() => void handleResetOfflineAegisProgress()}
+              >
+                <UiIcon name="RESTART" size={12} />
+                <span>Reiniciar Offline</span>
+              </SciFiButton>
+              <SciFiButton
+                size="sm"
+                tone="rose"
+                onClick={handleRequestReturnToMainMenu}
+              >
+                <UiIcon name="EXIT" size={12} />
+                <span>Menú Principal</span>
+              </SciFiButton>
+            </div>
+          ) : sessionMode === 'ONLINE_COOP' ? (
             <SciFiButton
               size="sm"
               tone="mint"
@@ -6593,9 +6677,11 @@ export default function App() {
                   ¿Volver al Menú Principal?
                 </h2>
                 <p className="text-xs text-teal-200/75">
-                  {sessionMode === 'ONLINE_COOP'
-                    ? 'Saldrás de tu sesión actual en la sala cooperativa online.'
-                    : 'Se cerrará la partida actual de Supervivencia para regresar a la selección de modo.'}
+                  {isLocalOfflineStation
+                    ? 'Tu progreso OFFLINE en Aegis-Hex se guarda automáticamente en este dispositivo.'
+                    : sessionMode === 'ONLINE_COOP'
+                      ? 'Saldrás de tu sesión actual en la sala cooperativa online.'
+                      : 'Se cerrará la partida actual de Supervivencia para regresar a la selección de modo.'}
                 </p>
               </div>
             </div>
@@ -6610,7 +6696,18 @@ export default function App() {
                 <span>Continuar Jugando</span>
               </SciFiButton>
 
-              {sessionMode === 'ONLINE_COOP' && (
+              {isLocalOfflineStation && (
+                <SciFiButton
+                  size="sm"
+                  tone="amber"
+                  onClick={() => void handleResetOfflineAegisProgress()}
+                >
+                  <UiIcon name="RESTART" size={13} />
+                  <span>Reiniciar Offline</span>
+                </SciFiButton>
+              )}
+
+              {sessionMode === 'ONLINE_COOP' && !isLocalOfflineStation && (
                 <SciFiButton
                   size="sm"
                   tone="amber"
@@ -6637,6 +6734,7 @@ export default function App() {
       {/* Modal de Recuperación si se pierde la conexión en partida ONLINE_COOP */}
       {!isInMainMenu &&
         sessionMode === 'ONLINE_COOP' &&
+        !isLocalOfflineStation &&
         onlineSession.connectionState !== 'CONNECTED' && (
           <section
             aria-modal="true"

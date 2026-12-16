@@ -742,12 +742,17 @@ export interface StationSolidBlockSpec {
   readonly blocksShips: boolean;
   readonly blocksProjectiles: boolean;
   readonly blocksEnemies: boolean;
+  /** Daño por contacto físico (coherente con bloques sólidos de Supervivencia). */
+  readonly contactDamage: number;
+  /** Enfriamiento por bloque para evitar daño infinito por frame sin interrumpir la física sólida. */
+  readonly contactCooldownMs: number;
 }
 
 /**
  * Bloques sólidos físicos dentro de la estación (coberturas blindadas, pilares estructurales
  * y barricadas tácticas). Impiden atravesarlos o pasar por encima a pilotos, naves, enemigos
- * y proyectiles, y están colocados fuera de bahías, puertas, terminales y puntos de spawn.
+ * y proyectiles, aplican daño por contacto con cooldown independiente (igual que Supervivencia),
+ * y están colocados fuera de bahías, puertas, terminales y puntos de spawn.
  */
 export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
   {
@@ -760,6 +765,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 8,
+    contactCooldownMs: 650,
   },
   {
     id: 'BLK-HAN-COVER-SE',
@@ -771,6 +778,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 8,
+    contactCooldownMs: 650,
   },
   {
     id: 'BLK-HAN-BULK-NW',
@@ -782,6 +791,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 8,
+    contactCooldownMs: 650,
   },
   {
     id: 'BLK-HAN-BULK-NE',
@@ -793,6 +804,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 8,
+    contactCooldownMs: 650,
   },
   {
     id: 'BLK-ROT-PILLAR-W',
@@ -804,6 +817,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 10,
+    contactCooldownMs: 650,
   },
   {
     id: 'BLK-ROT-PILLAR-E',
@@ -815,6 +830,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 10,
+    contactCooldownMs: 650,
   },
   {
     id: 'BLK-AVE-BARRICADE-W',
@@ -826,6 +843,8 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 12,
+    contactCooldownMs: 600,
   },
   {
     id: 'BLK-AVE-BARRICADE-E',
@@ -837,8 +856,20 @@ export const STATION_INTERIOR_SOLID_BLOCKS: readonly StationSolidBlockSpec[] = [
     blocksShips: true,
     blocksProjectiles: true,
     blocksEnemies: true,
+    contactDamage: 12,
+    contactCooldownMs: 600,
   },
 ];
+
+const STATION_SOLID_BLOCK_BY_ID = new Map<string, StationSolidBlockSpec>(
+  STATION_INTERIOR_SOLID_BLOCKS.map((block) => [block.id, block])
+);
+
+export function getStationSolidBlockById(
+  blockId: string
+): StationSolidBlockSpec | undefined {
+  return STATION_SOLID_BLOCK_BY_ID.get(blockId);
+}
 
 // ============================================================================
 // LAS 8 BAHÍAS DEL HANGAR PRINCIPAL Y PUERTOS DE EXPANSIÓN

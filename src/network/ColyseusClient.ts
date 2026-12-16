@@ -1,4 +1,10 @@
 import { Client, CloseCode, type Room } from '@colyseus/sdk';
+import {
+  OfflineStationRoom,
+  type OfflineStationRoomOptions,
+  type SessionRoomTransportLike,
+} from '../offline/OfflineStationRoom';
+import { defaultOfflineProgressStore } from '../offline/OfflineProgressStore';
 import { ARENA_CONFIG } from '../../shared/config/ArenaConfig';
 import { INITIAL_EVOLUTION_ID } from '../../shared/config/EvolutionConfig';
 import { calculateRequiredXpForLevel } from '../../shared/config/ExperienceConfig';
@@ -537,6 +543,7 @@ export interface OnlineSessionSnapshot {
   readonly tacticalDeployables: readonly OnlineTacticalDeployableSnapshot[];
   readonly errorMessage: string | null;
   readonly noticeMessage: string | null;
+  readonly isLocalOffline: boolean;
   readonly serverEndpointLabel: string;
 }
 
@@ -1200,12 +1207,26 @@ function parseCampaignPhaseId(raw: string | undefined): CampaignPhaseId {
   return 'PHASE_1_HANGAR_KEY';
 }
 
+let lastStationSystemsCacheKey = '';
+let lastStationSystemsSnapshot: OnlineStationSystemsSnapshot | null = null;
+let lastInvasionCacheKey = '';
+let lastInvasionSnapshot: OnlineInvasionSnapshot | null = null;
+let lastMissionProgCacheKey = '';
+let lastMissionProgSnapshot: OnlineMissionProgressionSnapshot | null = null;
+let lastCampaignCacheKey = '';
+let lastCampaignSnapshot: CampaignHudStateSnapshot | null = null;
+
 function extractStationSystemsSnapshot(
   rawState: RawColyseusArenaState | undefined
 ): OnlineStationSystemsSnapshot {
   const raw = rawState?.stationSystems;
   if (!raw) {
     return createInitialStationSystemsSnapshot();
+  }
+
+  const cacheKey = `${raw.shieldsLevel}|${raw.commsLevel}|${raw.supportLevel}|${raw.defenseLevel}|${raw.reactorCapacityMw}|${raw.reactorConsumptionMw}|${raw.reactorReserveMw}|${raw.reactorTemperatureC}|${raw.reactorStatus}|${raw.overdriveRemainingMs}|${raw.overdriveCooldownMs}|${raw.safeModeRemainingMs}|${raw.freeStabilizeCooldownMs}|${raw.forcedOpenDoorsCsv}|${raw.lockedDoorsCsv}|${raw.activeCamerasCsv}|${raw.turretStatesCsv}|${raw.securityAlarmLevel}|${raw.securityLogsJson}|${raw.medicalPodsCsv}|${raw.coopProjectsProgressCsv}|${raw.labDiscoveryHistoryJson}|${raw.commsScanBoostRemainingMs}|${raw.commsSectorScanCooldownMs}|${raw.commsAnomalyScanCooldownMs}|${raw.lastScannedSectorId}|${raw.decodedAnomalyIdsCsv}|${raw.commsHistoryJson}|${raw.stationAlertsJson}|${raw.coopMissionsStateCsv}|${raw.activeHostDirectiveId}|${raw.operationsHistoryJson}|${raw.trainingTargetsStateCsv}|${raw.groundBarriersStateCsv}`;
+  if (lastStationSystemsSnapshot && cacheKey === lastStationSystemsCacheKey) {
+    return lastStationSystemsSnapshot;
   }
 
   const turretStatesById: Record<SecurityTurretId, SecurityTurretState> = {
@@ -1307,7 +1328,7 @@ function extractStationSystemsSnapshot(
     (id): id is StationAnomalySignalId => isValidStationAnomalySignalId(id)
   );
 
-  return {
+  const result: OnlineStationSystemsSnapshot = {
     shieldsLevel: parseCircuitLevel(raw.shieldsLevel, 2),
     commsLevel: parseCircuitLevel(raw.commsLevel, 2),
     supportLevel: parseCircuitLevel(raw.supportLevel, 2),
@@ -1398,6 +1419,9 @@ function extractStationSystemsSnapshot(
         : ''
     ),
   };
+  lastStationSystemsCacheKey = cacheKey;
+  lastStationSystemsSnapshot = result;
+  return result;
 }
 
 const VALID_INVASION_PHASES: ReadonlySet<string> = new Set([
@@ -1452,6 +1476,10 @@ function extractInvasionSnapshot(
   if (!raw) {
     return createInitialInvasionSnapshot();
   }
+  const cacheKey = `${raw.invasionId}|${raw.phase}|${raw.intensity}|${raw.threatLevel}|${raw.phaseRemainingMs}|${raw.nextInvasionCooldownMs}|${raw.activeSectorId}|${raw.invadersSpawnedTotal}|${raw.invadersRemaining}|${raw.invadersDefeated}|${raw.breachesJson}|${raw.sabotagesJson}|${raw.damagedSystemsJson}|${raw.objectivesJson}|${raw.sabotageDevicesJson}|${raw.participationJson}|${raw.invasionHistoryJson}|${raw.lightingBlackoutActive}|${raw.commsBlackoutActive}|${raw.medicalSupportDegraded}|${raw.securityBarriersCompromised}`;
+  if (lastInvasionSnapshot && cacheKey === lastInvasionCacheKey) {
+    return lastInvasionSnapshot;
+  }
   const phase: InvasionPhase =
     raw.phase && VALID_INVASION_PHASES.has(raw.phase)
       ? (raw.phase as InvasionPhase)
@@ -1461,7 +1489,7 @@ function extractInvasionSnapshot(
       ? (raw.intensity as InvasionIntensity)
       : 'NORMAL';
 
-  return {
+  const result: OnlineInvasionSnapshot = {
     invasionId: typeof raw.invasionId === 'string' ? raw.invasionId : '',
     phase,
     intensity,
@@ -1513,6 +1541,9 @@ function extractInvasionSnapshot(
     medicalSupportDegraded: Boolean(raw.medicalSupportDegraded),
     securityBarriersCompromised: Boolean(raw.securityBarriersCompromised),
   };
+  lastInvasionCacheKey = cacheKey;
+  lastInvasionSnapshot = result;
+  return result;
 }
 
 export function createInitialMissionProgressionSnapshot(): OnlineMissionProgressionSnapshot {
@@ -1537,6 +1568,11 @@ function extractMissionProgressionSnapshot(
   const raw = rawState?.missionsProgression;
   if (!raw) {
     return createInitialMissionProgressionSnapshot();
+  }
+
+  const missionCacheKey = `${raw.dailyCycleId}|${raw.weeklyCycleId}|${raw.persistenceMode}|${raw.activeOperationId}|${raw.activeOperationJson}|${raw.completedOperationsCount}|${raw.coopContributionsJson}|${raw.playersProgressionJson}|${rawState?.invasion?.phase}`;
+  if (lastMissionProgSnapshot && missionCacheKey === lastMissionProgCacheKey) {
+    return lastMissionProgSnapshot;
   }
 
   let activeOperation: RoomOperationRuntimeSnapshot | null = null;
@@ -1607,7 +1643,7 @@ function extractMissionProgressionSnapshot(
     }
   }
 
-  return {
+  const result: OnlineMissionProgressionSnapshot = {
     serverClockMs:
       typeof raw.serverClockMs === 'number' ? raw.serverClockMs : 0,
     dailyCycleId:
@@ -1638,6 +1674,9 @@ function extractMissionProgressionSnapshot(
     ),
     playersByPlayerId,
   };
+  lastMissionProgCacheKey = missionCacheKey;
+  lastMissionProgSnapshot = result;
+  return result;
 }
 
 function extractCampaignSnapshot(
@@ -1646,6 +1685,11 @@ function extractCampaignSnapshot(
   const raw = rawState?.campaign;
   if (!raw) {
     return INITIAL_CAMPAIGN_HUD_STATE;
+  }
+
+  const campaignCacheKey = `${raw.active}|${raw.campaignId}|${raw.currentPhaseId}|${raw.currentPhaseOrder}|${raw.keyMissionCompleted}|${raw.hangarCleared}|${raw.hangarRespawnDisabled}|${raw.hangarKeyGranted}|${raw.hangarDoorUnlocked}|${raw.hangarLiberated}|${raw.phaseProgressCurrent}|${raw.phaseProgressTarget}|${raw.phasesJson}|${raw.accessPointsJson}|${raw.dropshipsJson}|${raw.lastEventBannerJson}`;
+  if (lastCampaignSnapshot && campaignCacheKey === lastCampaignCacheKey) {
+    return lastCampaignSnapshot;
   }
 
   let lastBanner: CampaignBannerSnapshot | null = null;
@@ -1673,7 +1717,7 @@ function extractCampaignSnapshot(
     lastCampaignBannerParsed = null;
   }
 
-  return {
+  const result: CampaignHudStateSnapshot = {
     active: Boolean(raw.active),
     campaignId:
       typeof raw.campaignId === 'string' && raw.campaignId.length > 0
@@ -1705,6 +1749,9 @@ function extractCampaignSnapshot(
     dropships: parseJsonArraySafe<CampaignDropshipSnapshot>(raw.dropshipsJson),
     lastBanner,
   };
+  lastCampaignCacheKey = campaignCacheKey;
+  lastCampaignSnapshot = result;
+  return result;
 }
 
 function createInitialSnapshot(): OnlineSessionSnapshot {
@@ -1736,6 +1783,7 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     tacticalDeployables: [],
     errorMessage: null,
     noticeMessage: null,
+    isLocalOffline: false,
     serverEndpointLabel: endpoints.label,
   };
 }
@@ -2571,7 +2619,7 @@ export interface JoinRoomOptions {
  * progresión autoritativa, evoluciones, habilidades, estaciones y combate.
  */
 export class OnlineRoomService {
-  private room: Room | null = null;
+  private room: SessionRoomTransportLike | null = null;
   private snapshot: OnlineSessionSnapshot = createInitialSnapshot();
   private readonly listeners = new Set<SessionListener>();
   private readonly evolutionResultListeners = new Set<EvolutionResultListener>();
@@ -2585,7 +2633,65 @@ export class OnlineRoomService {
   }
 
   public getActiveRoom(): Room | null {
-    return this.room;
+    return this.snapshot.isLocalOffline ? null : (this.room as Room | null);
+  }
+
+  public isLocalOfflineActive(): boolean {
+    return (
+      this.snapshot.isLocalOffline &&
+      this.room instanceof OfflineStationRoom &&
+      this.snapshot.phase === 'IN_GAME'
+    );
+  }
+
+  /**
+   * Avanza la simulación local OFFLINE en lockstep síncrono con el bucle 60 FPS de Phaser
+   * (sin setInterval 20 Hz, sin drift de predicción y sin red).
+   */
+  public stepLocalOfflineFrame(deltaMs: number): void {
+    if (
+      this.snapshot.isLocalOffline &&
+      this.room instanceof OfflineStationRoom &&
+      this.room.isFrameDriven()
+    ) {
+      this.room.stepTick(deltaMs);
+    }
+  }
+
+  /**
+   * Inicia el modo OFFLINE de Aegis-Hex 100% local en el navegador.
+   * Reutiliza exactamente el mismo mapa, hangar, físicas, IA, campaña y
+   * sistemas de estación que ONLINE sin realizar ninguna conexión de red
+   * (sin Colyseus, sin Render, sin Firebase, sin Auth).
+   */
+  public async startOfflineStationSession(
+    options?: OfflineStationRoomOptions
+  ): Promise<OfflineStationRoom> {
+    await this.leaveRoomInternal(true);
+
+    const frameDriven =
+      options?.manualStepOnly === true ? false : (options?.frameDriven ?? true);
+    const offlineRoom = new OfflineStationRoom({
+      ...options,
+      frameDriven,
+    });
+    this.attachRoom(
+      offlineRoom,
+      'MODO OFFLINE (LOCAL)',
+      'IN_GAME',
+      'LOCAL',
+      true
+    );
+    await offlineRoom.start();
+    return offlineRoom;
+  }
+
+  /**
+   * Borra exclusivamente el guardado local del modo OFFLINE de Aegis-Hex
+   * sin tocar jamás el progreso ONLINE, cuentas ni Supervivencia clásica.
+   */
+  public async resetOfflineStationProgress(): Promise<void> {
+    await defaultOfflineProgressStore.clearAll();
   }
 
   public subscribe(listener: SessionListener): () => void {
@@ -3050,10 +3156,11 @@ export class OnlineRoomService {
   }
 
   private attachRoom(
-    room: Room,
+    room: SessionRoomTransportLike,
     endpointLabel: string,
     initialPhase?: OnlineRoomPhase,
-    initialRoomCode?: string
+    initialRoomCode?: string,
+    isLocalOffline = false
   ): void {
     this.room = room;
     this.isIntentionalLeave = false;
@@ -3124,6 +3231,7 @@ export class OnlineRoomService {
         groundEnemies,
         projectiles,
         tacticalDeployables,
+        isLocalOffline,
         serverEndpointLabel: endpointLabel,
       });
     };
@@ -3147,8 +3255,11 @@ export class OnlineRoomService {
       if (this.room !== room) return;
       this.updateSnapshot({
         phase: 'IN_GAME',
+        isLocalOffline,
         errorMessage: null,
-        noticeMessage: 'Partida cooperativa iniciada.',
+        noticeMessage: isLocalOffline
+          ? 'Partida OFFLINE en Aegis-Hex iniciada.'
+          : 'Partida cooperativa iniciada.',
       });
     });
 
