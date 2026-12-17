@@ -1,10 +1,13 @@
 import {
+  PVP_AMMO_CONFIGS,
   PVP_ARENA_COVER_BLOCKS,
   PVP_ARENA_HEIGHT,
   PVP_ARENA_WIDTH,
   PVP_COMBAT_CONFIG,
-  PVP_PLAYER_MAX_HP,
   PVP_PLAYER_RADIUS,
+  PVP_SHOP_ITEMS_BY_ID,
+  type PvpAmmoType,
+  type PvpShopItemId,
 } from '../../../shared/config/PvpConfig';
 import {
   PVP_CPU_DIFFICULTY_PROFILES,
@@ -17,31 +20,10 @@ import {
   shortestAngleDeltaRad,
 } from '../../../shared/math/PlayerPhysicsMath';
 import { checkProjectileAgainstSpaceBlocks } from '../../../shared/math/SolidBlockPhysics';
-
-export interface CpuObservedShip {
-  readonly sessionId: string;
-  readonly x: number;
-  readonly y: number;
-  readonly vx: number;
-  readonly vy: number;
-  readonly hullRotation: number;
-  readonly aimAngle: number;
-  readonly hp: number;
-  readonly maxHp: number;
-  readonly alive: boolean;
-  readonly spawnShieldRemainingMs: number;
-  readonly dashCooldownRemainingMs: number;
-}
-
-export interface CpuObservedProjectile {
-  readonly id: string;
-  readonly ownerSessionId: string;
-  readonly x: number;
-  readonly y: number;
-  readonly vx: number;
-  readonly vy: number;
-  readonly radius: number;
-}
+import type {
+  PvpEngineProjectile,
+  PvpEngineShip,
+} from '../../../shared/pvp/PvpMatchEngine';
 
 export interface CpuDecisionOutput {
   readonly moveX: number;
@@ -49,19 +31,25 @@ export interface CpuDecisionOutput {
   readonly aimAngle: number;
   readonly firing: boolean;
   readonly requestDash: boolean;
+  readonly requestLaser: boolean;
+  readonly selectAmmo: PvpAmmoType | null;
 }
 
 interface IncomingThreat {
+  readonly projectile: PvpEngineProjectile;
+  readonly dist: number;
   readonly timeToClosestMs: number;
+  readonly angleFromSelf: number;
   readonly dodgeX: number;
   readonly dodgeY: number;
 }
 
 /**
- * Controlador de Inteligencia Artificial local para el modo ENTRENAMIENTO CPU (1 vs 1).
+ * Controlador de Inteligencia Artificial local para PVP CONTRA CPU (1 vs 1).
  *
- * Genera exclusivamente los mismos inputs que un jugador real (`moveX`, `moveY`, `aimAngle`,
- * `firing`, `requestDash`), sin acceso a atajos físicos ni bonificaciones de estadísticas.
+ * Actúa como un participante real usando exactamente las mismas acciones permitidas a un jugador:
+ * movimiento, apuntado, disparo, impulso, láser/parry, cambio de munición y compras con sus
+ * propios créditos temporales durante la pausa de 7 s.
  */
 export class PvpCpuAiController {
   private readonly profile: PvpCpuDifficultyProfile;
@@ -71,7 +59,9 @@ export class PvpCpuAiController {
   private aimUpdateTimerMs = 0;
   private strafeTimerMs = 0;
   private dashDecisionCooldownMs = 0;
+  private laserDecisionCooldownMs = 0;
   private fireHesitationTimerMs = 0;
+  private shopDecisionTimerMs = 0;
 
   private strafeSign = 1;
   private cachedMoveX = 0;
@@ -89,7 +79,10 @@ export class PvpCpuAiController {
     this.rng = rng;
     this.strafeSign = this.rng() >= 0.5 ? 1 : -1;
     this.strafeTimerMs = this.profile.strafeSwitchIntervalMs;
-    this.dashDecisionCooldownMs = Math.min(1800, this.profile.minDashDecisionIntervalMs * 0.4);
+    this.dashDecisionCooldownMs = Math.min(
+      1800,
+      this.profile.minDashDecisionIntervalMs * 0.4
+    );
   }
 
   public getDifficulty(): PvpCpuDifficulty {
@@ -104,8 +97,13 @@ export class PvpCpuAiController {
     this.reactionTimerMs = 0;
     this.aimUpdateTimerMs = 0;
     this.strafeTimerMs = this.profile.strafeSwitchIntervalMs;
-    this.dashDecisionCooldownMs = Math.min(1800, this.profile.minDashDecisionIntervalMs * 0.4);
+    this.dashDecisionCooldownMs = Math.min(
+      1800,
+      this.profile.minDashDecisionIntervalMs * 0.4
+    );
+    this.laserDecisionCooldownMs = 0;
     this.fireHesitationTimerMs = 0;
+    this.shopDecisionTimerMs = 450;
     this.cachedMoveX = 0;
     this.cachedMoveY = 0;
     this.cachedAimAngle = normalizeAngleRad(initialAimAngle);
@@ -113,13 +111,61 @@ export class PvpCpuAiController {
     this.currentAimNoiseRad = 0;
   }
 
+  /**
+   * Elige compras tácticas en la tienda durante la pausa de 7 s usando SOLO
+   * los créditos temporales que la CPU ha ganado en la partida.
+   */
+  public pickShopPurchaseDuringPause(
+    deltaMs: number,
+    self: PvpEngineShip,
+    opponent: PvpEngineShip
+  ): PvpShopItemId | null {
+    this.shopDecisionTimerMs -= deltaMs;
+    if (this.shopDecisionTimerMs > 0) return null;
+
+    const isCompetitor = this.profile.id === 'COMPETITOR';
+    this.shopDecisionTimerMs = isCompetitor ? 520 : 1200;
+
+    // Lista priorizada según dificultad y situación del combate
+    const priorities: PvpShopItemId[] = isCompetitor
+      ? this.buildCompetitorShopPlan(self, opponent)
+      : this.buildBeginnerShopPlan(self);
+
+    for (const itemId of priorities) {
+      const item = PVP_SHOP_ITEMS_BY_ID[itemId];
+      if (!item || self.credits < item.price) continue;
+
+      if (item.category === 'TANK' && item.tankId) {
+        if (self.ownedTanks.has(item.tankId)) continue;
+        return itemId;
+      }
+
+      if (item.category === 'AMMO' && item.ammoType && item.ammoType !== 'NORMAL') {
+        const cfg = PVP_AMMO_CONFIGS[item.ammoType];
+        const current = self.ammoReserves[item.ammoType];
+        // No acaparar más de lo necesario si ya tiene suficiente stock
+        if (current >= Math.min(cfg.maxReserve, isCompetitor ? cfg.packAmount : 8)) {
+          continue;
+        }
+        return itemId;
+      }
+
+      const tier = this.getPendingTier(self, itemId);
+      if (tier < item.maxTier) {
+        return itemId;
+      }
+    }
+
+    return null;
+  }
+
   public update(
     deltaMs: number,
-    self: CpuObservedShip,
-    opponent: CpuObservedShip,
-    projectiles: readonly CpuObservedProjectile[]
+    self: PvpEngineShip,
+    opponent: PvpEngineShip,
+    projectiles: readonly PvpEngineProjectile[]
   ): CpuDecisionOutput {
-    if (!self.alive) {
+    if (!self.alive || self.inSafeZone) {
       this.cachedMoveX = 0;
       this.cachedMoveY = 0;
       this.cachedFiring = false;
@@ -129,13 +175,21 @@ export class PvpCpuAiController {
         aimAngle: self.aimAngle,
         firing: false,
         requestDash: false,
+        requestLaser: false,
+        selectAmmo: null,
       };
     }
+
+    const isCompetitor = this.profile.id === 'COMPETITOR';
 
     this.reactionTimerMs -= deltaMs;
     this.aimUpdateTimerMs -= deltaMs;
     this.strafeTimerMs -= deltaMs;
     this.dashDecisionCooldownMs = Math.max(0, this.dashDecisionCooldownMs - deltaMs);
+    this.laserDecisionCooldownMs = Math.max(
+      0,
+      this.laserDecisionCooldownMs - deltaMs
+    );
     this.fireHesitationTimerMs = Math.max(0, this.fireHesitationTimerMs - deltaMs);
 
     if (this.strafeTimerMs <= 0) {
@@ -144,41 +198,75 @@ export class PvpCpuAiController {
       this.strafeTimerMs = this.profile.strafeSwitchIntervalMs * jitter;
     }
 
+    let requestDash = false;
+    let requestLaser = false;
+    let selectAmmo: PvpAmmoType | null = null;
+
+    // 0. Comprobación prioritaria de PARRY en cada tick para proyectiles muy cercanos
+    const threat = this.findMostDangerousProjectile(self, projectiles);
+    if (
+      threat &&
+      self.laserCooldownRemainingMs <= 0 &&
+      this.laserDecisionCooldownMs <= 0
+    ) {
+      const parryReach = self.derived.laserReachPx + threat.projectile.radius + 8;
+      const inParryRange =
+        threat.dist <= parryReach && threat.timeToClosestMs <= 210;
+
+      if (inParryRange) {
+        const parryChance = isCompetitor ? 0.84 : 0.14;
+        if (this.rng() < parryChance) {
+          // Apuntar hacia el proyectil entrante para realizar un parry limpio
+          this.cachedAimAngle = threat.angleFromSelf;
+          requestLaser = true;
+          this.laserDecisionCooldownMs = isCompetitor ? 600 : 3200;
+        } else if (!isCompetitor) {
+          // Principiante evita spamear checks cada frame si decide no parrear
+          this.laserDecisionCooldownMs = 900;
+        }
+      }
+    }
+
     // 1. Percepción y actualización de puntería según velocidad de reacción
-    if (this.aimUpdateTimerMs <= 0) {
+    if (this.aimUpdateTimerMs <= 0 && !requestLaser) {
       this.aimUpdateTimerMs = this.profile.aimUpdateIntervalMs;
       this.perceivedTargetX = opponent.x;
       this.perceivedTargetY = opponent.y;
       this.perceivedTargetVx = opponent.vx;
       this.perceivedTargetVy = opponent.vy;
-
-      // Ruido angular realista según perfil (Beginner más impreciso, Competitor preciso)
       this.currentAimNoiseRad = (this.rng() * 2 - 1) * this.profile.aimSpreadRad;
 
       if (opponent.alive) {
+        const activeAmmo = PVP_AMMO_CONFIGS[self.selectedAmmo];
         const dx = this.perceivedTargetX - self.x;
         const dy = this.perceivedTargetY - self.y;
         const dist = Math.hypot(dx, dy);
         const leadTimeSec = clamp(
-          (dist / PVP_COMBAT_CONFIG.projectileSpeed) * this.profile.leadFactor,
+          (dist / activeAmmo.speed) * this.profile.leadFactor,
           0,
           0.85
         );
         const targetX = this.perceivedTargetX + this.perceivedTargetVx * leadTimeSec;
         const targetY = this.perceivedTargetY + this.perceivedTargetVy * leadTimeSec;
-        const rawAngle = Math.atan2(targetY - self.y, targetX - self.x);
+
+        // Si Competidor tiene munición de rebote y no hay línea directa, buscar ángulo de rebote
+        const hasLos = this.hasClearLineOfSight(self, opponent);
+        let rawAngle = Math.atan2(targetY - self.y, targetX - self.x);
+        if (isCompetitor && !hasLos && self.selectedAmmo === 'RICOCHET') {
+          const bankAngle = this.findRicochetBankAngle(self, opponent);
+          if (bankAngle !== null) {
+            rawAngle = bankAngle;
+          }
+        }
         this.cachedAimAngle = normalizeAngleRad(rawAngle + this.currentAimNoiseRad);
       }
     }
 
-    let requestDash = false;
-
-    // 2. Evaluación táctica de movimiento, cobertura, evasión y disparo
+    // 2. Evaluación táctica de movimiento, munición, láser cuerpo a cuerpo y disparo
     if (this.reactionTimerMs <= 0) {
       this.reactionTimerMs = this.profile.reactionIntervalMs;
 
       if (!opponent.alive) {
-        // Reposicionarse hacia el centro seguro mientras el rival reaparece
         const toCenter = normalizeVector(
           PVP_ARENA_WIDTH / 2 - self.x,
           PVP_ARENA_HEIGHT / 2 - self.y
@@ -201,15 +289,41 @@ export class PvpCpuAiController {
         const perpY = dirToOpp.x * this.strafeSign;
 
         const hasClearLos = this.hasClearLineOfSight(self, opponent);
-        const threat = this.findMostDangerousProjectile(self, projectiles);
-        const selfLowHp = self.hp <= PVP_PLAYER_MAX_HP * 0.42;
-        const oppLowHp = opponent.hp <= PVP_PLAYER_MAX_HP * 0.42;
+        const selfLowHp = self.hp + self.shield <= (self.maxHp + self.maxShield) * 0.38;
+        const oppLowHp =
+          opponent.hp + opponent.shield <= (opponent.maxHp + opponent.maxShield) * 0.4;
 
+        // 2a. Selección táctica de munición según situación
+        selectAmmo = this.chooseBestAmmoForSituation(
+          self,
+          opponent,
+          distToOpp,
+          hasClearLos,
+          isCompetitor
+        );
+
+        // 2b. Ataque láser cuerpo a cuerpo cuando el rival está a alcance directo
+        if (
+          !requestLaser &&
+          self.laserCooldownRemainingMs <= 0 &&
+          this.laserDecisionCooldownMs <= 0 &&
+          hasClearLos &&
+          opponent.spawnShieldRemainingMs <= 0 &&
+          distToOpp <= self.derived.laserReachPx + PVP_PLAYER_RADIUS - 6
+        ) {
+          const meleeChance = isCompetitor ? 0.88 : 0.35;
+          if (this.rng() < meleeChance) {
+            this.cachedAimAngle = Math.atan2(toOppY, toOppX);
+            requestLaser = true;
+            this.laserDecisionCooldownMs = isCompetitor ? 500 : 2200;
+          }
+        }
+
+        // 2c. Movimiento táctico
         let desiredX = 0;
         let desiredY = 0;
 
-        if (threat && this.profile.evadeProjectiles) {
-          // Evasión lateral prioritaria ante proyectiles entrantes (Competidor)
+        if (threat && this.profile.evadeProjectiles && !requestLaser) {
           desiredX = threat.dodgeX * 1.15 + perpX * 0.25;
           desiredY = threat.dodgeY * 1.15 + perpY * 0.25;
 
@@ -226,7 +340,6 @@ export class PvpCpuAiController {
           this.profile.useCoverWhenLowHp &&
           (selfLowHp || opponent.spawnShieldRemainingMs > 250)
         ) {
-          // Buscar cobertura detrás del bloque más conveniente respecto al rival
           const coverTarget = this.findTacticalCoverPoint(self, opponent);
           if (coverTarget) {
             const toCover = normalizeVector(
@@ -251,17 +364,15 @@ export class PvpCpuAiController {
             this.dashDecisionCooldownMs = this.profile.minDashDecisionIntervalMs;
           }
         } else {
-          // Control de distancia + desplazamiento lateral/flanqueo
           let radialWeight = 0;
           if (distToOpp > this.profile.preferredMaxRangePx) {
             radialWeight = 0.85;
           } else if (distToOpp < this.profile.preferredMinRangePx) {
             radialWeight = -0.78;
           } else {
-            radialWeight = 0.1;
+            radialWeight = 0.12;
           }
 
-          // Si el bloque tapa el tiro, Competidor rodea activamente para abrir ángulo
           const strafeBoost =
             !hasClearLos && this.profile.requireClearLineOfSight
               ? 1.15
@@ -270,7 +381,6 @@ export class PvpCpuAiController {
           desiredX = dirToOpp.x * radialWeight + perpX * strafeBoost;
           desiredY = dirToOpp.y * radialWeight + perpY * strafeBoost;
 
-          // Impulso ofensivo/estratégico del Competidor o evasivo poco frecuente del Principiante
           if (
             self.dashCooldownRemainingMs <= 0 &&
             this.dashDecisionCooldownMs <= 0
@@ -279,7 +389,7 @@ export class PvpCpuAiController {
               this.profile.dashFlankWhenAdvantage &&
               opponent.spawnShieldRemainingMs <= 0 &&
               (oppLowHp || !hasClearLos) &&
-              distToOpp >= 220 &&
+              distToOpp >= 210 &&
               distToOpp <= 680 &&
               this.rng() < 0.62
             ) {
@@ -291,7 +401,6 @@ export class PvpCpuAiController {
               threat.timeToClosestMs <= 220 &&
               this.rng() < this.profile.dashEvadeProbability
             ) {
-              // Principiante: impulsos evasivos muy ocasionales
               desiredX = threat.dodgeX;
               desiredY = threat.dodgeY;
               requestDash = true;
@@ -309,17 +418,24 @@ export class PvpCpuAiController {
         this.cachedMoveX = steered.x;
         this.cachedMoveY = steered.y;
 
-        // Decisión de disparo respetando línea de visión (Competidor) y cadencia
-        const angleToTarget = Math.atan2(opponent.y - self.y, opponent.x - self.x);
+        // 2d. Decisión de disparo
+        const angleToTarget = Math.atan2(toOppY, toOppX);
         const aimError = Math.abs(
           shortestAngleDeltaRad(self.aimAngle, angleToTarget)
         );
-        const withinRange = distToOpp <= 980;
-        const losOk = !this.profile.requireClearLineOfSight || hasClearLos;
+        const usingIndirectAmmo =
+          self.selectedAmmo === 'RICOCHET' || self.selectedAmmo === 'AREA';
+        const withinRange = distToOpp <= 1050;
+        const losOk =
+          !this.profile.requireClearLineOfSight ||
+          hasClearLos ||
+          (isCompetitor && usingIndirectAmmo);
         const shieldOk =
           !this.profile.requireClearLineOfSight ||
           opponent.spawnShieldRemainingMs <= 150;
-        const aligned = aimError <= this.profile.fireAlignmentToleranceRad;
+        const aligned =
+          aimError <= this.profile.fireAlignmentToleranceRad ||
+          (isCompetitor && self.selectedAmmo === 'RICOCHET' && !hasClearLos);
 
         if (
           withinRange &&
@@ -339,8 +455,10 @@ export class PvpCpuAiController {
           this.cachedFiring = false;
         }
       }
-    } else if (this.profile.fireHesitationExtraMs > 0 && this.fireHesitationTimerMs > 0) {
-      // Para Principiante, soltar el gatillo durante su pausa voluntaria entre disparos
+    } else if (
+      this.profile.fireHesitationExtraMs > 0 &&
+      this.fireHesitationTimerMs > 0
+    ) {
       this.cachedFiring = false;
     }
 
@@ -350,12 +468,157 @@ export class PvpCpuAiController {
       aimAngle: this.cachedAimAngle,
       firing: this.cachedFiring,
       requestDash,
+      requestLaser,
+      selectAmmo,
     };
   }
 
+  private chooseBestAmmoForSituation(
+    self: PvpEngineShip,
+    opponent: PvpEngineShip,
+    distToOpp: number,
+    hasClearLos: boolean,
+    isCompetitor: boolean
+  ): PvpAmmoType | null {
+    if (!isCompetitor) {
+      // Principiante usa munición especial solo ocasionalmente si la compró
+      if (self.selectedAmmo === 'NORMAL' && this.rng() < 0.25) {
+        if (self.ammoReserves.RICOCHET > 0) return 'RICOCHET';
+        if (self.ammoReserves.AREA > 0) return 'AREA';
+        if (self.ammoReserves.STICKY > 0) return 'STICKY';
+      }
+      return null;
+    }
+
+    // Competidor elige la mejor munición según cobertura, distancia y movimiento
+    const opponentNearCover = this.isPointNearCoverBlock(opponent.x, opponent.y, 125);
+
+    if (!hasClearLos) {
+      if (self.ammoReserves.RICOCHET > 0) {
+        return self.selectedAmmo === 'RICOCHET' ? null : 'RICOCHET';
+      }
+      if (opponentNearCover && self.ammoReserves.AREA > 0) {
+        return self.selectedAmmo === 'AREA' ? null : 'AREA';
+      }
+    }
+
+    if (distToOpp <= 440 && self.ammoReserves.STICKY > 0 && opponent.spawnShieldRemainingMs <= 0) {
+      return self.selectedAmmo === 'STICKY' ? null : 'STICKY';
+    }
+
+    if (opponentNearCover && self.ammoReserves.AREA > 0) {
+      return self.selectedAmmo === 'AREA' ? null : 'AREA';
+    }
+
+    if (distToOpp > 560 && self.ammoReserves.RICOCHET > 0 && this.rng() < 0.45) {
+      return self.selectedAmmo === 'RICOCHET' ? null : 'RICOCHET';
+    }
+
+    return self.selectedAmmo === 'NORMAL' ? null : 'NORMAL';
+  }
+
+  private buildBeginnerShopPlan(self: PvpEngineShip): PvpShopItemId[] {
+    // Compras sencillas y conservadoras
+    if (self.pendingUpgrades.hull < 2) {
+      return ['UPG_HULL', 'UPG_SHIELD', 'AMMO_RICOCHET', 'UPG_DAMAGE'];
+    }
+    return ['UPG_DAMAGE', 'UPG_SHIELD', 'AMMO_AREA', 'UPG_MOBILITY'];
+  }
+
+  private buildCompetitorShopPlan(
+    self: PvpEngineShip,
+    opponent: PvpEngineShip
+  ): PvpShopItemId[] {
+    const plan: PvpShopItemId[] = [];
+
+    // Asegurar reserva táctica de municiones especiales variadas
+    if (self.ammoReserves.RICOCHET < 6) plan.push('AMMO_RICOCHET');
+    if (self.ammoReserves.STICKY < 4) plan.push('AMMO_STICKY');
+    if (self.ammoReserves.AREA < 5) plan.push('AMMO_AREA');
+
+    // Adaptarse al rival: si el rival tiene más kills o pega fuerte, reforzar escudo y parry
+    if (opponent.kills > self.kills) {
+      plan.push('TANK_AEGIS', 'ABL_PARRY', 'UPG_SHIELD', 'ABL_SHIELD_EFF');
+    } else {
+      plan.push('TANK_STRIKER', 'UPG_DAMAGE', 'UPG_FIRE_RATE', 'ABL_PARRY');
+    }
+
+    plan.push(
+      'ABL_LASER',
+      'ABL_COOLDOWN',
+      'UPG_MOBILITY',
+      'UPG_HULL',
+      'TANK_VANGUARD'
+    );
+    return plan;
+  }
+
+  private getPendingTier(self: PvpEngineShip, itemId: PvpShopItemId): number {
+    switch (itemId) {
+      case 'UPG_HULL':
+        return self.pendingUpgrades.hull;
+      case 'UPG_MOBILITY':
+        return self.pendingUpgrades.mobility;
+      case 'UPG_DAMAGE':
+        return self.pendingUpgrades.damage;
+      case 'UPG_FIRE_RATE':
+        return self.pendingUpgrades.fireRate;
+      case 'UPG_SHIELD':
+        return self.pendingUpgrades.shield;
+      case 'ABL_PARRY':
+        return self.pendingUpgrades.parry;
+      case 'ABL_LASER':
+        return self.pendingUpgrades.laser;
+      case 'ABL_COOLDOWN':
+        return self.pendingUpgrades.cooldown;
+      case 'ABL_SHIELD_EFF':
+        return self.pendingUpgrades.shieldEff;
+      default:
+        return 0;
+    }
+  }
+
+  private findRicochetBankAngle(
+    self: PvpEngineShip,
+    opponent: PvpEngineShip
+  ): number | null {
+    // Probar rebote contra paredes norte/sur o bloques cercanos para rodear cobertura
+    const wallTargets = [
+      { x: (self.x + opponent.x) / 2, y: 8 },
+      { x: (self.x + opponent.x) / 2, y: PVP_ARENA_HEIGHT - 8 },
+    ];
+    for (const pt of wallTargets) {
+      const blocked = checkProjectileAgainstSpaceBlocks(
+        self.x,
+        self.y,
+        pt.x,
+        pt.y,
+        PVP_AMMO_CONFIGS.RICOCHET.radius,
+        PVP_ARENA_COVER_BLOCKS
+      );
+      if (!blocked) {
+        return Math.atan2(pt.y - self.y, pt.x - self.x);
+      }
+    }
+    return null;
+  }
+
+  private isPointNearCoverBlock(
+    x: number,
+    y: number,
+    marginPx: number
+  ): boolean {
+    for (const block of PVP_ARENA_COVER_BLOCKS) {
+      if (Math.hypot(x - block.x, y - block.y) <= block.radius + marginPx) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private hasClearLineOfSight(
-    self: CpuObservedShip,
-    opponent: CpuObservedShip
+    self: PvpEngineShip,
+    opponent: PvpEngineShip
   ): boolean {
     const hit = checkProjectileAgainstSpaceBlocks(
       self.x,
@@ -369,13 +632,14 @@ export class PvpCpuAiController {
   }
 
   private findMostDangerousProjectile(
-    self: CpuObservedShip,
-    projectiles: readonly CpuObservedProjectile[]
+    self: PvpEngineShip,
+    projectiles: readonly PvpEngineProjectile[]
   ): IncomingThreat | null {
     const maxLookaheadSec = this.profile.projectileThreatLookaheadMs / 1000;
     let best: IncomingThreat | null = null;
 
     for (const proj of projectiles) {
+      if (proj.stuck) continue;
       if (proj.ownerSessionId === self.sessionId) continue;
 
       const speedSq = proj.vx * proj.vx + proj.vy * proj.vy;
@@ -391,14 +655,13 @@ export class PvpCpuAiController {
       const perpDx = self.x - closestX;
       const perpDy = self.y - closestY;
       const missDist = Math.hypot(perpDx, perpDy);
-      const dangerRadius = PVP_PLAYER_RADIUS + proj.radius + 32;
+      const dangerRadius = PVP_PLAYER_RADIUS + proj.radius + 34;
 
       if (missDist > dangerRadius) continue;
 
       const timeMs = tClosestSec * 1000;
       if (best && timeMs >= best.timeToClosestMs) continue;
 
-      // Dirección perpendicular para salir de la línea del proyectil
       let dodge = normalizeVector(perpDx, perpDy);
       if (dodge.length <= 0.001) {
         const projDir = normalizeVector(proj.vx, proj.vy);
@@ -409,8 +672,12 @@ export class PvpCpuAiController {
         };
       }
 
+      const dist = Math.hypot(proj.x - self.x, proj.y - self.y);
       best = {
+        projectile: proj,
+        dist,
         timeToClosestMs: timeMs,
+        angleFromSelf: Math.atan2(proj.y - self.y, proj.x - self.x),
         dodgeX: dodge.x,
         dodgeY: dodge.y,
       };
@@ -420,8 +687,8 @@ export class PvpCpuAiController {
   }
 
   private findTacticalCoverPoint(
-    self: CpuObservedShip,
-    opponent: CpuObservedShip
+    self: PvpEngineShip,
+    opponent: PvpEngineShip
   ): { x: number; y: number } | null {
     let bestPoint: { x: number; y: number } | null = null;
     let bestScore = Infinity;
@@ -465,7 +732,6 @@ export class PvpCpuAiController {
     let steerX = desiredX;
     let steerY = desiredY;
 
-    // 1. Evitar bordes de arena para no arrinconarse
     const wallMargin = 130;
     if (x < wallMargin) steerX += ((wallMargin - x) / wallMargin) * 1.4;
     if (x > PVP_ARENA_WIDTH - wallMargin) {
@@ -476,20 +742,19 @@ export class PvpCpuAiController {
       steerY -= ((y - (PVP_ARENA_HEIGHT - wallMargin)) / wallMargin) * 1.4;
     }
 
-    // 2. Rodeo tangencial limpio alrededor de bloques sólidos de cobertura
     for (const block of PVP_ARENA_COVER_BLOCKS) {
       const dx = x - block.x;
       const dy = y - block.y;
       const dist = Math.hypot(dx, dy);
       const avoidRadius =
-        block.radius + PVP_PLAYER_RADIUS + this.profile.obstacleAvoidanceLookaheadPx;
+        block.radius +
+        PVP_PLAYER_RADIUS +
+        this.profile.obstacleAvoidanceLookaheadPx;
 
       if (dist > 0.001 && dist < avoidRadius) {
         const proximity = (avoidRadius - dist) / avoidRadius;
         const nx = dx / dist;
         const ny = dy / dist;
-
-        // Empuje radial hacia afuera + componente tangencial para bordear sin atascarse
         const tx = -ny * this.strafeSign;
         const ty = nx * this.strafeSign;
 

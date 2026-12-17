@@ -2,9 +2,13 @@ import {
   PVP_FIXED_TICK_MS,
   PVP_MATCH_DURATION_MS,
   PVP_PREMATCH_COUNTDOWN_MS,
+  PVP_TARGET_KILLS,
+  type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
   type PvpMatchResultPayload,
+  type PvpShopItemId,
+  type PvpShopPurchaseResult,
 } from '../../shared/config/PvpConfig';
 import {
   PVP_LOCAL_HUMAN_SESSION_ID,
@@ -40,25 +44,32 @@ function createIdleTrainingSnapshot(
     roomId: 'local_cpu_arena',
     matchId: '',
     localSessionId: PVP_LOCAL_HUMAN_SESSION_ID,
+    targetKills: PVP_TARGET_KILLS,
+    roundNumber: 1,
     matchDurationMs: PVP_MATCH_DURATION_MS,
     remainingTimeMs: PVP_MATCH_DURATION_MS,
     countdownRemainingMs: PVP_PREMATCH_COUNTDOWN_MS,
+    pauseRemainingMs: 0,
+    lastEliminatedSessionId: '',
+    lastKillerSessionId: '',
     outcomeType: 'NONE',
     winnerSessionId: '',
     rewardsSettled: false,
     players: [],
     matchResult: null,
+    shopFeedback: null,
     errorMessage: null,
   };
 }
 
 /**
- * Servicio 100% local para el modo ENTRENAMIENTO CPU (1 vs 1).
+ * Servicio 100% local para PVP CONTRA CPU (1 vs 1).
  *
  * Completamente independiente de `PvpClientService` y de Colyseus/Render:
  *  - No abre WebSockets ni realiza peticiones HTTP.
  *  - No modifica ni sincroniza Estelas, Puntos de victoria ni estadísticas de cuenta.
- *  - Avanza la simulación determinista `LocalPvpCpuSimulation` paso a paso desde `PvpArenaScene`.
+ *  - Soporta todas las mecánicas tácticas del PvP (láser/parry, 4 municiones, pausa de 7 s
+ *    en zonas seguras, tienda con créditos temporales y victoria a 10 eliminaciones).
  */
 export class LocalPvpTrainingService {
   private snapshot: PvpTrainingSessionSnapshot = createIdleTrainingSnapshot();
@@ -70,6 +81,7 @@ export class LocalPvpTrainingService {
   private hudEmitAccumulatorMs = 0;
   private lastEmittedPhase: PvpTrainingSessionSnapshot['phase'] = 'COUNTDOWN';
   private lastEmittedKillsSignature = '0:0';
+  private lastShopFeedback: PvpShopPurchaseResult | null = null;
 
   public getSnapshot(): PvpTrainingSessionSnapshot {
     return this.snapshot;
@@ -104,6 +116,7 @@ export class LocalPvpTrainingService {
   }): void {
     this.accumulatorMs = 0;
     this.hudEmitAccumulatorMs = 0;
+    this.lastShopFeedback = null;
 
     const sim = new LocalPvpCpuSimulation({
       difficulty: options.difficulty,
@@ -154,8 +167,16 @@ export class LocalPvpTrainingService {
     const phaseChanged = st.phase !== this.lastEmittedPhase;
     const killsChanged = killsSig !== this.lastEmittedKillsSignature;
 
+    if (phaseChanged && st.phase === 'IN_GAME') {
+      this.lastShopFeedback = null;
+    }
+
     this.hudEmitAccumulatorMs += clampedDelta;
-    if (phaseChanged || killsChanged || this.hudEmitAccumulatorMs >= HUD_EMIT_INTERVAL_MS) {
+    if (
+      phaseChanged ||
+      killsChanged ||
+      this.hudEmitAccumulatorMs >= HUD_EMIT_INTERVAL_MS
+    ) {
       this.hudEmitAccumulatorMs = 0;
       this.lastEmittedPhase = st.phase;
       this.lastEmittedKillsSignature = killsSig;
@@ -171,11 +192,30 @@ export class LocalPvpTrainingService {
     this.simulation?.requestHumanDash();
   }
 
+  public sendLaser(): void {
+    this.simulation?.requestHumanLaser();
+  }
+
+  public selectAmmo(ammoType: PvpAmmoType): void {
+    if (!this.simulation) return;
+    this.simulation.selectHumanAmmo(ammoType);
+    this.emitSnapshotFromSimulation(this.simulation.getFinalResult());
+  }
+
+  public buyShopItem(itemId: PvpShopItemId): PvpShopPurchaseResult | null {
+    if (!this.simulation) return null;
+    const result = this.simulation.purchaseHumanShopItem(itemId);
+    this.lastShopFeedback = result;
+    this.emitSnapshotFromSimulation(this.simulation.getFinalResult());
+    return result;
+  }
+
   public stopTrainingMatch(): void {
     const prevDifficulty = this.snapshot.cpuDifficulty;
     this.simulation = null;
     this.accumulatorMs = 0;
     this.hudEmitAccumulatorMs = 0;
+    this.lastShopFeedback = null;
     this.snapshot = createIdleTrainingSnapshot(prevDifficulty);
     this.notifyListeners();
   }
@@ -196,14 +236,28 @@ export class LocalPvpTrainingService {
         name: p.name,
         slotIndex: p.slotIndex,
         connected: true,
-        hp: p.hp,
-        maxHp: p.maxHp,
+        hp: Math.max(0, Math.round(p.hp)),
+        maxHp: Math.max(1, Math.round(p.maxHp)),
+        shield: Math.max(0, Math.round(p.shield)),
+        maxShield: Math.max(0, Math.round(p.maxShield)),
         alive: p.alive,
+        inSafeZone: p.inSafeZone,
         respawnRemainingMs: p.respawnRemainingMs,
         spawnShieldRemainingMs: p.spawnShieldRemainingMs,
         dashCooldownRemainingMs: p.dashCooldownRemainingMs,
+        laserCooldownRemainingMs: p.laserCooldownRemainingMs,
+        laserActiveRemainingMs: p.laserActiveRemainingMs,
+        parryWindowRemainingMs: p.parryWindowRemainingMs,
         kills: p.kills,
         deaths: p.deaths,
+        parriesCount: p.parriesCount,
+        credits: p.credits,
+        activeTankId: p.activeTankId,
+        pendingTankId: p.pendingTankId,
+        ownedTanks: Array.from(p.ownedTanks),
+        selectedAmmo: p.selectedAmmo,
+        ammoReserves: { ...p.ammoReserves },
+        upgrades: { ...p.pendingUpgrades },
       });
     });
     players.sort((a, b) => a.slotIndex - b.slotIndex);
@@ -216,14 +270,20 @@ export class LocalPvpTrainingService {
       roomId: 'local_cpu_arena',
       matchId: st.matchId,
       localSessionId: PVP_LOCAL_HUMAN_SESSION_ID,
+      targetKills: PVP_TARGET_KILLS,
+      roundNumber: st.roundNumber,
       matchDurationMs: st.matchDurationMs,
       remainingTimeMs: st.remainingTimeMs,
       countdownRemainingMs: st.countdownRemainingMs,
+      pauseRemainingMs: st.pauseRemainingMs,
+      lastEliminatedSessionId: st.lastEliminatedSessionId,
+      lastKillerSessionId: st.lastKillerSessionId,
       outcomeType: st.outcomeType,
       winnerSessionId: st.winnerSessionId,
       rewardsSettled: false,
       players,
       matchResult: matchResult ?? sim.getFinalResult(),
+      shopFeedback: this.lastShopFeedback,
       errorMessage: null,
     };
 

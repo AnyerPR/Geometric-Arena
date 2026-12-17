@@ -1,14 +1,24 @@
 import { Client, type Room } from '@colyseus/sdk';
 import {
+  INITIAL_PVP_UPGRADE_TIERS,
+  PVP_AMMO_ORDER,
   PVP_CLIENT_MESSAGES,
+  PVP_ECONOMY_CONFIG,
   PVP_MATCH_DURATION_MS,
+  PVP_PLAYER_BASE_SHIELD,
   PVP_PREMATCH_COUNTDOWN_MS,
   PVP_ROOM_NAME,
   PVP_SERVER_MESSAGES,
+  PVP_TARGET_KILLS,
+  type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
   type PvpMatchResultPayload,
   type PvpPhase,
+  type PvpShopItemId,
+  type PvpShopPurchaseResult,
+  type PvpTankId,
+  type PvpUpgradeTiers,
 } from '../../shared/config/PvpConfig';
 import { accountClient } from './AccountClient';
 import { resolveColyseusEndpoints } from './ColyseusClient';
@@ -24,12 +34,30 @@ export interface PvpPlayerSnapshot {
   readonly connected: boolean;
   readonly hp: number;
   readonly maxHp: number;
+  readonly shield: number;
+  readonly maxShield: number;
   readonly alive: boolean;
+  readonly inSafeZone: boolean;
   readonly respawnRemainingMs: number;
   readonly spawnShieldRemainingMs: number;
   readonly dashCooldownRemainingMs: number;
+  readonly laserCooldownRemainingMs: number;
+  readonly laserActiveRemainingMs: number;
+  readonly parryWindowRemainingMs: number;
   readonly kills: number;
   readonly deaths: number;
+  readonly parriesCount: number;
+  readonly credits: number;
+  readonly activeTankId: PvpTankId;
+  readonly pendingTankId: PvpTankId;
+  readonly ownedTanks: readonly PvpTankId[];
+  readonly selectedAmmo: PvpAmmoType;
+  readonly ammoReserves: {
+    readonly RICOCHET: number;
+    readonly AREA: number;
+    readonly STICKY: number;
+  };
+  readonly upgrades: PvpUpgradeTiers;
 }
 
 export interface PvpSessionSnapshot {
@@ -38,14 +66,20 @@ export interface PvpSessionSnapshot {
   readonly roomId: string;
   readonly matchId: string;
   readonly localSessionId: string;
+  readonly targetKills: number;
+  readonly roundNumber: number;
   readonly matchDurationMs: number;
   readonly remainingTimeMs: number;
   readonly countdownRemainingMs: number;
+  readonly pauseRemainingMs: number;
+  readonly lastEliminatedSessionId: string;
+  readonly lastKillerSessionId: string;
   readonly outcomeType: 'NONE' | 'WIN' | 'DRAW';
   readonly winnerSessionId: string;
   readonly rewardsSettled: boolean;
   readonly players: readonly PvpPlayerSnapshot[];
   readonly matchResult: PvpMatchResultPayload | null;
+  readonly shopFeedback: PvpShopPurchaseResult | null;
   readonly errorMessage: string | null;
 }
 
@@ -61,20 +95,49 @@ interface RawPvpPlayer {
   connected?: boolean;
   hp?: number;
   maxHp?: number;
+  shield?: number;
+  maxShield?: number;
   alive?: boolean;
+  inSafeZone?: boolean;
   respawnRemainingMs?: number;
   spawnShieldRemainingMs?: number;
   dashCooldownRemainingMs?: number;
+  laserCooldownRemainingMs?: number;
+  laserActiveRemainingMs?: number;
+  parryWindowRemainingMs?: number;
   kills?: number;
   deaths?: number;
+  parriesCount?: number;
+  credits?: number;
+  activeTankId?: string;
+  pendingTankId?: string;
+  ownedTanksCsv?: string;
+  selectedAmmo?: string;
+  ammoRicochet?: number;
+  ammoArea?: number;
+  ammoSticky?: number;
+  upgHull?: number;
+  upgMobility?: number;
+  upgDamage?: number;
+  upgFireRate?: number;
+  upgShield?: number;
+  upgParry?: number;
+  upgLaser?: number;
+  upgCooldown?: number;
+  upgShieldEff?: number;
 }
 
 interface RawPvpRoomState {
   matchId?: string;
   phase?: string;
+  targetKills?: number;
+  roundNumber?: number;
   matchDurationMs?: number;
   remainingTimeMs?: number;
   countdownRemainingMs?: number;
+  pauseRemainingMs?: number;
+  lastEliminatedSessionId?: string;
+  lastKillerSessionId?: string;
   outcomeType?: string;
   winnerSessionId?: string;
   rewardsSettled?: boolean;
@@ -90,14 +153,20 @@ function createInitialPvpSnapshot(): PvpSessionSnapshot {
     roomId: '',
     matchId: '',
     localSessionId: '',
+    targetKills: PVP_TARGET_KILLS,
+    roundNumber: 1,
     matchDurationMs: PVP_MATCH_DURATION_MS,
     remainingTimeMs: PVP_MATCH_DURATION_MS,
     countdownRemainingMs: PVP_PREMATCH_COUNTDOWN_MS,
+    pauseRemainingMs: 0,
+    lastEliminatedSessionId: '',
+    lastKillerSessionId: '',
     outcomeType: 'NONE',
     winnerSessionId: '',
     rewardsSettled: false,
     players: [],
     matchResult: null,
+    shopFeedback: null,
     errorMessage: null,
   };
 }
@@ -107,6 +176,7 @@ function parsePhase(raw: unknown): PvpPhase {
     raw === 'MATCHMAKING' ||
     raw === 'COUNTDOWN' ||
     raw === 'IN_GAME' ||
+    raw === 'ROUND_PAUSE' ||
     raw === 'FINISHED'
   ) {
     return raw;
@@ -117,6 +187,37 @@ function parsePhase(raw: unknown): PvpPhase {
 function parseOutcomeType(raw: unknown): 'NONE' | 'WIN' | 'DRAW' {
   if (raw === 'WIN' || raw === 'DRAW') return raw;
   return 'NONE';
+}
+
+function parseTankId(raw: unknown): PvpTankId {
+  if (
+    raw === 'STANDARD' ||
+    raw === 'VANGUARD' ||
+    raw === 'STRIKER' ||
+    raw === 'AEGIS'
+  ) {
+    return raw;
+  }
+  return 'STANDARD';
+}
+
+function parseAmmo(raw: unknown): PvpAmmoType {
+  if (
+    typeof raw === 'string' &&
+    (PVP_AMMO_ORDER as readonly string[]).includes(raw)
+  ) {
+    return raw as PvpAmmoType;
+  }
+  return 'NORMAL';
+}
+
+function parseOwnedTanks(csv: unknown): PvpTankId[] {
+  if (typeof csv !== 'string' || !csv.trim()) return ['STANDARD'];
+  const list = csv
+    .split(',')
+    .map((s) => parseTankId(s.trim()))
+    .filter((v, idx, arr) => arr.indexOf(v) === idx);
+  return list.length > 0 ? list : ['STANDARD'];
 }
 
 function mapPvpErrorToSpanish(err: unknown): string {
@@ -130,7 +231,11 @@ function mapPvpErrorToSpanish(err: unknown): string {
   if (msg.includes('AUTH_IMPERSONATION_BLOCKED') || msg.includes('AUTH_INVALID')) {
     return 'Error de autenticación de cuenta. Vuelve a iniciar sesión e inténtalo de nuevo.';
   }
-  if (msg.toLowerCase().includes('fetch') || msg.toLowerCase().includes('network') || msg.toLowerCase().includes('socket')) {
+  if (
+    msg.toLowerCase().includes('fetch') ||
+    msg.toLowerCase().includes('network') ||
+    msg.toLowerCase().includes('socket')
+  ) {
     return 'No se pudo conectar con el servidor de PvP Online. Comprueba tu conexión o espera a que el servidor esté disponible.';
   }
   return msg || 'No se pudo completar el emparejamiento PvP 1 vs 1.';
@@ -228,12 +333,42 @@ export class PvpClientService {
             connected: p.connected !== false,
             hp: Number(p.hp ?? 0),
             maxHp: Number(p.maxHp ?? 120),
+            shield: Number(p.shield ?? 0),
+            maxShield: Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD),
             alive: p.alive !== false,
+            inSafeZone: Boolean(p.inSafeZone),
             respawnRemainingMs: Number(p.respawnRemainingMs ?? 0),
             spawnShieldRemainingMs: Number(p.spawnShieldRemainingMs ?? 0),
             dashCooldownRemainingMs: Number(p.dashCooldownRemainingMs ?? 0),
+            laserCooldownRemainingMs: Number(p.laserCooldownRemainingMs ?? 0),
+            laserActiveRemainingMs: Number(p.laserActiveRemainingMs ?? 0),
+            parryWindowRemainingMs: Number(p.parryWindowRemainingMs ?? 0),
             kills: Number(p.kills ?? 0),
             deaths: Number(p.deaths ?? 0),
+            parriesCount: Number(p.parriesCount ?? 0),
+            credits: Number(p.credits ?? PVP_ECONOMY_CONFIG.startingCredits),
+            activeTankId: parseTankId(p.activeTankId),
+            pendingTankId: parseTankId(p.pendingTankId),
+            ownedTanks: parseOwnedTanks(p.ownedTanksCsv),
+            selectedAmmo: parseAmmo(p.selectedAmmo),
+            ammoReserves: {
+              RICOCHET: Number(p.ammoRicochet ?? 0),
+              AREA: Number(p.ammoArea ?? 0),
+              STICKY: Number(p.ammoSticky ?? 0),
+            },
+            upgrades: {
+              hull: Number(p.upgHull ?? INITIAL_PVP_UPGRADE_TIERS.hull),
+              mobility: Number(p.upgMobility ?? INITIAL_PVP_UPGRADE_TIERS.mobility),
+              damage: Number(p.upgDamage ?? INITIAL_PVP_UPGRADE_TIERS.damage),
+              fireRate: Number(p.upgFireRate ?? INITIAL_PVP_UPGRADE_TIERS.fireRate),
+              shield: Number(p.upgShield ?? INITIAL_PVP_UPGRADE_TIERS.shield),
+              parry: Number(p.upgParry ?? INITIAL_PVP_UPGRADE_TIERS.parry),
+              laser: Number(p.upgLaser ?? INITIAL_PVP_UPGRADE_TIERS.laser),
+              cooldown: Number(p.upgCooldown ?? INITIAL_PVP_UPGRADE_TIERS.cooldown),
+              shieldEff: Number(
+                p.upgShieldEff ?? INITIAL_PVP_UPGRADE_TIERS.shieldEff
+              ),
+            },
           });
         });
         players.sort((a, b) => a.slotIndex - b.slotIndex);
@@ -244,15 +379,22 @@ export class PvpClientService {
         this.updateSnapshot({
           phase,
           matchId,
+          targetKills: Number(st.targetKills ?? PVP_TARGET_KILLS),
+          roundNumber: Number(st.roundNumber ?? 1),
           matchDurationMs: Number(st.matchDurationMs ?? PVP_MATCH_DURATION_MS),
           remainingTimeMs: Number(st.remainingTimeMs ?? PVP_MATCH_DURATION_MS),
           countdownRemainingMs: Number(
             st.countdownRemainingMs ?? PVP_PREMATCH_COUNTDOWN_MS
           ),
+          pauseRemainingMs: Number(st.pauseRemainingMs ?? 0),
+          lastEliminatedSessionId: st.lastEliminatedSessionId || '',
+          lastKillerSessionId: st.lastKillerSessionId || '',
           outcomeType: parseOutcomeType(st.outcomeType),
           winnerSessionId: st.winnerSessionId || '',
           rewardsSettled: Boolean(st.rewardsSettled),
           players,
+          shopFeedback:
+            phase === 'IN_GAME' ? null : this.snapshot.shopFeedback,
         });
 
         if (phase === 'FINISHED' && Boolean(st.rewardsSettled) && matchId) {
@@ -278,6 +420,13 @@ export class PvpClientService {
               // Ignorar errores de suscriptores de VFX
             }
           });
+        }
+      );
+
+      room.onMessage(
+        PVP_SERVER_MESSAGES.SHOP_FEEDBACK,
+        (payload: PvpShopPurchaseResult) => {
+          this.updateSnapshot({ shopFeedback: payload });
         }
       );
 
@@ -344,6 +493,33 @@ export class PvpClientService {
     if (!this.activeRoom) return;
     try {
       this.activeRoom.send(PVP_CLIENT_MESSAGES.DASH, {});
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public sendLaser(): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.LASER, {});
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public selectAmmo(ammoType: PvpAmmoType): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.SELECT_AMMO, { ammoType });
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public buyShopItem(itemId: PvpShopItemId): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.SHOP_BUY, { itemId });
     } catch {
       // Ignorar si el socket ya cerró
     }

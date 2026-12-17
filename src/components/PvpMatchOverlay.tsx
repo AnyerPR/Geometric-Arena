@@ -2,10 +2,12 @@ import React from 'react';
 import {
   Bot,
   Clock,
+  Coins,
   Cpu,
   Crown,
   LogOut,
   RefreshCw,
+  Shield,
   ShieldAlert,
   ShieldOff,
   Sparkles,
@@ -17,8 +19,13 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  PVP_AMMO_CONFIGS,
+  PVP_AMMO_ORDER,
   PVP_REWARDS,
+  PVP_TANK_SPECS,
   formatPvpCountdownMs,
+  type PvpAmmoType,
+  type PvpShopItemId,
 } from '../../shared/config/PvpConfig';
 import {
   PVP_CPU_DIFFICULTY_PROFILES,
@@ -27,6 +34,7 @@ import {
 } from '../../shared/config/PvpCpuConfig';
 import type { AccountClientSnapshot } from '../network/AccountClient';
 import type { PvpSessionSnapshot } from '../network/PvpClientService';
+import { PvpShopPanel } from './PvpShopPanel';
 import { SciFiBar, SciFiButton, SciFiPanel } from './SciFiUiKit';
 
 interface PvpMatchOverlayProps {
@@ -38,6 +46,8 @@ interface PvpMatchOverlayProps {
   readonly onToggleAudioMute: () => void;
   readonly onFindAnotherMatch: () => void;
   readonly onSwitchCpuDifficulty?: (difficulty: PvpCpuDifficulty) => void;
+  readonly onSelectAmmo?: (ammoType: PvpAmmoType) => void;
+  readonly onBuyShopItem?: (itemId: PvpShopItemId) => void;
   readonly onLeaveToMainMenu: () => void;
   readonly onOpenAccountModal: () => void;
 }
@@ -51,6 +61,8 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
   onToggleAudioMute,
   onFindAnotherMatch,
   onSwitchCpuDifficulty,
+  onSelectAmmo,
+  onBuyShopItem,
   onLeaveToMainMenu,
   onOpenAccountModal,
 }) => {
@@ -90,6 +102,17 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
     accountSnapshot.progress?.pvp?.victoryPoints ??
     0;
 
+  const eliminatedPlayer = pvpSession.players.find(
+    (p) => p.sessionId === pvpSession.lastEliminatedSessionId
+  );
+  const killerPlayer = pvpSession.players.find(
+    (p) => p.sessionId === pvpSession.lastKillerSessionId
+  );
+
+  const localTankSpec = localPlayer
+    ? PVP_TANK_SPECS[localPlayer.activeTankId] ?? PVP_TANK_SPECS.STANDARD
+    : PVP_TANK_SPECS.STANDARD;
+
   return (
     <div
       className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between select-none"
@@ -98,8 +121,8 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
       data-cpu-difficulty={isCpuTraining ? cpuDifficulty : undefined}
     >
       {/* ===================== BARRA SUPERIOR PVP 1 VS 1 ===================== */}
-      <header className="pointer-events-auto flex items-center justify-between gap-3 px-3 sm:px-5 py-2.5 bg-[#040d13]/92 backdrop-blur-md border-b border-rose-500/35 shadow-[0_6px_24px_rgba(0,0,0,0.5)]">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <header className="pointer-events-auto flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-5 py-2.5 bg-[#040d13]/92 backdrop-blur-md border-b border-rose-500/35 shadow-[0_6px_24px_rgba(0,0,0,0.5)]">
+        <div className="flex items-center gap-2 min-w-0">
           {isCpuTraining ? (
             <>
               <span
@@ -111,9 +134,9 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                 data-testid="pvp-training-difficulty-badge"
               >
                 <Bot className="w-3.5 h-3.5" />
-                <span>ENTRENAMIENTO CPU · {cpuProfile.label}</span>
+                <span>PVP CPU · {cpuProfile.label}</span>
               </span>
-              <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-cyan-500/35 bg-[#051821]/90 text-[11px] font-mono-tabular text-cyan-200">
+              <span className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-cyan-500/35 bg-[#051821]/90 text-[11px] font-mono-tabular text-cyan-200">
                 <ShieldOff className="w-3.5 h-3.5 text-amber-300" />
                 <span>Práctica Local · Sin recompensas competitivas</span>
               </span>
@@ -128,7 +151,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                 <button
                   type="button"
                   onClick={onOpenAccountModal}
-                  className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-teal-500/35 bg-[#06181f]/90 text-[11px] font-mono-tabular text-teal-100 hover:border-cyan-300/60 cursor-pointer"
+                  className="hidden lg:inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-teal-500/35 bg-[#06181f]/90 text-[11px] font-mono-tabular text-teal-100 hover:border-cyan-300/60 cursor-pointer"
                 >
                   <UserCheck className="w-3.5 h-3.5 text-emerald-300" />
                   <span>@{accountSnapshot.account.username}</span>
@@ -143,7 +166,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                 <button
                   type="button"
                   onClick={onOpenAccountModal}
-                  className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-400/45 bg-amber-950/40 text-[11px] font-mono-tabular text-amber-200 hover:border-amber-300 cursor-pointer"
+                  className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-400/45 bg-amber-950/40 text-[11px] font-mono-tabular text-amber-200 hover:border-amber-300 cursor-pointer"
                 >
                   <ShieldAlert className="w-3.5 h-3.5" />
                   <span>Invitado (Inicia sesión para guardar Estelas)</span>
@@ -153,16 +176,17 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
           )}
         </div>
 
-        {/* Marcador central en vivo: Eliminaciones y Cronómetro 02:30 */}
+        {/* Marcador central en vivo: Meta 10 Eliminaciones y Cronómetro 02:30 */}
         {(pvpSession.phase === 'COUNTDOWN' ||
           pvpSession.phase === 'IN_GAME' ||
+          pvpSession.phase === 'ROUND_PAUSE' ||
           pvpSession.phase === 'FINISHED') && (
           <div
             className="flex items-center gap-2 sm:gap-4 px-3 sm:px-5 py-1.5 rounded-xl border border-cyan-400/35 bg-[#05141c]/95 shadow-inner"
             data-testid="pvp-scoreboard"
           >
             <div className="flex items-center gap-2 min-w-0">
-              <span className="text-xs font-bold text-cyan-200 truncate max-w-[90px] sm:max-w-[130px]">
+              <span className="text-xs font-bold text-cyan-200 truncate max-w-[85px] sm:max-w-[125px]">
                 {localPlayer?.name ?? 'Tú'}
               </span>
               <span
@@ -170,19 +194,31 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                 data-testid="pvp-local-kills"
               >
                 {localPlayer?.kills ?? 0}
+                <span className="text-[10px] text-cyan-400/80 ml-0.5">
+                  /{pvpSession.targetKills}
+                </span>
               </span>
             </div>
 
-            <div
-              className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border font-mono-tabular font-extrabold text-sm sm:text-base ${
-                isFinalSeconds
-                  ? 'border-rose-400/70 bg-rose-950/80 text-rose-200 animate-pulse'
-                  : 'border-amber-400/45 bg-slate-900/90 text-amber-200'
-              }`}
-              data-testid="pvp-timer"
-            >
-              <Clock className="w-3.5 h-3.5" />
-              <span>{formattedClock}</span>
+            <div className="flex flex-col items-center">
+              <div
+                className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border font-mono-tabular font-extrabold text-sm sm:text-base ${
+                  pvpSession.phase === 'ROUND_PAUSE'
+                    ? 'border-emerald-400/70 bg-emerald-950/80 text-emerald-200'
+                    : isFinalSeconds
+                      ? 'border-rose-400/70 bg-rose-950/80 text-rose-200 animate-pulse'
+                      : 'border-amber-400/45 bg-slate-900/90 text-amber-200'
+                }`}
+                data-testid="pvp-timer"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>{formattedClock}</span>
+              </div>
+              <span className="text-[9px] font-mono-tabular uppercase tracking-wider text-teal-300/80 mt-0.5">
+                {pvpSession.phase === 'ROUND_PAUSE'
+                  ? `PAUSA ${(pvpSession.pauseRemainingMs / 1000).toFixed(1)}s`
+                  : `META ${pvpSession.targetKills} BAJAS`}
+              </span>
             </div>
 
             <div className="flex items-center gap-2 min-w-0">
@@ -191,8 +227,11 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                 data-testid="pvp-opponent-kills"
               >
                 {opponentPlayer?.kills ?? 0}
+                <span className="text-[10px] text-rose-400/80 ml-0.5">
+                  /{pvpSession.targetKills}
+                </span>
               </span>
-              <span className="text-xs font-bold text-rose-200 truncate max-w-[90px] sm:max-w-[130px]">
+              <span className="text-xs font-bold text-rose-200 truncate max-w-[85px] sm:max-w-[125px]">
                 {opponentPlayer?.name ?? 'Rival'}
               </span>
             </div>
@@ -200,6 +239,17 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
         )}
 
         <div className="flex items-center gap-2 shrink-0">
+          {localPlayer &&
+            (pvpSession.phase === 'IN_GAME' ||
+              pvpSession.phase === 'ROUND_PAUSE') && (
+              <span
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-400/45 bg-amber-950/40 text-xs font-mono-tabular font-bold text-amber-200"
+                data-testid="pvp-header-credits"
+              >
+                <Coins className="w-3.5 h-3.5 text-amber-300" />
+                <span>{localPlayer.credits} CR</span>
+              </span>
+            )}
           <SciFiButton
             size="sm"
             tone="mint"
@@ -225,7 +275,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
       </header>
 
       {/* ===================== ESTADOS CENTRALES ===================== */}
-      <div className="flex-1 flex items-center justify-center p-4">
+      <div className="flex-1 flex items-center justify-center p-3 sm:p-4 overflow-hidden">
         {/* 1. EMPAREJAMIENTO / BUSCANDO RIVAL */}
         {(pvpSession.connectionState === 'CONNECTING' ||
           (pvpSession.connectionState === 'CONNECTED' &&
@@ -247,12 +297,12 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                   : 'BUSCANDO RIVAL (1 / 2)'}
               </h2>
               <p className="text-xs sm:text-sm text-teal-200/80">
-                El duelo 1 contra 1 comenzará automáticamente cuando otro piloto
-                se conecte a la sala. Duración exacta: 2 min 30 s.
+                Duelo 1 vs 1 a {pvpSession.targetKills} eliminaciones o 2 min 30
+                s. Incluye Láser/Parry, 4 municiones y tienda táctica de 7 s
+                tras cada baja.
               </p>
             </div>
 
-            {/* Tabla transparente de recompensas */}
             <div className="grid grid-cols-3 gap-2 text-left rounded-xl border border-teal-500/25 bg-[#031015]/85 p-3">
               <div className="space-y-0.5">
                 <div className="text-[10px] font-mono-tabular uppercase text-emerald-300 font-bold">
@@ -345,7 +395,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
           </SciFiPanel>
         )}
 
-        {/* 3. CUENTA ATRÁS PRE-COMBATE (AMBOS JUGADORES LISTOS) */}
+        {/* 3. CUENTA ATRÁS PRE-COMBATE */}
         {pvpSession.connectionState === 'CONNECTED' &&
           pvpSession.phase === 'COUNTDOWN' && (
             <SciFiPanel
@@ -355,39 +405,42 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
             >
               <div className="text-xs font-mono-tabular uppercase tracking-widest text-cyan-300 font-bold">
                 {isCpuTraining
-                  ? `ENTRENAMIENTO CPU · DIFICULTAD ${cpuProfile.label}`
+                  ? `PVP CONTRA CPU · DIFICULTAD ${cpuProfile.label}`
                   : 'RIVAL ENCONTRADO · DUELO 1 VS 1'}
               </div>
               <div className="flex items-center justify-center gap-4 text-base sm:text-xl font-extrabold">
                 <span className="text-cyan-200">{localPlayer?.name ?? 'Tú'}</span>
                 <span className="text-rose-400 font-mono-tabular">VS</span>
                 <span className="text-rose-200">
-                  {opponentPlayer?.name ?? (isCpuTraining ? cpuProfile.botName : 'Rival')}
+                  {opponentPlayer?.name ??
+                    (isCpuTraining ? cpuProfile.botName : 'Rival')}
                 </span>
               </div>
               <div className="text-4xl sm:text-5xl font-black font-mono-tabular text-amber-300">
                 {Math.max(1, Math.ceil(pvpSession.countdownRemainingMs / 1000))}
               </div>
               <div className="text-[11px] font-mono-tabular text-teal-200/80">
-                {isCpuTraining
-                  ? 'Práctica local 2:30 min · Sin Estelas ni Puntos de victoria'
-                  : '2:30 min · Quien logre más eliminaciones gana'}
+                Primero en {pvpSession.targetKills} eliminaciones o 02:30 min ·
+                Clic Der / E: Láser + Parry
               </div>
             </SciFiPanel>
           )}
 
-        {/* 4. BANNER BREVE DE REAPARICIÓN DURANTE COMBATE */}
-        {pvpSession.phase === 'IN_GAME' && localPlayer && !localPlayer.alive && (
-          <div className="pointer-events-none rounded-xl border border-rose-400/60 bg-[#1a050b]/90 px-6 py-4 text-center space-y-1 shadow-2xl">
-            <div className="text-sm font-extrabold uppercase tracking-wider text-rose-200">
-              NAVE DESTRUIDA
-            </div>
-            <div className="text-xs font-mono-tabular text-amber-200">
-              Reapareciendo en{' '}
-              {(Math.max(0, localPlayer.respawnRemainingMs) / 1000).toFixed(1)}s...
-            </div>
-          </div>
-        )}
+        {/* 4. PAUSA DE 7 SEGUNDOS TRAS ELIMINACIÓN: ZONAS SEGURAS + TIENDA TÁCTICA */}
+        {pvpSession.connectionState === 'CONNECTED' &&
+          pvpSession.phase === 'ROUND_PAUSE' &&
+          localPlayer &&
+          onBuyShopItem && (
+            <PvpShopPanel
+              localPlayer={localPlayer}
+              pauseRemainingMs={pvpSession.pauseRemainingMs}
+              roundNumber={pvpSession.roundNumber}
+              eliminatedName={eliminatedPlayer?.name ?? ''}
+              killerName={killerPlayer?.name ?? ''}
+              shopFeedback={pvpSession.shopFeedback}
+              onBuyItem={onBuyShopItem}
+            />
+          )}
 
         {/* 5. PANTALLA DE RESULTADOS Y RECOMPENSAS */}
         {pvpSession.phase === 'FINISHED' && (
@@ -434,19 +487,20 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                   data-testid="pvp-results-difficulty"
                 >
                   <Cpu className="w-3.5 h-3.5" />
-                  <span>ENTRENAMIENTO CPU · {cpuProfile.label}</span>
+                  <span>PVP CONTRA CPU · {cpuProfile.label}</span>
                 </div>
               )}
               <p className="text-xs font-mono-tabular text-teal-200/80">
-                {isCpuTraining
-                  ? 'Sesión de práctica local de 02:30 completada.'
+                {pvpSession.matchResult?.reason === 'TARGET_KILLS_REACHED'
+                  ? `¡Meta de ${pvpSession.targetKills} eliminaciones alcanzada!`
                   : pvpSession.matchResult?.reason === 'OPPONENT_LEFT'
-                    ? 'El rival abandonó el duelo antes de finalizar el tiempo.'
-                    : 'Tiempo oficial de 02:30 completado.'}
+                    ? 'El rival abandonó el duelo antes de finalizar.'
+                    : isCpuTraining
+                      ? 'Sesión de práctica local de 02:30 completada.'
+                      : 'Tiempo oficial de 02:30 completado.'}
               </p>
             </div>
 
-            {/* Comparativa final de eliminaciones */}
             <div className="grid grid-cols-2 gap-3">
               <div className="rounded-xl border border-cyan-400/40 bg-cyan-950/35 p-3.5 text-center">
                 <div className="text-[11px] font-mono-tabular uppercase text-cyan-300 truncate">
@@ -456,7 +510,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                   {localResult?.kills ?? localPlayer?.kills ?? 0}
                 </div>
                 <div className="text-[11px] font-mono-tabular text-teal-200/70">
-                  Eliminaciones
+                  Eliminaciones · {localPlayer?.parriesCount ?? 0} Parries
                 </div>
               </div>
               <div className="rounded-xl border border-rose-400/40 bg-rose-950/35 p-3.5 text-center">
@@ -467,7 +521,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                   {rivalResult?.kills ?? opponentPlayer?.kills ?? 0}
                 </div>
                 <div className="text-[11px] font-mono-tabular text-teal-200/70">
-                  Eliminaciones
+                  Eliminaciones · {opponentPlayer?.parriesCount ?? 0} Parries
                 </div>
               </div>
             </div>
@@ -488,7 +542,6 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
                 </p>
               </div>
             ) : (
-              /* Recompensas independientes: Estelas y Puntos de victoria */
               <div className="grid grid-cols-2 gap-3">
                 <div
                   className="rounded-xl border border-amber-400/50 bg-amber-950/30 p-3.5 space-y-1"
@@ -574,25 +627,105 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = ({
 
       {/* ===================== BARRA INFERIOR DE COMBATE ===================== */}
       {pvpSession.phase === 'IN_GAME' && localPlayer && (
-        <footer className="pointer-events-none flex items-end justify-between gap-3 px-4 pb-3.5">
-          <div className="w-64 rounded-xl border border-cyan-400/35 bg-[#041117]/90 px-3.5 py-2.5 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-mono-tabular">
-              <span className="text-cyan-200 font-bold">INTEGRIDAD CASCO</span>
-              <span className="text-teal-100 font-bold">
-                {localPlayer.hp} / {localPlayer.maxHp}
+        <footer className="pointer-events-none flex flex-wrap items-end justify-between gap-2.5 px-3 sm:px-4 pb-3">
+          {/* Izquierda: Integridad, Escudo y Tanque activo */}
+          <div className="w-60 sm:w-64 rounded-xl border border-cyan-400/35 bg-[#041117]/92 px-3.5 py-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] font-mono-tabular text-teal-300/90">
+              <span className="font-bold uppercase truncate">
+                {localTankSpec.name}
+              </span>
+              <span className="text-amber-300 font-bold">
+                {localPlayer.credits} CR
               </span>
             </div>
-            <SciFiBar
-              percent={(localPlayer.hp / Math.max(1, localPlayer.maxHp)) * 100}
-              heightClass="h-2.5"
-              fillClassName="bg-cyan-400"
-            />
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-mono-tabular">
+                <span className="text-cyan-200 font-bold">CASCO</span>
+                <span className="text-teal-100 font-bold">
+                  {localPlayer.hp} / {localPlayer.maxHp}
+                </span>
+              </div>
+              <SciFiBar
+                percent={(localPlayer.hp / Math.max(1, localPlayer.maxHp)) * 100}
+                heightClass="h-2"
+                fillClassName="bg-cyan-400"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-mono-tabular">
+                <span className="text-sky-300 font-bold">ESCUDO</span>
+                <span className="text-sky-100 font-bold">
+                  {localPlayer.shield} / {localPlayer.maxShield}
+                </span>
+              </div>
+              <SciFiBar
+                percent={
+                  (localPlayer.shield / Math.max(1, localPlayer.maxShield)) * 100
+                }
+                heightClass="h-1.5"
+                fillClassName="bg-sky-400"
+              />
+            </div>
           </div>
 
-          <div className="hidden sm:flex items-center gap-3 rounded-xl border border-teal-500/30 bg-[#041117]/88 px-3.5 py-2 text-[11px] font-mono-tabular text-teal-200/85">
-            <span>WASD Mover</span>
-            <span className="text-teal-700">·</span>
-            <span>Ratón + Clic Disparar</span>
+          {/* Centro: Selector rápido de los 4 tipos de munición */}
+          <div
+            className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-teal-500/35 bg-[#041117]/92 p-1.5"
+            data-testid="pvp-ammo-selector"
+          >
+            {PVP_AMMO_ORDER.map((ammoId) => {
+              const cfg = PVP_AMMO_CONFIGS[ammoId];
+              const isSelected = localPlayer.selectedAmmo === ammoId;
+              const reserve =
+                ammoId === 'NORMAL'
+                  ? null
+                  : localPlayer.ammoReserves[ammoId];
+              const unavailable = reserve !== null && reserve <= 0;
+
+              return (
+                <button
+                  key={ammoId}
+                  type="button"
+                  disabled={unavailable}
+                  onClick={() => onSelectAmmo?.(ammoId)}
+                  data-testid={`pvp-ammo-btn-${ammoId.toLowerCase()}`}
+                  className={`px-2.5 py-1.5 rounded-lg border text-left font-mono-tabular transition-all cursor-pointer min-w-[68px] ${
+                    isSelected
+                      ? 'border-cyan-300 bg-cyan-900/65 text-white shadow-[0_0_12px_rgba(34,211,238,0.3)]'
+                      : unavailable
+                        ? 'border-slate-700/60 bg-slate-950/60 text-slate-500 cursor-not-allowed'
+                        : 'border-teal-500/30 bg-[#061b24]/90 text-teal-100 hover:border-cyan-400/60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 text-[10px] font-bold">
+                    <span className="text-teal-300">[{cfg.hotkey}]</span>
+                    <span>{reserve === null ? '∞' : reserve}</span>
+                  </div>
+                  <div className="text-[11px] font-extrabold truncate">
+                    {cfg.shortLabel}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Derecha: Estado de Láser/Parry e Impulso */}
+          <div className="hidden md:flex items-center gap-3 rounded-xl border border-teal-500/30 bg-[#041117]/90 px-3.5 py-2.5 text-[11px] font-mono-tabular text-teal-200/85">
+            <span
+              className={`inline-flex items-center gap-1.5 font-bold ${
+                localPlayer.laserCooldownRemainingMs <= 0
+                  ? 'text-cyan-300'
+                  : 'text-amber-300'
+              }`}
+              data-testid="pvp-laser-status"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              {localPlayer.laserCooldownRemainingMs <= 0
+                ? 'CLIC DER / E · LÁSER + PARRY LISTO'
+                : `Láser ${(localPlayer.laserCooldownRemainingMs / 1000).toFixed(1)}s`}
+            </span>
             <span className="text-teal-700">·</span>
             <span
               className={`inline-flex items-center gap-1 font-bold ${

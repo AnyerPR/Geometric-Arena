@@ -1,0 +1,334 @@
+import React, { useState } from 'react';
+import {
+  CheckCircle2,
+  Coins,
+  Crosshair,
+  Flame,
+  Shield,
+  ShoppingCart,
+  Sparkles,
+  Timer,
+  Wrench,
+  Zap,
+} from 'lucide-react';
+import {
+  PVP_AMMO_CONFIGS,
+  PVP_KILL_PAUSE_DURATION_MS,
+  PVP_SHOP_CATALOG,
+  type PvpShopCategory,
+  type PvpShopItemId,
+  type PvpShopItemSpec,
+  type PvpShopPurchaseResult,
+} from '../../shared/config/PvpConfig';
+import type { PvpPlayerSnapshot } from '../network/PvpClientService';
+import { SciFiBar, SciFiButton, SciFiPanel } from './SciFiUiKit';
+
+interface PvpShopPanelProps {
+  readonly localPlayer: PvpPlayerSnapshot;
+  readonly pauseRemainingMs: number;
+  readonly roundNumber: number;
+  readonly eliminatedName: string;
+  readonly killerName: string;
+  readonly shopFeedback: PvpShopPurchaseResult | null;
+  readonly onBuyItem: (itemId: PvpShopItemId) => void;
+}
+
+const CATEGORY_TABS: readonly {
+  readonly id: PvpShopCategory;
+  readonly label: string;
+  readonly icon: React.ReactNode;
+}[] = [
+  { id: 'AMMO', label: 'Munición', icon: <Crosshair className="w-3.5 h-3.5" /> },
+  { id: 'UPGRADE', label: 'Mejoras', icon: <Wrench className="w-3.5 h-3.5" /> },
+  { id: 'ABILITY', label: 'Habilidades', icon: <Zap className="w-3.5 h-3.5" /> },
+  { id: 'TANK', label: 'Tanques', icon: <Shield className="w-3.5 h-3.5" /> },
+];
+
+function getItemCurrentTier(
+  player: PvpPlayerSnapshot,
+  item: PvpShopItemSpec
+): number {
+  switch (item.id) {
+    case 'UPG_HULL':
+      return player.upgrades.hull;
+    case 'UPG_MOBILITY':
+      return player.upgrades.mobility;
+    case 'UPG_DAMAGE':
+      return player.upgrades.damage;
+    case 'UPG_FIRE_RATE':
+      return player.upgrades.fireRate;
+    case 'UPG_SHIELD':
+      return player.upgrades.shield;
+    case 'ABL_PARRY':
+      return player.upgrades.parry;
+    case 'ABL_LASER':
+      return player.upgrades.laser;
+    case 'ABL_COOLDOWN':
+      return player.upgrades.cooldown;
+    case 'ABL_SHIELD_EFF':
+      return player.upgrades.shieldEff;
+    default:
+      return 0;
+  }
+}
+
+export const PvpShopPanel: React.FC<PvpShopPanelProps> = ({
+  localPlayer,
+  pauseRemainingMs,
+  roundNumber,
+  eliminatedName,
+  killerName,
+  shopFeedback,
+  onBuyItem,
+}) => {
+  const [activeCategory, setActiveCategory] = useState<PvpShopCategory>('AMMO');
+
+  const secondsLeft = Math.max(0, pauseRemainingMs / 1000);
+  const progressPct = Math.max(
+    0,
+    Math.min(100, (pauseRemainingMs / PVP_KILL_PAUSE_DURATION_MS) * 100)
+  );
+  const visibleItems = PVP_SHOP_CATALOG.filter(
+    (item) => item.category === activeCategory
+  );
+
+  return (
+    <SciFiPanel
+      variant="modal"
+      className="pointer-events-auto w-full max-w-4xl p-4 sm:p-5 space-y-3.5 border border-cyan-400/60 bg-[#04121a]/95 shadow-[0_0_48px_rgba(34,211,238,0.22)] max-h-[78vh] overflow-y-auto"
+      data-testid="pvp-shop-panel"
+    >
+      {/* Cabecera sincronizada de pausa de 7 segundos */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-teal-500/25 pb-3">
+        <div className="space-y-0.5">
+          <div className="inline-flex items-center gap-2 text-[11px] font-mono-tabular uppercase tracking-wider text-emerald-300 font-bold">
+            <Shield className="w-3.5 h-3.5" />
+            <span>
+              ZONA SEGURA PROTEGIDA · RONDA {roundNumber} · SIN DAÑO ACTIVO
+            </span>
+          </div>
+          <h2 className="text-base sm:text-lg font-extrabold text-teal-50 flex items-center gap-2">
+            <ShoppingCart className="w-4 h-4 text-cyan-300" />
+            <span>TIENDA TÁCTICA DE COMBATE</span>
+          </h2>
+          {eliminatedName && (
+            <p className="text-[11px] font-mono-tabular text-teal-200/80">
+              {killerName
+                ? `${killerName} eliminó a ${eliminatedName}. Mejoras activas al reanudar.`
+                : `${eliminatedName} fue eliminado. Mejoras activas al reanudar.`}
+            </p>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3">
+          {/* Saldo temporal de créditos */}
+          <div
+            className="rounded-lg border border-amber-400/55 bg-amber-950/35 px-3 py-1.5 text-right"
+            data-testid="pvp-shop-credits"
+          >
+            <div className="text-[10px] font-mono-tabular uppercase text-amber-300/90 flex items-center justify-end gap-1">
+              <Coins className="w-3 h-3" />
+              <span>Créditos temporales</span>
+            </div>
+            <div className="text-lg font-black font-mono-tabular text-amber-200">
+              {localPlayer.credits} CR
+            </div>
+          </div>
+
+          {/* Cuenta atrás sincronizada de 7 s */}
+          <div
+            className="rounded-lg border border-cyan-400/60 bg-cyan-950/45 px-3.5 py-1.5 text-center min-w-[92px]"
+            data-testid="pvp-pause-countdown"
+          >
+            <div className="text-[10px] font-mono-tabular uppercase text-cyan-300 flex items-center justify-center gap-1">
+              <Timer className="w-3 h-3" />
+              <span>Reanuda</span>
+            </div>
+            <div className="text-xl font-black font-mono-tabular text-cyan-100">
+              {secondsLeft.toFixed(1)}s
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Barra visual de cuenta regresiva de 7 s */}
+      <SciFiBar
+        percent={progressPct}
+        heightClass="h-1.5"
+        fillClassName={
+          secondsLeft <= 2 ? 'bg-rose-400 animate-pulse' : 'bg-cyan-400'
+        }
+      />
+
+      {/* Pestañas de categoría */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {CATEGORY_TABS.map((tab) => {
+            const active = activeCategory === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveCategory(tab.id)}
+                data-testid={`pvp-shop-tab-${tab.id.toLowerCase()}`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-mono-tabular font-bold uppercase tracking-wide transition-colors cursor-pointer ${
+                  active
+                    ? 'border-cyan-300 bg-cyan-900/65 text-cyan-50 shadow-[0_0_12px_rgba(34,211,238,0.25)]'
+                    : 'border-teal-500/30 bg-[#041820]/90 text-teal-200/80 hover:border-cyan-400/50'
+                }`}
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <span className="text-[10px] font-mono-tabular text-teal-300/75">
+          Solo usa créditos de partida · Tus Estelas permanentes no se gastan
+        </span>
+      </div>
+
+      {/* Feedback de compra */}
+      {shopFeedback && (
+        <div
+          className={`rounded-lg border px-3 py-1.5 text-xs font-mono-tabular flex items-center gap-2 ${
+            shopFeedback.ok
+              ? 'border-emerald-400/55 bg-emerald-950/40 text-emerald-200'
+              : 'border-rose-400/55 bg-rose-950/40 text-rose-200'
+          }`}
+          data-testid="pvp-shop-feedback"
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span>{shopFeedback.message}</span>
+        </div>
+      )}
+
+      {/* Grilla de artículos */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        {visibleItems.map((item) => {
+          const isTank = item.category === 'TANK' && item.tankId;
+          const isAmmo =
+            item.category === 'AMMO' &&
+            item.ammoType &&
+            item.ammoType !== 'NORMAL';
+
+          const ownedTank = isTank
+            ? localPlayer.ownedTanks.includes(item.tankId!)
+            : false;
+          const equippedNext = isTank && localPlayer.pendingTankId === item.tankId;
+
+          const ammoCfg = isAmmo ? PVP_AMMO_CONFIGS[item.ammoType!] : null;
+          const ammoCurrent = isAmmo
+            ? localPlayer.ammoReserves[item.ammoType as 'RICOCHET' | 'AREA' | 'STICKY']
+            : 0;
+          const ammoFull = ammoCfg ? ammoCurrent >= ammoCfg.maxReserve : false;
+
+          const tier = getItemCurrentTier(localPlayer, item);
+          const maxedUpgrade = !isTank && !isAmmo && tier >= item.maxTier;
+
+          const canAfford = localPlayer.credits >= item.price;
+          const disabled =
+            ownedTank || ammoFull || maxedUpgrade || !canAfford;
+
+          let statusBadge = `${item.price} CR`;
+          if (ownedTank) {
+            statusBadge = equippedNext ? 'EQUIPADO' : 'ADQUIRIDO';
+          } else if (maxedUpgrade) {
+            statusBadge = `MÁX (${tier}/${item.maxTier})`;
+          } else if (ammoFull && ammoCfg) {
+            statusBadge = `LLENO (${ammoCurrent}/${ammoCfg.maxReserve})`;
+          }
+
+          return (
+            <div
+              key={item.id}
+              className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 bg-[#051822]/90 ${
+                ownedTank || maxedUpgrade
+                  ? 'border-emerald-400/45'
+                  : canAfford
+                    ? 'border-cyan-500/35 hover:border-cyan-300/65'
+                    : 'border-slate-700/60 opacity-75'
+              }`}
+              data-testid={`pvp-shop-item-${item.id}`}
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="text-xs font-extrabold text-teal-50 leading-tight">
+                    {item.name}
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono-tabular font-bold shrink-0 ${
+                      ownedTank || maxedUpgrade
+                        ? 'bg-emerald-950/90 border border-emerald-400/50 text-emerald-200'
+                        : canAfford
+                          ? 'bg-amber-950/90 border border-amber-400/50 text-amber-200'
+                          : 'bg-slate-900 border border-slate-600 text-slate-400'
+                    }`}
+                  >
+                    {statusBadge}
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-teal-200/80 leading-snug">
+                  {item.description}
+                </p>
+
+                {isAmmo && ammoCfg && (
+                  <div className="flex items-center justify-between text-[10px] font-mono-tabular text-cyan-200/85 pt-1 border-t border-teal-500/20">
+                    <span>
+                      Daño: {ammoCfg.damage} · Tecla [{ammoCfg.hotkey}]
+                    </span>
+                    <span className="font-bold">
+                      Stock: {ammoCurrent}/{ammoCfg.maxReserve}
+                    </span>
+                  </div>
+                )}
+
+                {!isTank && !isAmmo && (
+                  <div className="flex items-center justify-between text-[10px] font-mono-tabular text-cyan-200/80 pt-1 border-t border-teal-500/20">
+                    <span>Nivel actual</span>
+                    <span className="font-bold">
+                      {tier} / {item.maxTier}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <SciFiButton
+                size="sm"
+                tone={
+                  ownedTank || maxedUpgrade
+                    ? 'mint'
+                    : isAmmo
+                      ? 'amber'
+                      : 'mint'
+                }
+                disabled={disabled}
+                onClick={() => onBuyItem(item.id)}
+                className="w-full"
+                data-testid={`pvp-shop-buy-${item.id}`}
+              >
+                {ownedTank || maxedUpgrade ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{ownedTank ? 'Adquirido' : 'Nivel máximo'}</span>
+                  </>
+                ) : ammoFull ? (
+                  <span>Reserva llena</span>
+                ) : !canAfford ? (
+                  <span>Faltan {item.price - localPlayer.credits} CR</span>
+                ) : (
+                  <>
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>Comprar · {item.price} CR</span>
+                  </>
+                )}
+              </SciFiButton>
+            </div>
+          );
+        })}
+      </div>
+    </SciFiPanel>
+  );
+};

@@ -2577,6 +2577,8 @@ export default function App() {
           isAudioMuted={isAudioMuted}
           onToggleAudioMute={handleToggleAudioMute}
           onFindAnotherMatch={handleFindAnotherPvpMatch}
+          onSelectAmmo={(ammoType) => pvpClientService.selectAmmo(ammoType)}
+          onBuyShopItem={(itemId) => pvpClientService.buyShopItem(itemId)}
           onLeaveToMainMenu={() => void handleLeavePvpToMainMenu()}
           onOpenAccountModal={() => setShowAccountModal(true)}
         />
@@ -2593,6 +2595,8 @@ export default function App() {
           onToggleAudioMute={handleToggleAudioMute}
           onFindAnotherMatch={handleRestartPvpCpuTraining}
           onSwitchCpuDifficulty={handleSwitchPvpCpuDifficulty}
+          onSelectAmmo={(ammoType) => localPvpTrainingService.selectAmmo(ammoType)}
+          onBuyShopItem={(itemId) => localPvpTrainingService.buyShopItem(itemId)}
           onLeaveToMainMenu={handleLeavePvpCpuToMainMenu}
           onOpenAccountModal={() => setShowAccountModal(true)}
         />

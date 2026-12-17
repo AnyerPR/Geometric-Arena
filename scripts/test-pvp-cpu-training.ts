@@ -5,11 +5,11 @@ import {
   PVP_ARENA_WIDTH,
   PVP_COMBAT_CONFIG,
   PVP_FIXED_TICK_MS,
+  PVP_KILL_PAUSE_DURATION_MS,
   PVP_MATCH_DURATION_MS,
   PVP_MOVEMENT_STATS,
   PVP_PLAYER_MAX_HP,
   PVP_PLAYER_RADIUS,
-  PVP_RESPAWN_DELAY_MS,
   PVP_SPAWN_SHIELD_MS,
   resolvePvpRewardsForPair,
 } from '../shared/config/PvpConfig';
@@ -175,6 +175,7 @@ function testDamageKillAndRespawnRules(): void {
   // Desactivar escudos iniciales y alinear en zona despejada (sin bloques en medio)
   human.spawnShieldRemainingMs = 0;
   cpu.spawnShieldRemainingMs = 0;
+  cpu.shield = 0;
   human.x = 300;
   human.y = 300;
   cpu.x = 460;
@@ -184,41 +185,58 @@ function testDamageKillAndRespawnRules(): void {
   cpu.vx = 0;
   cpu.vy = 0;
 
-  let cpuKilled = false;
-  let cpuRespawned = false;
-  for (let tick = 0; tick < 360; tick += 1) {
+  let enteredPause = false;
+  let resumedAfterPause = false;
+  let pauseTicks = 0;
+
+  for (let tick = 0; tick < 600; tick += 1) {
     const aim = Math.atan2(cpu.y - human.y, cpu.x - human.x);
     sim.setHumanInput({
       seq: tick + 1,
       moveX: 0,
       moveY: 0,
       aimAngle: aim,
-      firing: cpu.alive,
+      firing: true,
     });
     sim.step(PVP_FIXED_TICK_MS);
 
-    if (!cpu.alive && !cpuKilled) {
-      cpuKilled = true;
+    if (sim.state.phase === 'ROUND_PAUSE' && !enteredPause) {
+      enteredPause = true;
       assert.equal(human.kills, 1, 'Al eliminar a la CPU debe sumarse 1 eliminación');
       assert.equal(cpu.deaths, 1, 'Al morir la CPU debe sumarse 1 baja');
       assert.ok(
-        cpu.respawnRemainingMs > 0 && cpu.respawnRemainingMs <= PVP_RESPAWN_DELAY_MS,
-        'Debe aplicarse el tiempo oficial de reaparición'
+        sim.state.pauseRemainingMs > 0 &&
+          sim.state.pauseRemainingMs <= PVP_KILL_PAUSE_DURATION_MS,
+        'Debe iniciarse la pausa sincronizada oficial de 7 segundos'
       );
-    } else if (cpuKilled && cpu.alive && !cpuRespawned) {
-      cpuRespawned = true;
-      assert.equal(cpu.hp, PVP_PLAYER_MAX_HP, 'CPU debe reaparecer con vida completa');
+      assert.equal(human.inSafeZone, true, 'El jugador debe ubicarse en su zona segura');
+      assert.equal(cpu.inSafeZone, true, 'La CPU debe ubicarse en su zona segura opuesta');
+    } else if (enteredPause && sim.state.phase === 'ROUND_PAUSE') {
+      pauseTicks += 1;
+      // En pausa táctica nadie puede sufrir daño ni disparar proyectiles
+      assert.equal(sim.state.projectiles.size, 0, 'No deben dispararse proyectiles durante la pausa');
+      assert.equal(human.hp, human.maxHp, 'Sin daño durante la pausa de zona segura');
+      assert.equal(cpu.hp, cpu.maxHp, 'Sin daño a la CPU durante la pausa de zona segura');
+    } else if (enteredPause && sim.state.phase === 'IN_GAME' && !resumedAfterPause) {
+      resumedAfterPause = true;
+      assert.equal(cpu.hp, cpu.maxHp, 'CPU debe reanudar con vida completa');
       assert.ok(
         cpu.spawnShieldRemainingMs > 0,
-        'CPU debe reaparecer con escudo breve de spawn'
+        'CPU debe reanudar con escudo breve de spawn'
       );
+      assert.equal(sim.state.roundNumber, 2, 'Debe avanzar a la ronda 2 tras la pausa');
       break;
     }
   }
 
-  assert.ok(cpuKilled, 'La CPU debe poder recibir daño y ser eliminada con las mismas reglas');
-  assert.ok(cpuRespawned, 'La CPU debe reaparecer tras el temporizador oficial');
-  console.log('✓ Test 3: Daño, eliminación y reaparición de CPU con escudo oficial verificados');
+  assert.ok(enteredPause, 'La CPU debe poder recibir daño, morir y activar la pausa de 7 segundos');
+  assert.ok(resumedAfterPause, 'La ronda debe reanudarse simultáneamente al terminar los 7 segundos');
+  const measuredPauseMs = (pauseTicks + 1) * PVP_FIXED_TICK_MS;
+  assert.ok(
+    Math.abs(measuredPauseMs - PVP_KILL_PAUSE_DURATION_MS) <= PVP_FIXED_TICK_MS * 2,
+    `La pausa debe durar exactamente 7s (medido=${measuredPauseMs}ms)`
+  );
+  console.log('✓ Test 3: Daño, eliminación, pausa de 7 s en zonas seguras y reanudación simultánea verificados');
 }
 
 function testBehavioralDifferenceBetweenDifficulties(): void {
