@@ -16,6 +16,7 @@ import {
   isHostedProductionFrontendHostname,
 } from '../../shared/protocol/GameProtocol';
 import {
+  normalizeAccountProgressDocument,
   type AccountProgressDocument,
   type AccountStorageMode,
   type AccountSyncState,
@@ -259,7 +260,10 @@ export class AccountClientService {
         hostLabel
       ),
       account: session.account,
-      progress: session.progress,
+      progress: normalizeAccountProgressDocument(
+        session.progress,
+        session.account.accountId
+      ),
       syncState,
       lastSavedAtMs: session.progress.updatedAtMs,
       lastSyncMessage:
@@ -742,7 +746,10 @@ export class AccountClientService {
         hostLabel
       ),
       account: res.data.account,
-      progress: res.data.progress,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        res.data.account.accountId
+      ),
       syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
       lastSavedAtMs: res.data.progress.updatedAtMs,
       lastSyncMessage: 'Perfil y progreso actualizados.',

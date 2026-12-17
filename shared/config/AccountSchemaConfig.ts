@@ -211,6 +211,7 @@ export interface AccountShipProgression {
 export interface AccountResourcesInventory {
   readonly parts: number;
   readonly modules: number;
+  readonly estelas: number;
   readonly totalPartsEarned: number;
   readonly totalModulesEarned: number;
   readonly totalPartsSpent: number;
@@ -220,6 +221,17 @@ export interface AccountResourcesInventory {
   readonly availableLabSamples: readonly string[];
   readonly analyzedLabSamples: readonly string[];
   readonly completedResearchIds: readonly string[];
+}
+
+export interface AccountPvpStats {
+  readonly victoryPoints: number;
+  readonly wins: number;
+  readonly losses: number;
+  readonly draws: number;
+  readonly kills: number;
+  readonly deaths: number;
+  readonly matchesPlayed: number;
+  readonly totalEstelasEarned: number;
 }
 
 export interface AccountEquipmentSkills {
@@ -272,12 +284,18 @@ export interface AccountProgressDocument {
   readonly accountId: string;
   readonly saveRevision: number;
   readonly updatedAtMs: number;
-  readonly lastSavedSource: 'INIT' | 'ONLINE_ROOM' | 'SOLO_CHECKPOINT' | 'GUEST_MIGRATION';
+  readonly lastSavedSource:
+    | 'INIT'
+    | 'ONLINE_ROOM'
+    | 'SOLO_CHECKPOINT'
+    | 'GUEST_MIGRATION'
+    | 'PVP_MATCH';
   readonly ship: AccountShipProgression;
   readonly resources: AccountResourcesInventory;
   readonly equipment: AccountEquipmentSkills;
   readonly station: AccountStationProgression;
   readonly stats: AccountCombatStats;
+  readonly pvp: AccountPvpStats;
   readonly appliedRewardIds: readonly string[];
   readonly appliedMigrationIds: readonly string[];
 }
@@ -360,6 +378,7 @@ export function createInitialAccountProgress(
     resources: {
       parts: 0,
       modules: 0,
+      estelas: 0,
       totalPartsEarned: 0,
       totalModulesEarned: 0,
       totalPartsSpent: 0,
@@ -427,7 +446,87 @@ export function createInitialAccountProgress(
       onlineMatchesJoined: 0,
       totalPlayTimeSec: 0,
     },
+    pvp: createInitialAccountPvpStats(),
     appliedRewardIds: [],
     appliedMigrationIds: [],
   };
 }
+
+export function createInitialAccountPvpStats(): AccountPvpStats {
+  return {
+    victoryPoints: 0,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    kills: 0,
+    deaths: 0,
+    matchesPlayed: 0,
+    totalEstelasEarned: 0,
+  };
+}
+
+function toSafeNonNegInt(value: unknown, fallback: number = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+/**
+ * Normaliza documentos de progreso ya existentes (ej. cuentas previas en Firestore
+ * sin los nuevos campos `resources.estelas` o `pvp`) preservando 100% de sus datos.
+ */
+export function normalizeAccountProgressDocument(
+  raw: Partial<AccountProgressDocument> | null | undefined,
+  accountId: string
+): AccountProgressDocument {
+  const base = createInitialAccountProgress(accountId, raw?.updatedAtMs ?? Date.now());
+  if (!raw || typeof raw !== 'object') {
+    return base;
+  }
+
+  const rawResources = (raw.resources ?? {}) as Partial<AccountResourcesInventory>;
+  const rawPvp = (raw.pvp ?? {}) as Partial<AccountPvpStats>;
+
+  return {
+    ...base,
+    ...raw,
+    accountId: raw.accountId || accountId,
+    ship: {
+      ...base.ship,
+      ...(raw.ship ?? {}),
+    },
+    resources: {
+      ...base.resources,
+      ...rawResources,
+      estelas: toSafeNonNegInt(rawResources.estelas, 0),
+    },
+    equipment: {
+      ...base.equipment,
+      ...(raw.equipment ?? {}),
+    },
+    station: {
+      ...base.station,
+      ...(raw.station ?? {}),
+    },
+    stats: {
+      ...base.stats,
+      ...(raw.stats ?? {}),
+    },
+    pvp: {
+      victoryPoints: toSafeNonNegInt(rawPvp.victoryPoints, 0),
+      wins: toSafeNonNegInt(rawPvp.wins, 0),
+      losses: toSafeNonNegInt(rawPvp.losses, 0),
+      draws: toSafeNonNegInt(rawPvp.draws, 0),
+      kills: toSafeNonNegInt(rawPvp.kills, 0),
+      deaths: toSafeNonNegInt(rawPvp.deaths, 0),
+      matchesPlayed: toSafeNonNegInt(rawPvp.matchesPlayed, 0),
+      totalEstelasEarned: toSafeNonNegInt(rawPvp.totalEstelasEarned, 0),
+    },
+    appliedRewardIds: Array.isArray(raw.appliedRewardIds)
+      ? raw.appliedRewardIds
+      : [],
+    appliedMigrationIds: Array.isArray(raw.appliedMigrationIds)
+      ? raw.appliedMigrationIds
+      : [],
+  };
+}
+

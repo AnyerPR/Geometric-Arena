@@ -31,6 +31,10 @@ import {
   type PublicAccountProfile,
   type SoloProgressCheckpointPayload,
 } from '../../shared/config/AccountSchemaConfig';
+import {
+  PVP_REWARDS,
+  type PvpPlayerOutcome,
+} from '../../shared/config/PvpConfig';
 import { resolveAegisRankForReputation } from '../../shared/config/StationMissionProgressionConfig';
 import {
   StoreError,
@@ -881,14 +885,17 @@ export class AccountAuthService {
     }
 
     const body = rawPayload as Record<string, unknown>;
-    // Bloquear intento de modificar otra cuenta o inyectar campos privilegiados
+    // Bloquear intento de modificar otra cuenta o inyectar campos privilegiados (incluidos Estelas y PvP)
     if (
       'accountId' in body ||
       'reputation' in body ||
       'rankId' in body ||
       'saveRevision' in body ||
       'appliedRewardIds' in body ||
-      'emailVerified' in body
+      'emailVerified' in body ||
+      'estelas' in body ||
+      'victoryPoints' in body ||
+      'pvp' in body
     ) {
       throw new AuthServiceError(
         403,
@@ -1000,11 +1007,17 @@ export class AccountAuthService {
       );
     }
     const body = rawPayload as Record<string, unknown>;
-    if ('accountId' in body || 'saveRevision' in body) {
+    if (
+      'accountId' in body ||
+      'saveRevision' in body ||
+      'estelas' in body ||
+      'victoryPoints' in body ||
+      'pvp' in body
+    ) {
       throw new AuthServiceError(
         403,
         'FORBIDDEN',
-        'No está permitido modificar la cuenta destino en la migración.'
+        'No está permitido modificar la cuenta destino ni campos protegidos en la migración.'
       );
     }
 
@@ -1200,7 +1213,10 @@ export class AccountAuthService {
             ...updated,
             accountId,
             updatedAtMs: nowMs,
-            lastSavedSource: 'ONLINE_ROOM',
+            lastSavedSource:
+              updated.lastSavedSource === 'PVP_MATCH'
+                ? 'PVP_MATCH'
+                : 'ONLINE_ROOM',
             appliedRewardIds: boundedRewards,
           };
         }
@@ -1209,6 +1225,79 @@ export class AccountAuthService {
     } catch (err) {
       this.mapStoreError(err);
     }
+  }
+
+  /**
+   * Liquida de forma autoritativa, atómica e idempotente las recompensas de una
+   * partida ONLINE PVP 1 vs 1 (Estelas y Puntos de victoria) exclusivamente desde el servidor.
+   *
+   * Garantías:
+   *  - Usa la tabla oficial `PVP_REWARDS` (100/+1 ganador, 40/+0 perdedor, 20/+0 empate).
+   *  - Acumula siempre sobre el saldo existente sin sobrescribir jamás valores previos.
+   *  - Deduplica por `pvp:<matchId>` en `appliedRewardIds` para impedir dobles abonos.
+   */
+  public async recordPvpMatchRewardOnce(
+    accountId: string,
+    matchId: string,
+    stats: {
+      readonly outcome: PvpPlayerOutcome;
+      readonly kills: number;
+      readonly deaths: number;
+    }
+  ): Promise<{
+    readonly applied: boolean;
+    readonly estelasGranted: number;
+    readonly victoryPointsGranted: number;
+    readonly totalEstelas: number;
+    readonly totalVictoryPoints: number;
+    readonly progress: AccountProgressDocument;
+  }> {
+    const cleanMatchId = matchId.trim().slice(0, 96);
+    if (!cleanMatchId) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Identificador de partida PvP inválido.'
+      );
+    }
+
+    const reward = PVP_REWARDS[stats.outcome];
+    const safeKills = clampNonNegativeInt(stats.kills, 500);
+    const safeDeaths = clampNonNegativeInt(stats.deaths, 500);
+    const rewardId = `pvp:${cleanMatchId}`;
+
+    const res = await this.applyAuthoritativeRewardOnce(
+      accountId,
+      rewardId,
+      (current) => ({
+        ...current,
+        lastSavedSource: 'PVP_MATCH',
+        resources: {
+          ...current.resources,
+          estelas: current.resources.estelas + reward.estelas,
+        },
+        pvp: {
+          ...current.pvp,
+          victoryPoints: current.pvp.victoryPoints + reward.victoryPoints,
+          wins: current.pvp.wins + (stats.outcome === 'WIN' ? 1 : 0),
+          losses: current.pvp.losses + (stats.outcome === 'LOSS' ? 1 : 0),
+          draws: current.pvp.draws + (stats.outcome === 'DRAW' ? 1 : 0),
+          kills: current.pvp.kills + safeKills,
+          deaths: current.pvp.deaths + safeDeaths,
+          matchesPlayed: current.pvp.matchesPlayed + 1,
+          totalEstelasEarned: current.pvp.totalEstelasEarned + reward.estelas,
+        },
+      })
+    );
+
+    return {
+      applied: res.applied,
+      estelasGranted: reward.estelas,
+      victoryPointsGranted: reward.victoryPoints,
+      totalEstelas: res.progress.resources.estelas,
+      totalVictoryPoints: res.progress.pvp.victoryPoints,
+      progress: res.progress,
+    };
   }
 
   private async issueSessionTokens(

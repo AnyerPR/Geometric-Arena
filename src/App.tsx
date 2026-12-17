@@ -47,6 +47,8 @@ import { MainMenuScreen } from './components/MainMenuScreen';
 import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
+import { PvpMatchOverlay } from './components/PvpMatchOverlay';
+import { PvpModeSelectorModal } from './components/PvpModeSelectorModal';
 import { CampaignHudOverlay } from './components/CampaignHudOverlay';
 import { uiAudioController } from './game/systems/UiAudioController';
 import {
@@ -127,12 +129,22 @@ import {
   OnlineArenaScene,
   type OnlineArenaExtraState,
 } from './game/scenes/OnlineArenaScene';
+import { PvpArenaScene } from './game/scenes/PvpArenaScene';
 import { computeStationMinimapRectPercents } from './game/world/SpaceStationRenderer';
 import {
   createInitialStationSystemsSnapshot,
   onlineRoomService,
   type OnlineSessionSnapshot,
 } from './network/ColyseusClient';
+import {
+  pvpClientService,
+  type PvpSessionSnapshot,
+} from './network/PvpClientService';
+import {
+  localPvpTrainingService,
+  type PvpTrainingSessionSnapshot,
+} from './network/LocalPvpTrainingService';
+import type { PvpCpuDifficulty } from '../shared/config/PvpCpuConfig';
 import { defaultOfflineProgressStore } from './offline/OfflineProgressStore';
 import {
   accountClient,
@@ -798,6 +810,7 @@ export default function App() {
   const gameContainerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<ArenaScene | null>(null);
   const onlineSceneRef = useRef<OnlineArenaScene | null>(null);
+  const pvpSceneRef = useRef<PvpArenaScene | null>(null);
   const wasInOnlineGameRef = useRef<boolean>(false);
   const hasObservedTouchRef = useRef<boolean>(false);
   const [isInMainMenu, setIsInMainMenu] = useState<boolean>(true);
@@ -828,6 +841,19 @@ export default function App() {
   const [onlineSession, setOnlineSession] = useState<OnlineSessionSnapshot>(
     () => onlineRoomService.getSnapshot()
   );
+  const [pvpSession, setPvpSession] = useState<PvpSessionSnapshot>(() =>
+    pvpClientService.getSnapshot()
+  );
+  const [pvpTrainingSession, setPvpTrainingSession] =
+    useState<PvpTrainingSessionSnapshot>(() =>
+      localPvpTrainingService.getSnapshot()
+    );
+  const [showPvpModeModal, setShowPvpModeModal] = useState<boolean>(false);
+  const [pvpModalInitialTab, setPvpModalInitialTab] = useState<
+    'ONLINE' | 'CPU_TRAINING'
+  >('CPU_TRAINING');
+  const [selectedCpuDifficulty, setSelectedCpuDifficulty] =
+    useState<PvpCpuDifficulty>('BEGINNER');
   const [onlineExtras, setOnlineExtras] = useState<OnlineArenaExtraState>(
     () => ({
       roomCode: '',
@@ -1156,6 +1182,23 @@ export default function App() {
       onCloseEvolutionTree: () => setShowEvolutionTree(false),
     };
 
+    if (sessionMode === 'ONLINE_PVP' || sessionMode === 'PVP_CPU_TRAINING') {
+      const pvpScene = new PvpArenaScene(
+        sessionMode === 'PVP_CPU_TRAINING' ? 'CPU_TRAINING' : 'ONLINE'
+      );
+      pvpSceneRef.current = pvpScene;
+      onlineSceneRef.current = null;
+      sceneRef.current = null;
+
+      const config = createPhaserGameConfig(container, [pvpScene]);
+      const game = new Phaser.Game(config);
+
+      return () => {
+        pvpSceneRef.current = null;
+        game.destroy(true);
+      };
+    }
+
     if (sessionMode === 'ONLINE_COOP') {
       const onlineScene = new OnlineArenaScene(
         (nextTelemetry, nextOnlineExtras) => {
@@ -1166,6 +1209,7 @@ export default function App() {
       onlineScene.setUiToggleCallbacks(uiToggleCallbacks);
       onlineSceneRef.current = onlineScene;
       sceneRef.current = null;
+      pvpSceneRef.current = null;
 
       const config = createPhaserGameConfig(container, [onlineScene]);
       const game = new Phaser.Game(config);
@@ -1183,6 +1227,7 @@ export default function App() {
     arenaScene.setUiToggleCallbacks(uiToggleCallbacks);
     sceneRef.current = arenaScene;
     onlineSceneRef.current = null;
+    pvpSceneRef.current = null;
 
     const config = createPhaserGameConfig(container, [arenaScene]);
     const game = new Phaser.Game(config);
@@ -1193,10 +1238,25 @@ export default function App() {
     };
   }, [sessionMode, isInMainMenu]);
 
-  // Sincronizar estado de silencio de audio tanto en modo OFFLINE, ONLINE_COOP como en la UI global
+  // Suscripción al servicio dedicado de Online PvP 1 vs 1
+  useEffect(() => {
+    return pvpClientService.subscribe((next) => {
+      setPvpSession(next);
+    });
+  }, []);
+
+  // Suscripción al servicio 100% local de Entrenamiento CPU 1 vs 1
+  useEffect(() => {
+    return localPvpTrainingService.subscribe((next) => {
+      setPvpTrainingSession(next);
+    });
+  }, []);
+
+  // Sincronizar estado de silencio de audio tanto en modo OFFLINE, ONLINE_COOP, ONLINE_PVP, PVP_CPU_TRAINING como en la UI global
   useEffect(() => {
     sceneRef.current?.setAudioMuted(isAudioMuted);
     onlineSceneRef.current?.setAudioMuted(isAudioMuted);
+    pvpSceneRef.current?.setAudioMuted(isAudioMuted);
     uiAudioController.setMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode, isInMainMenu]);
 
@@ -1205,19 +1265,21 @@ export default function App() {
     return uiAudioController.installGlobalInteractionListeners();
   }, []);
 
-  // Música de piano en bucle para el Menú Principal y la sala de espera (WAITING)
+  // Música de piano en bucle para el Menú Principal y las salas de espera (WAITING / MATCHMAKING)
   useEffect(() => {
     const shouldPlayMenuMusic =
       isInMainMenu ||
-      (sessionMode === 'ONLINE_COOP' && onlineSession.phase === 'WAITING');
+      (sessionMode === 'ONLINE_COOP' && onlineSession.phase === 'WAITING') ||
+      (sessionMode === 'ONLINE_PVP' && pvpSession.phase === 'MATCHMAKING');
     uiAudioController.setMenuMusicActive(shouldPlayMenuMusic);
-  }, [isInMainMenu, sessionMode, onlineSession.phase]);
+  }, [isInMainMenu, sessionMode, onlineSession.phase, pvpSession.phase]);
 
   // Sonido de apertura de ventana/panel (pop-up) al abrir modales o terminales de estación
   const prevOpenModalCountRef = useRef<number>(0);
   useEffect(() => {
     const openCount =
       (showOnlineModal ? 1 : 0) +
+      (showPvpModeModal ? 1 : 0) +
       (showAccountModal ? 1 : 0) +
       (showEvolutionTree ? 1 : 0) +
       (showControlsGuide ? 1 : 0) +
@@ -1649,6 +1711,127 @@ export default function App() {
     onlineRoomService.clearFeedback();
     setShowReturnToMainMenuConfirm(false);
     setShowOnlineModal(true);
+  }, []);
+
+  const handleSelectOnlinePvpFromMainMenu = useCallback(async () => {
+    localPvpTrainingService.stopTrainingMatch();
+    if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
+      await onlineRoomService.leaveRoom();
+    } else {
+      onlineRoomService.clearFeedback();
+    }
+    setShowPvpModeModal(false);
+    setShowOnlineModal(false);
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowArchitecturePanel(false);
+    setSessionMode('ONLINE_PVP');
+    setIsInMainMenu(false);
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && typeof activeEl.blur === 'function') {
+        activeEl.blur();
+      }
+    }
+    void pvpClientService.findMatch();
+  }, []);
+
+  const handleOpenPvpCpuModalFromMainMenu = useCallback(() => {
+    setPvpModalInitialTab('CPU_TRAINING');
+    setShowReturnToMainMenuConfirm(false);
+    setShowPvpModeModal(true);
+  }, []);
+
+  const handleStartPvpCpuTraining = useCallback(
+    async (difficulty: PvpCpuDifficulty) => {
+      // Garantizar desconexión de cualquier sala online previa (cero conexión en práctica CPU)
+      if (pvpClientService.getActiveRoom()) {
+        await pvpClientService.leaveMatch();
+      }
+      if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
+        await onlineRoomService.leaveRoom();
+      } else {
+        onlineRoomService.clearFeedback();
+      }
+
+      const acct = accountClient.getSnapshot();
+      const displayName =
+        acct.isAuthenticated && acct.account
+          ? acct.account.username
+          : 'Piloto';
+
+      setSelectedCpuDifficulty(difficulty);
+      setShowPvpModeModal(false);
+      setShowOnlineModal(false);
+      setShowReturnToMainMenuConfirm(false);
+      setShowOnlineSquadPanel(false);
+      setShowEvolutionTree(false);
+      setShowMobileMenu(false);
+      setShowArchitecturePanel(false);
+
+      localPvpTrainingService.startTrainingMatch({
+        difficulty,
+        playerName: displayName,
+      });
+
+      setSessionMode('PVP_CPU_TRAINING');
+      setIsInMainMenu(false);
+      if (typeof document !== 'undefined') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl && typeof activeEl.blur === 'function') {
+          activeEl.blur();
+        }
+      }
+    },
+    []
+  );
+
+  const handleRestartPvpCpuTraining = useCallback(() => {
+    const acct = accountClient.getSnapshot();
+    const displayName =
+      acct.isAuthenticated && acct.account ? acct.account.username : 'Piloto';
+    localPvpTrainingService.startTrainingMatch({
+      difficulty: selectedCpuDifficulty,
+      playerName: displayName,
+    });
+  }, [selectedCpuDifficulty]);
+
+  const handleSwitchPvpCpuDifficulty = useCallback(
+    (nextDifficulty: PvpCpuDifficulty) => {
+      const acct = accountClient.getSnapshot();
+      const displayName =
+        acct.isAuthenticated && acct.account ? acct.account.username : 'Piloto';
+      setSelectedCpuDifficulty(nextDifficulty);
+      localPvpTrainingService.startTrainingMatch({
+        difficulty: nextDifficulty,
+        playerName: displayName,
+      });
+    },
+    []
+  );
+
+  const handleLeavePvpCpuToMainMenu = useCallback(() => {
+    // Práctica local: detener simulación y volver al menú sin tocar cuentas ni recompensas
+    localPvpTrainingService.stopTrainingMatch();
+    setShowReturnToMainMenuConfirm(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
+  }, []);
+
+  const handleFindAnotherPvpMatch = useCallback(() => {
+    void pvpClientService.findMatch();
+  }, []);
+
+  const handleLeavePvpToMainMenu = useCallback(async () => {
+    await pvpClientService.leaveMatch();
+    if (accountClient.getSnapshot().isAuthenticated) {
+      void accountClient.refreshProfile();
+    }
+    setShowReturnToMainMenuConfirm(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
   }, []);
 
   const handleRequestReturnToMainMenu = useCallback(() => {
@@ -2373,6 +2556,8 @@ export default function App() {
           hasOfflineAegisSave={defaultOfflineProgressStore.hasSavedProgress()}
           onSelectSurvival={() => void handleSelectSurvivalFromMainMenu()}
           onSelectOnlineCoop={handleSelectOnlineCoopFromMainMenu}
+          onSelectOnlinePvp={() => void handleSelectOnlinePvpFromMainMenu()}
+          onSelectPvpCpuTraining={handleOpenPvpCpuModalFromMainMenu}
           isAudioMuted={isAudioMuted}
           onToggleAudioMute={handleToggleAudioMute}
           onOpenControlsGuide={() => setShowControlsGuide(true)}
@@ -2383,7 +2568,39 @@ export default function App() {
         />
       )}
 
-      {!isInMainMenu && (
+      {/* Modo independiente ONLINE PVP 1 vs 1 (Competitivo) */}
+      {!isInMainMenu && sessionMode === 'ONLINE_PVP' && (
+        <PvpMatchOverlay
+          pvpSession={pvpSession}
+          matchMode="ONLINE_COMPETITIVE"
+          accountSnapshot={accountSnapshot}
+          isAudioMuted={isAudioMuted}
+          onToggleAudioMute={handleToggleAudioMute}
+          onFindAnotherMatch={handleFindAnotherPvpMatch}
+          onLeaveToMainMenu={() => void handleLeavePvpToMainMenu()}
+          onOpenAccountModal={() => setShowAccountModal(true)}
+        />
+      )}
+
+      {/* Modo independiente ENTRENAMIENTO CPU 1 vs 1 (Local, sin recompensas) */}
+      {!isInMainMenu && sessionMode === 'PVP_CPU_TRAINING' && (
+        <PvpMatchOverlay
+          pvpSession={pvpTrainingSession}
+          matchMode="CPU_TRAINING"
+          cpuDifficulty={pvpTrainingSession.cpuDifficulty}
+          accountSnapshot={accountSnapshot}
+          isAudioMuted={isAudioMuted}
+          onToggleAudioMute={handleToggleAudioMute}
+          onFindAnotherMatch={handleRestartPvpCpuTraining}
+          onSwitchCpuDifficulty={handleSwitchPvpCpuDifficulty}
+          onLeaveToMainMenu={handleLeavePvpCpuToMainMenu}
+          onOpenAccountModal={() => setShowAccountModal(true)}
+        />
+      )}
+
+      {!isInMainMenu &&
+        sessionMode !== 'ONLINE_PVP' &&
+        sessionMode !== 'PVP_CPU_TRAINING' && (
         <>
           {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
           <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
@@ -6893,6 +7110,16 @@ export default function App() {
         onCloseToOffline={() => setShowOnlineModal(false)}
         accountSnapshot={accountSnapshot}
         onOpenAccountModal={() => setShowAccountModal(true)}
+      />
+
+      {/* Modal de selección de modalidad ONLINE PVP (Competitivo vs Entrenamiento CPU) */}
+      <PvpModeSelectorModal
+        isOpen={showPvpModeModal}
+        initialTab={pvpModalInitialTab}
+        initialDifficulty={selectedCpuDifficulty}
+        onClose={() => setShowPvpModeModal(false)}
+        onStartOnlineCompetitive={() => void handleSelectOnlinePvpFromMainMenu()}
+        onStartCpuTraining={(diff) => void handleStartPvpCpuTraining(diff)}
       />
 
       {/* Modal de Cuenta Propia, Perfil y Guardado Permanente (Etapa 6) */}

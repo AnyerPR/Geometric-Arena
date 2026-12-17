@@ -22,6 +22,7 @@ import {
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import {
   createInitialAccountProgress,
+  normalizeAccountProgressDocument,
   type AccountProgressDocument,
   type AccountStorageMode,
   type PublicAccountProfile,
@@ -356,7 +357,9 @@ export class InMemoryAccountPersistenceStore implements IAccountPersistenceStore
   ): Promise<AccountProgressDocument | null> {
     this.guardQuota();
     const existing = this.progressByAccountId.get(accountId);
-    return existing ? deepClone(existing) : null;
+    return existing
+      ? normalizeAccountProgressDocument(deepClone(existing), accountId)
+      : null;
   }
 
   public async saveProgressTransactional(
@@ -367,9 +370,10 @@ export class InMemoryAccountPersistenceStore implements IAccountPersistenceStore
     if (!this.accounts.has(accountId)) {
       throw new StoreError('NOT_FOUND', 'Cuenta no encontrada.');
     }
-    const current =
-      this.progressByAccountId.get(accountId) ??
-      createInitialAccountProgress(accountId, Date.now());
+    const rawCurrent = this.progressByAccountId.get(accountId);
+    const current = rawCurrent
+      ? normalizeAccountProgressDocument(deepClone(rawCurrent), accountId)
+      : createInitialAccountProgress(accountId, Date.now());
     const next = mutator(deepClone(current));
     if (next.saveRevision < current.saveRevision) {
       throw new StoreError(
@@ -377,12 +381,15 @@ export class InMemoryAccountPersistenceStore implements IAccountPersistenceStore
         'Se bloqueó la sobrescritura con una revisión de guardado más antigua.'
       );
     }
-    const finalized: AccountProgressDocument = {
-      ...deepClone(next),
-      accountId,
-      saveRevision: Math.max(current.saveRevision + 1, next.saveRevision),
-      updatedAtMs: Math.max(current.updatedAtMs, next.updatedAtMs),
-    };
+    const finalized: AccountProgressDocument = normalizeAccountProgressDocument(
+      {
+        ...deepClone(next),
+        accountId,
+        saveRevision: Math.max(current.saveRevision + 1, next.saveRevision),
+        updatedAtMs: Math.max(current.updatedAtMs, next.updatedAtMs),
+      },
+      accountId
+    );
     this.progressByAccountId.set(accountId, finalized);
     return deepClone(finalized);
   }
@@ -735,7 +742,10 @@ export class FirestoreAdminPersistenceStore implements IAccountPersistenceStore 
         .doc(accountId)
         .get();
       if (!snap.exists) return null;
-      return snap.data() as AccountProgressDocument;
+      return normalizeAccountProgressDocument(
+        snap.data() as Partial<AccountProgressDocument>,
+        accountId
+      );
     } catch (err) {
       this.wrapError(err);
     }
@@ -750,7 +760,10 @@ export class FirestoreAdminPersistenceStore implements IAccountPersistenceStore 
         const ref = this.db.collection(COLLECTIONS.PROGRESS).doc(accountId);
         const snap = await tx.get(ref);
         const current: AccountProgressDocument = snap.exists
-          ? (snap.data() as AccountProgressDocument)
+          ? normalizeAccountProgressDocument(
+              snap.data() as Partial<AccountProgressDocument>,
+              accountId
+            )
           : createInitialAccountProgress(accountId, Date.now());
         const next = mutator(deepClone(current));
         if (next.saveRevision < current.saveRevision) {
@@ -759,12 +772,16 @@ export class FirestoreAdminPersistenceStore implements IAccountPersistenceStore 
             'Se bloqueó la sobrescritura con una revisión de guardado más antigua.'
           );
         }
-        const finalized: AccountProgressDocument = {
-          ...deepClone(next),
-          accountId,
-          saveRevision: Math.max(current.saveRevision + 1, next.saveRevision),
-          updatedAtMs: Math.max(current.updatedAtMs, next.updatedAtMs),
-        };
+        const finalized: AccountProgressDocument =
+          normalizeAccountProgressDocument(
+            {
+              ...deepClone(next),
+              accountId,
+              saveRevision: Math.max(current.saveRevision + 1, next.saveRevision),
+              updatedAtMs: Math.max(current.updatedAtMs, next.updatedAtMs),
+            },
+            accountId
+          );
         tx.set(ref, finalized);
         return finalized;
       });

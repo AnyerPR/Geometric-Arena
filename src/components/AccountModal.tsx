@@ -1184,6 +1184,56 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 </div>
               </div>
 
+              {/* Resumen PvP 1 vs 1: Estelas y Puntos de victoria */}
+              <div
+                className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+                data-testid="account-pvp-summary"
+              >
+                <div className="rounded-xl border border-amber-400/45 bg-amber-950/25 p-3">
+                  <div className="text-[10px] font-mono-tabular uppercase tracking-wider text-amber-300 font-bold">
+                    Estelas (Moneda PvP)
+                  </div>
+                  <div
+                    className="mt-1 text-xl font-extrabold font-mono-tabular text-amber-200"
+                    data-testid="account-estelas-balance"
+                  >
+                    {progress.resources.estelas ?? 0}
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-amber-100/70">
+                    Total ganadas: {progress.pvp?.totalEstelasEarned ?? 0}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-cyan-400/45 bg-cyan-950/25 p-3">
+                  <div className="text-[10px] font-mono-tabular uppercase tracking-wider text-cyan-300 font-bold">
+                    Puntos de victoria
+                  </div>
+                  <div
+                    className="mt-1 text-xl font-extrabold font-mono-tabular text-cyan-100"
+                    data-testid="account-victory-points"
+                  >
+                    {progress.pvp?.victoryPoints ?? 0}
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-cyan-200/75">
+                    Partidas PvP: {progress.pvp?.matchesPlayed ?? 0}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-rose-400/35 bg-rose-950/20 p-3">
+                  <div className="text-[10px] font-mono-tabular uppercase tracking-wider text-rose-300 font-bold">
+                    Historial PvP 1v1
+                  </div>
+                  <div className="mt-1 text-sm font-extrabold font-mono-tabular text-teal-50">
+                    {progress.pvp?.wins ?? 0}V · {progress.pvp?.losses ?? 0}D ·{' '}
+                    {progress.pvp?.draws ?? 0}E
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-rose-200/75">
+                    {progress.pvp?.kills ?? 0} eliminaciones ·{' '}
+                    {progress.pvp?.deaths ?? 0} bajas
+                  </div>
+                </div>
+              </div>
+
               {/* Detalle compacto de equipamiento y estadísticas */}
               <div className="rounded-xl border border-teal-500/25 bg-[#031014]/85 px-3.5 py-2.5 text-[11px] font-mono-tabular text-teal-200/80 flex flex-wrap items-center justify-between gap-2">
                 <span>

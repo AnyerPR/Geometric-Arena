@@ -9,7 +9,11 @@ import {
  * 100% libre de Phaser y código exclusivo del navegador.
  */
 
-export type GameSessionMode = 'OFFLINE' | 'ONLINE_COOP';
+export type GameSessionMode =
+  | 'OFFLINE'
+  | 'ONLINE_COOP'
+  | 'ONLINE_PVP'
+  | 'PVP_CPU_TRAINING';
 
 export const ONLINE_INITIAL_ENTRY_PROTECTION_MS = 3000;
 

@@ -25,6 +25,8 @@ interface MainMenuScreenProps {
   readonly hasOfflineAegisSave?: boolean;
   readonly onSelectSurvival: () => void;
   readonly onSelectOnlineCoop: () => void;
+  readonly onSelectOnlinePvp: () => void;
+  readonly onSelectPvpCpuTraining: () => void;
   readonly isAudioMuted: boolean;
   readonly onToggleAudioMute: () => void;
   readonly onOpenControlsGuide: () => void;
@@ -74,6 +76,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   hasOfflineAegisSave = false,
   onSelectSurvival,
   onSelectOnlineCoop,
+  onSelectOnlinePvp,
+  onSelectPvpCpuTraining,
   isAudioMuted,
   onToggleAudioMute,
   onOpenControlsGuide,
@@ -641,23 +645,23 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               </SciFiButton>
             </SciFiPanel>
 
-            {/* 5. ONLINE PVP (PRÓXIMAMENTE) */}
+            {/* 5. ONLINE PVP 1 VS 1 */}
             <SciFiPanel
               variant="hud"
-              className="p-4 sm:p-5 flex flex-col justify-between gap-4 opacity-85 border border-slate-700/50"
+              className="p-4 sm:p-5 flex flex-col justify-between gap-4 border border-rose-500/45 hover:border-rose-400/75 transition-colors"
               data-testid="main-menu-pvp-card"
             >
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/45 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-amber-300">
-                    <GreenBadgeIcon name="PADLOCK" tone="amber" size={14} />
-                    <span>PRÓXIMAMENTE</span>
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-rose-950/90 border border-rose-400/55 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-rose-200">
+                    <GreenBadgeIcon name="ATTACK_COMBAT" tone="rose" size={14} />
+                    <span>1 VS 1 · EN LÍNEA</span>
                   </span>
                   <TacticalPips
-                    filled={0}
+                    filled={4}
                     total={4}
                     variant="dots"
-                    tone="slate"
+                    tone="rose"
                     size={9}
                   />
                 </div>
@@ -665,47 +669,61 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 <div className="flex items-center gap-3">
                   <GreenBadgeIcon
                     name="ATTACK_COMBAT"
-                    tone="slate"
+                    tone="rose"
                     size={44}
-                    className="shrink-0 opacity-85"
+                    className="shrink-0"
                   />
                   <div>
-                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-100/90">
+                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-rose-100">
                       ONLINE PVP
                     </h2>
-                    <p className="text-[11px] font-mono-tabular text-teal-300/65">
-                      Competitivo · Pilotos
+                    <p className="text-[11px] font-mono-tabular text-rose-300/85">
+                      Duelo 1 vs 1 · 2:30 min
                     </p>
                   </div>
                 </div>
 
-                <p className="text-xs text-teal-100/75 leading-snug">
-                  Duelos competitivos y clasificación de pilotos.
+                <p className="text-xs text-teal-100/85 leading-snug">
+                  Dos modalidades independientes: duelo competitivo en línea o
+                  entrenamiento local 1 vs 1 contra CPU.
                 </p>
 
-                <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
+                <ul className="space-y-1.5 text-[11px] text-teal-200/80 font-mono-tabular pt-2 border-t border-rose-500/25">
                   <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                    <span>Arena todos contra todos y equipos</span>
+                    <GreenBadgeIcon name="ATTACK_COMBAT" tone="amber" size={15} />
+                    <span>PVP Online: +1 PV · +100 / +40 / +20 Estelas</span>
                   </li>
                   <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                    <span>Clasificación competitiva</span>
+                    <GreenBadgeIcon name="ENERGY" tone="cyan" size={15} />
+                    <span>CPU Local: Principiante y Competidor</span>
                   </li>
                 </ul>
               </div>
 
-              <SciFiButton
-                size="md"
-                tone="rose"
-                disabled
-                className="w-full"
-                aria-label="Online PvP Próximamente"
-                data-testid="main-menu-pvp-btn"
-              >
-                <GreenBadgeIcon name="PADLOCK" tone="slate" size={16} />
-                <span>PRÓXIMAMENTE</span>
-              </SciFiButton>
+              <div className="space-y-2">
+                <SciFiButton
+                  size="md"
+                  tone="rose"
+                  onClick={onSelectOnlinePvp}
+                  className="w-full"
+                  aria-label="Jugar PVP Online 1 contra 1"
+                  data-testid="main-menu-pvp-btn"
+                >
+                  <GreenBadgeIcon name="ATTACK_COMBAT" tone="rose" size={16} />
+                  <span>PVP ONLINE 1V1</span>
+                </SciFiButton>
+                <SciFiButton
+                  size="sm"
+                  tone="mint"
+                  onClick={onSelectPvpCpuTraining}
+                  className="w-full"
+                  aria-label="Entrenamiento 1 contra 1 contra CPU"
+                  data-testid="main-menu-pvp-cpu-btn"
+                >
+                  <GreenBadgeIcon name="ENERGY" tone="cyan" size={15} />
+                  <span>ENTRENAMIENTO CPU</span>
+                </SciFiButton>
+              </div>
             </SciFiPanel>
           </div>
         </section>

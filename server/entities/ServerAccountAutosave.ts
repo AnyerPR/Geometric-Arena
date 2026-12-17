@@ -330,6 +330,7 @@ export class ServerAccountAutosave {
                 current.ship.calibrationProfileId,
             },
             resources: {
+              estelas: current.resources.estelas,
               parts: eco.parts,
               modules: eco.modules,
               totalPartsEarned: Math.max(
