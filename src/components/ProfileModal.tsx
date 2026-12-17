@@ -17,6 +17,8 @@ import {
   GreenBadgeIcon,
   SciFiBar,
   SciFiButton,
+  SciFiGlassTile,
+  SciFiHeaderStrip,
   SciFiPanel,
 } from './SciFiUiKit';
 import { TankPreviewSvg } from './TankPreviewSvg';
@@ -173,8 +175,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         variant="modal-header-line"
         className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden"
       >
-        {/* Cabecera */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30 bg-[#041418]/90">
+        {/* Cabecera con Panel.png */}
+        <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
           <div className="flex items-center gap-3 min-w-0">
             <GreenBadgeIcon
               name={equippedBadge?.badgeIconName ?? 'SHIELD'}
@@ -211,14 +213,17 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               <span>Cerrar</span>
             </SciFiButton>
           </div>
-        </div>
+        </SciFiHeaderStrip>
 
-        {/* Contenido desplazable */}
-        <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y p-4 sm:p-6 space-y-5">
+        {/* Contenido desplazable con scroll temático Bar_1 + Slider_1 */}
+        <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-5">
           {/* Resumen principal: Nave equipada + Nivel + Ranking */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             {/* Identidad y nave */}
-            <div className="lg:col-span-5 rounded-xl border border-teal-500/35 bg-[#04151a]/90 p-4 flex items-center gap-4">
+            <SciFiGlassTile
+              selected
+              className="lg:col-span-5 border border-teal-500/35 p-4 flex items-center gap-4"
+            >
               <div
                 className="w-24 h-24 rounded-2xl border border-emerald-400/50 bg-[#020c10] flex items-center justify-center shrink-0"
                 style={{
@@ -267,11 +272,11 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   />
                 </div>
               </div>
-            </div>
+            </SciFiGlassTile>
 
             {/* Posición de Ranking y Estelas */}
             <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div className="rounded-xl border border-amber-400/45 bg-[#07181d]/95 p-4 flex flex-col justify-between gap-2">
+              <SciFiGlassTile className="border border-amber-400/45 p-4 flex flex-col justify-between gap-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-amber-300/85">
                     Posición de Ranking
@@ -312,9 +317,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     ? `Puntuación Global: ${(myRank?.rankingScore ?? localRankSummary.score).toLocaleString('es-ES')} pts`
                     : 'Inicia sesión para registrar tu puesto en el Ranking Global.'}
                 </p>
-              </div>
+              </SciFiGlassTile>
 
-              <div className="rounded-xl border border-cyan-400/40 bg-[#051820]/95 p-4 flex flex-col justify-between gap-2">
+              <SciFiGlassTile className="border border-cyan-400/40 p-4 flex flex-col justify-between gap-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-cyan-300/85">
                     Resumen de Logros y Saldo
@@ -352,7 +357,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     ? `${claimableCount} recompensa(s) lista(s) para reclamar`
                     : 'Completa logros para ganar Estelas gratis'}
                 </p>
-              </div>
+              </SciFiGlassTile>
             </div>
           </div>
 
@@ -386,9 +391,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 tone: 'text-yellow-200',
               },
             ].map((stat) => (
-              <div
+              <SciFiGlassTile
                 key={stat.label}
-                className="rounded-lg border border-teal-500/25 bg-[#031216]/90 px-3 py-2.5"
+                className="border border-teal-500/25 px-3 py-2.5"
               >
                 <span className="block text-[10px] uppercase text-teal-300/70 truncate">
                   {stat.label}
@@ -396,7 +401,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 <span className={`text-base font-extrabold ${stat.tone}`}>
                   {stat.value}
                 </span>
-              </div>
+              </SciFiGlassTile>
             ))}
           </div>
 
@@ -450,13 +455,15 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {filteredAchievements.map((achv) => (
-                <div
+                <SciFiGlassTile
                   key={achv.id}
+                  interactive
+                  selected={achv.unlocked}
                   data-testid={`achievement-${achv.id}`}
-                  className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 ${
+                  className={`border p-3.5 flex flex-col justify-between gap-3 ${
                     achv.unlocked
-                      ? 'bg-[#061e21]/95 border-emerald-400/55'
-                      : 'bg-[#031115]/90 border-teal-500/25'
+                      ? 'border-emerald-400/55'
+                      : 'border-teal-500/25'
                   }`}
                 >
                   <div className="space-y-1.5">
@@ -530,7 +537,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       )}
                     </div>
                   </div>
-                </div>
+                </SciFiGlassTile>
               ))}
             </div>
           </section>

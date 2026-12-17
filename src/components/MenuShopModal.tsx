@@ -19,6 +19,8 @@ import {
 import {
   GreenBadgeIcon,
   SciFiButton,
+  SciFiGlassTile,
+  SciFiHeaderStrip,
   SciFiPanel,
 } from './SciFiUiKit';
 import { TankPreviewSvg } from './TankPreviewSvg';
@@ -174,8 +176,8 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
         variant="modal-header-line"
         className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden"
       >
-        {/* Encabezado */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30 bg-[#041418]/90">
+        {/* Encabezado con Panel.png */}
+        <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
           <div className="flex items-center gap-3 min-w-0">
             <GreenBadgeIcon name="SHOP" tone="amber" size={34} />
             <div className="min-w-0">
@@ -189,8 +191,8 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap justify-end">
-            <div
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/60 border border-amber-400/55"
+            <SciFiGlassTile
+              className="inline-flex items-center gap-2 px-3 py-1.5 border border-amber-400/55"
               data-testid="menu-shop-estelas-balance"
             >
               <GreenBadgeIcon name="STAR" tone="amber" size={18} />
@@ -202,7 +204,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                   {cosmetics.estelas.toLocaleString('es-ES')}
                 </span>
               </div>
-            </div>
+            </SciFiGlassTile>
 
             {onOpenProfile && (
               <SciFiButton size="sm" tone="mint" onClick={onOpenProfile}>
@@ -215,10 +217,10 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
               <span>Cerrar</span>
             </SciFiButton>
           </div>
-        </div>
+        </SciFiHeaderStrip>
 
         {/* Pestañas de categoría */}
-        <div className="flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-teal-500/20 bg-[#031014]/85 flex-wrap">
+        <div className="flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-teal-500/20 bg-[#031014]/70 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap" role="tablist">
             {SHOP_TABS.map((tab) => {
               const active = activeCategory === tab.id;
@@ -267,9 +269,10 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                 </span>
               </div>
 
-              {/* Escenario de previsualización */}
-              <div
-                className="relative rounded-xl border border-teal-500/35 bg-[#020a0d] p-5 flex flex-col items-center justify-center min-h-[190px] overflow-hidden"
+              {/* Escenario de previsualización con loseta de cristal */}
+              <SciFiGlassTile
+                selected
+                className="relative border border-teal-500/35 p-5 flex flex-col items-center justify-center min-h-[190px] overflow-hidden"
                 style={{
                   backgroundImage:
                     'radial-gradient(rgba(45, 212, 191, 0.16) 1px, transparent 1px)',
@@ -336,7 +339,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                     )}
                   </div>
                 )}
-              </div>
+              </SciFiGlassTile>
 
               {/* Selector rápido de chasis para probar skins */}
               {(selectedItem.category === 'SKIN' ||
@@ -425,8 +428,8 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
             </div>
           </aside>
 
-          {/* Cuadrícula de artículos */}
-          <div className="lg:col-span-8 p-4 sm:p-5 overflow-y-auto touch-scroll-y">
+          {/* Cuadrícula de artículos con scroll temático Bar_1 + Slider_1 */}
+          <div className="lg:col-span-8 p-4 sm:p-5 overflow-y-auto touch-scroll-y scifi-scroll">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {itemsInCategory.map((item) => {
                 const owned = isOwned(item);
@@ -440,10 +443,10 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                     type="button"
                     onClick={() => setSelectedItemId(item.id)}
                     data-testid={`shop-item-${item.id}`}
-                    className={`group text-left p-3.5 rounded-xl border transition-all cursor-pointer flex items-center gap-3.5 ${
+                    className={`scifi-tile scifi-tile--interactive group text-left p-3.5 border transition-all cursor-pointer flex items-center gap-3.5 ${
                       isSelected
-                        ? 'bg-[#072027] border-emerald-400/80 shadow-[0_0_20px_rgba(52,211,153,0.2)]'
-                        : 'bg-[#041418]/90 border-teal-500/25 hover:border-teal-400/60 hover:bg-[#061b21]'
+                        ? 'scifi-tile--selected border-emerald-400/80 shadow-[0_0_20px_rgba(52,211,153,0.2)]'
+                        : 'border-teal-500/25 hover:border-teal-400/60'
                     }`}
                   >
                     {/* Miniatura del artículo */}

@@ -9,8 +9,14 @@ import { SpecialAbilityKind } from '../types/GameTypes';
  */
 
 export const UI_CHROME_ASSETS = {
-  CARD_MODAL: 'assets/aistudio/Card_X2_635a459b.png',
-  CARD_PANEL: 'assets/aistudio/Card_X3_8d88590f.png',
+  CARD_MODAL: 'assets/aistudio/Card_X101_7923d609.png',
+  CARD_PANEL: 'assets/aistudio/Card_X102_e1abd1a9.png',
+  CARD_CLEAN: 'assets/aistudio/Card_X102_e1abd1a9.png',
+  CARD_HEADER_GLOW: 'assets/aistudio/Card_X101_7923d609.png',
+  CARD_HEADER_SLOT: 'assets/aistudio/Card_X100_72d569ed.png',
+  TILE_NORMAL: 'assets/aistudio/Button_Normal_1e6c2fcf.png',
+  TILE_HOVER: 'assets/aistudio/Button_Hover_e90ae5b9.png',
+  HEADER_BAR: 'assets/aistudio/Panel_f67d9642.png',
   BUTTON_NORMAL: 'assets/aistudio/Button_Normal_5a348b7d.png',
   BUTTON_HOVER: 'assets/aistudio/Button_Hover_d568d935.png',
   BUTTON_ACTIVE: 'assets/aistudio/Button_Active_20feccce.png',
@@ -52,10 +58,10 @@ function getBrowserGlobal(): BrowserGlobalLike | null {
 /**
  * Resuelve una ruta relativa de `public/` a una URL absoluta en navegador.
  *
- * Por qué es crítico para los botones en producción:
+ * Por qué es crítico para los botones y paneles en producción:
  * En `vite build` con `base: './'`, `src/index.css` se extrae a `dist/assets/index-*.css`.
  * Según la especificación de CSS Custom Properties, un `url("assets/...")` relativo dentro
- * de una variable `--scifi-btn-*` se resuelve contra el archivo CSS (`./assets/index-*.css`),
+ * de una variable `--scifi-*` se resuelve contra el archivo CSS (`./assets/index-*.css`),
  * generando `./assets/assets/aistudio/...` (404). Al resolver a URL absoluta desde la raíz
  * real de la app (`../` del bundle `assets/*.js` en producción o `document.baseURI` en dev),
  * el navegador carga siempre la imagen real tanto en dominio raíz como en GitHub Pages (`/repo/`).
@@ -115,7 +121,16 @@ export interface SciFiButtonCssVars {
   readonly '--scifi-btn-disable': string;
 }
 
+export interface SciFiSurfaceCssVars {
+  readonly '--scifi-tile-normal': string;
+  readonly '--scifi-tile-hover': string;
+  readonly '--scifi-header-bar': string;
+  readonly '--scifi-scroll-track': string;
+  readonly '--scifi-scroll-thumb': string;
+}
+
 let cachedSciFiButtonCssVars: SciFiButtonCssVars | null = null;
+let cachedSciFiSurfaceCssVars: SciFiSurfaceCssVars | null = null;
 let buttonSpritesPreloaded = false;
 
 export function getSciFiButtonCssVars(
@@ -139,10 +154,32 @@ export function getSciFiButtonCssVars(
   return vars;
 }
 
+export function getSciFiSurfaceCssVars(
+  options?: ResolvePublicAssetUrlOptions
+): SciFiSurfaceCssVars {
+  if (!options && cachedSciFiSurfaceCssVars) {
+    return cachedSciFiSurfaceCssVars;
+  }
+
+  const vars: SciFiSurfaceCssVars = {
+    '--scifi-tile-normal': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.TILE_NORMAL, options)}")`,
+    '--scifi-tile-hover': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.TILE_HOVER, options)}")`,
+    '--scifi-header-bar': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.HEADER_BAR, options)}")`,
+    '--scifi-scroll-track': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.BAR_TRACK, options)}")`,
+    '--scifi-scroll-thumb': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.SLIDER_FILL, options)}")`,
+  };
+
+  if (!options && getBrowserGlobal() !== null) {
+    cachedSciFiSurfaceCssVars = vars;
+  }
+
+  return vars;
+}
+
 /**
- * Precarga los 4 sprites originales de los botones (`Normal`, `Hover`, `Active`, `Disable`)
- * y registra las variables CSS en `:root` para garantizar animaciones de hover y pulsación
- * inmediatas sin parpadeos en producción.
+ * Precarga los sprites de botones (`Normal`, `Hover`, `Active`, `Disable`) y las superficies
+ * UI (`Card_X102`, `Card_X101`, `Card_X100`, `Panel`, `Tile_Normal/Hover`, `Bar_1`, `Slider_1`)
+ * y registra sus variables CSS en `:root` para garantizar transiciones inmediatas en producción.
  */
 export function preloadSciFiButtonSprites(): void {
   const browserGlobal = getBrowserGlobal();
@@ -151,13 +188,19 @@ export function preloadSciFiButtonSprites(): void {
   }
   buttonSpritesPreloaded = true;
 
-  const vars = getSciFiButtonCssVars();
+  const btnVars = getSciFiButtonCssVars();
+  const surfaceVars = getSciFiSurfaceCssVars();
   const rootStyle = browserGlobal.document?.documentElement?.style;
   if (rootStyle) {
-    rootStyle.setProperty('--scifi-btn-normal', vars['--scifi-btn-normal']);
-    rootStyle.setProperty('--scifi-btn-hover', vars['--scifi-btn-hover']);
-    rootStyle.setProperty('--scifi-btn-active', vars['--scifi-btn-active']);
-    rootStyle.setProperty('--scifi-btn-disable', vars['--scifi-btn-disable']);
+    rootStyle.setProperty('--scifi-btn-normal', btnVars['--scifi-btn-normal']);
+    rootStyle.setProperty('--scifi-btn-hover', btnVars['--scifi-btn-hover']);
+    rootStyle.setProperty('--scifi-btn-active', btnVars['--scifi-btn-active']);
+    rootStyle.setProperty('--scifi-btn-disable', btnVars['--scifi-btn-disable']);
+    rootStyle.setProperty('--scifi-tile-normal', surfaceVars['--scifi-tile-normal']);
+    rootStyle.setProperty('--scifi-tile-hover', surfaceVars['--scifi-tile-hover']);
+    rootStyle.setProperty('--scifi-header-bar', surfaceVars['--scifi-header-bar']);
+    rootStyle.setProperty('--scifi-scroll-track', surfaceVars['--scifi-scroll-track']);
+    rootStyle.setProperty('--scifi-scroll-thumb', surfaceVars['--scifi-scroll-thumb']);
   }
 
   const ImageCtor = browserGlobal.Image;
@@ -170,6 +213,14 @@ export function preloadSciFiButtonSprites(): void {
     resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_HOVER),
     resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_ACTIVE),
     resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_DISABLE),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.CARD_CLEAN),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.CARD_HEADER_GLOW),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.CARD_HEADER_SLOT),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.TILE_NORMAL),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.TILE_HOVER),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.HEADER_BAR),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.BAR_TRACK),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.SLIDER_FILL),
   ];
 
   for (const url of urls) {

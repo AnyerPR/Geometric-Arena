@@ -195,7 +195,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
             pvpSession.phase === 'ROUND_PAUSE' ||
             pvpSession.phase === 'FINISHED') && (
             <SciFiPanel
-              variant="hud"
+              variant="bar"
               className="flex items-center gap-2 sm:gap-4 px-3 sm:px-4 py-1"
               data-testid="pvp-scoreboard"
             >

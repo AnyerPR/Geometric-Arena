@@ -13,6 +13,8 @@ import {
 import {
   GreenBadgeIcon,
   SciFiButton,
+  SciFiGlassTile,
+  SciFiHeaderStrip,
   SciFiPanel,
 } from './SciFiUiKit';
 
@@ -115,8 +117,8 @@ export const RankingModal: React.FC<RankingModalProps> = ({
         variant="modal-header-line"
         className="w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden"
       >
-        {/* Cabecera */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30 bg-[#041418]/90">
+        {/* Cabecera con Panel.png */}
+        <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
           <div className="flex items-center gap-3 min-w-0">
             <GreenBadgeIcon name="STAR" tone="amber" size={34} />
             <div className="min-w-0">
@@ -147,7 +149,7 @@ export const RankingModal: React.FC<RankingModalProps> = ({
               <span>Cerrar</span>
             </SciFiButton>
           </div>
-        </div>
+        </SciFiHeaderStrip>
 
         {/* Pestañas de clasificación */}
         <div className="flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-teal-500/20 bg-[#031014]/85 flex-wrap">
@@ -179,7 +181,10 @@ export const RankingModal: React.FC<RankingModalProps> = ({
 
         {/* Tarjeta con la posición propia del jugador */}
         <div className="px-4 sm:px-6 pt-3.5 pb-2">
-          <div className="rounded-xl border border-cyan-400/45 bg-[#061c24]/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <SciFiGlassTile
+            selected
+            className="border border-cyan-400/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
             {accountSnapshot.isAuthenticated && myRank ? (
               <>
                 <div className="flex items-center gap-3 min-w-0">
@@ -245,11 +250,11 @@ export const RankingModal: React.FC<RankingModalProps> = ({
                 )}
               </>
             )}
-          </div>
+          </SciFiGlassTile>
         </div>
 
-        {/* Tabla del Ranking */}
-        <div className="flex-1 min-h-0 px-4 sm:px-6 pb-4 pt-2 overflow-y-auto touch-scroll-y">
+        {/* Tabla del Ranking con scroll temático */}
+        <div className="flex-1 min-h-0 px-4 sm:px-6 pb-4 pt-2 overflow-y-auto touch-scroll-y scifi-scroll">
           {errorText && (
             <div className="mb-3 px-3.5 py-2.5 rounded-lg border border-amber-400/50 bg-amber-950/55 text-xs font-mono-tabular text-amber-200">
               {errorText}

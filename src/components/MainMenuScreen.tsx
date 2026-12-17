@@ -7,6 +7,7 @@ import { SAFE_ZONE_PAVER_TEXTURES } from '../game/config/SafeZoneConfig';
 import {
   BOSS_CREST_ICON_URL,
   getSciFiButtonCssVars,
+  getSciFiSurfaceCssVars,
   resolvePublicAssetUrl,
 } from '../game/config/UiAssetsConfig';
 import {
@@ -113,8 +114,11 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   return (
     <main
       aria-label="Menú Principal de Geometric Arena"
-      className="pointer-events-auto fixed inset-0 z-30 flex flex-col justify-between overflow-y-auto touch-scroll-y bg-[#030b0e] text-slate-100 select-none"
-      style={getSciFiButtonCssVars() as unknown as React.CSSProperties}
+      className="pointer-events-auto fixed inset-0 z-30 flex flex-col justify-between overflow-y-auto touch-scroll-y scifi-scroll bg-[#030b0e] text-slate-100 select-none"
+      style={{
+        ...(getSciFiButtonCssVars() as unknown as React.CSSProperties),
+        ...(getSciFiSurfaceCssVars() as unknown as React.CSSProperties),
+      }}
     >
       {/* Fondo geométrico espacial reutilizando la textura PBR de Zona Segura y la retícula táctica de la arena */}
       <div
@@ -410,7 +414,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               </span>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
                 <img
-                  src={BOSS_CREST_ICON_URL}
+                  src={resolvePublicAssetUrl(BOSS_CREST_ICON_URL)}
                   alt=""
                   aria-hidden="true"
                   referrerPolicy="no-referrer"
@@ -790,10 +794,10 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
         </section>
       </div>
 
-      {/* Pie del Menú Principal con información de recursos y controles */}
+      {/* Pie del Menú Principal con Panel.png (sin estiramiento horizontal) */}
       <footer className="relative z-10 w-full max-w-6xl mx-auto px-3 sm:px-6 pb-3 sm:pb-4">
         <SciFiPanel
-          variant="hud"
+          variant="bar"
           className="px-3.5 py-2.5 sm:px-5 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-teal-200/80"
         >
           <div className="flex flex-wrap items-center gap-3">

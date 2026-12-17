@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import {
   getAuxiliarySkillIconSpec,
   getSciFiButtonCssVars,
+  getSciFiSurfaceCssVars,
   getSpecialAbilityIconSpec,
   GREEN_PACK_BADGE_ICONS,
   GREEN_PACK_CHROME_ASSETS,
@@ -348,13 +349,24 @@ export const SkillArtIcon: React.FC<SkillArtIconProps> = ({
 };
 
 interface SciFiPanelProps extends React.HTMLAttributes<HTMLDivElement> {
-  readonly variant?: 'hud' | 'modal' | 'modal-header-line';
+  readonly variant?:
+    | 'hud'
+    | 'modal'
+    | 'modal-header-line'
+    | 'modal-header-slot'
+    | 'bar';
   readonly children: React.ReactNode;
 }
 
 /**
- * Contenedor con el marco estelar verde-menta del kit UI (Card_X3 / Card_X2)
- * escalado limpiamente con 9-slice para mantener esquinas y brillo nítidos en cualquier proporción.
+ * Contenedor con el marco estelar verde-menta del kit UI (`Card_X102`, `Card_X101`, `Card_X100`, `Panel`).
+ *
+ * Anti-estiramiento:
+ * - El fondo estelar/destello usa `background-size: cover` (relación de aspecto 100% preservada,
+ *   sin deformar estrellas ni destellos en tarjetas altas o franjas anchas).
+ * - El marco luminoso usa 9-slice SOLO en el borde (sin `fill`), manteniendo esquinas nítidas
+ *   y grosor uniforme a cualquier proporción.
+ * - La variante `bar` usa `Panel.png` (1001×73) para barras horizontales anchas sin deformación.
  */
 export const SciFiPanel: React.FC<SciFiPanelProps> = ({
   variant = 'hud',
@@ -363,28 +375,146 @@ export const SciFiPanel: React.FC<SciFiPanelProps> = ({
   children,
   ...rest
 }) => {
-  const frameUrl =
-    variant === 'modal-header-line'
-      ? UI_CHROME_ASSETS.CARD_MODAL
-      : UI_CHROME_ASSETS.CARD_PANEL;
+  useEffect(() => {
+    preloadSciFiButtonSprites();
+  }, []);
 
+  const surfaceVars = getSciFiSurfaceCssVars();
+
+  if (variant === 'bar') {
+    const barUrl = resolvePublicAssetUrl(UI_CHROME_ASSETS.HEADER_BAR);
+    return (
+      <div
+        className={`relative rounded-xl ${className}`}
+        style={{
+          ...(surfaceVars as unknown as React.CSSProperties),
+          backgroundColor: 'rgba(4, 17, 21, 0.92)',
+          borderStyle: 'solid',
+          borderWidth: '1.5px',
+          borderColor: 'transparent',
+          borderImageSource: `url("${barUrl}")`,
+          borderImageSlice: '14 28 14 28 fill',
+          borderImageWidth: '10px 20px',
+          borderImageRepeat: 'stretch',
+          boxShadow:
+            '0 10px 26px rgba(0, 0, 0, 0.56), 0 0 14px rgba(45, 212, 191, 0.12)',
+          ...style,
+        }}
+        {...rest}
+      >
+        {children}
+      </div>
+    );
+  }
+
+  const backdropAsset =
+    variant === 'modal-header-slot'
+      ? UI_CHROME_ASSETS.CARD_HEADER_SLOT
+      : variant === 'modal-header-line'
+        ? UI_CHROME_ASSETS.CARD_HEADER_GLOW
+        : UI_CHROME_ASSETS.CARD_CLEAN;
+
+  const borderUrl = resolvePublicAssetUrl(UI_CHROME_ASSETS.CARD_CLEAN);
+  const backdropUrl = resolvePublicAssetUrl(backdropAsset);
   const isModal = variant !== 'hud';
+  const anchorTop =
+    variant === 'modal-header-line' || variant === 'modal-header-slot';
 
   return (
     <div
       className={`relative rounded-xl ${className}`}
       style={{
-        backgroundColor: 'rgba(4, 15, 17, 0.9)',
+        ...(surfaceVars as unknown as React.CSSProperties),
+        backgroundColor: 'rgba(4, 15, 17, 0.94)',
+        backgroundImage: `url("${backdropUrl}")`,
+        backgroundSize: 'cover',
+        backgroundPosition: anchorTop ? 'center top' : 'center center',
+        backgroundRepeat: 'no-repeat',
+        backgroundClip: 'padding-box',
         borderStyle: 'solid',
         borderWidth: isModal ? '2px' : '1.5px',
         borderColor: 'transparent',
-        borderImageSource: `url("${resolvePublicAssetUrl(frameUrl)}")`,
-        borderImageSlice: isModal ? '44 fill' : '38 fill',
-        borderImageWidth: isModal ? '24px' : '15px',
+        borderImageSource: `url("${borderUrl}")`,
+        borderImageSlice: isModal ? '34' : '28',
+        borderImageWidth: isModal ? '16px' : '12px',
         borderImageRepeat: 'stretch',
         boxShadow: isModal
           ? '0 22px 55px rgba(0, 0, 0, 0.72), 0 0 24px rgba(45, 212, 191, 0.16)'
           : '0 10px 28px rgba(0, 0, 0, 0.58), 0 0 14px rgba(45, 212, 191, 0.12)',
+        ...style,
+      }}
+      {...rest}
+    >
+      {children}
+    </div>
+  );
+};
+
+interface SciFiHeaderStripProps extends React.HTMLAttributes<HTMLDivElement> {
+  readonly children: React.ReactNode;
+}
+
+/**
+ * Franja horizontal estilizada con `Panel.png` (1001×73) para cabeceras de modales,
+ * barras de pestañas y encabezados de tabla sin deformar imágenes de tarjetas.
+ */
+export const SciFiHeaderStrip: React.FC<SciFiHeaderStripProps> = ({
+  className = '',
+  style,
+  children,
+  ...rest
+}) => {
+  useEffect(() => {
+    preloadSciFiButtonSprites();
+  }, []);
+
+  const surfaceVars = getSciFiSurfaceCssVars();
+
+  return (
+    <div
+      className={`scifi-header-bar ${className}`}
+      style={{
+        ...(surfaceVars as unknown as React.CSSProperties),
+        ...style,
+      }}
+      {...rest}
+    >
+      {children}
+    </div>
+  );
+};
+
+interface SciFiGlassTileProps extends React.HTMLAttributes<HTMLDivElement> {
+  readonly interactive?: boolean;
+  readonly selected?: boolean;
+  readonly children: React.ReactNode;
+}
+
+/**
+ * Loseta táctica de cristal usando `Button_Normal` / `Button_Hover` (146×146)
+ * en 9-slice limpio, ideal para tarjetas de logros, métricas, identidad y artículos.
+ */
+export const SciFiGlassTile: React.FC<SciFiGlassTileProps> = ({
+  interactive = false,
+  selected = false,
+  className = '',
+  style,
+  children,
+  ...rest
+}) => {
+  useEffect(() => {
+    preloadSciFiButtonSprites();
+  }, []);
+
+  const surfaceVars = getSciFiSurfaceCssVars();
+
+  return (
+    <div
+      className={`scifi-tile ${interactive ? 'scifi-tile--interactive' : ''} ${
+        selected ? 'scifi-tile--selected' : ''
+      } ${className}`}
+      style={{
+        ...(surfaceVars as unknown as React.CSSProperties),
         ...style,
       }}
       {...rest}
