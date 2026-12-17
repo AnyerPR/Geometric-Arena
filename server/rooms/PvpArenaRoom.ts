@@ -15,6 +15,7 @@ import {
   PVP_SHOP_ITEMS_BY_ID,
   PVP_TARGET_KILLS,
   resolvePvpRewardsForPair,
+  type PvpActionHintMessage,
   type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
@@ -88,6 +89,27 @@ function parseShopItemId(raw: unknown): PvpShopItemId | null {
   return null;
 }
 
+function parseActionHint(raw: unknown): PvpActionHintMessage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const moveX =
+    typeof obj.moveX === 'number' && Number.isFinite(obj.moveX)
+      ? clamp(obj.moveX, -1, 1)
+      : undefined;
+  const moveY =
+    typeof obj.moveY === 'number' && Number.isFinite(obj.moveY)
+      ? clamp(obj.moveY, -1, 1)
+      : undefined;
+  const aimAngle =
+    typeof obj.aimAngle === 'number' && Number.isFinite(obj.aimAngle)
+      ? normalizeAngleRad(obj.aimAngle)
+      : undefined;
+  if (moveX === undefined && moveY === undefined && aimAngle === undefined) {
+    return undefined;
+  }
+  return { moveX, moveY, aimAngle };
+}
+
 /**
  * Sala autoritativa ONLINE PVP 1 vs 1 (Colyseus) respaldada por `PvpMatchEngine`.
  *
@@ -117,6 +139,9 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
   private settlementPromise: Promise<PvpMatchResultPayload> | null = null;
   private finalResultPayload: PvpMatchResultPayload | null = null;
   private simulationAccumulatorMs = 0;
+  private readonly seenPlayersScratch = new Set<string>();
+  private readonly seenProjectilesScratch = new Set<string>();
+  private readonly ownedTanksCsvCache = new Map<string, { size: number; csv: string }>();
 
   public async onCreate(): Promise<void> {
     this.maxClients = PVP_MAX_PLAYERS;
@@ -171,15 +196,21 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       this.engine.setParticipantInput(client.sessionId, parsed);
     });
 
-    this.onMessage(PVP_CLIENT_MESSAGES.DASH, (client) => {
+    this.onMessage(PVP_CLIENT_MESSAGES.DASH, (client, rawMessage) => {
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
-      this.engine.requestDash(client.sessionId);
+      this.engine.requestDash(client.sessionId, parseActionHint(rawMessage));
       this.syncEngineToSchema();
     });
 
-    this.onMessage(PVP_CLIENT_MESSAGES.LASER, (client) => {
+    this.onMessage(PVP_CLIENT_MESSAGES.LASER, (client, rawMessage) => {
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
-      this.engine.requestLaser(client.sessionId);
+      this.engine.requestLaser(client.sessionId, parseActionHint(rawMessage));
+      this.syncEngineToSchema();
+    });
+
+    this.onMessage(PVP_CLIENT_MESSAGES.ABILITY, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      this.engine.requestAbility(client.sessionId, parseActionHint(rawMessage));
       this.syncEngineToSchema();
     });
 
@@ -517,8 +548,9 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     st.lastEliminatedSessionId = this.engine.lastEliminatedSessionId;
     st.lastKillerSessionId = this.engine.lastKillerSessionId;
 
-    // Sincronizar jugadores
-    const seenPlayers = new Set<string>();
+    // Sincronizar jugadores (sin asignaciones de Set por tick)
+    const seenPlayers = this.seenPlayersScratch;
+    seenPlayers.clear();
     this.engine.ships.forEach((ship, sid) => {
       seenPlayers.add(sid);
       let schemaPlayer = st.players.get(sid);
@@ -557,6 +589,10 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
         0,
         Math.ceil(ship.dashCooldownRemainingMs)
       );
+      schemaPlayer.dashBurstRemainingMs = Math.max(
+        0,
+        Math.ceil(ship.dashBurstRemainingMs)
+      );
       schemaPlayer.laserCooldownRemainingMs = Math.max(
         0,
         Math.ceil(ship.laserCooldownRemainingMs)
@@ -570,6 +606,20 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
         Math.ceil(ship.parryWindowRemainingMs)
       );
       schemaPlayer.laserAimAngle = ship.laserAimAngle;
+      schemaPlayer.abilityKind = ship.abilityKind;
+      schemaPlayer.abilityActiveRemainingMs = Math.max(
+        0,
+        Math.ceil(ship.abilityActiveRemainingMs)
+      );
+      schemaPlayer.abilityCooldownRemainingMs = Math.max(
+        0,
+        Math.ceil(ship.abilityCooldownRemainingMs)
+      );
+      schemaPlayer.abilityShieldHp = Math.max(0, Math.round(ship.abilityShieldHp));
+      schemaPlayer.abilityShieldMaxHp = Math.max(
+        0,
+        Math.round(ship.abilityShieldMaxHp)
+      );
       schemaPlayer.kills = ship.kills;
       schemaPlayer.deaths = ship.deaths;
       schemaPlayer.parriesCount = ship.parriesCount;
@@ -577,7 +627,16 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       schemaPlayer.credits = ship.credits;
       schemaPlayer.activeTankId = ship.activeTankId;
       schemaPlayer.pendingTankId = ship.pendingTankId;
-      schemaPlayer.ownedTanksCsv = Array.from(ship.ownedTanks).join(',');
+
+      const cachedCsv = this.ownedTanksCsvCache.get(sid);
+      if (!cachedCsv || cachedCsv.size !== ship.ownedTanks.size) {
+        const csv = Array.from(ship.ownedTanks).join(',');
+        this.ownedTanksCsvCache.set(sid, { size: ship.ownedTanks.size, csv });
+        schemaPlayer.ownedTanksCsv = csv;
+      } else if (schemaPlayer.ownedTanksCsv !== cachedCsv.csv) {
+        schemaPlayer.ownedTanksCsv = cachedCsv.csv;
+      }
+
       schemaPlayer.selectedAmmo = ship.selectedAmmo;
       schemaPlayer.ammoRicochet = ship.ammoReserves.RICOCHET;
       schemaPlayer.ammoArea = ship.ammoReserves.AREA;
@@ -596,11 +655,13 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     st.players.forEach((_p, sid) => {
       if (!seenPlayers.has(sid)) {
         st.players.delete(sid);
+        this.ownedTanksCsvCache.delete(sid);
       }
     });
 
-    // Sincronizar proyectiles (incluidas balas de rebote, área y pegadizas)
-    const seenProjectiles = new Set<string>();
+    // Sincronizar proyectiles (incluidas balas de rebote, área, pegadizas y devastador)
+    const seenProjectiles = this.seenProjectilesScratch;
+    seenProjectiles.clear();
     this.engine.projectiles.forEach((proj, pid) => {
       seenProjectiles.add(pid);
       let schemaProj = st.projectiles.get(pid);
@@ -618,6 +679,7 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       schemaProj.radius = proj.radius;
       schemaProj.slotIndex = proj.slotIndex;
       schemaProj.deflected = proj.deflected;
+      schemaProj.isDevastator = proj.isDevastator;
       schemaProj.stuck = proj.stuck;
       schemaProj.stuckToSessionId = proj.stuckToSessionId;
       schemaProj.stickyTimerMs = Math.max(0, Math.ceil(proj.stickyTimerMs));

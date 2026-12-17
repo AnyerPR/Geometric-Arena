@@ -19,12 +19,17 @@ import {
   resolveTankAudioProfile,
 } from '../config/TankAudioConfig';
 import {
+  canLaserDeflectIncomingProjectile,
   SHIP_MELEE_CONFIG,
   TACTICAL_LAUNCHERS_CATALOG,
   computeEffectiveStunEffect,
   HEAVY_SPACE_ENEMY_ARCHETYPES,
 } from '../../../shared/config/ShipCombatConfig';
 import { PlayerEntity } from '../entities/PlayerEntity';
+import {
+  applySkinPaletteToHullSpec,
+  playerCosmeticStore,
+} from '../systems/PlayerCosmeticStore';
 import {
   AbilityActivationResult,
   AbilityCleanupVerification,
@@ -238,7 +243,11 @@ export class ArenaScene extends Phaser.Scene {
   private soloVfxSystem?: OnlineVfxSystem;
   private soloTacticalGraphics?: Phaser.GameObjects.Graphics;
   private soloAmbientSound: Phaser.Sound.BaseSound | null = null;
+  private isMusicMuted: boolean = false;
   private soloShipMeleeCooldownMs: number = 0;
+  private soloLaserDeflectWindowMs: number = 0;
+  private soloLaserDeflectAimAngle: number = 0;
+  private soloLaserDeflectCount: number = 0;
   private soloGrenadeCharges: number =
     TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges;
   private soloGrenadeCooldownMs: number = 0;
@@ -313,8 +322,25 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   public setAudioMuted(muted: boolean): void {
+    this.isMusicMuted = muted;
     if (this.sound) {
-      this.sound.mute = muted;
+      // Silenciar solo la música/ambiente; los efectos de sonido siempre permanecen activos
+      this.sound.mute = false;
+    }
+    if (muted) {
+      if (this.soloAmbientSound) {
+        try {
+          if (this.soloAmbientSound.isPlaying) {
+            this.soloAmbientSound.stop();
+          }
+          this.soloAmbientSound.destroy();
+        } catch {
+          // Ignorar si ya fue destruido
+        }
+        this.soloAmbientSound = null;
+      }
+    } else {
+      this.startSoloSpaceAmbientLoop();
     }
   }
 
@@ -371,7 +397,7 @@ export class ArenaScene extends Phaser.Scene {
       this,
       PLAYER_BASE_CONFIG.id,
       spawnPosition,
-      initialEvolution.hull,
+      applySkinPaletteToHullSpec(initialEvolution.hull),
       initialEvolution.weaponLoadout.mounts
     );
 
@@ -790,6 +816,8 @@ export class ArenaScene extends Phaser.Scene {
     this.soloTacticalGraphics = this.add.graphics();
     this.soloTacticalGraphics.setDepth(28);
     this.soloShipMeleeCooldownMs = 0;
+    this.soloLaserDeflectWindowMs = 0;
+    this.soloLaserDeflectCount = 0;
     this.soloGrenadeCharges = TACTICAL_LAUNCHERS_CATALOG.STUN_GRENADE.maxCharges;
     this.soloGrenadeCooldownMs = 0;
     this.soloGrenadeRechargeMs = 0;
@@ -2543,7 +2571,13 @@ export class ArenaScene extends Phaser.Scene {
     if (!this.player) return;
 
     // 1. Cambios visuales y físicos en el PlayerEntity existente (geometría, tamaño, blindaje, colores y cañones)
-    this.player.applyEvolutionVisuals(evolution, this.currentFrameTimeMs);
+    this.player.applyEvolutionVisuals(
+      {
+        ...evolution,
+        hull: applySkinPaletteToHullSpec(evolution.hull),
+      },
+      this.currentFrameTimeMs
+    );
 
     // 2. Reemplazar estadísticas de movimiento en MovementSystem y cuerpo físico Arcade
     this.movementSystem.updateMovementConfig(evolution.movement, this.player);
@@ -3050,6 +3084,9 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   private startSoloSpaceAmbientLoop(): void {
+    if (this.isMusicMuted) {
+      return;
+    }
     try {
       const soundMgr = this.sound as Phaser.Sound.WebAudioSoundManager | undefined;
       if (soundMgr?.context && soundMgr.context.state === 'closed') {
@@ -3093,6 +3130,8 @@ export class ArenaScene extends Phaser.Scene {
     this.soloShipMeleeCooldownMs = SHIP_MELEE_CONFIG.cooldownMs;
     const playerPos = this.player.getPosition();
     const aimAngle = this.player.getAimAngle();
+    this.soloLaserDeflectWindowMs = SHIP_MELEE_CONFIG.deflectWindowMs;
+    this.soloLaserDeflectAimAngle = aimAngle;
     const rangePx = SHIP_MELEE_CONFIG.rangePx;
     const halfArcRad = SHIP_MELEE_CONFIG.arcHalfAngleRad;
 
@@ -3101,11 +3140,14 @@ export class ArenaScene extends Phaser.Scene {
       playerPos.y,
       aimAngle,
       rangePx,
-      0x38bdf8,
+      playerCosmeticStore.getEquippedTrailColorNumber(),
       timeMs
     );
     this.playSoloSafeAudio(TANK_AUDIO_ASSETS.SHIP_MELEE_LASER.key, 0.78);
     this.cameras?.main?.shake(85, 0.0032);
+
+    // Comprobar desvío inmediato de ataques enemigos si el jugador taimeó el corte láser
+    this.processSoloLaserDeflections(timeMs);
 
     // Golpear enemigos en arco frontal
     for (const enemy of this.enemySystem.getActiveEnemies()) {
@@ -3235,6 +3277,66 @@ export class ArenaScene extends Phaser.Scene {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Devuelve proyectiles enemigos si el corte láser fue taimeado correctamente dentro de
+   * `SHIP_MELEE_CONFIG.deflectWindowMs` y el disparo entra en el arco frontal de la nave.
+   */
+  private processSoloLaserDeflections(timeMs: number): void {
+    if (!this.player || !this.projectileSystem || this.safeZoneSystem.isPlayerInside()) {
+      return;
+    }
+    const playerPos = this.player.getPosition();
+    const shipRadius = this.player.getHullRadius();
+    const aimAngle = this.soloLaserDeflectAimAngle;
+    let deflectedAny = false;
+
+    for (const proj of this.projectileSystem.getActiveProjectiles()) {
+      if (!proj.isEnemyProjectile() || !proj.isReflectable() || proj.isDestroyed()) {
+        continue;
+      }
+      const pPos = proj.getPosition();
+      const pVel = proj.getVelocity();
+      const canDeflect = canLaserDeflectIncomingProjectile({
+        playerX: playerPos.x,
+        playerY: playerPos.y,
+        aimAngleRad: aimAngle,
+        shipRadius,
+        projX: pPos.x,
+        projY: pPos.y,
+        projVx: pVel.x,
+        projVy: pVel.y,
+        projRadius: proj.getRadius(),
+      });
+      if (!canDeflect) continue;
+
+      proj.reflectFromParry(this.player.id, aimAngle);
+      this.soloLaserDeflectCount += 1;
+      playerCosmeticStore.recordLocalGameplayStats({ parriesDelta: 1 });
+      deflectedAny = true;
+
+      this.soloVfxSystem?.spawnProjectileImpact(
+        pPos.x,
+        pPos.y,
+        24,
+        0xfef08a,
+        timeMs
+      );
+      this.soloVfxSystem?.spawnShockwave(
+        pPos.x,
+        pPos.y,
+        92,
+        0xfde047,
+        260,
+        timeMs
+      );
+    }
+
+    if (deflectedAny) {
+      this.playSoloSafeAudio(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, 0.85);
+      this.cameras?.main?.shake(75, 0.0048);
     }
   }
 
@@ -3476,6 +3578,13 @@ export class ArenaScene extends Phaser.Scene {
 
     if (this.soloShipMeleeCooldownMs > 0) {
       this.soloShipMeleeCooldownMs = Math.max(0, this.soloShipMeleeCooldownMs - deltaMs);
+    }
+    if (this.soloLaserDeflectWindowMs > 0) {
+      this.processSoloLaserDeflections(timeMs);
+      this.soloLaserDeflectWindowMs = Math.max(
+        0,
+        this.soloLaserDeflectWindowMs - deltaMs
+      );
     }
     if (this.soloGrenadeCooldownMs > 0) {
       this.soloGrenadeCooldownMs = Math.max(0, this.soloGrenadeCooldownMs - deltaMs);

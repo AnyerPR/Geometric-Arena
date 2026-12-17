@@ -44,12 +44,16 @@ import { AccountModal } from './components/AccountModal';
 import { AegisStationTerminalsModal } from './components/AegisStationTerminalsModal';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
+import { MenuShopModal } from './components/MenuShopModal';
 import { MobileTouchControls } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
+import { ProfileModal } from './components/ProfileModal';
 import { PvpMatchOverlay } from './components/PvpMatchOverlay';
 import { PvpModeSelectorModal } from './components/PvpModeSelectorModal';
+import { RankingModal } from './components/RankingModal';
 import { CampaignHudOverlay } from './components/CampaignHudOverlay';
+import { playerCosmeticStore } from './game/systems/PlayerCosmeticStore';
 import { uiAudioController } from './game/systems/UiAudioController';
 import {
   type PilotWeaponSlotId,
@@ -819,8 +823,20 @@ export default function App() {
   const [sessionMode, setSessionMode] = useState<GameSessionMode>('OFFLINE');
   const [showOnlineModal, setShowOnlineModal] = useState<boolean>(false);
   const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
+  const [showMenuShopModal, setShowMenuShopModal] = useState<boolean>(false);
+  const [showRankingModal, setShowRankingModal] = useState<boolean>(false);
+  const [showProfileModal, setShowProfileModal] = useState<boolean>(false);
   const [accountSnapshot, setAccountSnapshot] =
     useState<AccountClientSnapshot>(() => accountClient.getSnapshot());
+  const localProfileStatsTrackerRef = useRef<{
+    lastPolygons: number;
+    lastEnemies: number;
+    wasInMatch: boolean;
+  }>({
+    lastPolygons: 0,
+    lastEnemies: 0,
+    wasInMatch: false,
+  });
   const soloCheckpointTrackerRef = useRef<{
     lastLevel: number;
     lastEvolutionId: string;
@@ -1274,6 +1290,66 @@ export default function App() {
     uiAudioController.setMenuMusicActive(shouldPlayMenuMusic);
   }, [isInMainMenu, sessionMode, onlineSession.phase, pvpSession.phase]);
 
+  // Sincronizar cosméticos y saldo de Estelas con la cuenta autenticada (o modo local)
+  useEffect(() => {
+    playerCosmeticStore.syncFromAccountProgress(
+      accountSnapshot.isAuthenticated ? accountSnapshot.progress : null
+    );
+  }, [accountSnapshot.isAuthenticated, accountSnapshot.progress]);
+
+  // Registrar progreso de partida local en PlayerCosmeticStore para Perfil y Logros Offline/Invitado
+  useEffect(() => {
+    const tracker = localProfileStatsTrackerRef.current;
+    if (isInMainMenu) {
+      tracker.lastPolygons = 0;
+      tracker.lastEnemies = 0;
+      tracker.wasInMatch = false;
+      return;
+    }
+    if (!tracker.wasInMatch) {
+      tracker.wasInMatch = true;
+      playerCosmeticStore.recordLocalGameplayStats({ matchesDelta: 1 });
+    }
+    const polysDelta = Math.max(
+      0,
+      telemetry.polygonsDestroyed - tracker.lastPolygons
+    );
+    const enemiesDelta = Math.max(
+      0,
+      telemetry.enemiesDefeated - tracker.lastEnemies
+    );
+    if (telemetry.polygonsDestroyed < tracker.lastPolygons) {
+      tracker.lastPolygons = telemetry.polygonsDestroyed;
+    } else if (polysDelta > 0) {
+      tracker.lastPolygons = telemetry.polygonsDestroyed;
+    }
+    if (telemetry.enemiesDefeated < tracker.lastEnemies) {
+      tracker.lastEnemies = telemetry.enemiesDefeated;
+    } else if (enemiesDelta > 0) {
+      tracker.lastEnemies = telemetry.enemiesDefeated;
+    }
+
+    if (
+      polysDelta > 0 ||
+      enemiesDelta > 0 ||
+      telemetry.level > 1 ||
+      telemetry.totalXpAccumulated > 0
+    ) {
+      playerCosmeticStore.recordLocalGameplayStats({
+        level: telemetry.level,
+        score: telemetry.totalXpAccumulated,
+        polygonsDelta: polysDelta,
+        enemiesDelta: enemiesDelta,
+      });
+    }
+  }, [
+    isInMainMenu,
+    telemetry.level,
+    telemetry.totalXpAccumulated,
+    telemetry.polygonsDestroyed,
+    telemetry.enemiesDefeated,
+  ]);
+
   // Sonido de apertura de ventana/panel (pop-up) al abrir modales o terminales de estación
   const prevOpenModalCountRef = useRef<number>(0);
   useEffect(() => {
@@ -1281,6 +1357,9 @@ export default function App() {
       (showOnlineModal ? 1 : 0) +
       (showPvpModeModal ? 1 : 0) +
       (showAccountModal ? 1 : 0) +
+      (showMenuShopModal ? 1 : 0) +
+      (showRankingModal ? 1 : 0) +
+      (showProfileModal ? 1 : 0) +
       (showEvolutionTree ? 1 : 0) +
       (showControlsGuide ? 1 : 0) +
       (showMobileMenu ? 1 : 0) +
@@ -1294,7 +1373,11 @@ export default function App() {
     prevOpenModalCountRef.current = openCount;
   }, [
     showOnlineModal,
+    showPvpModeModal,
     showAccountModal,
+    showMenuShopModal,
+    showRankingModal,
+    showProfileModal,
     showEvolutionTree,
     showControlsGuide,
     showMobileMenu,
@@ -1452,6 +1535,9 @@ export default function App() {
       (showEvolutionTree && !telemetry.isDefeated) ||
       showOnlineModal ||
       showAccountModal ||
+      showMenuShopModal ||
+      showRankingModal ||
+      showProfileModal ||
       showControlsGuide ||
       showMobileMenu ||
       showOnlineSquadPanel ||
@@ -1476,6 +1562,9 @@ export default function App() {
     telemetry.isDefeated,
     showOnlineModal,
     showAccountModal,
+    showMenuShopModal,
+    showRankingModal,
+    showProfileModal,
     showControlsGuide,
     showMobileMenu,
     showOnlineSquadPanel,
@@ -2558,6 +2647,9 @@ export default function App() {
           isGamepadConnected={inputDevice.connected}
           accountSnapshot={accountSnapshot}
           onOpenAccountModal={() => setShowAccountModal(true)}
+          onOpenMenuShop={() => setShowMenuShopModal(true)}
+          onOpenRanking={() => setShowRankingModal(true)}
+          onOpenProfile={() => setShowProfileModal(true)}
         />
       )}
 
@@ -2804,8 +2896,12 @@ export default function App() {
           <button
             type="button"
             onClick={handleToggleAudioMute}
-            aria-label={isAudioMuted ? 'Activar sonido' : 'Silenciar sonido'}
-            title={isAudioMuted ? 'Activar sonido del juego' : 'Silenciar sonido del juego'}
+            aria-label={isAudioMuted ? 'Activar música' : 'Silenciar música'}
+            title={
+              isAudioMuted
+                ? 'Activar música (efectos de sonido siempre activos)'
+                : 'Silenciar solo la música (mantiene efectos de sonido)'
+            }
             className={`p-1 rounded-lg border transition-all hover:scale-105 cursor-pointer ${
               isAudioMuted
                 ? 'bg-rose-950/65 border-rose-500/45'
@@ -3171,8 +3267,8 @@ export default function App() {
             <SciFiSwitch
               checked={!isAudioMuted}
               onChange={handleToggleAudioMute}
-              label="Sonido Activo"
-              description="Voces y efectos de combate"
+              label="Música Activa"
+              description="Silencia solo música (efectos activos)"
             />
           </div>
 
@@ -5959,7 +6055,7 @@ export default function App() {
               <SciFiSwitch
                 checked={!isAudioMuted}
                 onChange={handleToggleAudioMute}
-                label="Sonido"
+                label="Música"
               />
             </div>
 
@@ -7124,6 +7220,51 @@ export default function App() {
         isOpen={showAccountModal}
         snapshot={accountSnapshot}
         onClose={() => setShowAccountModal(false)}
+      />
+
+      {/* Tienda del Menú: Skins, Estelas Láser, Títulos y Emblemas (Online y Offline) */}
+      <MenuShopModal
+        isOpen={showMenuShopModal}
+        onClose={() => setShowMenuShopModal(false)}
+        accountSnapshot={accountSnapshot}
+        onOpenProfile={() => {
+          setShowMenuShopModal(false);
+          setShowProfileModal(true);
+        }}
+      />
+
+      {/* Sistema de Ranking Global (Global, PVP 1v1 y Nivel) */}
+      <RankingModal
+        isOpen={showRankingModal}
+        onClose={() => setShowRankingModal(false)}
+        accountSnapshot={accountSnapshot}
+        onOpenAccountModal={() => {
+          setShowRankingModal(false);
+          setShowAccountModal(true);
+        }}
+        onOpenProfile={() => {
+          setShowRankingModal(false);
+          setShowProfileModal(true);
+        }}
+      />
+
+      {/* Perfil del Piloto: Logros, Nivel y Posición de Ranking */}
+      <ProfileModal
+        isOpen={showProfileModal}
+        onClose={() => setShowProfileModal(false)}
+        accountSnapshot={accountSnapshot}
+        onOpenShop={() => {
+          setShowProfileModal(false);
+          setShowMenuShopModal(true);
+        }}
+        onOpenRanking={() => {
+          setShowProfileModal(false);
+          setShowRankingModal(true);
+        }}
+        onOpenAccountModal={() => {
+          setShowProfileModal(false);
+          setShowAccountModal(true);
+        }}
       />
     </div>
   );

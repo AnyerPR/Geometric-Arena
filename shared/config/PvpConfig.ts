@@ -41,10 +41,10 @@ export const PVP_SPAWN_SHIELD_MS = 1_400 as const;
 /** Tiempo exacto de detonación de las balas pegadizas tras adherirse (1.0 s). */
 export const PVP_STICKY_DETONATION_MS = 1_000 as const;
 
-/** Frecuencia autoritativa de simulación PvP (30 Hz). */
+/** Frecuencia autoritativa de simulación PvP (30 Hz) y envío de parches sincronizado (30 Hz). */
 export const PVP_SIMULATION_TICK_HZ = 30 as const;
 export const PVP_FIXED_TICK_MS = 1000 / PVP_SIMULATION_TICK_HZ;
-export const PVP_PATCH_RATE_MS = 50 as const;
+export const PVP_PATCH_RATE_MS = 33 as const;
 
 export type PvpPhase =
   | 'MATCHMAKING'
@@ -129,8 +129,10 @@ export const PVP_COMBAT_CONFIG = {
   projectileLifetimeMs: 1750,
   fireCooldownMs: 220,
   muzzleOffsetPx: 30,
-  dashCooldownMs: 3200,
-  dashImpulseSpeed: 540,
+  dashCooldownMs: 2600,
+  dashImpulseSpeed: 780,
+  /** Duración del impulso sostenido del dash (SHIFT) para un desplazamiento notorio sin atravesar bloques. */
+  dashBurstDurationMs: 190,
   maxActiveProjectilesPerPlayer: 10,
   shieldRegenDelayMs: 3600,
   baseShieldRegenPerSec: 8,
@@ -147,16 +149,110 @@ export const PVP_LASER_PARRY_CONFIG = {
   /** Duración visual y de golpe activo del láser (ms). */
   activeDurationMs: 220,
   /** Ventana exacta de parry desde la activación (ms). Activar antes o después no desvía. */
-  baseParryWindowMs: 190,
+  baseParryWindowMs: 195,
   /** Daño cuerpo a cuerpo base del láser. */
   baseMeleeDamage: 34,
-  /** Enfriamiento base para evitar abuso de parry/láser (ms). */
-  baseCooldownMs: 1450,
+  /** Enfriamiento base ágil para permitir reacciones rápidas sin abuso (ms). */
+  baseCooldownMs: 850,
   /** Multiplicador de velocidad al devolver un proyectil desviado. */
   deflectedSpeedMultiplier: 1.25,
   /** Multiplicador de daño base al devolver un proyectil desviado. */
   deflectedDamageMultiplier: 1.18,
 } as const;
+
+export type PvpTankAbilityKind =
+  | 'KINETIC_IMPULSE'
+  | 'DEVASTATOR_CANNON'
+  | 'KINETIC_OVERDRIVE'
+  | 'ENERGY_SHIELD';
+
+export interface PvpTankAbilitySpec {
+  readonly kind: PvpTankAbilityKind;
+  readonly name: string;
+  readonly shortLabel: string;
+  readonly description: string;
+  readonly durationMs: number;
+  readonly cooldownMs: number;
+  readonly accentHex: number;
+  readonly speedMultiplier?: number;
+  readonly fireRateMultiplier?: number;
+  readonly impulseSpeedPxPerSec?: number;
+  readonly impulseBurstMs?: number;
+  readonly knockbackForcePxPerSec?: number;
+  readonly collisionDamage?: number;
+  readonly shieldCapacity?: number;
+  readonly devastatorDamage?: number;
+  readonly devastatorSpeed?: number;
+  readonly devastatorRadius?: number;
+  readonly devastatorBlastRadius?: number;
+  readonly devastatorLifetimeMs?: number;
+  readonly devastatorRecoilPxPerSec?: number;
+}
+
+/**
+ * Habilidades especiales de tanque activables con [ESPACIO] en PvP,
+ * fieles a cada chasis de los demás modos de Geometric Arena.
+ */
+export const PVP_TANK_ABILITIES: Readonly<Record<PvpTankId, PvpTankAbilitySpec>> = {
+  STANDARD: {
+    kind: 'KINETIC_IMPULSE',
+    name: 'Impulso Cinético',
+    shortLabel: 'Impulso',
+    description:
+      'Aceleración cinética direccional (+38% vel. durante 1.6s) con onda de choque que empuja y daña al rival cercano.',
+    durationMs: 1600,
+    cooldownMs: 5500,
+    accentHex: 0x38bdf8,
+    speedMultiplier: 1.38,
+    impulseSpeedPxPerSec: 650,
+    impulseBurstMs: 260,
+    knockbackForcePxPerSec: 480,
+    collisionDamage: 22,
+  },
+  VANGUARD: {
+    kind: 'DEVASTATOR_CANNON',
+    name: 'Cañón Devastador',
+    shortLabel: 'Devastador',
+    description:
+      'Carga durante 0.55s y dispara un proyectil de plasma pesado (58 DMG + explosión radial de 125 px).',
+    durationMs: 550,
+    cooldownMs: 7500,
+    accentHex: 0xc084fc,
+    devastatorDamage: 58,
+    devastatorSpeed: 960,
+    devastatorRadius: 15,
+    devastatorBlastRadius: 125,
+    devastatorLifetimeMs: 1850,
+    devastatorRecoilPxPerSec: 155,
+  },
+  STRIKER: {
+    kind: 'KINETIC_OVERDRIVE',
+    name: 'Sobrecarga Cinética',
+    shortLabel: 'Sobrecarga',
+    description:
+      'Aumenta la velocidad máxima (+32%) y la cadencia de disparo (x1.55) durante 3.4s.',
+    durationMs: 3400,
+    cooldownMs: 8000,
+    accentHex: 0x22d3ee,
+    speedMultiplier: 1.32,
+    fireRateMultiplier: 1.55,
+  },
+  AEGIS: {
+    kind: 'ENERGY_SHIELD',
+    name: 'Escudo de Energía',
+    shortLabel: 'Escudo',
+    description:
+      'Despliega un domo octogonal durante 4.2s que absorbe hasta 80 HP de daño entrante.',
+    durationMs: 4200,
+    cooldownMs: 8500,
+    accentHex: 0x34d399,
+    shieldCapacity: 80,
+  },
+};
+
+export function getPvpTankAbilitySpec(tankId: PvpTankId): PvpTankAbilitySpec {
+  return PVP_TANK_ABILITIES[tankId] ?? PVP_TANK_ABILITIES.STANDARD;
+}
 
 /**
  * Economía temporal exclusiva de cada partida PvP (nunca toca Estelas permanentes).
@@ -247,6 +343,29 @@ export const PVP_AMMO_ORDER: readonly PvpAmmoType[] = [
   'AREA',
   'STICKY',
 ];
+
+/**
+ * Cicla entre los tipos de munición disponibles (Normal siempre disponible + especiales con stock > 0).
+ * Usado por la rueda del ratón en PVP ONLINE y PVP CONTRA CPU.
+ */
+export function cycleAvailablePvpAmmo(
+  current: PvpAmmoType,
+  reserves: Readonly<{ RICOCHET: number; AREA: number; STICKY: number }>,
+  direction: 1 | -1
+): PvpAmmoType {
+  const available: PvpAmmoType[] = ['NORMAL'];
+  if (reserves.RICOCHET > 0) available.push('RICOCHET');
+  if (reserves.AREA > 0) available.push('AREA');
+  if (reserves.STICKY > 0) available.push('STICKY');
+
+  if (available.length <= 1) {
+    return 'NORMAL';
+  }
+  const idx = available.indexOf(current);
+  const startIdx = idx >= 0 ? idx : 0;
+  const nextIdx = (startIdx + direction + available.length) % available.length;
+  return available[nextIdx];
+}
 
 export const PVP_AMMO_CONFIGS: Readonly<Record<PvpAmmoType, PvpAmmoConfig>> = {
   NORMAL: {
@@ -525,7 +644,8 @@ export const PVP_SHOP_CATALOG: readonly PvpShopItemSpec[] = [
     id: 'ABL_COOLDOWN',
     category: 'ABILITY',
     name: 'Condensador Táctico',
-    description: '-14% tiempo de recarga en Láser/Parry e Impulso (máx. 2).',
+    description:
+      '-14% tiempo de recarga en Láser/Parry, Dash (SHIFT) y Habilidad (ESPACIO) (máx. 2).',
     price: 85,
     maxTier: 2,
     repeatable: false,
@@ -620,6 +740,8 @@ export interface PvpDerivedShipStats {
   readonly parryDeflectDamageMultiplier: number;
   readonly laserCooldownMs: number;
   readonly dashCooldownMs: number;
+  readonly abilityCooldownMs: number;
+  readonly abilitySpec: PvpTankAbilitySpec;
 }
 
 /**
@@ -631,6 +753,7 @@ export function computePvpShipDerivedStats(
   tiers: PvpUpgradeTiers
 ): PvpDerivedShipStats {
   const tank = PVP_TANK_SPECS[tankId] ?? PVP_TANK_SPECS.STANDARD;
+  const abilitySpec = getPvpTankAbilitySpec(tankId);
 
   const speedMult = tank.speedMultiplier * (1 + tiers.mobility * 0.08);
   const damageMult = tank.damageMultiplier * (1 + tiers.damage * 0.1);
@@ -662,6 +785,8 @@ export function computePvpShipDerivedStats(
       PVP_LASER_PARRY_CONFIG.deflectedDamageMultiplier + tiers.parry * 0.18,
     laserCooldownMs: Math.round(PVP_LASER_PARRY_CONFIG.baseCooldownMs * cooldownMult),
     dashCooldownMs: Math.round(PVP_COMBAT_CONFIG.dashCooldownMs * cooldownMult),
+    abilityCooldownMs: Math.round(abilitySpec.cooldownMs * cooldownMult),
+    abilitySpec,
   };
 }
 
@@ -772,6 +897,7 @@ export const PVP_CLIENT_MESSAGES = {
   INPUT: 'pvp_input',
   DASH: 'pvp_dash',
   LASER: 'pvp_laser',
+  ABILITY: 'pvp_ability',
   SELECT_AMMO: 'pvp_select_ammo',
   SHOP_BUY: 'pvp_shop_buy',
 } as const;
@@ -788,6 +914,12 @@ export interface PvpClientInputMessage {
   readonly moveY: number;
   readonly aimAngle: number;
   readonly firing: boolean;
+}
+
+export interface PvpActionHintMessage {
+  readonly moveX?: number;
+  readonly moveY?: number;
+  readonly aimAngle?: number;
 }
 
 export interface PvpSelectAmmoMessage {
@@ -822,7 +954,11 @@ export interface PvpCombatEventPayload {
     | 'STICKY_DETONATE'
     | 'ROUND_PAUSE_START'
     | 'ROUND_RESUME'
-    | 'TEN_KILL_VICTORY';
+    | 'TEN_KILL_VICTORY'
+    | 'ABILITY_ACTIVATE'
+    | 'ABILITY_DEVASTATOR_SHOT'
+    | 'ABILITY_KINETIC_HIT'
+    | 'ABILITY_SHIELD_BREAK';
   readonly x: number;
   readonly y: number;
   readonly actorSessionId: string;
@@ -832,6 +968,7 @@ export interface PvpCombatEventPayload {
   readonly radius?: number;
   readonly reach?: number;
   readonly ammoType?: PvpAmmoType;
+  readonly abilityKind?: PvpTankAbilityKind;
   readonly shieldAbsorbed?: number;
 }
 

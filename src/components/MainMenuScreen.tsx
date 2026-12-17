@@ -19,6 +19,10 @@ import {
   UiIcon,
 } from './SciFiUiKit';
 import { type AccountClientSnapshot } from '../network/AccountClient';
+import {
+  playerCosmeticStore,
+  type EquippedCosmeticsSnapshot,
+} from '../game/systems/PlayerCosmeticStore';
 import { TankPreviewSvg } from './TankPreviewSvg';
 
 interface MainMenuScreenProps {
@@ -35,6 +39,9 @@ interface MainMenuScreenProps {
   readonly isGamepadConnected: boolean;
   readonly accountSnapshot?: AccountClientSnapshot;
   readonly onOpenAccountModal?: () => void;
+  readonly onOpenMenuShop?: () => void;
+  readonly onOpenRanking?: () => void;
+  readonly onOpenProfile?: () => void;
 }
 
 const SHOWCASE_TANKS = [
@@ -86,7 +93,18 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   isGamepadConnected,
   accountSnapshot,
   onOpenAccountModal,
+  onOpenMenuShop,
+  onOpenRanking,
+  onOpenProfile,
 }) => {
+  const [cosmetics, setCosmetics] = React.useState<EquippedCosmeticsSnapshot>(
+    () => playerCosmeticStore.getEquippedSnapshot()
+  );
+
+  React.useEffect(() => {
+    return playerCosmeticStore.subscribe(setCosmetics);
+  }, []);
+
   const showcaseEntries = SHOWCASE_TANKS.map((item) => ({
     ...item,
     def: EVOLUTION_DEFINITIONS.find((d) => d.id === item.id) ?? EVOLUTION_DEFINITIONS[0],
@@ -194,6 +212,47 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap justify-end">
+          {onOpenProfile && (
+            <SciFiButton
+              size="sm"
+              tone="mint"
+              onClick={onOpenProfile}
+              data-testid="main-menu-profile-btn"
+              title="Ver tu Perfil, Logros, Nivel y Posición de Ranking"
+            >
+              <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={18} />
+              <span>PERFIL</span>
+            </SciFiButton>
+          )}
+
+          {onOpenMenuShop && (
+            <SciFiButton
+              size="sm"
+              tone="amber"
+              onClick={onOpenMenuShop}
+              data-testid="main-menu-shop-btn"
+              title="Tienda de Skins, Estelas Láser, Títulos y Emblemas para Online y Offline"
+            >
+              <GreenBadgeIcon name="SHOP" tone="amber" size={18} />
+              <span>
+                TIENDA · {cosmetics.estelas.toLocaleString('es-ES')} ★
+              </span>
+            </SciFiButton>
+          )}
+
+          {onOpenRanking && (
+            <SciFiButton
+              size="sm"
+              tone="mint"
+              onClick={onOpenRanking}
+              data-testid="main-menu-ranking-btn"
+              title="Ver Ranking Global, PVP y Nivel"
+            >
+              <GreenBadgeIcon name="STAR" tone="amber" size={18} />
+              <span>RANKING</span>
+            </SciFiButton>
+          )}
+
           {onOpenAccountModal && (
             <SciFiButton
               size="sm"
@@ -201,7 +260,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               onClick={onOpenAccountModal}
               title={
                 accountSnapshot?.isAuthenticated && accountSnapshot.account
-                  ? `Perfil de @${accountSnapshot.account.username} · ${
+                  ? `Cuenta @${accountSnapshot.account.username} · ${
                       accountSnapshot.firestoreConfigured
                         ? 'Guardado Firestore'
                         : 'Sesión activa'
@@ -236,18 +295,22 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 ? 'Mando Activo'
                 : isTouchDevice
                   ? 'Controles Táctil/Mando'
-                  : 'Controles PC/Mando'}
+                  : 'Controles'}
             </span>
           </SciFiButton>
 
           <button
             type="button"
             onClick={onToggleAudioMute}
-            aria-label={isAudioMuted ? 'Activar sonido' : 'Silenciar sonido'}
+            aria-label={
+              isAudioMuted
+                ? 'Activar música de fondo (efectos activos)'
+                : 'Silenciar música de fondo (efectos activos)'
+            }
             title={
               isAudioMuted
-                ? 'Activar sonido del juego'
-                : 'Silenciar sonido del juego'
+                ? 'Activar música (los efectos de sonido permanecen activos)'
+                : 'Silenciar solo la música (los efectos de sonido permanecen activos)'
             }
             className={`p-1.5 rounded-xl border transition-all cursor-pointer hover:scale-105 ${
               isAudioMuted
@@ -312,7 +375,11 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                       backgroundSize: '10px 10px',
                     }}
                   >
-                    <TankPreviewSvg evolution={entry.def} size={entry.size} />
+                    <TankPreviewSvg
+                      evolution={entry.def}
+                      skinId={cosmetics.skinId}
+                      size={entry.size}
+                    />
                   </div>
                   <span
                     className={`text-[10px] font-mono-tabular font-bold uppercase tracking-wider ${entry.textClass}`}

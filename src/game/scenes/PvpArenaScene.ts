@@ -13,11 +13,15 @@ import {
   PVP_PLAYER_RADIUS,
   PVP_SAFE_ZONES,
   PVP_STICKY_DETONATION_MS,
+  PVP_TANK_ABILITIES,
   PVP_TANK_SPECS,
   computePvpShipDerivedStats,
+  cycleAvailablePvpAmmo,
+  type PvpActionHintMessage,
   type PvpAmmoType,
   type PvpArenaBlockSpec,
   type PvpCombatEventPayload,
+  type PvpTankAbilityKind,
   type PvpTankId,
   type PvpUpgradeTiers,
 } from '../../../shared/config/PvpConfig';
@@ -30,10 +34,15 @@ import {
   getPvpTankEvolutionSpec,
 } from '../config/PvpTankVisuals';
 import {
+  resolveAbilityAudioKeyForKind,
   resolveTankAudioProfile,
   TANK_AUDIO_ASSETS,
 } from '../config/TankAudioConfig';
 import { PlayerEntity } from '../entities/PlayerEntity';
+import {
+  applySkinPaletteToHullSpec,
+  playerCosmeticStore,
+} from '../systems/PlayerCosmeticStore';
 import { CameraSystem } from '../systems/CameraSystem';
 import { OnlineAudioController } from '../systems/OnlineAudioController';
 import { OnlineVfxSystem } from '../systems/OnlineVfxSystem';
@@ -43,6 +52,7 @@ import {
   resolvePvpPredictionMovement,
   smoothRemotePvpShip,
   stepOnlineProjectileVisual,
+  triggerLocalDashBurstPrediction,
   type PvpExtrapolatedProjectileVisual,
   type PvpPendingInputEntry,
 } from '../systems/PvpOnlinePrediction';
@@ -84,14 +94,33 @@ interface RenderShipState {
   alive: boolean;
   inSafeZone: boolean;
   spawnShieldRemainingMs: number;
+  dashBurstRemainingMs: number;
+  dashDirX?: number;
+  dashDirY?: number;
   laserActiveRemainingMs: number;
   parryWindowRemainingMs: number;
   laserAimAngle: number;
+  abilityKind: PvpTankAbilityKind;
+  abilityActiveRemainingMs: number;
+  abilityShieldHp: number;
+  abilityShieldMaxHp: number;
   activeTankId: PvpTankId;
   selectedAmmo: PvpAmmoType;
   upgMobility: number;
   upgFireRate: number;
   lastThrusterSparkMs: number;
+  lastAfterimageMs: number;
+}
+
+interface DashAfterimage {
+  active: boolean;
+  x: number;
+  y: number;
+  angle: number;
+  radius: number;
+  color: number;
+  createdAtMs: number;
+  durationMs: number;
 }
 
 interface CoverBlockVisual {
@@ -119,9 +148,16 @@ interface RawServerPlayer {
   alive?: boolean;
   inSafeZone?: boolean;
   spawnShieldRemainingMs?: number;
+  dashBurstRemainingMs?: number;
+  dashCooldownRemainingMs?: number;
   laserActiveRemainingMs?: number;
   parryWindowRemainingMs?: number;
   laserAimAngle?: number;
+  abilityKind?: string;
+  abilityActiveRemainingMs?: number;
+  abilityCooldownRemainingMs?: number;
+  abilityShieldHp?: number;
+  abilityShieldMaxHp?: number;
   activeTankId?: string;
   selectedAmmo?: string;
   lastProcessedInputSeq?: number;
@@ -139,6 +175,7 @@ interface RawServerProjectile {
   radius?: number;
   slotIndex?: number;
   deflected?: boolean;
+  isDevastator?: boolean;
   stuck?: boolean;
   stickyTimerMs?: number;
 }
@@ -156,6 +193,8 @@ interface RawServerState {
 const SHOT_AUDIO_THROTTLE_MS = 40;
 const IMPACT_AUDIO_THROTTLE_MS = 45;
 const INPUT_SEND_INTERVAL_MS = 33;
+const WHEEL_AMMO_DEBOUNCE_MS = 85;
+const MAX_DASH_AFTERIMAGES = 18;
 
 function parseTankId(raw: unknown): PvpTankId {
   if (
@@ -179,6 +218,18 @@ function parseAmmo(raw: unknown): PvpAmmoType {
     return raw;
   }
   return 'NORMAL';
+}
+
+function parseAbilityKind(raw: unknown): PvpTankAbilityKind {
+  if (
+    raw === 'KINETIC_IMPULSE' ||
+    raw === 'DEVASTATOR_CANNON' ||
+    raw === 'KINETIC_OVERDRIVE' ||
+    raw === 'ENERGY_SHIELD'
+  ) {
+    return raw;
+  }
+  return 'KINETIC_IMPULSE';
 }
 
 /**
@@ -220,6 +271,20 @@ export class PvpArenaScene extends Phaser.Scene {
     PvpExtrapolatedProjectileVisual
   >();
   private readonly pendingInputs: PvpPendingInputEntry[] = [];
+  private readonly dashAfterimages: DashAfterimage[] = Array.from(
+    { length: MAX_DASH_AFTERIMAGES },
+    () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      angle: 0,
+      radius: PVP_PLAYER_RADIUS,
+      color: 0x34d399,
+      createdAtMs: 0,
+      durationMs: 220,
+    })
+  );
+  private afterimageGraphics!: Phaser.GameObjects.Graphics;
 
   // Buffers reutilizables (0 asignaciones por frame en el bucle caliente)
   private readonly seenShipIdsScratch = new Set<string>();
@@ -273,8 +338,13 @@ export class PvpArenaScene extends Phaser.Scene {
   private readonly runtimeMode: PvpSceneRuntimeMode;
   private inputSeq = 0;
   private inputSendAccumulatorMs = 0;
+  private lastSentMoveX = 0;
+  private lastSentMoveY = 0;
+  private lastSentFiring = false;
   private lastAimAngle = 0;
   private pointerDown = false;
+  private lastWheelAmmoSwitchAtMs = -Infinity;
+  private lastLocalDashPredictedAtMs = -Infinity;
   private unsubscribeCombatEvents: (() => void) | null = null;
   private audioMuted = false;
   private ambientLoopSound: Phaser.Sound.BaseSound | null = null;
@@ -293,6 +363,8 @@ export class PvpArenaScene extends Phaser.Scene {
     'STANDARD',
     INITIAL_PVP_UPGRADE_TIERS
   );
+  private cachedFireRateKey = '';
+  private cachedFireCooldownMult = 1;
 
   constructor(runtimeMode: PvpSceneRuntimeMode = 'ONLINE') {
     super({ key: 'PvpArenaScene' });
@@ -307,7 +379,8 @@ export class PvpArenaScene extends Phaser.Scene {
     this.audioMuted = muted;
     if (this.sound) {
       try {
-        this.sound.mute = muted;
+        // Silenciar solo la música/ambiente; los efectos de sonido permanecen activos
+        this.sound.mute = false;
       } catch {
         // Ignorar si el SoundManager fue desmontado
       }
@@ -353,7 +426,8 @@ export class PvpArenaScene extends Phaser.Scene {
     // 3. Bloques de cobertura pre-renderizados con estética PolygonEntity + respuesta elástica al impacto
     this.buildCoverBlocks();
 
-    // 4. Capas de proyectiles, barras flotantes y VFX oficial (OnlineVfxSystem)
+    // 4. Capas de estelas de dash, proyectiles, barras flotantes y VFX oficial (OnlineVfxSystem)
+    this.afterimageGraphics = this.add.graphics().setDepth(13);
     this.projectileGraphics = this.add.graphics().setDepth(16);
     this.vfxSystem = new OnlineVfxSystem(this);
     this.shipHudGraphics = this.add.graphics().setDepth(26);
@@ -371,9 +445,9 @@ export class PvpArenaScene extends Phaser.Scene {
     this.input.mouse?.disableContextMenu();
     this.bindInputControls();
 
-    // 7. Audio real de Geometric Arena + ambiente espacial
+    // 7. Audio real de Geometric Arena + ambiente espacial (mute solo silencia la música)
     if (this.sound) {
-      this.sound.mute = this.audioMuted;
+      this.sound.mute = false;
     }
     this.bindAudioUnlockListeners();
     this.startAmbientLoop();
@@ -419,7 +493,7 @@ export class PvpArenaScene extends Phaser.Scene {
 
       this.keys.space?.on('down', () => {
         if (this.isTextInputFocused()) return;
-        this.dispatchDash();
+        this.dispatchAbility();
       });
       this.keys.shift?.on('down', () => {
         if (this.isTextInputFocused()) return;
@@ -468,13 +542,18 @@ export class PvpArenaScene extends Phaser.Scene {
     this.input.on(
       'wheel',
       (
-        _pointer: Phaser.Input.Pointer,
+        pointer: Phaser.Input.Pointer,
         _gameObjects: Phaser.GameObjects.GameObject[],
         _deltaX: number,
         deltaY: number
       ) => {
         if (Math.abs(deltaY) < 1) return;
-        this.adjustZoom(deltaY > 0 ? -0.06 : 0.06);
+        const domEvt = pointer.event as WheelEvent | undefined;
+        if (domEvt?.ctrlKey) {
+          this.adjustZoom(deltaY > 0 ? -0.06 : 0.06);
+          return;
+        }
+        this.handleWheelAmmoSwitch(deltaY);
       }
     );
   }
@@ -608,19 +687,74 @@ export class PvpArenaScene extends Phaser.Scene {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   }
 
+  private buildCurrentActionHint(): PvpActionHintMessage {
+    const move = this.readMoveInput();
+    return {
+      moveX: move.moveX,
+      moveY: move.moveY,
+      aimAngle: this.lastAimAngle,
+    };
+  }
+
   private dispatchDash(): void {
+    const hint = this.buildCurrentActionHint();
     if (this.runtimeMode === 'CPU_TRAINING') {
-      localPvpTrainingService.sendDash();
+      localPvpTrainingService.sendDash(hint);
+      return;
+    }
+
+    // Predicción local instantánea del Dash [SHIFT] en Online para cero retraso percibido
+    const snap = pvpClientService.getSnapshot();
+    const localPlayer = snap.players.find(
+      (p) => p.sessionId === snap.localSessionId
+    );
+    const localShip = snap.localSessionId
+      ? this.renderShips.get(snap.localSessionId)
+      : undefined;
+    if (
+      snap.phase === 'IN_GAME' &&
+      localPlayer &&
+      localPlayer.alive &&
+      !localPlayer.inSafeZone &&
+      localPlayer.dashCooldownRemainingMs <= 0 &&
+      localShip
+    ) {
+      triggerLocalDashBurstPrediction(
+        localShip,
+        hint.moveX ?? 0,
+        hint.moveY ?? 0,
+        this.lastAimAngle
+      );
+      this.lastLocalDashPredictedAtMs = this.currentNowMs || this.time.now;
+      this.spawnDashBurstVisuals(
+        localShip.x,
+        localShip.y,
+        Math.atan2(
+          localShip.dashDirY ?? Math.sin(this.lastAimAngle),
+          localShip.dashDirX ?? Math.cos(this.lastAimAngle)
+        ),
+        true,
+        this.lastLocalDashPredictedAtMs
+      );
+    }
+    pvpClientService.sendDash(hint);
+  }
+
+  private dispatchAbility(): void {
+    const hint = this.buildCurrentActionHint();
+    if (this.runtimeMode === 'CPU_TRAINING') {
+      localPvpTrainingService.sendAbility(hint);
     } else {
-      pvpClientService.sendDash();
+      pvpClientService.sendAbility(hint);
     }
   }
 
   private dispatchLaser(): void {
+    const hint = this.buildCurrentActionHint();
     if (this.runtimeMode === 'CPU_TRAINING') {
-      localPvpTrainingService.sendLaser();
+      localPvpTrainingService.sendLaser(hint);
     } else {
-      pvpClientService.sendLaser();
+      pvpClientService.sendLaser(hint);
     }
   }
 
@@ -630,6 +764,34 @@ export class PvpArenaScene extends Phaser.Scene {
     } else {
       pvpClientService.selectAmmo(ammoType);
     }
+  }
+
+  private handleWheelAmmoSwitch(deltaY: number): void {
+    const nowMs = this.currentNowMs || this.time.now;
+    if (nowMs - this.lastWheelAmmoSwitchAtMs < WHEEL_AMMO_DEBOUNCE_MS) return;
+
+    const snap =
+      this.runtimeMode === 'CPU_TRAINING'
+        ? localPvpTrainingService.getSnapshot()
+        : pvpClientService.getSnapshot();
+    if (snap.phase !== 'IN_GAME' && snap.phase !== 'ROUND_PAUSE') return;
+
+    const localPlayer = snap.players.find(
+      (p) => p.sessionId === snap.localSessionId
+    );
+    if (!localPlayer) return;
+
+    const direction: 1 | -1 = deltaY > 0 ? 1 : -1;
+    const nextAmmo = cycleAvailablePvpAmmo(
+      localPlayer.selectedAmmo,
+      localPlayer.ammoReserves,
+      direction
+    );
+    if (nextAmmo === localPlayer.selectedAmmo) return;
+
+    this.lastWheelAmmoSwitchAtMs = nowMs;
+    this.dispatchSelectAmmo(nextAmmo);
+    this.playFallbackBeep(680, 920, 0.04, 0.045);
   }
 
   private drawSafeZonesOverlay(isPauseActive: boolean): void {
@@ -701,9 +863,16 @@ export class PvpArenaScene extends Phaser.Scene {
 
   private getCachedLocalPredictionMovement(
     tankId: PvpTankId,
-    upgMobility: number
+    upgMobility: number,
+    abilityKind: PvpTankAbilityKind,
+    abilityActiveRemainingMs: number
   ) {
-    const key = `${tankId}:${upgMobility}`;
+    const activeSpeedBoost =
+      abilityActiveRemainingMs > 0 &&
+      (abilityKind === 'KINETIC_IMPULSE' || abilityKind === 'KINETIC_OVERDRIVE')
+        ? 1
+        : 0;
+    const key = `${tankId}:${upgMobility}:${abilityKind}:${activeSpeedBoost}`;
     if (key !== this.cachedPredictionKey) {
       this.cachedPredictionKey = key;
       const upgrades: PvpUpgradeTiers = {
@@ -712,10 +881,35 @@ export class PvpArenaScene extends Phaser.Scene {
       };
       this.cachedPredictionMovement = resolvePvpPredictionMovement(
         tankId,
-        upgrades
+        upgrades,
+        abilityKind,
+        activeSpeedBoost ? abilityActiveRemainingMs : 0
       );
     }
     return this.cachedPredictionMovement;
+  }
+
+  private getCachedFireCooldownMultiplier(
+    tankId: PvpTankId,
+    upgFireRate: number,
+    abilityKind: PvpTankAbilityKind,
+    abilityActiveRemainingMs: number
+  ): number {
+    const overdriveOn =
+      abilityActiveRemainingMs > 0 && abilityKind === 'KINETIC_OVERDRIVE' ? 1 : 0;
+    const key = `${tankId}:${upgFireRate}:${overdriveOn}`;
+    if (key !== this.cachedFireRateKey) {
+      this.cachedFireRateKey = key;
+      const derived = computePvpShipDerivedStats(tankId, {
+        ...INITIAL_PVP_UPGRADE_TIERS,
+        fireRate: upgFireRate,
+      });
+      const boost = overdriveOn
+        ? derived.abilitySpec.fireRateMultiplier ?? 1
+        : 1;
+      this.cachedFireCooldownMult = derived.fireCooldownMultiplier / boost;
+    }
+    return this.cachedFireCooldownMult;
   }
 
   private updateOnlinePvpFrame(
@@ -744,6 +938,9 @@ export class PvpArenaScene extends Phaser.Scene {
         const activeTankId = parseTankId(srv.activeTankId);
         const upgMobility = Number(srv.upgMobility ?? 0);
         const upgFireRate = Number(srv.upgFireRate ?? 0);
+        const abilityKind = parseAbilityKind(srv.abilityKind);
+        const abilityActiveRemainingMs = Number(srv.abilityActiveRemainingMs ?? 0);
+        const srvDashBurst = Number(srv.dashBurstRemainingMs ?? 0);
 
         let local = this.renderShips.get(sessionId);
         if (!local) {
@@ -764,14 +961,20 @@ export class PvpArenaScene extends Phaser.Scene {
             alive,
             inSafeZone: Boolean(srv.inSafeZone),
             spawnShieldRemainingMs: Number(srv.spawnShieldRemainingMs ?? 0),
+            dashBurstRemainingMs: srvDashBurst,
             laserActiveRemainingMs: Number(srv.laserActiveRemainingMs ?? 0),
             parryWindowRemainingMs: Number(srv.parryWindowRemainingMs ?? 0),
             laserAimAngle: Number(srv.laserAimAngle ?? srvAim),
+            abilityKind,
+            abilityActiveRemainingMs,
+            abilityShieldHp: Number(srv.abilityShieldHp ?? 0),
+            abilityShieldMaxHp: Number(srv.abilityShieldMaxHp ?? 0),
             activeTankId,
             selectedAmmo: parseAmmo(srv.selectedAmmo),
             upgMobility,
             upgFireRate,
             lastThrusterSparkMs: -Infinity,
+            lastAfterimageMs: -Infinity,
           };
           this.renderShips.set(sessionId, local);
         } else {
@@ -784,9 +987,18 @@ export class PvpArenaScene extends Phaser.Scene {
           local.alive = alive;
           local.inSafeZone = Boolean(srv.inSafeZone);
           local.spawnShieldRemainingMs = Number(srv.spawnShieldRemainingMs ?? 0);
+          if (sessionId !== localSessionId) {
+            local.dashBurstRemainingMs = srvDashBurst;
+          } else if (srvDashBurst > local.dashBurstRemainingMs) {
+            local.dashBurstRemainingMs = srvDashBurst;
+          }
           local.laserActiveRemainingMs = Number(srv.laserActiveRemainingMs ?? 0);
           local.parryWindowRemainingMs = Number(srv.parryWindowRemainingMs ?? 0);
           local.laserAimAngle = Number(srv.laserAimAngle ?? srvAim);
+          local.abilityKind = abilityKind;
+          local.abilityActiveRemainingMs = abilityActiveRemainingMs;
+          local.abilityShieldHp = Number(srv.abilityShieldHp ?? 0);
+          local.abilityShieldMaxHp = Number(srv.abilityShieldMaxHp ?? 0);
           local.activeTankId = activeTankId;
           local.selectedAmmo = parseAmmo(srv.selectedAmmo);
           local.upgMobility = upgMobility;
@@ -795,7 +1007,9 @@ export class PvpArenaScene extends Phaser.Scene {
           if (sessionId === localSessionId) {
             const movement = this.getCachedLocalPredictionMovement(
               activeTankId,
-              upgMobility
+              upgMobility,
+              abilityKind,
+              abilityActiveRemainingMs
             );
             predictAndReconcileLocalPvpShip(
               local,
@@ -850,12 +1064,23 @@ export class PvpArenaScene extends Phaser.Scene {
       (rawState?.phase === 'IN_GAME' || rawState?.phase === 'ROUND_PAUSE') &&
       localShip
     ) {
+      const firing = rawState.phase === 'IN_GAME' ? this.pointerDown : false;
+      const inputEdgeChanged =
+        moveInput.moveX !== this.lastSentMoveX ||
+        moveInput.moveY !== this.lastSentMoveY ||
+        firing !== this.lastSentFiring;
+
       this.inputSendAccumulatorMs += safeDelta;
-      if (this.inputSendAccumulatorMs >= INPUT_SEND_INTERVAL_MS) {
-        const dtChunk = Math.min(60, this.inputSendAccumulatorMs);
+      if (
+        inputEdgeChanged ||
+        this.inputSendAccumulatorMs >= INPUT_SEND_INTERVAL_MS
+      ) {
+        const dtChunk = Math.max(8, Math.min(60, this.inputSendAccumulatorMs));
         this.inputSendAccumulatorMs = 0;
+        this.lastSentMoveX = moveInput.moveX;
+        this.lastSentMoveY = moveInput.moveY;
+        this.lastSentFiring = firing;
         this.inputSeq += 1;
-        const firing = rawState.phase === 'IN_GAME' ? this.pointerDown : false;
         pvpClientService.sendInput({
           seq: this.inputSeq,
           moveX: moveInput.moveX,
@@ -876,20 +1101,26 @@ export class PvpArenaScene extends Phaser.Scene {
 
       // Retroalimentación visual instantánea de retroceso al disparar localmente
       // (100% cosmética; el proyectil y el daño siguen siendo 100% autoritativos en el servidor)
+      const isChargingDevastator =
+        localShip.abilityActiveRemainingMs > 0 &&
+        localShip.abilityKind === 'DEVASTATOR_CANNON';
       if (
         rawState.phase === 'IN_GAME' &&
         this.pointerDown &&
         localShip.alive &&
-        !localShip.inSafeZone
+        !localShip.inSafeZone &&
+        !isChargingDevastator
       ) {
         const ammoCfg = PVP_AMMO_CONFIGS[localShip.selectedAmmo];
-        const derived = computePvpShipDerivedStats(localShip.activeTankId, {
-          ...INITIAL_PVP_UPGRADE_TIERS,
-          fireRate: localShip.upgFireRate,
-        });
+        const fireCooldownMult = this.getCachedFireCooldownMultiplier(
+          localShip.activeTankId,
+          localShip.upgFireRate,
+          localShip.abilityKind,
+          localShip.abilityActiveRemainingMs
+        );
         const estCooldownMs = Math.max(
-          95,
-          ammoCfg.fireCooldownMs * derived.fireCooldownMultiplier
+          85,
+          ammoCfg.fireCooldownMs * fireCooldownMult
         );
         if (nowMs - this.lastLocalPredictedShotMs >= estCooldownMs) {
           this.lastLocalPredictedShotMs = nowMs;
@@ -1004,14 +1235,20 @@ export class PvpArenaScene extends Phaser.Scene {
             alive: ship.alive,
             inSafeZone: ship.inSafeZone,
             spawnShieldRemainingMs: ship.spawnShieldRemainingMs,
+            dashBurstRemainingMs: ship.dashBurstRemainingMs,
             laserActiveRemainingMs: ship.laserActiveRemainingMs,
             parryWindowRemainingMs: ship.parryWindowRemainingMs,
             laserAimAngle: ship.laserAimAngle,
+            abilityKind: ship.abilityKind,
+            abilityActiveRemainingMs: ship.abilityActiveRemainingMs,
+            abilityShieldHp: ship.abilityShieldHp,
+            abilityShieldMaxHp: ship.abilityShieldMaxHp,
             activeTankId: ship.activeTankId,
             selectedAmmo: ship.selectedAmmo,
             upgMobility: ship.activeUpgrades.mobility,
             upgFireRate: ship.activeUpgrades.fireRate,
             lastThrusterSparkMs: -Infinity,
+            lastAfterimageMs: -Infinity,
           };
           this.renderShips.set(sid, renderShip);
         } else {
@@ -1030,9 +1267,14 @@ export class PvpArenaScene extends Phaser.Scene {
           renderShip.alive = ship.alive;
           renderShip.inSafeZone = ship.inSafeZone;
           renderShip.spawnShieldRemainingMs = ship.spawnShieldRemainingMs;
+          renderShip.dashBurstRemainingMs = ship.dashBurstRemainingMs;
           renderShip.laserActiveRemainingMs = ship.laserActiveRemainingMs;
           renderShip.parryWindowRemainingMs = ship.parryWindowRemainingMs;
           renderShip.laserAimAngle = ship.laserAimAngle;
+          renderShip.abilityKind = ship.abilityKind;
+          renderShip.abilityActiveRemainingMs = ship.abilityActiveRemainingMs;
+          renderShip.abilityShieldHp = ship.abilityShieldHp;
+          renderShip.abilityShieldMaxHp = ship.abilityShieldMaxHp;
           renderShip.activeTankId = ship.activeTankId;
           renderShip.selectedAmmo = ship.selectedAmmo;
           renderShip.upgMobility = ship.activeUpgrades.mobility;
@@ -1129,7 +1371,10 @@ export class PvpArenaScene extends Phaser.Scene {
     const appliedTank = this.shipAppliedTank.get(ship.sessionId);
 
     if (!entity) {
-      const spec = getPvpTankEvolutionSpec(ship.activeTankId, isLocal);
+      const baseSpec = getPvpTankEvolutionSpec(ship.activeTankId, isLocal);
+      const spec = isLocal
+        ? { ...baseSpec, hull: applySkinPaletteToHullSpec(baseSpec.hull) }
+        : baseSpec;
       entity = new PlayerEntity(
         this,
         ship.sessionId,
@@ -1140,7 +1385,10 @@ export class PvpArenaScene extends Phaser.Scene {
       this.shipEntities.set(ship.sessionId, entity);
       this.shipAppliedTank.set(ship.sessionId, ship.activeTankId);
     } else if (appliedTank !== ship.activeTankId) {
-      const spec = getPvpTankEvolutionSpec(ship.activeTankId, isLocal);
+      const baseSpec = getPvpTankEvolutionSpec(ship.activeTankId, isLocal);
+      const spec = isLocal
+        ? { ...baseSpec, hull: applySkinPaletteToHullSpec(baseSpec.hull) }
+        : baseSpec;
       entity.applyEvolutionVisuals(spec, nowMs);
       this.shipAppliedTank.set(ship.sessionId, ship.activeTankId);
       const tankMeta = PVP_TANK_SPECS[ship.activeTankId];
@@ -1190,13 +1438,17 @@ export class PvpArenaScene extends Phaser.Scene {
     cpuRenderAlpha: number
   ): void {
     this.vfxSystem.beginFrame();
+    this.afterimageGraphics.clear();
     this.projectileGraphics.clear();
     this.shipHudGraphics.clear();
+
+    // 0. Estelas geométricas del Dash [SHIFT] e Impulso Cinético [ESPACIO]
+    this.renderDashAfterimages(nowMs);
 
     // 1. Proyectiles unificados con estelas direccionales (estilo ProjectileEntity / OnlineArenaScene)
     this.renderProjectiles(rawState, deltaMs, isCpuTraining, cpuRenderAlpha);
 
-    // 2. Naves reales mediante PlayerEntity + escudos, parry, láser y barras tácticas
+    // 2. Naves reales mediante PlayerEntity + escudos, habilidades [ESPACIO], parry, láser y barras tácticas
     this.renderShips.forEach((ship) => {
       const isLocal = ship.sessionId === localSessionId;
       const entity = this.ensureShipEntity(ship, isLocal, nowMs);
@@ -1236,9 +1488,37 @@ export class PvpArenaScene extends Phaser.Scene {
       label.setPosition(ship.x, ship.y - 46);
       label.setVisible(true);
 
-      // Chispas sutiles de propulsión cuando se desplaza rápido o ejecuta impulso
+      // Estela notoria de siluetas fantasma durante Dash [SHIFT] o Impulso Cinético
+      const isDashingNow = ship.dashBurstRemainingMs > 0;
+      const isKineticSpeedActive =
+        ship.abilityActiveRemainingMs > 0 &&
+        (ship.abilityKind === 'KINETIC_IMPULSE' ||
+          ship.abilityKind === 'KINETIC_OVERDRIVE');
+
+      if (
+        (isDashingNow || isKineticSpeedActive) &&
+        nowMs - ship.lastAfterimageMs >= (isDashingNow ? 26 : 62)
+      ) {
+        ship.lastAfterimageMs = nowMs;
+        this.spawnDashAfterimage(
+          ship.x,
+          ship.y,
+          ship.hullRotation,
+          PVP_PLAYER_RADIUS,
+          isDashingNow
+            ? isLocal
+              ? 0x34d399
+              : 0xfb7185
+            : 0x38bdf8,
+          isDashingNow ? 240 : 185,
+          nowMs
+        );
+      }
+
+      // Chispas de propulsión (intensificadas durante Dash o Sobrecarga Cinética)
       const speedSq = ship.vx * ship.vx + ship.vy * ship.vy;
-      if (speedSq > 260 * 260 && nowMs - ship.lastThrusterSparkMs >= 58) {
+      const sparkInterval = isDashingNow ? 20 : isKineticSpeedActive ? 32 : 58;
+      if (speedSq > 250 * 250 && nowMs - ship.lastThrusterSparkMs >= sparkInterval) {
         ship.lastThrusterSparkMs = nowMs;
         const speed = Math.sqrt(speedSq);
         const rearX = -ship.vx / speed;
@@ -1246,16 +1526,21 @@ export class PvpArenaScene extends Phaser.Scene {
         this.vfxSystem.spawnThrusterSpark(
           ship.x + rearX * (PVP_PLAYER_RADIUS * 0.85),
           ship.y + rearY * (PVP_PLAYER_RADIUS * 0.85),
-          rearX * (90 + Math.random() * 60),
-          rearY * (90 + Math.random() * 60),
-          isLocal ? 0x38bdf8 : 0xfb7185,
-          speed > 440 ? 3.2 : 2.2,
-          210,
+          rearX * (isDashingNow ? 185 : 95 + Math.random() * 60),
+          rearY * (isDashingNow ? 185 : 95 + Math.random() * 60),
+          isDashingNow ? 0x6ee7b7 : isLocal ? 0x38bdf8 : 0xfb7185,
+          isDashingNow ? 4.4 : speed > 440 ? 3.2 : 2.2,
+          isDashingNow ? 280 : 210,
           nowMs
         );
       }
 
-      // Escudo energético octogonal oficial de Geometric Arena
+      // Visuales en tiempo real de las 4 habilidades especiales de tanque ([ESPACIO])
+      if (ship.abilityActiveRemainingMs > 0) {
+        this.renderActiveTankAbilityVisual(ship, nowMs);
+      }
+
+      // Escudo energético pasivo octogonal oficial de Geometric Arena
       if (ship.shield > 0) {
         this.vfxSystem.drawTankEnergyShield(
           ship,
@@ -1333,9 +1618,203 @@ export class PvpArenaScene extends Phaser.Scene {
         this.shipHudGraphics.fillStyle(0x38bdf8, 1);
         this.shipHudGraphics.fillRect(barX, shY, barW * shRatio, 3);
       }
+
+      // Barra dorada-esmeralda adicional si el Escudo de Energía [ESPACIO] está activo
+      if (ship.abilityShieldHp > 0 && ship.abilityShieldMaxHp > 0) {
+        const abRatio = Math.max(
+          0,
+          Math.min(1, ship.abilityShieldHp / ship.abilityShieldMaxHp)
+        );
+        const abY = barY + barH + 7;
+        this.shipHudGraphics.fillStyle(0x020617, 0.9);
+        this.shipHudGraphics.fillRect(barX - 1, abY - 1, barW + 2, 4);
+        this.shipHudGraphics.fillStyle(0x34d399, 1);
+        this.shipHudGraphics.fillRect(barX, abY, barW * abRatio, 3);
+      }
     });
 
     this.vfxSystem.finishFrame(nowMs, deltaMs);
+  }
+
+  private spawnDashAfterimage(
+    x: number,
+    y: number,
+    angle: number,
+    radius: number,
+    color: number,
+    durationMs: number,
+    nowMs: number
+  ): void {
+    let slot = this.dashAfterimages[0];
+    let oldestTime = Infinity;
+    for (let i = 0; i < this.dashAfterimages.length; i += 1) {
+      const entry = this.dashAfterimages[i];
+      if (!entry.active) {
+        slot = entry;
+        break;
+      }
+      if (entry.createdAtMs < oldestTime) {
+        oldestTime = entry.createdAtMs;
+        slot = entry;
+      }
+    }
+    slot.active = true;
+    slot.x = x;
+    slot.y = y;
+    slot.angle = angle;
+    slot.radius = radius;
+    slot.color = color;
+    slot.createdAtMs = nowMs;
+    slot.durationMs = durationMs;
+  }
+
+  private renderDashAfterimages(nowMs: number): void {
+    const g = this.afterimageGraphics;
+    for (let i = 0; i < this.dashAfterimages.length; i += 1) {
+      const a = this.dashAfterimages[i];
+      if (!a.active) continue;
+      const age = nowMs - a.createdAtMs;
+      if (age >= a.durationMs) {
+        a.active = false;
+        continue;
+      }
+      const remain = 1 - Math.max(0, age) / a.durationMs;
+      const r = a.radius * (0.86 + remain * 0.2);
+      g.fillStyle(a.color, remain * 0.24);
+      g.lineStyle(2.4, a.color, remain * 0.72);
+      g.beginPath();
+      for (let v = 0; v < 6; v += 1) {
+        const theta = a.angle + (v * Math.PI) / 3;
+        const px = a.x + Math.cos(theta) * r;
+        const py = a.y + Math.sin(theta) * r;
+        if (v === 0) g.moveTo(px, py);
+        else g.lineTo(px, py);
+      }
+      g.closePath();
+      g.fillPath();
+      g.strokePath();
+    }
+  }
+
+  private spawnDashBurstVisuals(
+    x: number,
+    y: number,
+    angleRad: number,
+    isLocal: boolean,
+    nowMs: number
+  ): void {
+    const color = isLocal ? 0x34d399 : 0xfb7185;
+    this.vfxSystem.spawnShockwave(x, y, 76, color, 260, nowMs);
+    this.vfxSystem.spawnShockwave(x, y, 42, 0xe2fff5, 175, nowMs);
+    this.spawnDashAfterimage(x, y, angleRad, PVP_PLAYER_RADIUS + 2, color, 250, nowMs);
+
+    const backX = -Math.cos(angleRad);
+    const backY = -Math.sin(angleRad);
+    for (let i = 0; i < 6; i += 1) {
+      const spread = (i - 2.5) * 0.24;
+      const ca = Math.cos(angleRad + Math.PI + spread);
+      const sa = Math.sin(angleRad + Math.PI + spread);
+      this.vfxSystem.spawnThrusterSpark(
+        x + backX * 14,
+        y + backY * 14,
+        ca * (170 + (i % 3) * 45),
+        sa * (170 + (i % 3) * 45),
+        i % 2 === 0 ? color : 0xffffff,
+        4.2,
+        290,
+        nowMs
+      );
+    }
+  }
+
+  private renderActiveTankAbilityVisual(
+    ship: RenderShipState,
+    nowMs: number
+  ): void {
+    const g = this.shipHudGraphics;
+    const spec = PVP_TANK_ABILITIES[ship.activeTankId] ?? PVP_TANK_ABILITIES.STANDARD;
+    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.018);
+
+    if (ship.abilityKind === 'DEVASTATOR_CANNON') {
+      const chargeProgress = Math.max(
+        0,
+        Math.min(1, 1 - ship.abilityActiveRemainingMs / Math.max(1, spec.durationMs))
+      );
+      const muzzleDist = PVP_PLAYER_RADIUS + 24;
+      const mx = ship.x + Math.cos(ship.aimAngle) * muzzleDist;
+      const my = ship.y + Math.sin(ship.aimAngle) * muzzleDist;
+      const orbR = 5 + chargeProgress * 15;
+
+      g.fillStyle(0xa855f7, 0.28 + chargeProgress * 0.35);
+      g.fillCircle(mx, my, orbR + 9);
+      g.lineStyle(2.5, 0xfef08a, 0.75 + pulse * 0.25);
+      g.strokeCircle(mx, my, orbR + 4);
+      g.fillStyle(0xf3e8ff, 0.95);
+      g.fillCircle(mx, my, orbR * 0.65);
+
+      // Línea guía de carga del Cañón Devastador
+      g.lineStyle(1.6, 0xd8b4fe, 0.32 + chargeProgress * 0.35);
+      g.lineBetween(
+        mx,
+        my,
+        mx + Math.cos(ship.aimAngle) * (90 + chargeProgress * 160),
+        my + Math.sin(ship.aimAngle) * (90 + chargeProgress * 160)
+      );
+      return;
+    }
+
+    if (
+      ship.abilityKind === 'KINETIC_OVERDRIVE' ||
+      ship.abilityKind === 'KINETIC_IMPULSE'
+    ) {
+      const auraColor =
+        ship.abilityKind === 'KINETIC_OVERDRIVE' ? 0x22d3ee : 0x38bdf8;
+      const auraR = PVP_PLAYER_RADIUS + 11 + pulse * 4;
+      g.lineStyle(2.6, auraColor, 0.72 + pulse * 0.22);
+      g.strokeCircle(ship.x, ship.y, auraR);
+      g.lineStyle(1.5, 0xe0f2fe, 0.55);
+      g.beginPath();
+      const rot = nowMs * 0.006;
+      g.arc(ship.x, ship.y, auraR + 4, rot, rot + Math.PI * 0.65, false);
+      g.strokePath();
+      g.beginPath();
+      g.arc(
+        ship.x,
+        ship.y,
+        auraR + 4,
+        rot + Math.PI,
+        rot + Math.PI * 1.65,
+        false
+      );
+      g.strokePath();
+      return;
+    }
+
+    if (ship.abilityKind === 'ENERGY_SHIELD' && ship.abilityShieldHp > 0) {
+      // Domo octogonal reforzado de la habilidad Escudo de Energía [ESPACIO]
+      const shieldRatio = Math.max(
+        0.15,
+        Math.min(1, ship.abilityShieldHp / Math.max(1, ship.abilityShieldMaxHp))
+      );
+      const domeR = PVP_PLAYER_RADIUS + 19;
+      const rot = nowMs * 0.0014;
+      g.fillStyle(0x10b981, 0.14 + pulse * 0.08);
+      g.lineStyle(3.2, 0x6ee7b7, 0.75 + shieldRatio * 0.25);
+      g.beginPath();
+      for (let i = 0; i < 8; i += 1) {
+        const theta = rot + (i * Math.PI) / 4;
+        const px = ship.x + Math.cos(theta) * domeR;
+        const py = ship.y + Math.sin(theta) * domeR;
+        if (i === 0) g.moveTo(px, py);
+        else g.lineTo(px, py);
+      }
+      g.closePath();
+      g.fillPath();
+      g.strokePath();
+
+      g.lineStyle(1.4, 0xfef08a, 0.65);
+      g.strokeCircle(ship.x, ship.y, domeR - 4);
+    }
   }
 
   private renderProjectiles(
@@ -1396,24 +1875,29 @@ export class PvpArenaScene extends Phaser.Scene {
       const radius = Number(proj.radius ?? 7);
       const ammoType = parseAmmo(proj.ammoType);
       const deflected = Boolean(proj.deflected);
+      const isDevastator = Boolean(proj.isDevastator);
       const stickyTimerMs = Number(proj.stickyTimerMs ?? 0);
       const isSlot0 = Number(proj.slotIndex ?? 0) === 0;
 
       const cfg = PVP_AMMO_CONFIGS[ammoType];
       const coreColor = deflected
         ? 0xfef08a
-        : ammoType === 'NORMAL'
-          ? isSlot0
-            ? 0x7dd3fc
-            : 0xfda4af
-          : cfg.colorHex;
+        : isDevastator
+          ? 0xe9d5ff
+          : ammoType === 'NORMAL'
+            ? isSlot0
+              ? 0x7dd3fc
+              : 0xfda4af
+            : cfg.colorHex;
       const glowColor = deflected
         ? 0xf59e0b
-        : ammoType === 'NORMAL'
-          ? isSlot0
-            ? 0x0284c7
-            : 0xe11d48
-          : cfg.glowHex;
+        : isDevastator
+          ? 0xa855f7
+          : ammoType === 'NORMAL'
+            ? isSlot0
+              ? 0x0284c7
+              : 0xe11d48
+            : cfg.glowHex;
 
       // 1. Bala pegadiza adherida con temporizador visual exacto de 1.0 s
       if (ammoType === 'STICKY' && stuck) {
@@ -1453,17 +1937,19 @@ export class PvpArenaScene extends Phaser.Scene {
         const speed = Math.sqrt(speedSq);
         const dirX = vx / speed;
         const dirY = vy / speed;
-        const trailLen = deflected
-          ? Math.max(30, radius * 4.4)
-          : ammoType === 'RICOCHET'
-            ? Math.max(26, radius * 3.8)
-            : Math.max(22, radius * 3.2);
+        const trailLen = isDevastator
+          ? Math.max(46, radius * 3.8)
+          : deflected
+            ? Math.max(30, radius * 4.4)
+            : ammoType === 'RICOCHET'
+              ? Math.max(26, radius * 3.8)
+              : Math.max(22, radius * 3.2);
         const tailX = px - dirX * trailLen;
         const tailY = py - dirY * trailLen;
 
-        g.lineStyle(radius * 1.35, glowColor, deflected ? 0.48 : 0.34);
+        g.lineStyle(radius * 1.35, glowColor, deflected || isDevastator ? 0.54 : 0.34);
         g.lineBetween(px, py, tailX, tailY);
-        g.lineStyle(Math.max(2, radius * 0.55), coreColor, 0.82);
+        g.lineStyle(Math.max(2, radius * 0.55), coreColor, 0.86);
         g.lineBetween(
           px,
           py,
@@ -1480,8 +1966,17 @@ export class PvpArenaScene extends Phaser.Scene {
         g.strokeCircle(px, py, radius + 4);
       }
 
-      // 4. Silueta geométrica por tipo de munición (0 asignaciones por frame)
-      if (ammoType === 'RICOCHET') {
+      // 4. Silueta geométrica por tipo de munición o proyectil Devastador
+      if (isDevastator) {
+        g.fillStyle(glowColor, 0.35);
+        g.fillCircle(px, py, radius + 12);
+        g.lineStyle(3, 0xfef08a, 0.9);
+        g.strokeCircle(px, py, radius + 5);
+        g.fillStyle(0xc084fc, 1);
+        g.fillCircle(px, py, radius);
+        g.fillStyle(0xffffff, 0.95);
+        g.fillCircle(px, py, radius * 0.52);
+      } else if (ammoType === 'RICOCHET') {
         const r = radius + 3.2;
         this.diamondPtsScratch[0].set(px, py - r);
         this.diamondPtsScratch[1].set(px + r, py);
@@ -1619,7 +2114,9 @@ export class PvpArenaScene extends Phaser.Scene {
         break;
 
       case 'LASER_SWING': {
-        const slashColor = isLocalActor ? 0x38bdf8 : 0xf43f5e;
+        const slashColor = isLocalActor
+          ? playerCosmeticStore.getEquippedTrailColorNumber()
+          : 0xf43f5e;
         this.vfxSystem.spawnShipMeleeSlash(
           evt.x,
           evt.y,
@@ -1687,19 +2184,23 @@ export class PvpArenaScene extends Phaser.Scene {
 
       case 'EXPLOSION': {
         const blastR = evt.radius ?? PVP_AMMO_CONFIGS.AREA.explosionRadius;
+        const isDevBlast = evt.abilityKind === 'DEVASTATOR_CANNON';
         this.vfxSystem.spawnGeometricExplosion(
           evt.x,
           evt.y,
           blastR,
-          0xf97316,
+          isDevBlast ? 0xa855f7 : 0xf97316,
           0xfef08a,
           nowMs
         );
-        this.cameras.main.shake(115, 0.0048);
+        this.cameras.main.shake(
+          isDevBlast ? 165 : 115,
+          isDevBlast ? 0.0072 : 0.0048
+        );
         if (
           !this.tryPlayAudioKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
-            volume: 0.58 * spatialGain,
-            detune: -340,
+            volume: (isDevBlast ? 0.72 : 0.58) * spatialGain,
+            detune: isDevBlast ? -460 : -340,
           })
         ) {
           this.tryPlayAudioKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
@@ -1830,13 +2331,152 @@ export class PvpArenaScene extends Phaser.Scene {
         }
         break;
 
-      case 'DASH':
-        this.vfxSystem.spawnShockwave(evt.x, evt.y, 56, 0x34d399, 240, nowMs);
-        this.tryPlayAudioKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
-          volume: (isLocalActor ? 0.42 : 0.25 * spatialGain),
-          detune: 680,
+      case 'DASH': {
+        const skipDuplicateLocalDash =
+          this.runtimeMode === 'ONLINE' &&
+          isLocalActor &&
+          nowMs - this.lastLocalDashPredictedAtMs < 140;
+        if (!skipDuplicateLocalDash) {
+          this.spawnDashBurstVisuals(
+            evt.x,
+            evt.y,
+            evt.angle ?? actorShip?.hullRotation ?? 0,
+            isLocalActor,
+            nowMs
+          );
+        }
+        if (isLocalActor) {
+          this.cameras.main.shake(55, 0.0022);
+        }
+        if (
+          !this.tryPlayAudioKey(TANK_AUDIO_ASSETS.AUX_KINETIC_PULSE_VOICE.key, {
+            volume: isLocalActor ? 0.32 : 0.16 * spatialGain,
+            detune: 240,
+          })
+        ) {
+          this.playFallbackBeep(320, 740, 0.09, isLocalActor ? 0.08 : 0.04);
+        }
+        break;
+      }
+
+      case 'ABILITY_ACTIVATE': {
+        const kind = evt.abilityKind ?? 'KINETIC_IMPULSE';
+        const ringColor =
+          kind === 'DEVASTATOR_CANNON'
+            ? 0xc084fc
+            : kind === 'ENERGY_SHIELD'
+              ? 0x34d399
+              : kind === 'KINETIC_OVERDRIVE'
+                ? 0x22d3ee
+                : 0x38bdf8;
+        const labelText =
+          kind === 'DEVASTATOR_CANNON'
+            ? 'CARGANDO DEVASTADOR'
+            : kind === 'ENERGY_SHIELD'
+              ? 'ESCUDO DE ENERGÍA'
+              : kind === 'KINETIC_OVERDRIVE'
+                ? 'SOBRECARGA CINÉTICA'
+                : 'IMPULSO CINÉTICO';
+        this.vfxSystem.spawnShockwave(evt.x, evt.y, 92, ringColor, 320, nowMs);
+        this.vfxSystem.spawnFloatingLabel(
+          evt.x,
+          evt.y - 38,
+          labelText,
+          kind === 'DEVASTATOR_CANNON'
+            ? '#e9d5ff'
+            : kind === 'ENERGY_SHIELD'
+              ? '#6ee7b7'
+              : '#67e8f9',
+          '12px',
+          28,
+          760,
+          nowMs
+        );
+        const audioKey = resolveAbilityAudioKeyForKind(kind);
+        if (
+          !this.tryPlayAudioKey(audioKey, {
+            volume: isLocalActor ? 0.68 : 0.4 * spatialGain,
+          })
+        ) {
+          this.tryPlayAudioKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+            volume: 0.45 * spatialGain,
+          });
+        }
+        break;
+      }
+
+      case 'ABILITY_DEVASTATOR_SHOT': {
+        this.vfxSystem.spawnMuzzleFlash(
+          evt.x,
+          evt.y,
+          evt.angle ?? actorShip?.aimAngle ?? 0,
+          0xc084fc,
+          nowMs
+        );
+        this.vfxSystem.spawnShockwave(evt.x, evt.y, 76, 0xe879f9, 260, nowMs);
+        if (actorShip) {
+          this.triggerShipBarrelRecoil(actorShip.sessionId, actorShip.activeTankId);
+        }
+        this.cameras.main.shake(140, 0.0058);
+        if (
+          !this.tryPlayAudioKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+            volume: isLocalActor ? 0.78 : 0.52 * spatialGain,
+            detune: -320,
+          })
+        ) {
+          this.tryPlayAudioKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.6 * spatialGain,
+            detune: -520,
+          });
+        }
+        break;
+      }
+
+      case 'ABILITY_KINETIC_HIT': {
+        this.vfxSystem.spawnShockwave(evt.x, evt.y, 84, 0x38bdf8, 280, nowMs);
+        if (targetShip) {
+          this.shipEntities
+            .get(targetShip.sessionId)
+            ?.triggerDamageImpactVisual(nowMs);
+        }
+        if (evt.damage && evt.damage > 0) {
+          this.vfxSystem.spawnFloatingLabel(
+            evt.x,
+            evt.y - 28,
+            `-${Math.round(evt.damage)} CINÉTICO`,
+            '#7dd3fc',
+            '13px',
+            28,
+            700,
+            nowMs
+          );
+        }
+        this.cameras.main.shake(105, 0.0046);
+        this.tryPlayAudioKey(TANK_AUDIO_ASSETS.PILOT_PUNCH_IMPACT.key, {
+          volume: 0.56 * spatialGain,
+          detune: 80,
         });
         break;
+      }
+
+      case 'ABILITY_SHIELD_BREAK': {
+        this.vfxSystem.spawnShockwave(evt.x, evt.y, 86, 0x6ee7b7, 300, nowMs);
+        this.vfxSystem.spawnFloatingLabel(
+          evt.x,
+          evt.y - 32,
+          'ESCUDO ROTO',
+          '#6ee7b7',
+          '12px',
+          26,
+          720,
+          nowMs
+        );
+        this.tryPlayAudioKey(TANK_AUDIO_ASSETS.DEFENSE_BASTION_ABILITY.key, {
+          volume: 0.46 * spatialGain,
+          detune: -280,
+        });
+        break;
+      }
 
       case 'ROUND_RESUME':
       case 'RESPAWN':
@@ -1884,11 +2524,7 @@ export class PvpArenaScene extends Phaser.Scene {
     key: string,
     config?: Phaser.Types.Sound.SoundConfig
   ): boolean {
-    if (
-      this.audioMuted ||
-      !this.sound ||
-      !this.cache?.audio?.exists(key)
-    ) {
+    if (!this.sound || !this.cache?.audio?.exists(key)) {
       return false;
     }
     const soundMgr = this.sound as Phaser.Sound.BaseSoundManager & {

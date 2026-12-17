@@ -1,0 +1,532 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  COSMETIC_SHOP_CATALOG,
+  type CosmeticShopCategory,
+  type CosmeticShopItemSpec,
+} from '../../shared/config/CosmeticsAndRankingConfig';
+import {
+  EVOLUTION_DEFINITIONS,
+  INITIAL_EVOLUTION_ID,
+} from '../game/config/EvolutionConfig';
+import {
+  playerCosmeticStore,
+  type EquippedCosmeticsSnapshot,
+} from '../game/systems/PlayerCosmeticStore';
+import {
+  accountClient,
+  type AccountClientSnapshot,
+} from '../network/AccountClient';
+import {
+  GreenBadgeIcon,
+  SciFiButton,
+  SciFiPanel,
+} from './SciFiUiKit';
+import { TankPreviewSvg } from './TankPreviewSvg';
+
+interface MenuShopModalProps {
+  readonly isOpen: boolean;
+  readonly onClose: () => void;
+  readonly accountSnapshot: AccountClientSnapshot;
+  readonly onOpenProfile?: () => void;
+}
+
+const SHOP_TABS: readonly {
+  readonly id: CosmeticShopCategory;
+  readonly label: string;
+}[] = [
+  { id: 'SKIN', label: 'Skins de Nave' },
+  { id: 'TRAIL', label: 'Estelas Láser' },
+  { id: 'TITLE', label: 'Títulos' },
+  { id: 'BADGE', label: 'Emblemas' },
+];
+
+const PREVIEW_HULL_IDS = [
+  { id: INITIAL_EVOLUTION_ID, label: 'Chasis Base' },
+  { id: 'assault-l20-hyperion', label: 'Asalto' },
+  { id: 'artillery-l20-nova', label: 'Artillería' },
+  { id: 'defense-l20-monolith', label: 'Defensa' },
+] as const;
+
+const RARITY_STYLES: Readonly<Record<CosmeticShopItemSpec['rarity'], string>> = {
+  ESTÁNDAR: 'text-slate-300 border-slate-500/40 bg-slate-900/70',
+  RARO: 'text-cyan-200 border-cyan-400/50 bg-cyan-950/60',
+  ÉPICO: 'text-violet-200 border-violet-400/55 bg-violet-950/60',
+  LEGENDARIO: 'text-amber-200 border-amber-400/60 bg-amber-950/65',
+};
+
+export const MenuShopModal: React.FC<MenuShopModalProps> = ({
+  isOpen,
+  onClose,
+  accountSnapshot,
+  onOpenProfile,
+}) => {
+  const [activeCategory, setActiveCategory] =
+    useState<CosmeticShopCategory>('SKIN');
+  const [cosmetics, setCosmetics] = useState<EquippedCosmeticsSnapshot>(() =>
+    playerCosmeticStore.getEquippedSnapshot()
+  );
+  const [selectedItemId, setSelectedItemId] = useState<string>(
+    () => playerCosmeticStore.getEquippedSkinId()
+  );
+  const [previewHullId, setPreviewHullId] =
+    useState<string>(INITIAL_EVOLUTION_ID);
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{
+    readonly tone: 'ok' | 'error';
+    readonly text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    return playerCosmeticStore.subscribe(setCosmetics);
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setFeedback(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  const itemsInCategory = useMemo(
+    () => COSMETIC_SHOP_CATALOG.filter((item) => item.category === activeCategory),
+    [activeCategory]
+  );
+
+  const selectedItem = useMemo(() => {
+    const found = itemsInCategory.find((item) => item.id === selectedItemId);
+    return found ?? itemsInCategory[0] ?? COSMETIC_SHOP_CATALOG[0];
+  }, [itemsInCategory, selectedItemId]);
+
+  const previewEvolution = useMemo(
+    () =>
+      EVOLUTION_DEFINITIONS.find((d) => d.id === previewHullId) ??
+      EVOLUTION_DEFINITIONS[0],
+    [previewHullId]
+  );
+
+  if (!isOpen) return null;
+
+  const isEquipped = (item: CosmeticShopItemSpec): boolean => {
+    if (item.category === 'SKIN') return cosmetics.skinId === item.id;
+    if (item.category === 'TRAIL') return cosmetics.trailId === item.id;
+    if (item.category === 'TITLE') return cosmetics.titleId === item.id;
+    return cosmetics.badgeId === item.id;
+  };
+
+  const isOwned = (item: CosmeticShopItemSpec): boolean =>
+    Boolean(item.isDefaultFree) || cosmetics.unlockedIds.has(item.id);
+
+  const activePreviewSkinId =
+    selectedItem.category === 'SKIN' ? selectedItem.id : cosmetics.skinId;
+  const activePreviewTrailHex =
+    selectedItem.category === 'TRAIL'
+      ? selectedItem.trailColorHex ?? '#22d3ee'
+      : playerCosmeticStore.getEquippedTrailColorHex();
+
+  const handleAction = async (item: CosmeticShopItemSpec) => {
+    if (busyItemId) return;
+    setFeedback(null);
+    const owned = isOwned(item);
+
+    if (accountSnapshot.isAuthenticated) {
+      setBusyItemId(item.id);
+      try {
+        const res = owned
+          ? await accountClient.equipShopItem(item.id)
+          : await accountClient.purchaseShopItem(item.id);
+        setFeedback({
+          tone: res.ok ? 'ok' : 'error',
+          text: res.message,
+        });
+      } finally {
+        setBusyItemId(null);
+      }
+      return;
+    }
+
+    const res = owned
+      ? playerCosmeticStore.equipLocalCosmetic(item.id)
+      : playerCosmeticStore.purchaseLocalCosmetic(item.id);
+    setFeedback({
+      tone: res.ok ? 'ok' : 'error',
+      text: res.message,
+    });
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Tienda de Skins y Cosméticos"
+      data-testid="menu-shop-modal"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 select-none"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <SciFiPanel
+        variant="modal-header-line"
+        className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden"
+      >
+        {/* Encabezado */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30 bg-[#041418]/90">
+          <div className="flex items-center gap-3 min-w-0">
+            <GreenBadgeIcon name="SHOP" tone="amber" size={34} />
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
+                TIENDA DEL HANGAR
+              </h2>
+              <p className="text-[11px] font-mono-tabular text-teal-300/80 truncate">
+                Skins, estelas láser, títulos y emblemas aplicables en Online y Offline
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 flex-wrap justify-end">
+            <div
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/60 border border-amber-400/55"
+              data-testid="menu-shop-estelas-balance"
+            >
+              <GreenBadgeIcon name="STAR" tone="amber" size={18} />
+              <div className="leading-tight">
+                <span className="block text-[9px] font-mono-tabular uppercase tracking-wider text-amber-300/80">
+                  Estelas
+                </span>
+                <span className="text-sm font-mono-tabular font-extrabold text-amber-100">
+                  {cosmetics.estelas.toLocaleString('es-ES')}
+                </span>
+              </div>
+            </div>
+
+            {onOpenProfile && (
+              <SciFiButton size="sm" tone="mint" onClick={onOpenProfile}>
+                <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
+                <span>Logros (+Estelas)</span>
+              </SciFiButton>
+            )}
+
+            <SciFiButton size="sm" tone="rose" onClick={onClose}>
+              <span>Cerrar</span>
+            </SciFiButton>
+          </div>
+        </div>
+
+        {/* Pestañas de categoría */}
+        <div className="flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-teal-500/20 bg-[#031014]/85 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap" role="tablist">
+            {SHOP_TABS.map((tab) => {
+              const active = activeCategory === tab.id;
+              return (
+                <SciFiButton
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={active}
+                  size="sm"
+                  tone={active ? 'amber' : 'mint'}
+                  active={active}
+                  onClick={() => {
+                    setActiveCategory(tab.id);
+                    const first = COSMETIC_SHOP_CATALOG.find(
+                      (i) => i.category === tab.id
+                    );
+                    if (first) setSelectedItemId(first.id);
+                  }}
+                >
+                  <span>{tab.label}</span>
+                </SciFiButton>
+              );
+            })}
+          </div>
+
+          <span className="text-[11px] font-mono-tabular text-teal-300/80">
+            {accountSnapshot.isAuthenticated
+              ? 'Sincronizado con tu cuenta (Online y Offline)'
+              : 'Guardado local activo (disponible en Offline y al entrar Online)'}
+          </span>
+        </div>
+
+        {/* Cuerpo dividido: Vista previa a la izquierda + Catálogo a la derecha */}
+        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+          {/* Panel de vista previa en vivo */}
+          <aside className="lg:col-span-4 p-4 sm:p-5 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031115]/90 flex flex-col justify-between gap-4">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300/80">
+                  Vista previa en vivo
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded border text-[10px] font-mono-tabular font-bold uppercase ${RARITY_STYLES[selectedItem.rarity]}`}
+                >
+                  {selectedItem.rarity}
+                </span>
+              </div>
+
+              {/* Escenario de previsualización */}
+              <div
+                className="relative rounded-xl border border-teal-500/35 bg-[#020a0d] p-5 flex flex-col items-center justify-center min-h-[190px] overflow-hidden"
+                style={{
+                  backgroundImage:
+                    'radial-gradient(rgba(45, 212, 191, 0.16) 1px, transparent 1px)',
+                  backgroundSize: '14px 14px',
+                }}
+              >
+                {/* Halo de estela láser */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 opacity-25"
+                  style={{
+                    background: `radial-gradient(circle at 50% 50%, ${activePreviewTrailHex} 0%, transparent 64%)`,
+                  }}
+                />
+
+                {selectedItem.category === 'BADGE' && selectedItem.badgeIconName ? (
+                  <div className="relative z-10 flex flex-col items-center gap-3">
+                    <GreenBadgeIcon
+                      name={selectedItem.badgeIconName}
+                      tone={selectedItem.badgeTone ?? 'emerald'}
+                      size={74}
+                    />
+                    <span className="text-xs font-mono-tabular text-teal-200">
+                      Visible en Perfil y Ranking
+                    </span>
+                  </div>
+                ) : selectedItem.category === 'TITLE' ? (
+                  <div className="relative z-10 flex flex-col items-center gap-3 text-center">
+                    <TankPreviewSvg
+                      evolution={previewEvolution}
+                      skinId={cosmetics.skinId}
+                      size={84}
+                    />
+                    <span
+                      className="px-3 py-1 rounded-md border text-xs font-mono-tabular font-bold uppercase tracking-wider bg-[#041418]/90"
+                      style={{
+                        borderColor: selectedItem.accentHex,
+                        color: selectedItem.accentHex,
+                      }}
+                    >
+                      {selectedItem.name}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="relative z-10 flex flex-col items-center gap-2">
+                    <TankPreviewSvg
+                      evolution={previewEvolution}
+                      skinId={activePreviewSkinId}
+                      size={112}
+                    />
+                    {selectedItem.category === 'TRAIL' && (
+                      <div className="flex items-center gap-2 mt-1">
+                        <span
+                          className="h-2 w-24 rounded-full"
+                          style={{
+                            background: `linear-gradient(90deg, transparent 0%, ${activePreviewTrailHex} 50%, #ffffff 100%)`,
+                            boxShadow: `0 0 12px ${activePreviewTrailHex}`,
+                          }}
+                        />
+                        <span className="text-[10px] font-mono-tabular text-teal-200">
+                          Haz Láser
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Selector rápido de chasis para probar skins */}
+              {(selectedItem.category === 'SKIN' ||
+                selectedItem.category === 'TRAIL') && (
+                <div className="grid grid-cols-4 gap-1.5">
+                  {PREVIEW_HULL_IDS.map((hull) => (
+                    <button
+                      key={hull.id}
+                      type="button"
+                      onClick={() => setPreviewHullId(hull.id)}
+                      className={`px-1.5 py-1 rounded border text-[10px] font-mono-tabular font-semibold transition-colors cursor-pointer ${
+                        previewHullId === hull.id
+                          ? 'bg-emerald-950/80 border-emerald-400/75 text-emerald-100'
+                          : 'bg-[#041317] border-teal-800/60 text-teal-300/75 hover:border-teal-500/60'
+                      }`}
+                    >
+                      {hull.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1.5 pt-1">
+                <h3 className="text-base font-extrabold text-teal-50">
+                  {selectedItem.name}
+                </h3>
+                <p className="text-xs text-teal-200/80 leading-relaxed">
+                  {selectedItem.description}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-2 border-t border-teal-500/20">
+              {feedback && (
+                <div
+                  className={`px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
+                    feedback.tone === 'ok'
+                      ? 'bg-emerald-950/75 border-emerald-400/60 text-emerald-200'
+                      : 'bg-rose-950/75 border-rose-400/60 text-rose-200'
+                  }`}
+                >
+                  {feedback.text}
+                </div>
+              )}
+
+              <SciFiButton
+                size="md"
+                tone={
+                  isEquipped(selectedItem)
+                    ? 'mint'
+                    : isOwned(selectedItem)
+                      ? 'mint'
+                      : 'amber'
+                }
+                disabled={
+                  busyItemId !== null ||
+                  isEquipped(selectedItem) ||
+                  (!isOwned(selectedItem) &&
+                    cosmetics.estelas < selectedItem.priceEstelas)
+                }
+                onClick={() => void handleAction(selectedItem)}
+                className="w-full"
+                data-testid="menu-shop-action-btn"
+              >
+                {busyItemId === selectedItem.id ? (
+                  <span>Procesando...</span>
+                ) : isEquipped(selectedItem) ? (
+                  <>
+                    <GreenBadgeIcon name="CHECK" tone="emerald" size={16} />
+                    <span>EQUIPADO ACTUALMENTE</span>
+                  </>
+                ) : isOwned(selectedItem) ? (
+                  <>
+                    <GreenBadgeIcon name="ENERGY" tone="emerald" size={16} />
+                    <span>EQUIPAR AHORA</span>
+                  </>
+                ) : (
+                  <>
+                    <GreenBadgeIcon name="STAR" tone="amber" size={16} />
+                    <span>
+                      COMPRAR · {selectedItem.priceEstelas} ESTELAS
+                    </span>
+                  </>
+                )}
+              </SciFiButton>
+            </div>
+          </aside>
+
+          {/* Cuadrícula de artículos */}
+          <div className="lg:col-span-8 p-4 sm:p-5 overflow-y-auto touch-scroll-y">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {itemsInCategory.map((item) => {
+                const owned = isOwned(item);
+                const equipped = isEquipped(item);
+                const isSelected = selectedItem.id === item.id;
+                const affordable = cosmetics.estelas >= item.priceEstelas;
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSelectedItemId(item.id)}
+                    data-testid={`shop-item-${item.id}`}
+                    className={`group text-left p-3.5 rounded-xl border transition-all cursor-pointer flex items-center gap-3.5 ${
+                      isSelected
+                        ? 'bg-[#072027] border-emerald-400/80 shadow-[0_0_20px_rgba(52,211,153,0.2)]'
+                        : 'bg-[#041418]/90 border-teal-500/25 hover:border-teal-400/60 hover:bg-[#061b21]'
+                    }`}
+                  >
+                    {/* Miniatura del artículo */}
+                    <div className="w-16 h-16 rounded-xl bg-[#020b0e] border border-teal-500/30 flex items-center justify-center shrink-0">
+                      {item.category === 'SKIN' ? (
+                        <TankPreviewSvg
+                          evolution={EVOLUTION_DEFINITIONS[0]}
+                          skinId={item.id}
+                          size={52}
+                        />
+                      ) : item.category === 'TRAIL' ? (
+                        <span
+                          className="w-10 h-10 rounded-full border-2"
+                          style={{
+                            borderColor: item.trailColorHex ?? '#22d3ee',
+                            background: `radial-gradient(circle, #ffffff 0%, ${item.trailColorHex ?? '#22d3ee'} 55%, transparent 100%)`,
+                            boxShadow: `0 0 14px ${item.trailColorHex ?? '#22d3ee'}`,
+                          }}
+                        />
+                      ) : item.category === 'BADGE' && item.badgeIconName ? (
+                        <GreenBadgeIcon
+                          name={item.badgeIconName}
+                          tone={item.badgeTone ?? 'emerald'}
+                          size={42}
+                        />
+                      ) : (
+                        <span
+                          className="text-[10px] font-mono-tabular font-extrabold uppercase text-center px-1 leading-tight"
+                          style={{ color: item.accentHex }}
+                        >
+                          TÍTULO
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Información y precio */}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-teal-50 truncate">
+                          {item.name}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9px] font-mono-tabular font-bold shrink-0 ${RARITY_STYLES[item.rarity]}`}
+                        >
+                          {item.rarity}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-teal-200/70 line-clamp-2 leading-snug">
+                        {item.description}
+                      </p>
+
+                      <div className="flex items-center justify-between pt-1">
+                        {equipped ? (
+                          <span className="text-[11px] font-mono-tabular font-bold text-emerald-300">
+                            EQUIPADO
+                          </span>
+                        ) : owned ? (
+                          <span className="text-[11px] font-mono-tabular font-semibold text-cyan-300">
+                            EN TU COLECCIÓN
+                          </span>
+                        ) : (
+                          <span
+                            className={`text-xs font-mono-tabular font-extrabold ${
+                              affordable ? 'text-amber-300' : 'text-rose-300'
+                            }`}
+                          >
+                            {item.priceEstelas} Estelas
+                          </span>
+                        )}
+
+                        <span className="text-[10px] font-mono-tabular text-teal-400/80">
+                          Online · Offline
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </SciFiPanel>
+    </div>
+  );
+};

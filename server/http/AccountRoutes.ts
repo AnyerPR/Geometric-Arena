@@ -281,4 +281,89 @@ export function registerAccountRoutes(
       handleRouteError(res, err);
     }
   });
+
+  app.get('/api/ranking', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      let viewerAccountId: string | null = null;
+      const bearer = extractBearerToken(req);
+      if (bearer) {
+        try {
+          const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+          viewerAccountId = ctx.account.accountId;
+        } catch {
+          // Permitir ver el ranking público incluso si el token caducó
+          viewerAccountId = null;
+        }
+      }
+      const rawLimit =
+        typeof req.query.limit === 'string' ? Number(req.query.limit) : 25;
+      const ranking = await authService.getGlobalRanking({
+        category: req.query.category,
+        limit: Number.isFinite(rawLimit) ? rawLimit : 25,
+        viewerAccountId,
+        clientIp: getClientIp(req),
+      });
+      res.json(ranking);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/shop/purchase', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.purchaseCosmeticItem(
+        ctx.account.accountId,
+        body.itemId
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/shop/equip', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.equipCosmeticItem(
+        ctx.account.accountId,
+        body.itemId
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/profile/claim-achievement', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.claimAchievementReward(
+        ctx.account.accountId,
+        body.achievementId
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
 }

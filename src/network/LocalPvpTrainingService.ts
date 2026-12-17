@@ -3,6 +3,7 @@ import {
   PVP_MATCH_DURATION_MS,
   PVP_PREMATCH_COUNTDOWN_MS,
   PVP_TARGET_KILLS,
+  type PvpActionHintMessage,
   type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
@@ -254,8 +255,8 @@ export class LocalPvpTrainingService {
       this.lastShopFeedback = null;
     }
 
-    const urgentSig = `${st.phase}|${st.roundNumber}|${human.kills}:${cpu.kills}|${Math.round(human.hp)}/${Math.round(human.shield)}|${human.credits}|${human.selectedAmmo}:${human.ammoReserves.RICOCHET}:${human.ammoReserves.AREA}:${human.ammoReserves.STICKY}|${human.activeTankId}:${human.pendingTankId}|${human.alive ? 1 : 0}`;
-    const hudSig = `${urgentSig}|${Math.ceil(st.remainingTimeMs / 1000)}|${Math.ceil(st.countdownRemainingMs / 1000)}|${Math.ceil(st.pauseRemainingMs / 100)}|${Math.ceil(human.laserCooldownRemainingMs / 100)}|${Math.ceil(human.dashCooldownRemainingMs / 100)}|${Math.round(cpu.hp)}`;
+    const urgentSig = `${st.phase}|${st.roundNumber}|${human.kills}:${cpu.kills}|${Math.round(human.hp)}/${Math.round(human.shield)}/${Math.round(human.abilityShieldHp)}|${human.credits}|${human.selectedAmmo}:${human.ammoReserves.RICOCHET}:${human.ammoReserves.AREA}:${human.ammoReserves.STICKY}|${human.activeTankId}:${human.pendingTankId}:${human.abilityKind}:${human.abilityActiveRemainingMs > 0 ? 1 : 0}|${human.alive ? 1 : 0}`;
+    const hudSig = `${urgentSig}|${Math.ceil(st.remainingTimeMs / 1000)}|${Math.ceil(st.countdownRemainingMs / 1000)}|${Math.ceil(st.pauseRemainingMs / 100)}|${Math.ceil(human.laserCooldownRemainingMs / 100)}|${Math.ceil(human.dashCooldownRemainingMs / 100)}|${Math.ceil(human.abilityActiveRemainingMs / 100)}|${Math.ceil(human.abilityCooldownRemainingMs / 100)}|${Math.round(cpu.hp)}`;
 
     this.hudEmitAccumulatorMs += clampedDelta;
     const urgentChanged = urgentSig !== this.lastEmittedUrgentSignature;
@@ -276,12 +277,19 @@ export class LocalPvpTrainingService {
     this.simulation?.setHumanInput(input);
   }
 
-  public sendDash(): void {
-    this.simulation?.requestHumanDash();
+  public sendDash(hint?: PvpActionHintMessage): void {
+    this.simulation?.requestHumanDash(hint);
   }
 
-  public sendLaser(): void {
-    this.simulation?.requestHumanLaser();
+  public sendLaser(hint?: PvpActionHintMessage): void {
+    this.simulation?.requestHumanLaser(hint);
+  }
+
+  public sendAbility(hint?: PvpActionHintMessage): void {
+    if (!this.simulation) return;
+    if (this.simulation.requestHumanAbility(hint)) {
+      this.emitSnapshotFromSimulation(this.simulation.getFinalResult());
+    }
   }
 
   public selectAmmo(ammoType: PvpAmmoType): void {
@@ -338,9 +346,15 @@ export class LocalPvpTrainingService {
         respawnRemainingMs: p.respawnRemainingMs,
         spawnShieldRemainingMs: p.spawnShieldRemainingMs,
         dashCooldownRemainingMs: p.dashCooldownRemainingMs,
+        dashBurstRemainingMs: p.dashBurstRemainingMs,
         laserCooldownRemainingMs: p.laserCooldownRemainingMs,
         laserActiveRemainingMs: p.laserActiveRemainingMs,
         parryWindowRemainingMs: p.parryWindowRemainingMs,
+        abilityKind: p.abilityKind,
+        abilityActiveRemainingMs: p.abilityActiveRemainingMs,
+        abilityCooldownRemainingMs: p.abilityCooldownRemainingMs,
+        abilityShieldHp: Math.max(0, Math.round(p.abilityShieldHp)),
+        abilityShieldMaxHp: Math.max(0, Math.round(p.abilityShieldMaxHp)),
         kills: p.kills,
         deaths: p.deaths,
         parriesCount: p.parriesCount,

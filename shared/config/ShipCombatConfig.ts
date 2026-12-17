@@ -16,6 +16,16 @@ export interface ShipMeleeConfigSpec {
   readonly vfxDurationMs: number;
   readonly colorHex: string;
   readonly colorNumber: number;
+  /** Ventana exacta (ms) desde la activación del láser para devolver ataques enemigos si se taimea bien. */
+  readonly deflectWindowMs: number;
+  /** Alcance frontal efectivo para devolver proyectiles enemigos con el láser. */
+  readonly deflectRangePx: number;
+  /** Semi-ángulo frontal del arco de desvío láser. */
+  readonly deflectArcHalfAngleRad: number;
+  /** Multiplicador de velocidad al devolver un ataque enemigo. */
+  readonly deflectSpeedMultiplier: number;
+  /** Multiplicador de daño al devolver un ataque enemigo. */
+  readonly deflectDamageMultiplier: number;
 }
 
 export interface TacticalLauncherSpec {
@@ -58,7 +68,60 @@ export const SHIP_MELEE_CONFIG: ShipMeleeConfigSpec = {
   vfxDurationMs: 240,
   colorHex: '#22d3ee',
   colorNumber: 0x22d3ee,
+  deflectWindowMs: 165,
+  deflectRangePx: 142,
+  deflectArcHalfAngleRad: Math.PI * 0.42,
+  deflectSpeedMultiplier: 1.35,
+  deflectDamageMultiplier: 1.45,
 };
+
+/**
+ * Evalúa si un proyectil enemigo entrante se encuentra en la zona y dirección válidas
+ * para ser devuelto por el corte láser cuando el jugador taimea correctamente la ventana activa.
+ */
+export function canLaserDeflectIncomingProjectile(params: {
+  readonly playerX: number;
+  readonly playerY: number;
+  readonly aimAngleRad: number;
+  readonly shipRadius: number;
+  readonly projX: number;
+  readonly projY: number;
+  readonly projVx: number;
+  readonly projVy: number;
+  readonly projRadius: number;
+}): boolean {
+  const dx = params.projX - params.playerX;
+  const dy = params.projY - params.playerY;
+  const dist = Math.hypot(dx, dy);
+  const maxReach = SHIP_MELEE_CONFIG.deflectRangePx + params.projRadius;
+  if (!Number.isFinite(dist) || dist > maxReach) {
+    return false;
+  }
+
+  // Verificar orientación frontal (salvo impacto a quemarropa inminente)
+  if (dist > params.shipRadius + params.projRadius + 20) {
+    const angleToProj = Math.atan2(dy, dx);
+    let diff = angleToProj - params.aimAngleRad;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    if (Math.abs(diff) > SHIP_MELEE_CONFIG.deflectArcHalfAngleRad) {
+      return false;
+    }
+  }
+
+  // Verificar que el proyectil se aproxima hacia la nave (no alejándose tras pasarla)
+  const projSpeed = Math.hypot(params.projVx, params.projVy);
+  if (projSpeed > 1 && dist > 1) {
+    // Vector desde el proyectil hacia el jugador: (-dx/dist, -dy/dist)
+    const approachDot =
+      (params.projVx * -dx + params.projVy * -dy) / (projSpeed * dist);
+    if (approachDot < -0.15) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 export const TACTICAL_LAUNCHERS_CATALOG: Readonly<
   Record<TacticalLauncherKind, TacticalLauncherSpec>

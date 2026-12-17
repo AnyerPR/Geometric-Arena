@@ -32,6 +32,7 @@ export interface CpuDecisionOutput {
   readonly firing: boolean;
   readonly requestDash: boolean;
   readonly requestLaser: boolean;
+  readonly requestAbility: boolean;
   readonly selectAmmo: PvpAmmoType | null;
 }
 
@@ -60,6 +61,7 @@ export class PvpCpuAiController {
   private strafeTimerMs = 0;
   private dashDecisionCooldownMs = 0;
   private laserDecisionCooldownMs = 0;
+  private abilityDecisionCooldownMs = 0;
   private fireHesitationTimerMs = 0;
   private shopDecisionTimerMs = 0;
 
@@ -102,6 +104,7 @@ export class PvpCpuAiController {
       this.profile.minDashDecisionIntervalMs * 0.4
     );
     this.laserDecisionCooldownMs = 0;
+    this.abilityDecisionCooldownMs = 900;
     this.fireHesitationTimerMs = 0;
     this.shopDecisionTimerMs = 450;
     this.cachedMoveX = 0;
@@ -176,6 +179,7 @@ export class PvpCpuAiController {
         firing: false,
         requestDash: false,
         requestLaser: false,
+        requestAbility: false,
         selectAmmo: null,
       };
     }
@@ -190,6 +194,10 @@ export class PvpCpuAiController {
       0,
       this.laserDecisionCooldownMs - deltaMs
     );
+    this.abilityDecisionCooldownMs = Math.max(
+      0,
+      this.abilityDecisionCooldownMs - deltaMs
+    );
     this.fireHesitationTimerMs = Math.max(0, this.fireHesitationTimerMs - deltaMs);
 
     if (this.strafeTimerMs <= 0) {
@@ -200,6 +208,7 @@ export class PvpCpuAiController {
 
     let requestDash = false;
     let requestLaser = false;
+    let requestAbility = false;
     let selectAmmo: PvpAmmoType | null = null;
 
     // 0. Comprobación prioritaria de PARRY en cada tick para proyectiles muy cercanos
@@ -454,6 +463,47 @@ export class PvpCpuAiController {
         } else {
           this.cachedFiring = false;
         }
+        // 2e. Uso táctico de la habilidad especial del tanque ([ESPACIO])
+        if (
+          !requestLaser &&
+          self.abilityActiveRemainingMs <= 0 &&
+          self.abilityCooldownRemainingMs <= 0 &&
+          this.abilityDecisionCooldownMs <= 0
+        ) {
+          const triggerChance = isCompetitor ? 0.52 : 0.16;
+          let shouldTrigger = false;
+          switch (self.abilityKind) {
+            case 'KINETIC_IMPULSE':
+              shouldTrigger =
+                (distToOpp <= 320 && opponent.spawnShieldRemainingMs <= 0) ||
+                (threat !== null && selfLowHp);
+              break;
+            case 'DEVASTATOR_CANNON':
+              shouldTrigger =
+                hasClearLos &&
+                distToOpp >= 180 &&
+                distToOpp <= 840 &&
+                opponent.spawnShieldRemainingMs <= 150 &&
+                aimError <= 0.35;
+              break;
+            case 'KINETIC_OVERDRIVE':
+              shouldTrigger =
+                hasClearLos &&
+                distToOpp <= 720 &&
+                opponent.spawnShieldRemainingMs <= 150;
+              break;
+            case 'ENERGY_SHIELD':
+              shouldTrigger =
+                Boolean(threat) ||
+                selfLowHp ||
+                (distToOpp <= 380 && hasClearLos);
+              break;
+          }
+          if (shouldTrigger && this.rng() < triggerChance) {
+            requestAbility = true;
+            this.abilityDecisionCooldownMs = isCompetitor ? 1200 : 3800;
+          }
+        }
       }
     } else if (
       this.profile.fireHesitationExtraMs > 0 &&
@@ -469,6 +519,7 @@ export class PvpCpuAiController {
       firing: this.cachedFiring,
       requestDash,
       requestLaser,
+      requestAbility,
       selectAmmo,
     };
   }

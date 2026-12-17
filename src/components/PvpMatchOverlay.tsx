@@ -24,6 +24,7 @@ import {
   PVP_REWARDS,
   PVP_TANK_SPECS,
   formatPvpCountdownMs,
+  getPvpTankAbilitySpec,
   type PvpAmmoType,
   type PvpShopItemId,
 } from '../../shared/config/PvpConfig';
@@ -41,6 +42,7 @@ import {
   SciFiBar,
   SciFiButton,
   SciFiPanel,
+  SkillArtIcon,
 } from './SciFiUiKit';
 import { TankPreviewSvg } from './TankPreviewSvg';
 
@@ -122,6 +124,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     const activeTankId = localPlayer?.activeTankId ?? 'STANDARD';
     const localTankSpec = PVP_TANK_SPECS[activeTankId] ?? PVP_TANK_SPECS.STANDARD;
     const localTankEvolution = getPvpTankEvolutionSpec(activeTankId, true);
+    const localAbilitySpec = getPvpTankAbilitySpec(activeTankId);
 
     return (
       <div
@@ -265,7 +268,16 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
               size="sm"
               tone="mint"
               onClick={onToggleAudioMute}
-              aria-label={isAudioMuted ? 'Activar audio' : 'Silenciar audio'}
+              aria-label={
+                isAudioMuted
+                  ? 'Activar música (efectos activos)'
+                  : 'Silenciar música (efectos activos)'
+              }
+              title={
+                isAudioMuted
+                  ? 'Activar música de fondo (efectos de sonido activos)'
+                  : 'Silenciar solo música de fondo (efectos de sonido activos)'
+              }
             >
               {isAudioMuted ? (
                 <VolumeX className="w-4 h-4" />
@@ -444,8 +456,9 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                   )}
                 </div>
                 <div className="text-[11px] font-mono-tabular text-teal-200/85">
-                  Meta: {pvpSession.targetKills} bajas o 02:30 · Clic Der / E:
-                  Láser + Parry · [1-4]: Munición
+                  Meta: {pvpSession.targetKills} bajas o 02:30 · ESPACIO:{' '}
+                  {localAbilitySpec.name} · SHIFT: Dash · Clic Der / E: Láser +
+                  Parry · Rueda / [1-4]: Munición
                 </div>
               </SciFiPanel>
             )}
@@ -692,6 +705,11 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                     <span className="text-sky-300 font-bold">ESCUDO</span>
                     <span className="text-sky-100 font-bold">
                       {localPlayer.shield} / {localPlayer.maxShield}
+                      {localPlayer.abilityShieldHp > 0 && (
+                        <span className="text-emerald-300 ml-1">
+                          (+{localPlayer.abilityShieldHp})
+                        </span>
+                      )}
                     </span>
                   </div>
                   <SciFiBar
@@ -708,7 +726,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
               </div>
             </SciFiPanel>
 
-            {/* Centro: Selector rápido de los 4 tipos de munición */}
+            {/* Centro: Selector rápido de los 4 tipos de munición (Rueda del ratón / [1-4]) */}
             <SciFiPanel
               variant="hud"
               className="pointer-events-auto flex items-center gap-1.5 p-1.5"
@@ -730,7 +748,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                     disabled={unavailable}
                     onClick={() => onSelectAmmo?.(ammoId)}
                     data-testid={`pvp-ammo-btn-${ammoId.toLowerCase()}`}
-                    className={`px-2.5 py-1.5 rounded-lg border text-left font-mono-tabular transition-all cursor-pointer min-w-[68px] ${
+                    className={`px-2.5 py-1.5 rounded-lg border text-left font-mono-tabular transition-all cursor-pointer min-w-[66px] ${
                       isSelected
                         ? 'border-cyan-300 bg-cyan-900/65 text-white shadow-[0_0_12px_rgba(34,211,238,0.3)]'
                         : unavailable
@@ -748,15 +766,78 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                   </button>
                 );
               })}
+              <span
+                className="hidden sm:inline-flex flex-col items-center justify-center px-1.5 text-[9px] font-mono-tabular uppercase tracking-wider text-teal-300/75 leading-tight"
+                title="Usa la rueda del ratón para cambiar de munición"
+              >
+                <span>RUEDA</span>
+                <span className="text-cyan-300/80">BALAS</span>
+              </span>
             </SciFiPanel>
 
-            {/* Derecha: Estado de Láser/Parry e Impulso */}
+            {/* Derecha: Habilidad Especial [ESPACIO], Dash [SHIFT] y Láser/Parry [Clic Der / E] */}
             <SciFiPanel
               variant="hud"
-              className="hidden md:flex items-center gap-3 px-3.5 py-2.5 text-[11px] font-mono-tabular text-teal-200/85"
+              className="hidden md:flex items-center gap-2.5 px-3 py-2 text-[11px] font-mono-tabular text-teal-200/85"
             >
+              {/* Habilidad de Tanque [ESPACIO] */}
+              <div
+                className="flex items-center gap-2"
+                data-testid="pvp-ability-status"
+              >
+                <SkillArtIcon
+                  abilityKind={localPlayer.abilityKind}
+                  size={28}
+                  active={localPlayer.abilityActiveRemainingMs > 0}
+                  dimmed={
+                    localPlayer.abilityActiveRemainingMs <= 0 &&
+                    localPlayer.abilityCooldownRemainingMs > 0
+                  }
+                />
+                <div className="leading-tight">
+                  <div className="text-[9px] uppercase text-teal-300/85 font-bold">
+                    ESPACIO · {localAbilitySpec.shortLabel}
+                  </div>
+                  <div
+                    className={`text-[11px] font-extrabold ${
+                      localPlayer.abilityActiveRemainingMs > 0
+                        ? 'text-cyan-200 animate-pulse'
+                        : localPlayer.abilityCooldownRemainingMs <= 0
+                          ? 'text-emerald-300'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {localPlayer.abilityActiveRemainingMs > 0
+                      ? `ACTIVA ${(localPlayer.abilityActiveRemainingMs / 1000).toFixed(1)}s`
+                      : localPlayer.abilityCooldownRemainingMs <= 0
+                        ? 'LISTA'
+                        : `${(localPlayer.abilityCooldownRemainingMs / 1000).toFixed(1)}s`}
+                  </div>
+                </div>
+              </div>
+
+              <span className="text-teal-700">|</span>
+
+              {/* Dash [SHIFT] */}
               <span
-                className={`inline-flex items-center gap-1.5 font-bold ${
+                className={`inline-flex items-center gap-1 font-bold ${
+                  localPlayer.dashCooldownRemainingMs <= 0
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
+                }`}
+                data-testid="pvp-dash-status"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                {localPlayer.dashCooldownRemainingMs <= 0
+                  ? 'SHIFT · DASH'
+                  : `Dash ${(localPlayer.dashCooldownRemainingMs / 1000).toFixed(1)}s`}
+              </span>
+
+              <span className="text-teal-700">|</span>
+
+              {/* Láser + Parry [Clic Der / E] */}
+              <span
+                className={`inline-flex items-center gap-1 font-bold ${
                   localPlayer.laserCooldownRemainingMs <= 0
                     ? 'text-cyan-300'
                     : 'text-amber-300'
@@ -765,21 +846,8 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
               >
                 <Shield className="w-3.5 h-3.5" />
                 {localPlayer.laserCooldownRemainingMs <= 0
-                  ? 'CLIC DER / E · LÁSER + PARRY LISTO'
+                  ? 'CLIC DER / E · LÁSER'
                   : `Láser ${(localPlayer.laserCooldownRemainingMs / 1000).toFixed(1)}s`}
-              </span>
-              <span className="text-teal-700">·</span>
-              <span
-                className={`inline-flex items-center gap-1 font-bold ${
-                  localPlayer.dashCooldownRemainingMs <= 0
-                    ? 'text-emerald-300'
-                    : 'text-amber-300'
-                }`}
-              >
-                <Zap className="w-3.5 h-3.5" />
-                {localPlayer.dashCooldownRemainingMs <= 0
-                  ? 'ESPACIO Impulso LISTO'
-                  : `Impulso ${(localPlayer.dashCooldownRemainingMs / 1000).toFixed(1)}s`}
               </span>
             </SciFiPanel>
           </footer>

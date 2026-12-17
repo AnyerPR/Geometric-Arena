@@ -20,6 +20,7 @@ import {
   PVP_TARGET_KILLS,
   computePvpShipDerivedStats,
   isPointInPvpSafeZone,
+  type PvpActionHintMessage,
   type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
@@ -27,6 +28,7 @@ import {
   type PvpPhase,
   type PvpShopItemId,
   type PvpShopPurchaseResult,
+  type PvpTankAbilityKind,
   type PvpTankId,
   type PvpUpgradeTiers,
 } from '../config/PvpConfig';
@@ -71,11 +73,24 @@ export interface PvpEngineShip {
   respawnRemainingMs: number;
   spawnShieldRemainingMs: number;
   dashCooldownRemainingMs: number;
+  dashBurstRemainingMs: number;
+  dashDirX: number;
+  dashDirY: number;
   laserCooldownRemainingMs: number;
   laserActiveRemainingMs: number;
   parryWindowRemainingMs: number;
   laserAimAngle: number;
   laserMeleeHitApplied: boolean;
+  /** Habilidad especial de tanque activable con [ESPACIO]. */
+  abilityKind: PvpTankAbilityKind;
+  abilityActiveRemainingMs: number;
+  abilityCooldownRemainingMs: number;
+  abilityShieldHp: number;
+  abilityShieldMaxHp: number;
+  kineticBurstRemainingMs: number;
+  kineticBurstDirX: number;
+  kineticBurstDirY: number;
+  kineticHitApplied: boolean;
   kills: number;
   deaths: number;
   parriesCount: number;
@@ -120,6 +135,8 @@ export interface PvpEngineProjectile {
   remainingLifetimeMs: number;
   bouncesRemaining: number;
   deflected: boolean;
+  isDevastator: boolean;
+  blastRadius: number;
   stuck: boolean;
   stuckToSessionId: string;
   stuckOffsetX: number;
@@ -141,6 +158,7 @@ export interface PvpEngineTelemetry {
   readonly shotsFiredBySession: Readonly<Record<string, number>>;
   readonly hitsLandedBySession: Readonly<Record<string, number>>;
   readonly dashesBySession: Readonly<Record<string, number>>;
+  readonly abilitiesBySession: Readonly<Record<string, number>>;
   readonly laserSwingsBySession: Readonly<Record<string, number>>;
   readonly parriesBySession: Readonly<Record<string, number>>;
   readonly bouncesCount: number;
@@ -196,6 +214,7 @@ export class PvpMatchEngine {
   private readonly shotsFiredBySession: Record<string, number> = {};
   private readonly hitsLandedBySession: Record<string, number> = {};
   private readonly dashesBySession: Record<string, number> = {};
+  private readonly abilitiesBySession: Record<string, number> = {};
   private readonly laserSwingsBySession: Record<string, number> = {};
   private readonly parriesBySession: Record<string, number> = {};
   private bouncesCount = 0;
@@ -204,6 +223,19 @@ export class PvpMatchEngine {
   private stickyDetonationsCount = 0;
   private blockCollisionsBlocked = 0;
   private projectileBlockHits = 0;
+
+  // Buffers reutilizables para eliminar asignaciones por tick (cero jitter GC)
+  private readonly shipsScratch: PvpEngineShip[] = [];
+  private readonly toRemoveScratch: string[] = [];
+  private readonly singleTargetObstacle = [
+    { id: '', x: 0, y: 0, radius: PVP_PLAYER_RADIUS },
+  ];
+  private readonly effectiveMovementScratch = {
+    maxSpeed: 0,
+    acceleration: 0,
+    drag: 0,
+    hullTurnLerp: 0,
+  };
 
   constructor(matchId: string, callbacks: PvpMatchEngineCallbacks = {}) {
     this.matchId = matchId;
@@ -244,11 +276,23 @@ export class PvpMatchEngine {
       respawnRemainingMs: 0,
       spawnShieldRemainingMs: PVP_SPAWN_SHIELD_MS,
       dashCooldownRemainingMs: 0,
+      dashBurstRemainingMs: 0,
+      dashDirX: Math.cos(spawn.angle),
+      dashDirY: Math.sin(spawn.angle),
       laserCooldownRemainingMs: 0,
       laserActiveRemainingMs: 0,
       parryWindowRemainingMs: 0,
       laserAimAngle: spawn.angle,
       laserMeleeHitApplied: false,
+      abilityKind: derived.abilitySpec.kind,
+      abilityActiveRemainingMs: 0,
+      abilityCooldownRemainingMs: 0,
+      abilityShieldHp: 0,
+      abilityShieldMaxHp: 0,
+      kineticBurstRemainingMs: 0,
+      kineticBurstDirX: Math.cos(spawn.angle),
+      kineticBurstDirY: Math.sin(spawn.angle),
+      kineticHitApplied: false,
       kills: 0,
       deaths: 0,
       parriesCount: 0,
@@ -315,10 +359,18 @@ export class PvpMatchEngine {
       ship.respawnRemainingMs = 0;
       ship.spawnShieldRemainingMs = PVP_SPAWN_SHIELD_MS;
       ship.dashCooldownRemainingMs = 0;
+      ship.dashBurstRemainingMs = 0;
       ship.laserCooldownRemainingMs = 0;
       ship.laserActiveRemainingMs = 0;
       ship.parryWindowRemainingMs = 0;
       ship.laserMeleeHitApplied = false;
+      ship.abilityKind = ship.derived.abilitySpec.kind;
+      ship.abilityActiveRemainingMs = 0;
+      ship.abilityCooldownRemainingMs = 0;
+      ship.abilityShieldHp = 0;
+      ship.abilityShieldMaxHp = 0;
+      ship.kineticBurstRemainingMs = 0;
+      ship.kineticHitApplied = false;
       ship.kills = 0;
       ship.deaths = 0;
       ship.parriesCount = 0;
@@ -364,20 +416,41 @@ export class PvpMatchEngine {
     return true;
   }
 
-  public requestDash(sessionId: string): boolean {
+  public requestDash(
+    sessionId: string,
+    hint?: PvpActionHintMessage
+  ): boolean {
     if (this.phase !== 'IN_GAME') return false;
     const ship = this.ships.get(sessionId);
     const runtime = this.inputs.get(sessionId);
     if (!ship || !runtime || !ship.alive || ship.inSafeZone) return false;
     if (ship.dashCooldownRemainingMs > 0) return false;
 
-    const hasMove = Math.hypot(runtime.moveX, runtime.moveY) > 0.1;
-    const dirX = hasMove ? runtime.moveX : Math.cos(ship.aimAngle);
-    const dirY = hasMove ? runtime.moveY : Math.sin(ship.aimAngle);
-    const mag = Math.hypot(dirX, dirY) || 1;
+    const hintMoveX =
+      hint && typeof hint.moveX === 'number' && Number.isFinite(hint.moveX)
+        ? clamp(hint.moveX, -1, 1)
+        : runtime.moveX;
+    const hintMoveY =
+      hint && typeof hint.moveY === 'number' && Number.isFinite(hint.moveY)
+        ? clamp(hint.moveY, -1, 1)
+        : runtime.moveY;
+    const hintAim =
+      hint && typeof hint.aimAngle === 'number' && Number.isFinite(hint.aimAngle)
+        ? normalizeAngleRad(hint.aimAngle)
+        : ship.aimAngle;
 
-    ship.vx = (dirX / mag) * PVP_COMBAT_CONFIG.dashImpulseSpeed;
-    ship.vy = (dirY / mag) * PVP_COMBAT_CONFIG.dashImpulseSpeed;
+    const hasMove = Math.hypot(hintMoveX, hintMoveY) > 0.1;
+    const dirX = hasMove ? hintMoveX : Math.cos(hintAim);
+    const dirY = hasMove ? hintMoveY : Math.sin(hintAim);
+    const mag = Math.hypot(dirX, dirY) || 1;
+    const nx = dirX / mag;
+    const ny = dirY / mag;
+
+    ship.dashDirX = nx;
+    ship.dashDirY = ny;
+    ship.dashBurstRemainingMs = PVP_COMBAT_CONFIG.dashBurstDurationMs;
+    ship.vx = nx * PVP_COMBAT_CONFIG.dashImpulseSpeed;
+    ship.vy = ny * PVP_COMBAT_CONFIG.dashImpulseSpeed;
     ship.dashCooldownRemainingMs = ship.derived.dashCooldownMs;
 
     this.dashesBySession[sessionId] = (this.dashesBySession[sessionId] ?? 0) + 1;
@@ -387,18 +460,110 @@ export class PvpMatchEngine {
       x: ship.x,
       y: ship.y,
       actorSessionId: sessionId,
+      angle: Math.atan2(ny, nx),
     });
+    return true;
+  }
+
+  /**
+   * Activa la habilidad especial del tanque equipado con [ESPACIO]:
+   *  - STANDARD -> Impulso Cinético (KINETIC_IMPULSE)
+   *  - VANGUARD -> Cañón Devastador (DEVASTATOR_CANNON)
+   *  - STRIKER  -> Sobrecarga Cinética (KINETIC_OVERDRIVE)
+   *  - AEGIS    -> Escudo de Energía (ENERGY_SHIELD)
+   */
+  public requestAbility(
+    sessionId: string,
+    hint?: PvpActionHintMessage
+  ): boolean {
+    if (this.phase !== 'IN_GAME') return false;
+    const ship = this.ships.get(sessionId);
+    const runtime = this.inputs.get(sessionId);
+    if (!ship || !runtime || !ship.alive || ship.inSafeZone) return false;
+    if (ship.abilityActiveRemainingMs > 0 || ship.abilityCooldownRemainingMs > 0) {
+      return false;
+    }
+
+    if (hint) {
+      if (typeof hint.aimAngle === 'number' && Number.isFinite(hint.aimAngle)) {
+        const normalizedAim = normalizeAngleRad(hint.aimAngle);
+        runtime.aimAngle = normalizedAim;
+        ship.aimAngle = normalizedAim;
+      }
+      if (typeof hint.moveX === 'number' && Number.isFinite(hint.moveX)) {
+        runtime.moveX = clamp(hint.moveX, -1, 1);
+      }
+      if (typeof hint.moveY === 'number' && Number.isFinite(hint.moveY)) {
+        runtime.moveY = clamp(hint.moveY, -1, 1);
+      }
+    }
+
+    const spec = ship.derived.abilitySpec;
+    ship.abilityKind = spec.kind;
+    ship.abilityActiveRemainingMs = spec.durationMs;
+    ship.abilityShieldHp = 0;
+    ship.abilityShieldMaxHp = 0;
+    ship.kineticBurstRemainingMs = 0;
+    ship.kineticHitApplied = false;
+
+    if (spec.kind === 'KINETIC_IMPULSE') {
+      const hasMove = Math.hypot(runtime.moveX, runtime.moveY) > 0.1;
+      const dirX = hasMove ? runtime.moveX : Math.cos(ship.aimAngle);
+      const dirY = hasMove ? runtime.moveY : Math.sin(ship.aimAngle);
+      const mag = Math.hypot(dirX, dirY) || 1;
+      const nx = dirX / mag;
+      const ny = dirY / mag;
+      const burstSpeed = spec.impulseSpeedPxPerSec ?? 650;
+      ship.kineticBurstDirX = nx;
+      ship.kineticBurstDirY = ny;
+      ship.kineticBurstRemainingMs = spec.impulseBurstMs ?? 260;
+      ship.vx = nx * burstSpeed;
+      ship.vy = ny * burstSpeed;
+    } else if (spec.kind === 'ENERGY_SHIELD') {
+      const cap = spec.shieldCapacity ?? 80;
+      ship.abilityShieldHp = cap;
+      ship.abilityShieldMaxHp = cap;
+    }
+
+    this.abilitiesBySession[sessionId] =
+      (this.abilitiesBySession[sessionId] ?? 0) + 1;
+
+    this.onCombatEvent({
+      kind: 'ABILITY_ACTIVATE',
+      x: ship.x,
+      y: ship.y,
+      actorSessionId: sessionId,
+      angle: ship.aimAngle,
+      abilityKind: spec.kind,
+    });
+
+    if (spec.kind === 'KINETIC_IMPULSE') {
+      this.processKineticImpulseCollision(ship);
+    }
+
     return true;
   }
 
   /**
    * Activa el Láser de Combate Cuerpo a Cuerpo + Ventana de Parry de precisión.
    */
-  public requestLaser(sessionId: string): boolean {
+  public requestLaser(
+    sessionId: string,
+    hint?: PvpActionHintMessage
+  ): boolean {
     if (this.phase !== 'IN_GAME') return false;
     const ship = this.ships.get(sessionId);
     if (!ship || !ship.alive || ship.inSafeZone) return false;
     if (ship.laserCooldownRemainingMs > 0) return false;
+
+    if (hint && typeof hint.aimAngle === 'number' && Number.isFinite(hint.aimAngle)) {
+      const normalizedAim = normalizeAngleRad(hint.aimAngle);
+      ship.aimAngle = normalizedAim;
+      const runtime = this.inputs.get(sessionId);
+      if (runtime) {
+        runtime.aimAngle = normalizedAim;
+      }
+    }
 
     ship.laserActiveRemainingMs = PVP_LASER_PARRY_CONFIG.activeDurationMs;
     ship.parryWindowRemainingMs = ship.derived.parryWindowMs;
@@ -614,6 +779,7 @@ export class PvpMatchEngine {
       shotsFiredBySession: { ...this.shotsFiredBySession },
       hitsLandedBySession: { ...this.hitsLandedBySession },
       dashesBySession: { ...this.dashesBySession },
+      abilitiesBySession: { ...this.abilitiesBySession },
       laserSwingsBySession: { ...this.laserSwingsBySession },
       parriesBySession: { ...this.parriesBySession },
       bouncesCount: this.bouncesCount,
@@ -656,6 +822,14 @@ export class PvpMatchEngine {
     ship.activeTankId = ship.pendingTankId;
     ship.activeUpgrades = { ...ship.pendingUpgrades };
     ship.derived = computePvpShipDerivedStats(ship.activeTankId, ship.activeUpgrades);
+    ship.abilityKind = ship.derived.abilitySpec.kind;
+    ship.abilityActiveRemainingMs = 0;
+    ship.abilityCooldownRemainingMs = 0;
+    ship.abilityShieldHp = 0;
+    ship.abilityShieldMaxHp = 0;
+    ship.kineticBurstRemainingMs = 0;
+    ship.kineticHitApplied = false;
+    ship.dashBurstRemainingMs = 0;
     ship.maxHp = ship.derived.maxHp;
     ship.hp = ship.derived.maxHp;
     ship.maxShield = ship.derived.maxShield;
@@ -743,10 +917,17 @@ export class PvpMatchEngine {
       ship.respawnRemainingMs = 0;
       ship.spawnShieldRemainingMs = 0;
       ship.dashCooldownRemainingMs = 0;
+      ship.dashBurstRemainingMs = 0;
       ship.laserCooldownRemainingMs = 0;
       ship.laserActiveRemainingMs = 0;
       ship.parryWindowRemainingMs = 0;
       ship.laserMeleeHitApplied = false;
+      ship.abilityActiveRemainingMs = 0;
+      ship.abilityCooldownRemainingMs = 0;
+      ship.abilityShieldHp = 0;
+      ship.abilityShieldMaxHp = 0;
+      ship.kineticBurstRemainingMs = 0;
+      ship.kineticHitApplied = false;
 
       const rt = this.inputs.get(ship.sessionId);
       if (rt) {
@@ -783,10 +964,17 @@ export class PvpMatchEngine {
       ship.inSafeZone = false;
       ship.spawnShieldRemainingMs = PVP_SPAWN_SHIELD_MS;
       ship.dashCooldownRemainingMs = 0;
+      ship.dashBurstRemainingMs = 0;
       ship.laserCooldownRemainingMs = 0;
       ship.laserActiveRemainingMs = 0;
       ship.parryWindowRemainingMs = 0;
       ship.laserMeleeHitApplied = false;
+      ship.abilityActiveRemainingMs = 0;
+      ship.abilityCooldownRemainingMs = 0;
+      ship.abilityShieldHp = 0;
+      ship.abilityShieldMaxHp = 0;
+      ship.kineticBurstRemainingMs = 0;
+      ship.kineticHitApplied = false;
 
       this.onCombatEvent({
         kind: 'ROUND_RESUME',
@@ -798,9 +986,13 @@ export class PvpMatchEngine {
   }
 
   private stepShipsInCombat(deltaMs: number): void {
-    const shipsList = Array.from(this.ships.values());
+    const dtSec = deltaMs / 1000;
+    const shipsList = this.shipsScratch;
+    shipsList.length = 0;
+    this.ships.forEach((s) => shipsList.push(s));
 
-    for (const ship of shipsList) {
+    for (let i = 0; i < shipsList.length; i += 1) {
+      const ship = shipsList[i];
       const runtime = this.inputs.get(ship.sessionId);
       if (!runtime) continue;
 
@@ -838,6 +1030,29 @@ export class PvpMatchEngine {
         );
       }
 
+      // Ciclo de vida de la habilidad especial del tanque ([ESPACIO])
+      if (ship.abilityActiveRemainingMs > 0) {
+        ship.abilityActiveRemainingMs = Math.max(
+          0,
+          ship.abilityActiveRemainingMs - deltaMs
+        );
+        if (ship.abilityActiveRemainingMs <= 0.001) {
+          ship.abilityActiveRemainingMs = 0;
+          if (ship.alive && ship.abilityKind === 'DEVASTATOR_CANNON') {
+            this.fireDevastatorProjectile(ship);
+          }
+          ship.abilityShieldHp = 0;
+          ship.abilityShieldMaxHp = 0;
+          ship.kineticBurstRemainingMs = 0;
+          ship.abilityCooldownRemainingMs = ship.derived.abilityCooldownMs;
+        }
+      } else if (ship.abilityCooldownRemainingMs > 0) {
+        ship.abilityCooldownRemainingMs = Math.max(
+          0,
+          ship.abilityCooldownRemainingMs - deltaMs
+        );
+      }
+
       if (!ship.alive) continue;
 
       // Regeneración progresiva de escudo energético tras pausa sin recibir daño
@@ -855,39 +1070,105 @@ export class PvpMatchEngine {
       const prevX = ship.x;
       const prevY = ship.y;
 
-      const stepped = stepTankMovement(
-        {
-          x: ship.x,
-          y: ship.y,
-          vx: ship.vx,
-          vy: ship.vy,
-          hullRotation: ship.hullRotation,
-          aimAngle: ship.aimAngle,
-        },
-        {
-          moveX: runtime.moveX,
-          moveY: runtime.moveY,
-          aimAngle: runtime.aimAngle,
-        },
-        deltaMs,
-        {
-          movement: ship.derived.movement,
-          aimTurnLerp: PVP_AIM_TURN_LERP,
-          hullRadius: PVP_PLAYER_RADIUS,
-          worldWidth: PVP_ARENA_WIDTH,
-          worldHeight: PVP_ARENA_HEIGHT,
-        }
+      let candidateX: number;
+      let candidateY: number;
+      let candidateVx: number;
+      let candidateVy: number;
+      let nextHullRotation = ship.hullRotation;
+      let nextAimAngle = normalizeAngleRad(
+        ship.aimAngle +
+          shortestAngleDeltaRad(ship.aimAngle, runtime.aimAngle) *
+            (1 - Math.pow(1 - PVP_AIM_TURN_LERP, Math.max(0.25, deltaMs / 16.6667)))
       );
+
+      if (ship.dashBurstRemainingMs > 0) {
+        // Impulso sostenido del Dash [SHIFT]: se mantiene sobre maxSpeed durante 190ms
+        // pasando siempre por la física sólida de bloques (cero atravesamiento).
+        const burstFrac = clamp(
+          ship.dashBurstRemainingMs / PVP_COMBAT_CONFIG.dashBurstDurationMs,
+          0,
+          1
+        );
+        const burstSpeed =
+          PVP_COMBAT_CONFIG.dashImpulseSpeed * (0.82 + 0.18 * burstFrac);
+        candidateVx = ship.dashDirX * burstSpeed;
+        candidateVy = ship.dashDirY * burstSpeed;
+        candidateX = prevX + candidateVx * dtSec;
+        candidateY = prevY + candidateVy * dtSec;
+        const dashHeading = Math.atan2(ship.dashDirY, ship.dashDirX);
+        nextHullRotation = normalizeAngleRad(
+          ship.hullRotation +
+            shortestAngleDeltaRad(ship.hullRotation, dashHeading) * 0.45
+        );
+        ship.dashBurstRemainingMs = Math.max(0, ship.dashBurstRemainingMs - deltaMs);
+      } else if (ship.kineticBurstRemainingMs > 0) {
+        // Fase de embestida inicial de Impulso Cinético ([ESPACIO] en Chasis Base)
+        const burstSpeed = ship.derived.abilitySpec.impulseSpeedPxPerSec ?? 650;
+        candidateVx = ship.kineticBurstDirX * burstSpeed;
+        candidateVy = ship.kineticBurstDirY * burstSpeed;
+        candidateX = prevX + candidateVx * dtSec;
+        candidateY = prevY + candidateVy * dtSec;
+        const burstHeading = Math.atan2(
+          ship.kineticBurstDirY,
+          ship.kineticBurstDirX
+        );
+        nextHullRotation = normalizeAngleRad(
+          ship.hullRotation +
+            shortestAngleDeltaRad(ship.hullRotation, burstHeading) * 0.38
+        );
+        ship.kineticBurstRemainingMs = Math.max(
+          0,
+          ship.kineticBurstRemainingMs - deltaMs
+        );
+      } else {
+        const speedMult = this.getActiveSpeedMultiplier(ship);
+        const mov = this.effectiveMovementScratch;
+        mov.maxSpeed = ship.derived.movement.maxSpeed * speedMult;
+        mov.acceleration = ship.derived.movement.acceleration * speedMult;
+        mov.drag = ship.derived.movement.drag;
+        mov.hullTurnLerp = ship.derived.movement.hullTurnLerp;
+
+        const stepped = stepTankMovement(
+          {
+            x: ship.x,
+            y: ship.y,
+            vx: ship.vx,
+            vy: ship.vy,
+            hullRotation: ship.hullRotation,
+            aimAngle: ship.aimAngle,
+          },
+          {
+            moveX: runtime.moveX,
+            moveY: runtime.moveY,
+            aimAngle: runtime.aimAngle,
+          },
+          deltaMs,
+          {
+            movement: mov,
+            aimTurnLerp: PVP_AIM_TURN_LERP,
+            hullRadius: PVP_PLAYER_RADIUS,
+            worldWidth: PVP_ARENA_WIDTH,
+            worldHeight: PVP_ARENA_HEIGHT,
+          }
+        );
+
+        candidateX = stepped.x;
+        candidateY = stepped.y;
+        candidateVx = stepped.vx;
+        candidateVy = stepped.vy;
+        nextHullRotation = stepped.hullRotation;
+        nextAimAngle = stepped.aimAngle;
+      }
 
       // Física sólida compartida sin modificaciones
       const blockRes = resolveEntityAgainstSpaceBlocks(
         prevX,
         prevY,
-        stepped.x,
-        stepped.y,
+        candidateX,
+        candidateY,
         PVP_PLAYER_RADIUS,
-        stepped.vx,
-        stepped.vy,
+        candidateVx,
+        candidateVy,
         PVP_ARENA_COVER_BLOCKS,
         0,
         0
@@ -911,10 +1192,16 @@ export class PvpMatchEngine {
       ship.y = bounded.y;
       ship.vx = bounded.vx;
       ship.vy = bounded.vy;
-      ship.hullRotation = stepped.hullRotation;
-      ship.aimAngle = stepped.aimAngle;
+      ship.hullRotation = nextHullRotation;
+      ship.aimAngle = nextAimAngle;
       ship.lastProcessedInputSeq = runtime.seq;
       ship.inSafeZone = false;
+
+      // Impacto cinético si Impulso Cinético está activo en su ventana de embestida
+      if (ship.kineticBurstRemainingMs > 0 && !ship.kineticHitApplied) {
+        this.processKineticImpulseCollision(ship);
+        if ((this.phase as PvpPhase) !== 'IN_GAME') return;
+      }
 
       // Procesar parry activo y láser cuerpo a cuerpo
       if (ship.parryWindowRemainingMs > 0) {
@@ -925,8 +1212,11 @@ export class PvpMatchEngine {
         if ((this.phase as PvpPhase) !== 'IN_GAME') return;
       }
 
-      // Disparo de proyectiles (no disparar durante los primeros ms del golpe láser)
-      if (runtime.firing && runtime.fireCooldownMs <= 0) {
+      // Disparo de proyectiles (no disparar mientras carga el Cañón Devastador)
+      const isChargingDevastator =
+        ship.abilityActiveRemainingMs > 0 &&
+        ship.abilityKind === 'DEVASTATOR_CANNON';
+      if (runtime.firing && runtime.fireCooldownMs <= 0 && !isChargingDevastator) {
         this.spawnProjectileForShip(ship, runtime);
       }
     }
@@ -954,7 +1244,8 @@ export class PvpMatchEngine {
         b.x += sep.obstacleDeltaX;
         b.y += sep.obstacleDeltaY;
 
-        for (const s of [a, b]) {
+        for (let k = 0; k < 2; k += 1) {
+          const s = k === 0 ? a : b;
           const postBlock = resolveEntityAgainstSpaceBlocks(
             s.x,
             s.y,
@@ -983,6 +1274,147 @@ export class PvpMatchEngine {
         }
       }
     }
+  }
+
+  private getActiveSpeedMultiplier(ship: PvpEngineShip): number {
+    if (ship.abilityActiveRemainingMs <= 0) return 1;
+    if (
+      ship.abilityKind === 'KINETIC_IMPULSE' ||
+      ship.abilityKind === 'KINETIC_OVERDRIVE'
+    ) {
+      return ship.derived.abilitySpec.speedMultiplier ?? 1;
+    }
+    return 1;
+  }
+
+  private getActiveFireRateMultiplier(ship: PvpEngineShip): number {
+    if (
+      ship.abilityActiveRemainingMs > 0 &&
+      ship.abilityKind === 'KINETIC_OVERDRIVE'
+    ) {
+      return ship.derived.abilitySpec.fireRateMultiplier ?? 1;
+    }
+    return 1;
+  }
+
+  private processKineticImpulseCollision(attacker: PvpEngineShip): void {
+    if (this.phase !== 'IN_GAME' || !attacker.alive || attacker.kineticHitApplied) {
+      return;
+    }
+    const spec = attacker.derived.abilitySpec;
+    const hitRange = PVP_PLAYER_RADIUS * 2 + 64;
+    const knockback = spec.knockbackForcePxPerSec ?? 480;
+    const damage = Math.round(
+      (spec.collisionDamage ?? 22) * attacker.derived.damageMultiplier
+    );
+
+    this.ships.forEach((target) => {
+      if (attacker.kineticHitApplied) return;
+      if (target.sessionId === attacker.sessionId) return;
+      if (!target.alive || target.inSafeZone) return;
+
+      const dx = target.x - attacker.x;
+      const dy = target.y - attacker.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > hitRange) return;
+
+      const blocked = checkProjectileAgainstSpaceBlocks(
+        attacker.x,
+        attacker.y,
+        target.x,
+        target.y,
+        4,
+        PVP_ARENA_COVER_BLOCKS
+      );
+      if (blocked) return;
+
+      attacker.kineticHitApplied = true;
+      const dir = normalizeVector(dx, dy);
+      const nx = dir.length > 0.001 ? dir.x : attacker.kineticBurstDirX;
+      const ny = dir.length > 0.001 ? dir.y : attacker.kineticBurstDirY;
+      target.vx = nx * knockback;
+      target.vy = ny * knockback;
+
+      this.onCombatEvent({
+        kind: 'ABILITY_KINETIC_HIT',
+        x: target.x,
+        y: target.y,
+        actorSessionId: attacker.sessionId,
+        targetSessionId: target.sessionId,
+        damage,
+        angle: Math.atan2(ny, nx),
+        abilityKind: 'KINETIC_IMPULSE',
+      });
+
+      this.applyDamageToShip(attacker, target, damage, 'HIT');
+    });
+  }
+
+  private fireDevastatorProjectile(ship: PvpEngineShip): void {
+    if (this.phase !== 'IN_GAME' || !ship.alive || ship.inSafeZone) return;
+    const spec = ship.derived.abilitySpec;
+    const angle = ship.aimAngle;
+    const muzzleReach = PVP_COMBAT_CONFIG.muzzleOffsetPx + 14;
+    const muzzleX = clamp(
+      ship.x + Math.cos(angle) * muzzleReach,
+      18,
+      PVP_ARENA_WIDTH - 18
+    );
+    const muzzleY = clamp(
+      ship.y + Math.sin(angle) * muzzleReach,
+      18,
+      PVP_ARENA_HEIGHT - 18
+    );
+
+    const speed = spec.devastatorSpeed ?? 960;
+    const radius = spec.devastatorRadius ?? 15;
+    const damage = Math.round(
+      (spec.devastatorDamage ?? 58) * ship.derived.damageMultiplier
+    );
+    const blastRadius = spec.devastatorBlastRadius ?? 125;
+    const lifetimeMs = spec.devastatorLifetimeMs ?? 1850;
+
+    const id = `pp_dev_${++this.projectileCounter}`;
+    this.projectiles.set(id, {
+      id,
+      ownerSessionId: ship.sessionId,
+      slotIndex: ship.slotIndex,
+      ammoType: 'AREA',
+      x: muzzleX,
+      y: muzzleY,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      radius,
+      damage,
+      remainingLifetimeMs: lifetimeMs,
+      bouncesRemaining: 0,
+      deflected: false,
+      isDevastator: true,
+      blastRadius,
+      stuck: false,
+      stuckToSessionId: '',
+      stuckOffsetX: 0,
+      stuckOffsetY: 0,
+      stickyTimerMs: 0,
+    });
+
+    // Retroceso físico al disparar el Cañón Devastador
+    const recoil = spec.devastatorRecoilPxPerSec ?? 155;
+    ship.vx -= Math.cos(angle) * recoil;
+    ship.vy -= Math.sin(angle) * recoil;
+
+    this.shotsFiredBySession[ship.sessionId] =
+      (this.shotsFiredBySession[ship.sessionId] ?? 0) + 1;
+
+    this.onCombatEvent({
+      kind: 'ABILITY_DEVASTATOR_SHOT',
+      x: muzzleX,
+      y: muzzleY,
+      actorSessionId: ship.sessionId,
+      angle,
+      radius: blastRadius,
+      abilityKind: 'DEVASTATOR_CANNON',
+    });
   }
 
   private processParryDeflectionsForShip(ship: PvpEngineShip): void {
@@ -1143,9 +1575,13 @@ export class PvpMatchEngine {
       }
     }
 
+    const activeFireRateMult = this.getActiveFireRateMultiplier(ship);
     runtime.fireCooldownMs = Math.max(
-      110,
-      Math.round(ammoCfg.fireCooldownMs * ship.derived.fireCooldownMultiplier)
+      85,
+      Math.round(
+        (ammoCfg.fireCooldownMs * ship.derived.fireCooldownMultiplier) /
+          activeFireRateMult
+      )
     );
 
     const angle = ship.aimAngle;
@@ -1167,6 +1603,8 @@ export class PvpMatchEngine {
       remainingLifetimeMs: ammoCfg.lifetimeMs,
       bouncesRemaining: ammoCfg.maxBounces,
       deflected: false,
+      isDevastator: false,
+      blastRadius: ammoCfg.explosionRadius,
       stuck: false,
       stuckToSessionId: '',
       stuckOffsetX: 0,
@@ -1189,7 +1627,8 @@ export class PvpMatchEngine {
 
   private stepProjectiles(deltaMs: number): void {
     const dtSec = deltaMs / 1000;
-    const toRemove: string[] = [];
+    const toRemove = this.toRemoveScratch;
+    toRemove.length = 0;
 
     for (const [projId, proj] of this.projectiles.entries()) {
       if ((this.phase as PvpPhase) !== 'IN_GAME') {
@@ -1385,20 +1824,19 @@ export class PvpMatchEngine {
         if (candidate.sessionId === proj.ownerSessionId) return;
         if (!candidate.alive || candidate.inSafeZone) return;
 
+        const targetObj = this.singleTargetObstacle[0];
+        targetObj.id = candidate.sessionId;
+        targetObj.x = candidate.x;
+        targetObj.y = candidate.y;
+        targetObj.radius = PVP_PLAYER_RADIUS;
+
         const targetHit = checkProjectileAgainstSpaceBlocks(
           prevX,
           prevY,
           nextX,
           nextY,
           proj.radius,
-          [
-            {
-              id: candidate.sessionId,
-              x: candidate.x,
-              y: candidate.y,
-              radius: PVP_PLAYER_RADIUS,
-            },
-          ]
+          this.singleTargetObstacle
         );
         if (targetHit) {
           hitTarget = candidate;
@@ -1496,7 +1934,8 @@ export class PvpMatchEngine {
     cy: number
   ): void {
     const cfg = PVP_AMMO_CONFIGS.AREA;
-    const blastRadius = cfg.explosionRadius;
+    const blastRadius =
+      proj.blastRadius > 0 ? proj.blastRadius : cfg.explosionRadius;
     this.areaExplosionsCount += 1;
 
     this.onCombatEvent({
@@ -1506,6 +1945,7 @@ export class PvpMatchEngine {
       actorSessionId: proj.ownerSessionId,
       radius: blastRadius,
       ammoType: 'AREA',
+      abilityKind: proj.isDevastator ? 'DEVASTATOR_CANNON' : undefined,
     });
 
     if (this.phase !== 'IN_GAME') return;
@@ -1518,7 +1958,10 @@ export class PvpMatchEngine {
       if (isPointInPvpSafeZone(candidate.x, candidate.y)) return;
 
       const dist = Math.hypot(candidate.x - cx, candidate.y - cy);
-      const effectiveDist = Math.max(0, dist - PVP_PLAYER_RADIUS);
+      const effectiveDist = Math.max(
+        0,
+        dist - PVP_PLAYER_RADIUS - (proj.isDevastator ? proj.radius : 0)
+      );
       if (effectiveDist > blastRadius) return;
 
       const proximity = clamp(1 - effectiveDist / blastRadius, 0, 1);
@@ -1601,10 +2044,39 @@ export class PvpMatchEngine {
 
     let remainingDamage = Math.max(0, rawDamage);
     let shieldAbsorbed = 0;
+
+    // 1. Escudo de Energía activo de habilidad [ESPACIO] (Aegis) absorbe primero
+    if (
+      victim.abilityActiveRemainingMs > 0 &&
+      victim.abilityKind === 'ENERGY_SHIELD' &&
+      victim.abilityShieldHp > 0 &&
+      remainingDamage > 0
+    ) {
+      const abilityAbsorb = Math.min(victim.abilityShieldHp, remainingDamage);
+      victim.abilityShieldHp = Math.max(0, victim.abilityShieldHp - abilityAbsorb);
+      shieldAbsorbed += abilityAbsorb;
+      remainingDamage -= abilityAbsorb;
+      if (victim.abilityShieldHp <= 0) {
+        victim.abilityShieldHp = 0;
+        victim.abilityShieldMaxHp = 0;
+        victim.abilityActiveRemainingMs = 0;
+        victim.abilityCooldownRemainingMs = victim.derived.abilityCooldownMs;
+        this.onCombatEvent({
+          kind: 'ABILITY_SHIELD_BREAK',
+          x: victim.x,
+          y: victim.y,
+          actorSessionId: victim.sessionId,
+          abilityKind: 'ENERGY_SHIELD',
+        });
+      }
+    }
+
+    // 2. Escudo energético pasivo regenerable
     if (victim.shield > 0 && remainingDamage > 0) {
-      shieldAbsorbed = Math.min(victim.shield, remainingDamage);
-      victim.shield = Math.max(0, victim.shield - shieldAbsorbed);
-      remainingDamage -= shieldAbsorbed;
+      const passiveAbsorb = Math.min(victim.shield, remainingDamage);
+      victim.shield = Math.max(0, victim.shield - passiveAbsorb);
+      shieldAbsorbed += passiveAbsorb;
+      remainingDamage -= passiveAbsorb;
     }
 
     const nextHp = Math.max(0, Math.round(victim.hp - remainingDamage));

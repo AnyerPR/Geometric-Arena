@@ -32,7 +32,7 @@ export class OnlineAudioController {
     this.scene = scene;
     this.muted = initialMuted;
     if (this.scene.sound) {
-      this.scene.sound.mute = initialMuted;
+      this.scene.sound.mute = false;
     }
     this.bindAudioUnlockListeners();
   }
@@ -51,7 +51,13 @@ export class OnlineAudioController {
       return;
     }
     try {
-      this.scene.sound.mute = muted;
+      // Silenciar solo la música/ambiente; los efectos de sonido siempre permanecen activos
+      this.scene.sound.mute = false;
+      if (muted) {
+        this.stopAmbientLoop();
+      } else {
+        this.startAmbientLoop();
+      }
     } catch {
       // Ignorar si el SoundManager ya fue desmontado
     }
@@ -146,7 +152,7 @@ export class OnlineAudioController {
     nowMs: number,
     coolDurationSecFallback: number = 5.5
   ): void {
-    if (this.muted || !this.scene.sound) {
+    if (!this.scene.sound) {
       return;
     }
     this.unlockAudioIfNeeded();

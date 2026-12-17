@@ -3,11 +3,13 @@ import {
   EvolutionDefinitionSpec,
   GeometricHullSpec,
 } from '../game/types/GameTypes';
+import { applySkinPaletteToHullSpec } from '../game/systems/PlayerCosmeticStore';
 
 interface TankPreviewSvgProps {
   readonly evolution: EvolutionDefinitionSpec;
   readonly size?: number;
   readonly className?: string;
+  readonly skinId?: string | null;
 }
 
 export function hexNumberToCss(color: number): string {
@@ -97,8 +99,12 @@ export const TankPreviewSvg: React.FC<TankPreviewSvgProps> = ({
   evolution,
   size = 64,
   className = '',
+  skinId,
 }) => {
-  const hull = evolution.hull;
+  const hull =
+    skinId !== undefined
+      ? applySkinPaletteToHullSpec(evolution.hull, skinId)
+      : evolution.hull;
   const mounts = evolution.weaponLoadout.mounts;
   const visualStyle = hull.visualStyle ?? 'STANDARD';
   const armorLayers = hull.armorLayers ?? 0;

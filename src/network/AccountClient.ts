@@ -27,6 +27,10 @@ import {
   type PublicAccountProfile,
   type SoloProgressCheckpointPayload,
 } from '../../shared/config/AccountSchemaConfig';
+import type {
+  RankingCategory,
+  RankingResponseDto,
+} from '../../shared/config/CosmeticsAndRankingConfig';
 import { resolveColyseusEndpoints } from './ColyseusClient';
 
 export interface UsernameAvailabilityState {
@@ -1079,6 +1083,154 @@ export class AccountClientService {
 
   public dismissGuestMigrationPrompt(): void {
     this.updateSnapshot({ pendingGuestMigration: null });
+  }
+
+  public async fetchRanking(
+    category: RankingCategory = 'GLOBAL',
+    limit: number = 25
+  ): Promise<{
+    readonly ok: boolean;
+    readonly data: RankingResponseDto | null;
+    readonly message?: string;
+  }> {
+    const query = `/api/ranking?category=${encodeURIComponent(category)}&limit=${encodeURIComponent(String(limit))}`;
+    const res = await this.requestJson<RankingResponseDto>(query, {
+      method: 'GET',
+      requireAuth: this.snapshot.isAuthenticated,
+      allowSafeRetry: true,
+    });
+    if (!res.ok) {
+      return { ok: false, data: null, message: res.error.message };
+    }
+    return { ok: true, data: res.data };
+  }
+
+  public async purchaseShopItem(itemId: string): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para guardar compras en la nube.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      itemId: string;
+      alreadyOwned: boolean;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/shop/purchase', {
+      method: 'POST',
+      body: { itemId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      alreadyApplied: res.data.alreadyOwned,
+      message: res.data.message,
+    };
+  }
+
+  public async equipShopItem(itemId: string): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para equipar artículos en tu cuenta.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      itemId: string;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/shop/equip', {
+      method: 'POST',
+      body: { itemId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return { ok: true, message: res.data.message };
+  }
+
+  public async claimAchievement(
+    achievementId: string
+  ): Promise<AccountActionResult & { readonly estelasAwarded?: number }> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para reclamar logros en la nube.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      achievementId: string;
+      estelasAwarded: number;
+      alreadyClaimed: boolean;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/profile/claim-achievement', {
+      method: 'POST',
+      body: { achievementId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      alreadyApplied: res.data.alreadyClaimed,
+      estelasAwarded: res.data.estelasAwarded,
+      message: res.data.message,
+    };
   }
 }
 

@@ -4636,6 +4636,67 @@ export class ServerPlayerProgression {
   }
 
   /**
+   * Devuelve un proyectil enemigo cuando el jugador taimea bien el ataque de Corte Láser
+   * de su nave dentro de la ventana activa (`SHIP_MELEE_CONFIG.deflectWindowMs`).
+   */
+  public deflectEnemyProjectileWithLaser(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    proj: ProjectileSchema,
+    rt: ServerProjectileRuntime,
+    aimAngleRad: number
+  ): void {
+    const baseSpeed = Math.hypot(proj.vx, proj.vy) || 520;
+    const boostedSpeed = baseSpeed * 1.35;
+    const nx = Math.cos(aimAngleRad);
+    const ny = Math.sin(aimAngleRad);
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const pushOutDist = Math.max(
+      evo.hull.radius + rt.radius + 14,
+      Math.hypot(proj.x - player.x, proj.y - player.y)
+    );
+
+    proj.x = Math.round((player.x + nx * pushOutDist) * 10) / 10;
+    proj.y = Math.round((player.y + ny * pushOutDist) * 10) / 10;
+    proj.vx = Math.round(nx * boostedSpeed * 10) / 10;
+    proj.vy = Math.round(ny * boostedSpeed * 10) / 10;
+    proj.faction = 'PLAYER';
+    proj.ownerSessionId = player.sessionId;
+    proj.colorHex = '#fef08a';
+
+    rt.faction = 'PLAYER';
+    rt.ownerSessionId = player.sessionId;
+    rt.sourceName = `${player.name} (Láser)`;
+    rt.damage = Math.max(1, Math.round(rt.damage * 1.45));
+    rt.remainingLifetimeMs = Math.max(rt.remainingLifetimeMs, 1300);
+    rt.consumed = false;
+
+    player.parryPerfectCount += 1;
+    const playerRt = this.runtimeBySession.get(player.sessionId);
+    if (playerRt) {
+      playerRt.parryBannerRemainingMs = 750;
+    }
+
+    this.hooks.onPushEntitiesNear?.(
+      state,
+      proj.x,
+      proj.y,
+      110,
+      210,
+      0,
+      player
+    );
+    this.hooks.onCombatEvent({
+      kind: 'PARRY_PERFECT',
+      sessionId: player.sessionId,
+      x: proj.x,
+      y: proj.y,
+      radiusPx: 118,
+      colorHex: '#fef08a',
+    });
+  }
+
+  /**
    * Aplica reparación pasiva gradual (+1.5 %/s de `shipMaxHp`) a una nave acoplada en bahía
    * usando el delta real del servidor y un acumulador de punto flotante sin pérdidas de redondeo.
    * Funciona incluso si el piloto camina por cualquier otra instalación de la estación.

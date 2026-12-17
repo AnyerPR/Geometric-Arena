@@ -15,6 +15,7 @@ import {
   PVP_AMMO_CONFIGS,
   PVP_KILL_PAUSE_DURATION_MS,
   PVP_SHOP_CATALOG,
+  getPvpTankAbilitySpec,
   type PvpShopCategory,
   type PvpShopItemId,
   type PvpShopItemSpec,
@@ -27,6 +28,7 @@ import {
   SciFiBar,
   SciFiButton,
   SciFiPanel,
+  SkillArtIcon,
   TacticalPips,
 } from './SciFiUiKit';
 import { TankPreviewSvg } from './TankPreviewSvg';
@@ -260,6 +262,9 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
             const tankEvolution = isTank
               ? getPvpTankEvolutionSpec(item.tankId!, true)
               : null;
+            const tankAbility = isTank
+              ? getPvpTankAbilitySpec(item.tankId!)
+              : null;
 
             return (
               <div
@@ -308,6 +313,20 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
                   <p className="text-[11px] text-teal-200/80 leading-snug">
                     {item.description}
                   </p>
+
+                  {isTank && tankAbility && (
+                    <div className="flex items-center gap-2 rounded-lg border border-cyan-400/30 bg-[#051822]/90 px-2 py-1.5">
+                      <SkillArtIcon abilityKind={tankAbility.kind} size={24} />
+                      <div className="min-w-0 leading-tight">
+                        <div className="text-[10px] font-mono-tabular font-bold text-cyan-200 truncate">
+                          [ESPACIO] {tankAbility.name}
+                        </div>
+                        <div className="text-[10px] text-teal-200/75 line-clamp-2">
+                          {tankAbility.description}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {isAmmo && ammoCfg && (
                     <div className="flex items-center justify-between text-[10px] font-mono-tabular text-cyan-200/85 pt-1.5 border-t border-teal-500/20">

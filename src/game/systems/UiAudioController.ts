@@ -133,7 +133,7 @@ class UiAudioController {
   }
 
   public play(kind: UiSfxKind, volumeMultiplier: number = 1): void {
-    if (this.muted || typeof window === 'undefined' || typeof Audio === 'undefined') {
+    if (typeof window === 'undefined' || typeof Audio === 'undefined') {
       return;
     }
     const spec = SFX_SPEC_BY_KIND[kind];
@@ -152,7 +152,7 @@ class UiAudioController {
     try {
       audio.pause();
       audio.currentTime = 0;
-      audio.muted = this.muted;
+      audio.muted = false;
       audio.volume = Math.max(0, Math.min(1, spec.volume * volumeMultiplier));
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.catch === 'function') {
@@ -221,7 +221,6 @@ class UiAudioController {
 
     const handleDocumentClick = (event: MouseEvent) => {
       handleUserGestureUnlock();
-      if (this.muted) return;
 
       const rawTarget = event.target as HTMLElement | null;
       if (!rawTarget || typeof rawTarget.closest !== 'function') return;
@@ -314,7 +313,6 @@ class UiAudioController {
     };
 
     const handleDocumentPointerOver = (event: PointerEvent) => {
-      if (this.muted) return;
       if (event.pointerType === 'touch') return;
       const candidate = resolveHoverInteractiveTarget(event.target as HTMLElement | null);
       if (!candidate) {

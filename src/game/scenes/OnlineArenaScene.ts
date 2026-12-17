@@ -90,6 +90,10 @@ import { EnemyTankEntity } from '../entities/EnemyTankEntity';
 import { GroundEnemyEntity } from '../entities/GroundEnemyEntity';
 import { PilotEntity } from '../entities/PilotEntity';
 import { PlayerEntity } from '../entities/PlayerEntity';
+import {
+  applySkinPaletteToHullSpec,
+  playerCosmeticStore,
+} from '../systems/PlayerCosmeticStore';
 import { PolygonEntity } from '../entities/PolygonEntity';
 import { AimSystem } from '../systems/AimSystem';
 import { CameraSystem } from '../systems/CameraSystem';
@@ -570,7 +574,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.initialAudioMuted = muted;
     this.audioController?.setMuted(muted);
     if (this.sound) {
-      this.sound.mute = muted;
+      this.sound.mute = false;
     }
   }
 
@@ -2759,7 +2763,7 @@ export class OnlineArenaScene extends Phaser.Scene {
           event.y,
           event.angleRad ?? 0,
           event.radiusPx ?? SHIP_MELEE_CONFIG.rangePx,
-          eventColor,
+          isLocal ? playerCosmeticStore.getEquippedTrailColorNumber() : eventColor,
           now
         );
         if (isLocal) {
@@ -3685,7 +3689,12 @@ export class OnlineArenaScene extends Phaser.Scene {
         if (player.currentEvolutionId !== existing.appliedEvolutionId) {
           existing.appliedEvolutionId = player.currentEvolutionId;
           const evoDef = getEvolutionDefOrBase(player.currentEvolutionId);
-          existing.entity.applyEvolutionVisuals(evoDef, now);
+          existing.entity.applyEvolutionVisuals(
+            existing.isLocal
+              ? { ...evoDef, hull: applySkinPaletteToHullSpec(evoDef.hull) }
+              : evoDef,
+            now
+          );
         }
 
         if (player.damageSeq !== existing.lastDamageSeq) {
@@ -4520,11 +4529,14 @@ export class OnlineArenaScene extends Phaser.Scene {
       ? player.shipRotation
       : player.hullRotation;
 
+    const finalHullSpec = isLocal
+      ? applySkinPaletteToHullSpec(hullSpec)
+      : hullSpec;
     const entity = new PlayerEntity(
       this,
       player.sessionId,
       { x: shipInitialX, y: shipInitialY },
-      hullSpec,
+      finalHullSpec,
       evoDef.weaponLoadout.mounts
     );
     entity.setHullRotation(shipInitialRot);

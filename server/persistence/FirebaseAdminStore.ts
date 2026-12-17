@@ -183,6 +183,13 @@ export interface IAccountPersistenceStore {
     expectedKind: AuthActionTokenKind,
     nowMs: number
   ): Promise<StoredAuthActionToken | null>;
+
+  listRankingCandidates(maxRecords?: number): Promise<
+    Array<{
+      readonly account: PublicAccountProfile;
+      readonly progress: AccountProgressDocument;
+    }>
+  >;
 }
 
 const COLLECTIONS = {
@@ -449,6 +456,32 @@ export class InMemoryAccountPersistenceStore implements IAccountPersistenceStore
     const consumed: StoredAuthActionToken = { ...token, usedAtMs: nowMs };
     this.actionTokens.set(tokenHash, consumed);
     return { ...consumed };
+  }
+
+  public async listRankingCandidates(maxRecords: number = 150): Promise<
+    Array<{
+      readonly account: PublicAccountProfile;
+      readonly progress: AccountProgressDocument;
+    }>
+  > {
+    this.guardQuota();
+    const boundedMax = Math.max(1, Math.min(250, Math.floor(maxRecords)));
+    const results: Array<{
+      readonly account: PublicAccountProfile;
+      readonly progress: AccountProgressDocument;
+    }> = [];
+    for (const record of this.accounts.values()) {
+      const rawProgress = this.progressByAccountId.get(record.accountId);
+      const progress = rawProgress
+        ? normalizeAccountProgressDocument(deepClone(rawProgress), record.accountId)
+        : createInitialAccountProgress(record.accountId, record.createdAtMs);
+      results.push({
+        account: toPublicAccountProfile(record),
+        progress,
+      });
+      if (results.length >= boundedMax) break;
+    }
+    return results;
   }
 
   /** Utilidad para pruebas de reinicio de servidor / recuperación en otro dispositivo. */
@@ -883,6 +916,52 @@ export class FirestoreAdminPersistenceStore implements IAccountPersistenceStore 
         tx.update(ref, { usedAtMs: nowMs });
         return { ...token, usedAtMs: nowMs };
       });
+    } catch (err) {
+      this.wrapError(err);
+    }
+  }
+
+  public async listRankingCandidates(maxRecords: number = 120): Promise<
+    Array<{
+      readonly account: PublicAccountProfile;
+      readonly progress: AccountProgressDocument;
+    }>
+  > {
+    try {
+      const boundedMax = Math.max(1, Math.min(150, Math.floor(maxRecords)));
+      const [accountsSnap, progressSnap] = await Promise.all([
+        this.db.collection(COLLECTIONS.ACCOUNTS).limit(boundedMax).get(),
+        this.db.collection(COLLECTIONS.PROGRESS).limit(boundedMax).get(),
+      ]);
+
+      const progressMap = new Map<string, AccountProgressDocument>();
+      progressSnap.docs.forEach((doc) => {
+        progressMap.set(
+          doc.id,
+          normalizeAccountProgressDocument(
+            doc.data() as Partial<AccountProgressDocument>,
+            doc.id
+          )
+        );
+      });
+
+      const results: Array<{
+        readonly account: PublicAccountProfile;
+        readonly progress: AccountProgressDocument;
+      }> = [];
+      accountsSnap.docs.forEach((doc) => {
+        const rec = doc.data() as StoredAccountRecord;
+        if (!rec || !rec.accountId || !rec.username) return;
+        const progress =
+          progressMap.get(rec.accountId) ??
+          createInitialAccountProgress(rec.accountId, rec.createdAtMs || Date.now());
+        results.push({
+          account: toPublicAccountProfile(rec),
+          progress,
+        });
+      });
+
+      return results;
     } catch (err) {
       this.wrapError(err);
     }

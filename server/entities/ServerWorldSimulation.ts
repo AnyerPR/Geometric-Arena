@@ -13,6 +13,7 @@ import {
   STATION_PILOT_CONFIG,
 } from '../../shared/config/SpaceStationConfig';
 import {
+  canLaserDeflectIncomingProjectile,
   computeEffectiveStunEffect,
   SHIP_MELEE_CONFIG,
   TACTICAL_LAUNCHERS_CATALOG,
@@ -236,6 +237,10 @@ export class ServerWorldSimulation {
   private readonly enemyAI = new Map<string, EnemyAIStateRuntime>();
   private readonly enemySlowMultiplierById = new Map<string, number>();
   private readonly shipLauncherFireCooldownBySession = new Map<string, number>();
+  private readonly shipLaserDeflectWindowBySession = new Map<
+    string,
+    { remainingMs: number; aimAngle: number }
+  >();
   private readonly deployableRuntimeById = new Map<
     string,
     {
@@ -1201,6 +1206,29 @@ export class ServerWorldSimulation {
     const toRemoveProjectiles: string[] = [];
     const solidPolygonsForProj = this.buildSolidPolygonObstacles(state);
 
+    // Procesar ventanas activas de desvío por Corte Láser (si se taimea bien) antes del impacto
+    if (this.shipLaserDeflectWindowBySession.size > 0) {
+      for (const [sessionId, win] of Array.from(
+        this.shipLaserDeflectWindowBySession.entries()
+      )) {
+        const p = state.players.get(sessionId);
+        if (
+          !p ||
+          p.isDefeated ||
+          isPlayerProtectedFromExteriorThreat(state, p) ||
+          p.controlMode !== 'SHIP'
+        ) {
+          this.shipLaserDeflectWindowBySession.delete(sessionId);
+          continue;
+        }
+        this.processShipLaserDeflectionsForPlayer(state, p, win.aimAngle, progression);
+        win.remainingMs -= deltaMs;
+        if (win.remainingMs <= 0) {
+          this.shipLaserDeflectWindowBySession.delete(sessionId);
+        }
+      }
+    }
+
     state.projectiles.forEach((proj, projId) => {
       if (proj.faction === 'PILOT' || proj.faction === 'GROUND_ENEMY') {
         return;
@@ -1915,10 +1943,21 @@ export class ServerWorldSimulation {
     player.aimAngle = aimAngle;
     player.economy.shipMeleeCooldownRemainingMs = cfg.cooldownMs;
 
+    // Activar ventana exacta de desvío láser (debe taimearse con el proyectil entrante)
+    this.shipLaserDeflectWindowBySession.set(player.sessionId, {
+      remainingMs: cfg.deflectWindowMs,
+      aimAngle,
+    });
+
     const evo = getEvolutionDefinition(player.currentEvolutionId);
     const shipRadius = evo.hull.radius;
     const baseDamage = Math.round(cfg.damage * (1 + (player.level - 1) * 0.05));
-    let hitCount = 0;
+    let hitCount = this.processShipLaserDeflectionsForPlayer(
+      state,
+      player,
+      aimAngle,
+      progression
+    );
 
     // 1. Impacto contra enemigos espaciales exteriores
     const enemiesSnapshot: Array<{ id: string; enemy: EnemySchema }> = [];
@@ -2035,6 +2074,53 @@ export class ServerWorldSimulation {
     });
 
     return true;
+  }
+
+  private processShipLaserDeflectionsForPlayer(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    aimAngle: number,
+    progression: ServerPlayerProgression
+  ): number {
+    if (player.isDefeated || isPlayerProtectedFromExteriorThreat(state, player)) {
+      return 0;
+    }
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const shipRadius = evo.hull.radius;
+    let deflectedCount = 0;
+
+    state.projectiles.forEach((proj, projId) => {
+      if (proj.faction !== 'ENEMY') return;
+      const rt = progression.getProjectileRuntime(projId);
+      if (!rt || rt.consumed || rt.faction !== 'ENEMY') return;
+
+      const canDeflect = canLaserDeflectIncomingProjectile({
+        playerX: player.x,
+        playerY: player.y,
+        aimAngleRad: aimAngle,
+        shipRadius,
+        projX: proj.x,
+        projY: proj.y,
+        projVx: proj.vx,
+        projVy: proj.vy,
+        projRadius: rt.radius,
+      });
+      if (!canDeflect) return;
+      if (this.isShipSegmentBlockedByWall(state, player.x, player.y, proj.x, proj.y)) {
+        return;
+      }
+
+      progression.deflectEnemyProjectileWithLaser(
+        state,
+        player,
+        proj,
+        rt,
+        aimAngle
+      );
+      deflectedCount += 1;
+    });
+
+    return deflectedCount;
   }
 
   private launchStunGrenade(

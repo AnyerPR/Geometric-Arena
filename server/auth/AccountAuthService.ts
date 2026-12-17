@@ -35,6 +35,23 @@ import {
   PVP_REWARDS,
   type PvpPlayerOutcome,
 } from '../../shared/config/PvpConfig';
+import {
+  ACHIEVEMENTS_BY_ID,
+  COSMETIC_SHOP_ITEMS_BY_ID,
+  DEFAULT_BADGE_ID,
+  DEFAULT_SKIN_ID,
+  DEFAULT_TITLE_ID,
+  DEFAULT_TRAIL_ID,
+  buildAchievementRewardKey,
+  computeRankingScore,
+  evaluateAchievements,
+  extractProfileMetricsFromProgress,
+  resolveRankingTier,
+  type CosmeticShopItemSpec,
+  type RankingCategory,
+  type RankingEntryDto,
+  type RankingResponseDto,
+} from '../../shared/config/CosmeticsAndRankingConfig';
 import { resolveAegisRankForReputation } from '../../shared/config/StationMissionProgressionConfig';
 import {
   StoreError,
@@ -137,6 +154,8 @@ export class AccountAuthService {
   private readonly resetIpLimiter = new SlidingWindowRateLimiter(6, 60_000);
   private readonly usernameCheckLimiter = new SlidingWindowRateLimiter(45, 60_000);
   private readonly soloSaveLimiter = new SlidingWindowRateLimiter(12, 60_000);
+  private readonly shopActionLimiter = new SlidingWindowRateLimiter(30, 60_000);
+  private readonly rankingReadLimiter = new SlidingWindowRateLimiter(40, 60_000);
 
   constructor(options?: {
     readonly store?: IAccountPersistenceStore;
@@ -1298,6 +1317,421 @@ export class AccountAuthService {
       totalVictoryPoints: res.progress.pvp.victoryPoints,
       progress: res.progress,
     };
+  }
+
+  /**
+   * Obtiene el Ranking Global de pilotos sin exponer PII (sin correos, hashes ni tokens).
+   * Soporta categorías: GLOBAL, PVP y LEVEL.
+   */
+  public async getGlobalRanking(options: {
+    readonly category?: unknown;
+    readonly limit?: unknown;
+    readonly viewerAccountId?: string | null;
+    readonly clientIp?: string;
+  }): Promise<RankingResponseDto> {
+    const clientIp = options.clientIp ?? 'local';
+    if (!this.rankingReadLimiter.allow(clientIp)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas consultas al ranking. Espera unos segundos.'
+      );
+    }
+
+    const rawCat =
+      typeof options.category === 'string'
+        ? options.category.trim().toUpperCase()
+        : 'GLOBAL';
+    const category: RankingCategory =
+      rawCat === 'PVP' || rawCat === 'LEVEL' ? rawCat : 'GLOBAL';
+
+    const requestedLimit =
+      typeof options.limit === 'number' && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(50, Math.floor(options.limit)))
+        : 25;
+
+    try {
+      const candidates = await this.store.listRankingCandidates(150);
+      const unsorted: Array<Omit<RankingEntryDto, 'position'>> = candidates.map(
+        ({ account, progress }) => {
+          const metrics = extractProfileMetricsFromProgress(progress);
+          const rankingScore = computeRankingScore(metrics);
+          const tier = resolveRankingTier(rankingScore);
+          const claimedSet = new Set<string>(progress.appliedRewardIds);
+          const achievementsUnlockedCount = evaluateAchievements(
+            metrics,
+            claimedSet
+          ).filter((a) => a.unlocked).length;
+
+          return {
+            accountId: account.accountId,
+            username: account.username,
+            level: metrics.level,
+            rankingScore,
+            tierId: tier.id,
+            tierLabel: tier.label,
+            tierAccentHex: tier.accentHex,
+            pvpVictoryPoints: metrics.pvpVictoryPoints,
+            pvpWins: metrics.pvpWins,
+            pvpKills: metrics.pvpKills,
+            soloBestScore: metrics.soloBestScore,
+            totalEnemiesDefeated: metrics.totalEnemiesDefeated,
+            totalParries: metrics.totalParries,
+            equippedSkinId:
+              progress.station.equippedCosmeticId || DEFAULT_SKIN_ID,
+            equippedTitleId:
+              progress.station.equippedTitleId || DEFAULT_TITLE_ID,
+            equippedBadgeId:
+              progress.station.equippedBadgeId || DEFAULT_BADGE_ID,
+            achievementsUnlockedCount,
+          };
+        }
+      );
+
+      unsorted.sort((a, b) => {
+        if (category === 'PVP') {
+          if (b.pvpVictoryPoints !== a.pvpVictoryPoints) {
+            return b.pvpVictoryPoints - a.pvpVictoryPoints;
+          }
+          if (b.pvpWins !== a.pvpWins) return b.pvpWins - a.pvpWins;
+          if (b.pvpKills !== a.pvpKills) return b.pvpKills - a.pvpKills;
+          return b.rankingScore - a.rankingScore;
+        }
+        if (category === 'LEVEL') {
+          if (b.level !== a.level) return b.level - a.level;
+          if (b.soloBestScore !== a.soloBestScore) {
+            return b.soloBestScore - a.soloBestScore;
+          }
+          return b.rankingScore - a.rankingScore;
+        }
+        if (b.rankingScore !== a.rankingScore) {
+          return b.rankingScore - a.rankingScore;
+        }
+        if (b.pvpVictoryPoints !== a.pvpVictoryPoints) {
+          return b.pvpVictoryPoints - a.pvpVictoryPoints;
+        }
+        return b.level - a.level;
+      });
+
+      const ranked: RankingEntryDto[] = unsorted.map((item, idx) => ({
+        ...item,
+        position: idx + 1,
+      }));
+
+      const myRank = options.viewerAccountId
+        ? ranked.find((entry) => entry.accountId === options.viewerAccountId) ??
+          null
+        : null;
+
+      return {
+        ok: true,
+        category,
+        totalPlayers: ranked.length,
+        entries: ranked.slice(0, requestedLimit),
+        myRank,
+        updatedAtMs: Date.now(),
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  private static applyCosmeticEquipToStation(
+    station: AccountProgressDocument['station'],
+    item: CosmeticShopItemSpec
+  ): AccountProgressDocument['station'] {
+    if (item.category === 'SKIN') {
+      return { ...station, equippedCosmeticId: item.id };
+    }
+    if (item.category === 'TRAIL') {
+      return { ...station, equippedVisualDesignId: item.id };
+    }
+    if (item.category === 'TITLE') {
+      return { ...station, equippedTitleId: item.id };
+    }
+    return { ...station, equippedBadgeId: item.id };
+  }
+
+  private static hasUnlockedCosmeticInStation(
+    station: AccountProgressDocument['station'],
+    item: CosmeticShopItemSpec
+  ): boolean {
+    if (item.isDefaultFree) return true;
+    if (item.category === 'SKIN') {
+      return station.unlockedCosmetics.includes(item.id);
+    }
+    if (item.category === 'TRAIL') {
+      return station.unlockedVisualDesigns.includes(item.id);
+    }
+    if (item.category === 'TITLE') {
+      return station.unlockedTitles.includes(item.id);
+    }
+    return station.unlockedBadges.includes(item.id);
+  }
+
+  /**
+   * Compra autoritativa de una skin, estela láser, título o emblema en la Tienda del Menú.
+   * Valida saldo real de Estelas en servidor usando únicamente precios del catálogo compartido.
+   */
+  public async purchaseCosmeticItem(
+    accountId: string,
+    rawItemId: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly itemId: string;
+    readonly alreadyOwned: boolean;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas operaciones en la tienda. Espera unos segundos.'
+      );
+    }
+
+    const itemId = typeof rawItemId === 'string' ? rawItemId.trim() : '';
+    const item = COSMETIC_SHOP_ITEMS_BY_ID[itemId];
+    if (!item) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Artículo de tienda no válido.'
+      );
+    }
+
+    let alreadyOwned = false;
+    const nowMs = Date.now();
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const owned = AccountAuthService.hasUnlockedCosmeticInStation(
+            current.station,
+            item
+          );
+          if (owned) {
+            alreadyOwned = true;
+            return {
+              ...current,
+              updatedAtMs: nowMs,
+              station: AccountAuthService.applyCosmeticEquipToStation(
+                current.station,
+                item
+              ),
+            };
+          }
+
+          if (current.resources.estelas < item.priceEstelas) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `Estelas insuficientes (${current.resources.estelas}/${item.priceEstelas}). Gana Estelas en PVP Online o reclamando Logros.`
+            );
+          }
+
+          const nextStationBase = {
+            ...current.station,
+            unlockedCosmetics:
+              item.category === 'SKIN'
+                ? mergeUniqueStrings(current.station.unlockedCosmetics, [item.id], 60)
+                : current.station.unlockedCosmetics,
+            unlockedVisualDesigns:
+              item.category === 'TRAIL'
+                ? mergeUniqueStrings(
+                    current.station.unlockedVisualDesigns,
+                    [item.id],
+                    60
+                  )
+                : current.station.unlockedVisualDesigns,
+            unlockedTitles:
+              item.category === 'TITLE'
+                ? mergeUniqueStrings(current.station.unlockedTitles, [item.id], 60)
+                : current.station.unlockedTitles,
+            unlockedBadges:
+              item.category === 'BADGE'
+                ? mergeUniqueStrings(current.station.unlockedBadges, [item.id], 60)
+                : current.station.unlockedBadges,
+          };
+
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            resources: {
+              ...current.resources,
+              estelas: current.resources.estelas - item.priceEstelas,
+            },
+            station: AccountAuthService.applyCosmeticEquipToStation(
+              nextStationBase,
+              item
+            ),
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        itemId: item.id,
+        alreadyOwned,
+        progress,
+        message: alreadyOwned
+          ? `${item.name} ya estaba en tu colección y quedó equipado.`
+          : `¡${item.name} desbloqueado y equipado para Online y Offline!`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Equipa un cosmético previamente desbloqueado (o gratuito por defecto).
+   */
+  public async equipCosmeticItem(
+    accountId: string,
+    rawItemId: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly itemId: string;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas operaciones de equipamiento. Espera unos segundos.'
+      );
+    }
+
+    const itemId = typeof rawItemId === 'string' ? rawItemId.trim() : '';
+    const item = COSMETIC_SHOP_ITEMS_BY_ID[itemId];
+    if (!item) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Cosmético no válido.'
+      );
+    }
+
+    const nowMs = Date.now();
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          if (!AccountAuthService.hasUnlockedCosmeticInStation(current.station, item)) {
+            throw new AuthServiceError(
+              403,
+              'FORBIDDEN',
+              'Debes desbloquear este artículo en la Tienda antes de equiparlo.'
+            );
+          }
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            station: AccountAuthService.applyCosmeticEquipToStation(
+              current.station,
+              item
+            ),
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        itemId: item.id,
+        progress,
+        message: `${item.name} equipado para todos los modos.`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Reclama la recompensa en Estelas de un logro desbloqueado (idempotente por `achv:<id>`).
+   */
+  public async claimAchievementReward(
+    accountId: string,
+    rawAchievementId: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly achievementId: string;
+    readonly estelasAwarded: number;
+    readonly alreadyClaimed: boolean;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas solicitudes de logros. Espera unos segundos.'
+      );
+    }
+
+    const achievementId =
+      typeof rawAchievementId === 'string' ? rawAchievementId.trim() : '';
+    const def = ACHIEVEMENTS_BY_ID[achievementId];
+    if (!def) {
+      throw new AuthServiceError(400, 'INVALID_INPUT', 'Logro no válido.');
+    }
+
+    const rewardKey = buildAchievementRewardKey(def.id);
+    const nowMs = Date.now();
+    let alreadyClaimed = false;
+    let estelasAwarded = 0;
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          if (current.appliedRewardIds.includes(rewardKey)) {
+            alreadyClaimed = true;
+            return current;
+          }
+
+          const metrics = extractProfileMetricsFromProgress(current);
+          const currentVal = def.getCurrentValue(metrics);
+          if (currentVal < def.targetValue) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `Aún no completas "${def.title}" (${currentVal}/${def.targetValue}).`
+            );
+          }
+
+          estelasAwarded = def.rewardEstelas;
+          const nextRewards = [...current.appliedRewardIds, rewardKey].slice(
+            -MAX_APPLIED_REWARD_IDS
+          );
+
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            resources: {
+              ...current.resources,
+              estelas: current.resources.estelas + def.rewardEstelas,
+            },
+            appliedRewardIds: nextRewards,
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        achievementId: def.id,
+        estelasAwarded,
+        alreadyClaimed,
+        progress,
+        message: alreadyClaimed
+          ? 'La recompensa de este logro ya fue reclamada anteriormente.'
+          : `¡Logro "${def.title}" reclamado: +${estelasAwarded} Estelas!`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
   }
 
   private async issueSessionTokens(

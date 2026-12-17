@@ -3,14 +3,18 @@ import {
   PVP_ARENA_COVER_BLOCKS,
   PVP_ARENA_HEIGHT,
   PVP_ARENA_WIDTH,
+  PVP_COMBAT_CONFIG,
   PVP_PLAYER_RADIUS,
   computePvpShipDerivedStats,
+  type PvpTankAbilityKind,
   type PvpTankId,
   type PvpUpgradeTiers,
 } from '../../../shared/config/PvpConfig';
-import { clampCircleWithinRect } from '../../../shared/math/GeometryMath';
+import { clamp, clampCircleWithinRect } from '../../../shared/math/GeometryMath';
 import {
   lerpAngleRad,
+  normalizeAngleRad,
+  shortestAngleDeltaRad,
   stepTankMovement,
 } from '../../../shared/math/PlayerPhysicsMath';
 import { resolveEntityAgainstSpaceBlocks } from '../../../shared/math/SolidBlockPhysics';
@@ -31,6 +35,9 @@ export interface PvpPredictedPose {
   vy: number;
   hullRotation: number;
   aimAngle: number;
+  dashBurstRemainingMs?: number;
+  dashDirX?: number;
+  dashDirY?: number;
 }
 
 export interface PvpServerShipAuthority {
@@ -63,12 +70,29 @@ export interface PvpReconciliationMetrics {
 }
 
 const MAX_PENDING_INPUTS = 48;
-const HARD_SNAP_THRESHOLD_PX = 145;
+const HARD_SNAP_THRESHOLD_PX = 165;
 const MICRO_JITTER_DEADZONE_PX = 2.5;
-const LOCAL_SMOOTH_RATE = 13;
-const REMOTE_SMOOTH_RATE = 16;
-const REMOTE_VELOCITY_LEAD_SEC = 0.032;
-const PROJECTILE_BLEND_RATE = 18;
+const LOCAL_SMOOTH_RATE = 14;
+const REMOTE_SMOOTH_RATE = 19;
+const REMOTE_VELOCITY_LEAD_SEC = 0.02;
+const PROJECTILE_BLEND_RATE = 22;
+
+export function triggerLocalDashBurstPrediction(
+  pose: PvpPredictedPose,
+  moveX: number,
+  moveY: number,
+  aimAngle: number
+): void {
+  const hasMove = Math.hypot(moveX, moveY) > 0.1;
+  const dx = hasMove ? moveX : Math.cos(aimAngle);
+  const dy = hasMove ? moveY : Math.sin(aimAngle);
+  const mag = Math.hypot(dx, dy) || 1;
+  pose.dashDirX = dx / mag;
+  pose.dashDirY = dy / mag;
+  pose.dashBurstRemainingMs = PVP_COMBAT_CONFIG.dashBurstDurationMs;
+  pose.vx = pose.dashDirX * PVP_COMBAT_CONFIG.dashImpulseSpeed;
+  pose.vy = pose.dashDirY * PVP_COMBAT_CONFIG.dashImpulseSpeed;
+}
 
 /**
  * Ejecuta un paso determinista de movimiento PvP exactamente con las mismas reglas
@@ -84,33 +108,64 @@ export function stepPvpShipPhysicsLocal(
 ): void {
   const prevX = pose.x;
   const prevY = pose.y;
-  const stepped = stepTankMovement(
-    {
-      x: pose.x,
-      y: pose.y,
-      vx: pose.vx,
-      vy: pose.vy,
-      hullRotation: pose.hullRotation,
-      aimAngle: pose.aimAngle,
-    },
-    { moveX, moveY, aimAngle },
-    deltaMs,
-    {
-      movement,
-      aimTurnLerp: PVP_AIM_TURN_LERP,
-      hullRadius: PVP_PLAYER_RADIUS,
-      worldWidth: PVP_ARENA_WIDTH,
-      worldHeight: PVP_ARENA_HEIGHT,
-    }
-  );
+  let candidateX: number;
+  let candidateY: number;
+  let candidateVx: number;
+  let candidateVy: number;
+  let nextHullRotation = pose.hullRotation;
+
+  if ((pose.dashBurstRemainingMs ?? 0) > 0) {
+    const dtSec = deltaMs / 1000;
+    const rem = pose.dashBurstRemainingMs ?? 0;
+    const burstFrac = clamp(rem / PVP_COMBAT_CONFIG.dashBurstDurationMs, 0, 1);
+    const burstSpeed =
+      PVP_COMBAT_CONFIG.dashImpulseSpeed * (0.82 + 0.18 * burstFrac);
+    const dirX = pose.dashDirX ?? Math.cos(aimAngle);
+    const dirY = pose.dashDirY ?? Math.sin(aimAngle);
+    candidateVx = dirX * burstSpeed;
+    candidateVy = dirY * burstSpeed;
+    candidateX = prevX + candidateVx * dtSec;
+    candidateY = prevY + candidateVy * dtSec;
+    nextHullRotation = normalizeAngleRad(
+      pose.hullRotation +
+        shortestAngleDeltaRad(pose.hullRotation, Math.atan2(dirY, dirX)) * 0.45
+    );
+    pose.dashBurstRemainingMs = Math.max(0, rem - deltaMs);
+  } else {
+    const stepped = stepTankMovement(
+      {
+        x: pose.x,
+        y: pose.y,
+        vx: pose.vx,
+        vy: pose.vy,
+        hullRotation: pose.hullRotation,
+        aimAngle: pose.aimAngle,
+      },
+      { moveX, moveY, aimAngle },
+      deltaMs,
+      {
+        movement,
+        aimTurnLerp: PVP_AIM_TURN_LERP,
+        hullRadius: PVP_PLAYER_RADIUS,
+        worldWidth: PVP_ARENA_WIDTH,
+        worldHeight: PVP_ARENA_HEIGHT,
+      }
+    );
+    candidateX = stepped.x;
+    candidateY = stepped.y;
+    candidateVx = stepped.vx;
+    candidateVy = stepped.vy;
+    nextHullRotation = stepped.hullRotation;
+  }
+
   const blockRes = resolveEntityAgainstSpaceBlocks(
     prevX,
     prevY,
-    stepped.x,
-    stepped.y,
+    candidateX,
+    candidateY,
     PVP_PLAYER_RADIUS,
-    stepped.vx,
-    stepped.vy,
+    candidateVx,
+    candidateVy,
     PVP_ARENA_COVER_BLOCKS,
     0,
     0
@@ -128,19 +183,35 @@ export function stepPvpShipPhysicsLocal(
   pose.y = bounded.y;
   pose.vx = bounded.vx;
   pose.vy = bounded.vy;
-  pose.hullRotation = stepped.hullRotation;
+  pose.hullRotation = nextHullRotation;
   pose.aimAngle = aimAngle;
 }
 
 /**
- * Resuelve las estadísticas reales de movimiento de una nave PvP según tanque y mejora
- * de movilidad, eliminando el desajuste de predicción al comprar STRIKER o UPG_MOBILITY.
+ * Resuelve las estadísticas reales de movimiento de una nave PvP según tanque, mejora
+ * de movilidad y habilidad activa (`KINETIC_OVERDRIVE` / `KINETIC_IMPULSE`).
  */
 export function resolvePvpPredictionMovement(
   activeTankId: PvpTankId,
-  upgrades: PvpUpgradeTiers
+  upgrades: PvpUpgradeTiers,
+  activeAbilityKind?: PvpTankAbilityKind,
+  abilityActiveRemainingMs = 0
 ): MovementStatsConfig {
-  return computePvpShipDerivedStats(activeTankId, upgrades).movement;
+  const derived = computePvpShipDerivedStats(activeTankId, upgrades);
+  if (
+    abilityActiveRemainingMs > 0 &&
+    (activeAbilityKind === 'KINETIC_OVERDRIVE' ||
+      activeAbilityKind === 'KINETIC_IMPULSE')
+  ) {
+    const mult = derived.abilitySpec.speedMultiplier ?? 1;
+    return {
+      maxSpeed: Math.round(derived.movement.maxSpeed * mult),
+      acceleration: Math.round(derived.movement.acceleration * mult),
+      drag: derived.movement.drag,
+      hullTurnLerp: derived.movement.hullTurnLerp,
+    };
+  }
+  return derived.movement;
 }
 
 /**

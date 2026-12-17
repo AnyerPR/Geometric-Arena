@@ -1,5 +1,6 @@
 import {
   PVP_MATCH_DURATION_MS,
+  type PvpActionHintMessage,
   type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
@@ -46,6 +47,7 @@ export interface LocalPvpSimulationState {
 export interface LocalPvpTrainingTelemetry {
   readonly cpuShotsFired: number;
   readonly cpuDashesExecuted: number;
+  readonly cpuAbilitiesExecuted: number;
   readonly cpuLaserSwings: number;
   readonly cpuParries: number;
   readonly cpuHitsLanded: number;
@@ -150,6 +152,7 @@ export class LocalPvpCpuSimulation {
     return {
       cpuShotsFired: raw.shotsFiredBySession[PVP_LOCAL_CPU_SESSION_ID] ?? 0,
       cpuDashesExecuted: raw.dashesBySession[PVP_LOCAL_CPU_SESSION_ID] ?? 0,
+      cpuAbilitiesExecuted: raw.abilitiesBySession[PVP_LOCAL_CPU_SESSION_ID] ?? 0,
       cpuLaserSwings: raw.laserSwingsBySession[PVP_LOCAL_CPU_SESSION_ID] ?? 0,
       cpuParries: raw.parriesBySession[PVP_LOCAL_CPU_SESSION_ID] ?? 0,
       cpuHitsLanded: raw.hitsLandedBySession[PVP_LOCAL_CPU_SESSION_ID] ?? 0,
@@ -167,14 +170,20 @@ export class LocalPvpCpuSimulation {
     this.engine.setParticipantInput(PVP_LOCAL_HUMAN_SESSION_ID, input);
   }
 
-  public requestHumanDash(): boolean {
-    const ok = this.engine.requestDash(PVP_LOCAL_HUMAN_SESSION_ID);
+  public requestHumanDash(hint?: PvpActionHintMessage): boolean {
+    const ok = this.engine.requestDash(PVP_LOCAL_HUMAN_SESSION_ID, hint);
     this.syncPublicState();
     return ok;
   }
 
-  public requestHumanLaser(): boolean {
-    const ok = this.engine.requestLaser(PVP_LOCAL_HUMAN_SESSION_ID);
+  public requestHumanLaser(hint?: PvpActionHintMessage): boolean {
+    const ok = this.engine.requestLaser(PVP_LOCAL_HUMAN_SESSION_ID, hint);
+    this.syncPublicState();
+    return ok;
+  }
+
+  public requestHumanAbility(hint?: PvpActionHintMessage): boolean {
+    const ok = this.engine.requestAbility(PVP_LOCAL_HUMAN_SESSION_ID, hint);
     this.syncPublicState();
     return ok;
   }
@@ -226,11 +235,25 @@ export class LocalPvpCpuSimulation {
       if (decision.requestLaser) {
         // Actualizar aimAngle justo antes de activar el láser/parry para reflejar dirección exacta
         cpu.aimAngle = decision.aimAngle;
-        this.engine.requestLaser(PVP_LOCAL_CPU_SESSION_ID);
+        this.engine.requestLaser(PVP_LOCAL_CPU_SESSION_ID, {
+          aimAngle: decision.aimAngle,
+        });
       }
 
       if (decision.requestDash) {
-        this.engine.requestDash(PVP_LOCAL_CPU_SESSION_ID);
+        this.engine.requestDash(PVP_LOCAL_CPU_SESSION_ID, {
+          moveX: decision.moveX,
+          moveY: decision.moveY,
+          aimAngle: decision.aimAngle,
+        });
+      }
+
+      if (decision.requestAbility) {
+        this.engine.requestAbility(PVP_LOCAL_CPU_SESSION_ID, {
+          moveX: decision.moveX,
+          moveY: decision.moveY,
+          aimAngle: decision.aimAngle,
+        });
       }
     } else if (this.engine.phase === 'ROUND_PAUSE') {
       // La CPU también compra mejoras y munición en la pausa de 7 s con sus propios créditos

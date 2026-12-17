@@ -10,6 +10,7 @@ import {
   PVP_ROOM_NAME,
   PVP_SERVER_MESSAGES,
   PVP_TARGET_KILLS,
+  type PvpActionHintMessage,
   type PvpAmmoType,
   type PvpClientInputMessage,
   type PvpCombatEventPayload,
@@ -17,6 +18,7 @@ import {
   type PvpPhase,
   type PvpShopItemId,
   type PvpShopPurchaseResult,
+  type PvpTankAbilityKind,
   type PvpTankId,
   type PvpUpgradeTiers,
 } from '../../shared/config/PvpConfig';
@@ -41,9 +43,15 @@ export interface PvpPlayerSnapshot {
   readonly respawnRemainingMs: number;
   readonly spawnShieldRemainingMs: number;
   readonly dashCooldownRemainingMs: number;
+  readonly dashBurstRemainingMs: number;
   readonly laserCooldownRemainingMs: number;
   readonly laserActiveRemainingMs: number;
   readonly parryWindowRemainingMs: number;
+  readonly abilityKind: PvpTankAbilityKind;
+  readonly abilityActiveRemainingMs: number;
+  readonly abilityCooldownRemainingMs: number;
+  readonly abilityShieldHp: number;
+  readonly abilityShieldMaxHp: number;
   readonly kills: number;
   readonly deaths: number;
   readonly parriesCount: number;
@@ -102,9 +110,15 @@ interface RawPvpPlayer {
   respawnRemainingMs?: number;
   spawnShieldRemainingMs?: number;
   dashCooldownRemainingMs?: number;
+  dashBurstRemainingMs?: number;
   laserCooldownRemainingMs?: number;
   laserActiveRemainingMs?: number;
   parryWindowRemainingMs?: number;
+  abilityKind?: string;
+  abilityActiveRemainingMs?: number;
+  abilityCooldownRemainingMs?: number;
+  abilityShieldHp?: number;
+  abilityShieldMaxHp?: number;
   kills?: number;
   deaths?: number;
   parriesCount?: number;
@@ -209,6 +223,18 @@ function parseAmmo(raw: unknown): PvpAmmoType {
     return raw as PvpAmmoType;
   }
   return 'NORMAL';
+}
+
+function parseAbilityKind(raw: unknown): PvpTankAbilityKind {
+  if (
+    raw === 'KINETIC_IMPULSE' ||
+    raw === 'DEVASTATOR_CANNON' ||
+    raw === 'KINETIC_OVERDRIVE' ||
+    raw === 'ENERGY_SHIELD'
+  ) {
+    return raw;
+  }
+  return 'KINETIC_IMPULSE';
 }
 
 function parseOwnedTanks(csv: unknown): PvpTankId[] {
@@ -362,8 +388,8 @@ export class PvpClientService {
         let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
 
         st.players?.forEach?.((p, sid) => {
-          urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
-          periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}`;
+          urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
+          periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
         });
 
         const hudSig = urgentSig + periodicExtra;
@@ -403,9 +429,18 @@ export class PvpClientService {
             respawnRemainingMs: Number(p.respawnRemainingMs ?? 0),
             spawnShieldRemainingMs: Number(p.spawnShieldRemainingMs ?? 0),
             dashCooldownRemainingMs: Number(p.dashCooldownRemainingMs ?? 0),
+            dashBurstRemainingMs: Number(p.dashBurstRemainingMs ?? 0),
             laserCooldownRemainingMs: Number(p.laserCooldownRemainingMs ?? 0),
             laserActiveRemainingMs: Number(p.laserActiveRemainingMs ?? 0),
             parryWindowRemainingMs: Number(p.parryWindowRemainingMs ?? 0),
+            abilityKind: parseAbilityKind(p.abilityKind),
+            abilityActiveRemainingMs: Number(p.abilityActiveRemainingMs ?? 0),
+            abilityCooldownRemainingMs: Number(p.abilityCooldownRemainingMs ?? 0),
+            abilityShieldHp: Math.max(0, Math.round(Number(p.abilityShieldHp ?? 0))),
+            abilityShieldMaxHp: Math.max(
+              0,
+              Math.round(Number(p.abilityShieldMaxHp ?? 0))
+            ),
             kills: Number(p.kills ?? 0),
             deaths: Number(p.deaths ?? 0),
             parriesCount: Number(p.parriesCount ?? 0),
@@ -547,19 +582,28 @@ export class PvpClientService {
     }
   }
 
-  public sendDash(): void {
+  public sendDash(hint?: PvpActionHintMessage): void {
     if (!this.activeRoom) return;
     try {
-      this.activeRoom.send(PVP_CLIENT_MESSAGES.DASH, {});
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.DASH, hint ?? {});
     } catch {
       // Ignorar si el socket ya cerró
     }
   }
 
-  public sendLaser(): void {
+  public sendLaser(hint?: PvpActionHintMessage): void {
     if (!this.activeRoom) return;
     try {
-      this.activeRoom.send(PVP_CLIENT_MESSAGES.LASER, {});
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.LASER, hint ?? {});
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public sendAbility(hint?: PvpActionHintMessage): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.ABILITY, hint ?? {});
     } catch {
       // Ignorar si el socket ya cerró
     }
