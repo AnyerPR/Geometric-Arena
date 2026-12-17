@@ -6,7 +6,8 @@ import {
 import { SAFE_ZONE_PAVER_TEXTURES } from '../game/config/SafeZoneConfig';
 import {
   BOSS_CREST_ICON_URL,
-  UI_CHROME_ASSETS,
+  getSciFiButtonCssVars,
+  resolvePublicAssetUrl,
 } from '../game/config/UiAssetsConfig';
 import {
   GreenBadgeIcon,
@@ -95,14 +96,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
     <main
       aria-label="Menú Principal de Geometric Arena"
       className="pointer-events-auto fixed inset-0 z-30 flex flex-col justify-between overflow-y-auto touch-scroll-y bg-[#030b0e] text-slate-100 select-none"
-      style={
-        {
-          '--scifi-btn-normal': `url("${UI_CHROME_ASSETS.BUTTON_NORMAL}")`,
-          '--scifi-btn-hover': `url("${UI_CHROME_ASSETS.BUTTON_HOVER}")`,
-          '--scifi-btn-active': `url("${UI_CHROME_ASSETS.BUTTON_ACTIVE}")`,
-          '--scifi-btn-disable': `url("${UI_CHROME_ASSETS.BUTTON_DISABLE}")`,
-        } as React.CSSProperties
-      }
+      style={getSciFiButtonCssVars() as unknown as React.CSSProperties}
     >
       {/* Fondo geométrico espacial reutilizando la textura PBR de Zona Segura y la retícula táctica de la arena */}
       <div
@@ -112,7 +106,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
         <div
           className="absolute inset-0 opacity-[0.07] mix-blend-screen bg-repeat"
           style={{
-            backgroundImage: `url("${SAFE_ZONE_PAVER_TEXTURES.BASECOLOR.url}")`,
+            backgroundImage: `url("${resolvePublicAssetUrl(SAFE_ZONE_PAVER_TEXTURES.BASECOLOR.url)}")`,
             backgroundSize: '360px 360px',
           }}
         />

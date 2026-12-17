@@ -1,10 +1,13 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   getAuxiliarySkillIconSpec,
+  getSciFiButtonCssVars,
   getSpecialAbilityIconSpec,
   GREEN_PACK_BADGE_ICONS,
   GREEN_PACK_CHROME_ASSETS,
   GreenBadgeIconName,
+  preloadSciFiButtonSprites,
+  resolvePublicAssetUrl,
   UI_CHROME_ASSETS,
   UI_ICON_ASSETS,
   UiIconName,
@@ -31,7 +34,7 @@ export const UiIcon: React.FC<UiIconProps> = ({
 }) => {
   return (
     <img
-      src={UI_ICON_ASSETS[name]}
+      src={resolvePublicAssetUrl(UI_ICON_ASSETS[name])}
       alt={alt}
       aria-hidden={alt === ''}
       data-ui-hover="true"
@@ -87,7 +90,7 @@ export const GreenBadgeIcon: React.FC<GreenBadgeIconProps> = ({
 }) => {
   return (
     <img
-      src={GREEN_PACK_BADGE_ICONS[name]}
+      src={resolvePublicAssetUrl(GREEN_PACK_BADGE_ICONS[name])}
       alt={alt}
       aria-hidden={alt === ''}
       data-ui-hover="true"
@@ -171,7 +174,7 @@ export const TacticalPips: React.FC<TacticalPipsProps> = ({
         return (
           <img
             key={idx}
-            src={isActive ? activeSrc : inactiveSrc}
+            src={resolvePublicAssetUrl(isActive ? activeSrc : inactiveSrc)}
             alt=""
             aria-hidden="true"
             referrerPolicy="no-referrer"
@@ -243,7 +246,7 @@ export const SciFiSwitch: React.FC<SciFiSwitchProps> = ({
         aria-hidden="true"
         className="relative inline-flex items-center shrink-0 w-[44px] h-[23px] rounded-full transition-all duration-150"
         style={{
-          backgroundImage: `url("${GREEN_PACK_CHROME_ASSETS.SWITCH_TRACK_ROUND}")`,
+          backgroundImage: `url("${resolvePublicAssetUrl(GREEN_PACK_CHROME_ASSETS.SWITCH_TRACK_ROUND)}")`,
           backgroundSize: '100% 100%',
           filter: checked
             ? 'saturate(1.15) brightness(0.92) drop-shadow(0 0 6px rgba(52,211,153,0.4))'
@@ -251,7 +254,7 @@ export const SciFiSwitch: React.FC<SciFiSwitchProps> = ({
         }}
       >
         <img
-          src={GREEN_PACK_CHROME_ASSETS.SWITCH_THUMB_ROUND}
+          src={resolvePublicAssetUrl(GREEN_PACK_CHROME_ASSETS.SWITCH_THUMB_ROUND)}
           alt=""
           referrerPolicy="no-referrer"
           draggable={false}
@@ -328,7 +331,7 @@ export const SkillArtIcon: React.FC<SkillArtIconProps> = ({
       }}
     >
       <img
-        src={spec.url}
+        src={resolvePublicAssetUrl(spec.url)}
         alt={alt}
         aria-hidden={alt === ''}
         referrerPolicy="no-referrer"
@@ -375,7 +378,7 @@ export const SciFiPanel: React.FC<SciFiPanelProps> = ({
         borderStyle: 'solid',
         borderWidth: isModal ? '2px' : '1.5px',
         borderColor: 'transparent',
-        borderImageSource: `url("${frameUrl}")`,
+        borderImageSource: `url("${resolvePublicAssetUrl(frameUrl)}")`,
         borderImageSlice: isModal ? '44 fill' : '38 fill',
         borderImageWidth: isModal ? '24px' : '15px',
         borderImageRepeat: 'stretch',
@@ -429,6 +432,12 @@ export const SciFiButton: React.FC<SciFiButtonProps> = ({
             ? 'hue-rotate(-175deg) saturate(1.35) brightness(1.02)'
             : undefined;
 
+  useEffect(() => {
+    preloadSciFiButtonSprites();
+  }, []);
+
+  const buttonSpriteVars = getSciFiButtonCssVars();
+
   return (
     <button
       type="button"
@@ -437,6 +446,7 @@ export const SciFiButton: React.FC<SciFiButtonProps> = ({
         active ? 'scifi-btn--active text-emerald-100' : 'text-teal-50'
       } ${disabled ? 'text-slate-400' : ''} ${sizeClass} ${className}`}
       style={{
+        ...(buttonSpriteVars as unknown as React.CSSProperties),
         ...(toneFilter
           ? ({ '--scifi-btn-filter': toneFilter } as React.CSSProperties)
           : {}),
@@ -499,7 +509,7 @@ export const SciFiCheckbox: React.FC<SciFiCheckboxProps> = ({
         )}
       </div>
       <img
-        src={spriteUrl}
+        src={resolvePublicAssetUrl(spriteUrl)}
         alt=""
         aria-hidden="true"
         referrerPolicy="no-referrer"
@@ -547,7 +557,7 @@ export const SciFiBar: React.FC<SciFiBarProps> = ({
           width: `${clamped}%`,
           ...(useMintSpriteFill
             ? {
-                backgroundImage: `url("${GREEN_PACK_CHROME_ASSETS.BAR_FILL_GREEN}"), linear-gradient(90deg, #10b981 0%, #34d399 65%, #a7f3d0 100%)`,
+                backgroundImage: `url("${resolvePublicAssetUrl(GREEN_PACK_CHROME_ASSETS.BAR_FILL_GREEN)}"), linear-gradient(90deg, #10b981 0%, #34d399 65%, #a7f3d0 100%)`,
                 backgroundSize: '100% 100%',
                 backgroundBlendMode: 'soft-light',
                 boxShadow: '0 0 10px rgba(52, 211, 153, 0.5)',
@@ -568,7 +578,7 @@ export const SciFiBar: React.FC<SciFiBarProps> = ({
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 opacity-35 mix-blend-overlay"
           style={{
-            backgroundImage: `url("${GREEN_PACK_CHROME_ASSETS.BAR_SEGMENTED_TRACK}")`,
+            backgroundImage: `url("${resolvePublicAssetUrl(GREEN_PACK_CHROME_ASSETS.BAR_SEGMENTED_TRACK)}")`,
             backgroundSize: '100% 100%',
           }}
         />

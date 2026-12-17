@@ -1,0 +1,445 @@
+import {
+  PVP_AIM_TURN_LERP,
+  PVP_ARENA_COVER_BLOCKS,
+  PVP_ARENA_HEIGHT,
+  PVP_ARENA_WIDTH,
+  PVP_PLAYER_RADIUS,
+  computePvpShipDerivedStats,
+  type PvpTankId,
+  type PvpUpgradeTiers,
+} from '../../../shared/config/PvpConfig';
+import { clampCircleWithinRect } from '../../../shared/math/GeometryMath';
+import {
+  lerpAngleRad,
+  stepTankMovement,
+} from '../../../shared/math/PlayerPhysicsMath';
+import { resolveEntityAgainstSpaceBlocks } from '../../../shared/math/SolidBlockPhysics';
+import type { MovementStatsConfig } from '../../../shared/types/SimulationTypes';
+
+export interface PvpPendingInputEntry {
+  readonly seq: number;
+  readonly moveX: number;
+  readonly moveY: number;
+  readonly aimAngle: number;
+  readonly dtMs: number;
+}
+
+export interface PvpPredictedPose {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  hullRotation: number;
+  aimAngle: number;
+}
+
+export interface PvpServerShipAuthority {
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly hullRotation: number;
+  readonly aimAngle: number;
+  readonly alive: boolean;
+  readonly lastProcessedInputSeq: number;
+}
+
+export interface PvpExtrapolatedProjectileVisual {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  lastSrvX: number;
+  lastSrvY: number;
+  lastSrvVx: number;
+  lastSrvVy: number;
+  stuck: boolean;
+}
+
+export interface PvpReconciliationMetrics {
+  readonly errorPx: number;
+  readonly snapped: boolean;
+  readonly replayedInputs: number;
+}
+
+const MAX_PENDING_INPUTS = 48;
+const HARD_SNAP_THRESHOLD_PX = 145;
+const MICRO_JITTER_DEADZONE_PX = 2.5;
+const LOCAL_SMOOTH_RATE = 13;
+const REMOTE_SMOOTH_RATE = 16;
+const REMOTE_VELOCITY_LEAD_SEC = 0.032;
+const PROJECTILE_BLEND_RATE = 18;
+
+/**
+ * Ejecuta un paso determinista de movimiento PvP exactamente con las mismas reglas
+ * y colisiones contra bloques sólidos que `PvpMatchEngine`.
+ */
+export function stepPvpShipPhysicsLocal(
+  pose: PvpPredictedPose,
+  moveX: number,
+  moveY: number,
+  aimAngle: number,
+  deltaMs: number,
+  movement: MovementStatsConfig
+): void {
+  const prevX = pose.x;
+  const prevY = pose.y;
+  const stepped = stepTankMovement(
+    {
+      x: pose.x,
+      y: pose.y,
+      vx: pose.vx,
+      vy: pose.vy,
+      hullRotation: pose.hullRotation,
+      aimAngle: pose.aimAngle,
+    },
+    { moveX, moveY, aimAngle },
+    deltaMs,
+    {
+      movement,
+      aimTurnLerp: PVP_AIM_TURN_LERP,
+      hullRadius: PVP_PLAYER_RADIUS,
+      worldWidth: PVP_ARENA_WIDTH,
+      worldHeight: PVP_ARENA_HEIGHT,
+    }
+  );
+  const blockRes = resolveEntityAgainstSpaceBlocks(
+    prevX,
+    prevY,
+    stepped.x,
+    stepped.y,
+    PVP_PLAYER_RADIUS,
+    stepped.vx,
+    stepped.vy,
+    PVP_ARENA_COVER_BLOCKS,
+    0,
+    0
+  );
+  const bounded = clampCircleWithinRect(
+    blockRes.x,
+    blockRes.y,
+    PVP_PLAYER_RADIUS,
+    PVP_ARENA_WIDTH,
+    PVP_ARENA_HEIGHT,
+    blockRes.vx,
+    blockRes.vy
+  );
+  pose.x = bounded.x;
+  pose.y = bounded.y;
+  pose.vx = bounded.vx;
+  pose.vy = bounded.vy;
+  pose.hullRotation = stepped.hullRotation;
+  pose.aimAngle = aimAngle;
+}
+
+/**
+ * Resuelve las estadísticas reales de movimiento de una nave PvP según tanque y mejora
+ * de movilidad, eliminando el desajuste de predicción al comprar STRIKER o UPG_MOBILITY.
+ */
+export function resolvePvpPredictionMovement(
+  activeTankId: PvpTankId,
+  upgrades: PvpUpgradeTiers
+): MovementStatsConfig {
+  return computePvpShipDerivedStats(activeTankId, upgrades).movement;
+}
+
+/**
+ * Registra un input pendiente enviado al servidor para reproducirlo tras recibir la
+ * confirmación autoritativa (`lastProcessedInputSeq`).
+ */
+export function pushPvpPendingInput(
+  queue: PvpPendingInputEntry[],
+  entry: PvpPendingInputEntry
+): void {
+  queue.push(entry);
+  if (queue.length > MAX_PENDING_INPUTS) {
+    queue.splice(0, queue.length - MAX_PENDING_INPUTS);
+  }
+}
+
+/**
+ * Predicción local + reconciliación autoritativa sin tirones (rubber-banding) para PVP ONLINE.
+ *
+ * 1. Avanza la pose local con las estadísticas reales (`STRIKER`, `UPG_MOBILITY`, etc.).
+ * 2. Descarta inputs ya confirmados por el servidor (`seq <= lastProcessedInputSeq`).
+ * 3. Re-simula los inputs pendientes a partir del estado autoritativo del servidor.
+ * 4. Ignora micro-jitter (< 2.5 px), corrige suavemente errores moderados y hace snap
+ *    solo ante teletransportes reales (reaparición, pausa de ronda o pérdida grave > 145 px).
+ */
+export function predictAndReconcileLocalPvpShip(
+  localPose: PvpPredictedPose,
+  serverAuth: PvpServerShipAuthority,
+  pendingInputs: PvpPendingInputEntry[],
+  currentMoveX: number,
+  currentMoveY: number,
+  currentAimAngle: number,
+  deltaMs: number,
+  movement: MovementStatsConfig,
+  isInGame: boolean
+): PvpReconciliationMetrics {
+  // Descartar inputs ya procesados por el servidor
+  let dropCount = 0;
+  while (
+    dropCount < pendingInputs.length &&
+    pendingInputs[dropCount].seq <= serverAuth.lastProcessedInputSeq
+  ) {
+    dropCount += 1;
+  }
+  if (dropCount > 0) {
+    pendingInputs.splice(0, dropCount);
+  }
+
+  if (!isInGame || !serverAuth.alive) {
+    pendingInputs.length = 0;
+    const dist = Math.hypot(
+      serverAuth.x - localPose.x,
+      serverAuth.y - localPose.y
+    );
+    if (dist > 180 || !serverAuth.alive) {
+      localPose.x = serverAuth.x;
+      localPose.y = serverAuth.y;
+      localPose.vx = serverAuth.vx;
+      localPose.vy = serverAuth.vy;
+      localPose.hullRotation = serverAuth.hullRotation;
+      localPose.aimAngle = currentAimAngle;
+      return { errorPx: dist, snapped: true, replayedInputs: 0 };
+    }
+    const alpha = 1 - Math.exp(-REMOTE_SMOOTH_RATE * (deltaMs / 1000));
+    localPose.x += (serverAuth.x - localPose.x) * alpha;
+    localPose.y += (serverAuth.y - localPose.y) * alpha;
+    localPose.vx = serverAuth.vx;
+    localPose.vy = serverAuth.vy;
+    localPose.hullRotation = lerpAngleRad(
+      localPose.hullRotation,
+      serverAuth.hullRotation,
+      alpha
+    );
+    localPose.aimAngle = currentAimAngle;
+    return { errorPx: dist, snapped: false, replayedInputs: 0 };
+  }
+
+  // Paso 1: Predicción inmediata del frame actual (cero latencia percibida)
+  stepPvpShipPhysicsLocal(
+    localPose,
+    currentMoveX,
+    currentMoveY,
+    currentAimAngle,
+    deltaMs,
+    movement
+  );
+
+  // Paso 2: Calcular pose autoritativa esperada reproduciendo inputs aún no confirmados
+  const authReplay: PvpPredictedPose = {
+    x: serverAuth.x,
+    y: serverAuth.y,
+    vx: serverAuth.vx,
+    vy: serverAuth.vy,
+    hullRotation: serverAuth.hullRotation,
+    aimAngle: serverAuth.aimAngle,
+  };
+  const replayedInputs = pendingInputs.length;
+  for (let i = 0; i < replayedInputs; i += 1) {
+    const inp = pendingInputs[i];
+    stepPvpShipPhysicsLocal(
+      authReplay,
+      inp.moveX,
+      inp.moveY,
+      inp.aimAngle,
+      inp.dtMs,
+      movement
+    );
+  }
+
+  // Paso 3: Comparar pose predicha vs pose autoritativa reproducida
+  const errX = authReplay.x - localPose.x;
+  const errY = authReplay.y - localPose.y;
+  const errorPx = Math.hypot(errX, errY);
+
+  if (errorPx > HARD_SNAP_THRESHOLD_PX) {
+    localPose.x = authReplay.x;
+    localPose.y = authReplay.y;
+    localPose.vx = authReplay.vx;
+    localPose.vy = authReplay.vy;
+    localPose.hullRotation = authReplay.hullRotation;
+    return { errorPx, snapped: true, replayedInputs };
+  }
+
+  if (errorPx > MICRO_JITTER_DEADZONE_PX) {
+    const dtSec = Math.max(0.001, deltaMs / 1000);
+    const alpha = 1 - Math.exp(-LOCAL_SMOOTH_RATE * dtSec);
+    const prevX = localPose.x;
+    const prevY = localPose.y;
+    const targetX = localPose.x + errX * alpha;
+    const targetY = localPose.y + errY * alpha;
+    const targetVx = localPose.vx + (authReplay.vx - localPose.vx) * alpha;
+    const targetVy = localPose.vy + (authReplay.vy - localPose.vy) * alpha;
+
+    const blockRes = resolveEntityAgainstSpaceBlocks(
+      prevX,
+      prevY,
+      targetX,
+      targetY,
+      PVP_PLAYER_RADIUS,
+      targetVx,
+      targetVy,
+      PVP_ARENA_COVER_BLOCKS,
+      0,
+      0
+    );
+    const bounded = clampCircleWithinRect(
+      blockRes.x,
+      blockRes.y,
+      PVP_PLAYER_RADIUS,
+      PVP_ARENA_WIDTH,
+      PVP_ARENA_HEIGHT,
+      blockRes.vx,
+      blockRes.vy
+    );
+    localPose.x = bounded.x;
+    localPose.y = bounded.y;
+    localPose.vx = bounded.vx;
+    localPose.vy = bounded.vy;
+  }
+
+  return { errorPx, snapped: false, replayedInputs };
+}
+
+/**
+ * Interpolación fluida asistida por velocidad para la nave rival en PVP ONLINE.
+ * Evita saltos a 20 Hz y previene atravesar bloques durante el suavizado.
+ */
+export function smoothRemotePvpShip(
+  remotePose: PvpPredictedPose,
+  serverAuth: PvpServerShipAuthority,
+  deltaMs: number
+): void {
+  const dist = Math.hypot(
+    serverAuth.x - remotePose.x,
+    serverAuth.y - remotePose.y
+  );
+  if (dist > 220 || !serverAuth.alive) {
+    remotePose.x = serverAuth.x;
+    remotePose.y = serverAuth.y;
+    remotePose.vx = serverAuth.vx;
+    remotePose.vy = serverAuth.vy;
+    remotePose.hullRotation = serverAuth.hullRotation;
+    remotePose.aimAngle = serverAuth.aimAngle;
+    return;
+  }
+
+  const dtSec = Math.max(0.001, deltaMs / 1000);
+  const alpha = 1 - Math.exp(-REMOTE_SMOOTH_RATE * dtSec);
+
+  // Pequeña anticipación acotada por velocidad para compensar el intervalo de patch (50 ms)
+  const leadRawX = serverAuth.x + serverAuth.vx * REMOTE_VELOCITY_LEAD_SEC;
+  const leadRawY = serverAuth.y + serverAuth.vy * REMOTE_VELOCITY_LEAD_SEC;
+  const leadSafe = resolveEntityAgainstSpaceBlocks(
+    serverAuth.x,
+    serverAuth.y,
+    leadRawX,
+    leadRawY,
+    PVP_PLAYER_RADIUS,
+    serverAuth.vx,
+    serverAuth.vy,
+    PVP_ARENA_COVER_BLOCKS,
+    0,
+    0
+  );
+  const leadBounded = clampCircleWithinRect(
+    leadSafe.x,
+    leadSafe.y,
+    PVP_PLAYER_RADIUS,
+    PVP_ARENA_WIDTH,
+    PVP_ARENA_HEIGHT,
+    leadSafe.vx,
+    leadSafe.vy
+  );
+
+  remotePose.x += (leadBounded.x - remotePose.x) * alpha;
+  remotePose.y += (leadBounded.y - remotePose.y) * alpha;
+  remotePose.vx = serverAuth.vx;
+  remotePose.vy = serverAuth.vy;
+  remotePose.hullRotation = lerpAngleRad(
+    remotePose.hullRotation,
+    serverAuth.hullRotation,
+    Math.min(1, alpha * 1.15)
+  );
+  remotePose.aimAngle = lerpAngleRad(
+    remotePose.aimAngle,
+    serverAuth.aimAngle,
+    Math.min(1, alpha * 1.3)
+  );
+}
+
+/**
+ * Extrapolación suave de proyectiles online entre patches del servidor (20 Hz -> 60/120 FPS).
+ * Detecta rebotes/parries (cambio de dirección) o adhesión sticky para hacer snap inmediato.
+ */
+export function stepOnlineProjectileVisual(
+  visual: PvpExtrapolatedProjectileVisual,
+  srvX: number,
+  srvY: number,
+  srvVx: number,
+  srvVy: number,
+  stuck: boolean,
+  deltaMs: number
+): void {
+  if (stuck) {
+    visual.x = srvX;
+    visual.y = srvY;
+    visual.vx = 0;
+    visual.vy = 0;
+    visual.lastSrvX = srvX;
+    visual.lastSrvY = srvY;
+    visual.lastSrvVx = 0;
+    visual.lastSrvVy = 0;
+    visual.stuck = true;
+    return;
+  }
+
+  const dtSec = Math.max(0.001, deltaMs / 1000);
+  const velocityChanged =
+    Math.abs(srvVx - visual.lastSrvVx) > 25 ||
+    Math.abs(srvVy - visual.lastSrvVy) > 25;
+  const serverPatched =
+    Math.abs(srvX - visual.lastSrvX) > 0.01 ||
+    Math.abs(srvY - visual.lastSrvY) > 0.01;
+
+  if (velocityChanged) {
+    // Rebote o desvío de parry: sincronizar inmediatamente la nueva trayectoria
+    visual.x = srvX;
+    visual.y = srvY;
+    visual.vx = srvVx;
+    visual.vy = srvVy;
+    visual.lastSrvX = srvX;
+    visual.lastSrvY = srvY;
+    visual.lastSrvVx = srvVx;
+    visual.lastSrvVy = srvVy;
+    visual.stuck = false;
+    return;
+  }
+
+  // Avanzar suavemente cada frame a 60/120 FPS usando la velocidad autoritativa
+  visual.vx = srvVx;
+  visual.vy = srvVy;
+  visual.x += visual.vx * dtSec;
+  visual.y += visual.vy * dtSec;
+
+  if (serverPatched) {
+    visual.lastSrvX = srvX;
+    visual.lastSrvY = srvY;
+    visual.lastSrvVx = srvVx;
+    visual.lastSrvVy = srvVy;
+  }
+
+  const errDist = Math.hypot(srvX - visual.x, srvY - visual.y);
+  if (errDist > 115) {
+    visual.x = srvX;
+    visual.y = srvY;
+  } else if (serverPatched && errDist > 3) {
+    const blend = 1 - Math.exp(-PROJECTILE_BLEND_RATE * dtSec);
+    visual.x += (srvX - visual.x) * blend;
+    visual.y += (srvY - visual.y) * blend;
+  }
+  visual.stuck = false;
+}

@@ -80,7 +80,7 @@ import {
 } from './components/SciFiUiKit';
 import {
   BOSS_CREST_ICON_URL,
-  UI_CHROME_ASSETS,
+  getSciFiButtonCssVars,
 } from './game/config/UiAssetsConfig';
 import { TouchOneShotAction } from './game/systems/InputController';
 import { ARENA_CONFIG } from './game/config/ArenaConfig';
@@ -2533,14 +2533,7 @@ export default function App() {
   return (
     <div
       className="relative w-screen h-dvh overflow-hidden bg-[#040d10] text-slate-100 select-none"
-      style={
-        {
-          '--scifi-btn-normal': `url("${UI_CHROME_ASSETS.BUTTON_NORMAL}")`,
-          '--scifi-btn-hover': `url("${UI_CHROME_ASSETS.BUTTON_HOVER}")`,
-          '--scifi-btn-active': `url("${UI_CHROME_ASSETS.BUTTON_ACTIVE}")`,
-          '--scifi-btn-disable': `url("${UI_CHROME_ASSETS.BUTTON_DISABLE}")`,
-        } as React.CSSProperties
-      }
+      style={getSciFiButtonCssVars() as unknown as React.CSSProperties}
     >
       {/* Contenedor del motor Phaser */}
       <div

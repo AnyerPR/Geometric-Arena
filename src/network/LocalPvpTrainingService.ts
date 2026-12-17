@@ -31,7 +31,21 @@ export interface PvpTrainingSessionSnapshot extends PvpSessionSnapshot {
 type TrainingSnapshotListener = (snapshot: PvpTrainingSessionSnapshot) => void;
 type TrainingCombatEventListener = (event: PvpCombatEventPayload) => void;
 
-const HUD_EMIT_INTERVAL_MS = 65;
+export interface InterpolatedShipPose {
+  x: number;
+  y: number;
+  hullRotation: number;
+  aimAngle: number;
+  alive: boolean;
+}
+
+export interface InterpolatedProjectilePose {
+  x: number;
+  y: number;
+  stuck: boolean;
+}
+
+const HUD_EMIT_INTERVAL_MS = 95;
 
 function createIdleTrainingSnapshot(
   difficulty: PvpCpuDifficulty = 'BEGINNER'
@@ -70,6 +84,8 @@ function createIdleTrainingSnapshot(
  *  - No modifica ni sincroniza Estelas, Puntos de victoria ni estadísticas de cuenta.
  *  - Soporta todas las mecánicas tácticas del PvP (láser/parry, 4 municiones, pausa de 7 s
  *    en zonas seguras, tienda con créditos temporales y victoria a 10 eliminaciones).
+ *  - Captura poses previas antes de cada tick fijo (30 Hz) para interpolación visual
+ *    fluida a 60/120 FPS sin alterar la simulación determinista.
  */
 export class LocalPvpTrainingService {
   private snapshot: PvpTrainingSessionSnapshot = createIdleTrainingSnapshot();
@@ -80,8 +96,13 @@ export class LocalPvpTrainingService {
   private accumulatorMs = 0;
   private hudEmitAccumulatorMs = 0;
   private lastEmittedPhase: PvpTrainingSessionSnapshot['phase'] = 'COUNTDOWN';
-  private lastEmittedKillsSignature = '0:0';
+  private lastEmittedUrgentSignature = '';
+  private lastEmittedHudSignature = '';
   private lastShopFeedback: PvpShopPurchaseResult | null = null;
+  private hudEmitCount = 0;
+
+  private readonly prevShipPoses = new Map<string, InterpolatedShipPose>();
+  private readonly prevProjectilePoses = new Map<string, InterpolatedProjectilePose>();
 
   public getSnapshot(): PvpTrainingSessionSnapshot {
     return this.snapshot;
@@ -93,6 +114,23 @@ export class LocalPvpTrainingService {
 
   public getSimulation(): LocalPvpCpuSimulation | null {
     return this.simulation;
+  }
+
+  /** Factor de interpolación [0..1] entre el último tick fijo y el siguiente para render fluido 60/120 FPS. */
+  public getRenderAlpha(): number {
+    return Math.max(0, Math.min(1, this.accumulatorMs / PVP_FIXED_TICK_MS));
+  }
+
+  public getPrevShipPose(sessionId: string): InterpolatedShipPose | undefined {
+    return this.prevShipPoses.get(sessionId);
+  }
+
+  public getPrevProjectilePose(id: string): InterpolatedProjectilePose | undefined {
+    return this.prevProjectilePoses.get(id);
+  }
+
+  public getHudEmitCount(): number {
+    return this.hudEmitCount;
   }
 
   public subscribe(listener: TrainingSnapshotListener): () => void {
@@ -117,6 +155,11 @@ export class LocalPvpTrainingService {
     this.accumulatorMs = 0;
     this.hudEmitAccumulatorMs = 0;
     this.lastShopFeedback = null;
+    this.lastEmittedUrgentSignature = '';
+    this.lastEmittedHudSignature = '';
+    this.hudEmitCount = 0;
+    this.prevShipPoses.clear();
+    this.prevProjectilePoses.clear();
 
     const sim = new LocalPvpCpuSimulation({
       difficulty: options.difficulty,
@@ -136,9 +179,50 @@ export class LocalPvpTrainingService {
     });
 
     this.simulation = sim;
+    this.capturePreviousPoses(sim);
     this.lastEmittedPhase = sim.state.phase;
-    this.lastEmittedKillsSignature = '0:0';
     this.emitSnapshotFromSimulation(null);
+  }
+
+  private capturePreviousPoses(sim: LocalPvpCpuSimulation): void {
+    const ships = sim.state.players;
+    ships.forEach((ship, sid) => {
+      let pose = this.prevShipPoses.get(sid);
+      if (!pose) {
+        pose = {
+          x: ship.x,
+          y: ship.y,
+          hullRotation: ship.hullRotation,
+          aimAngle: ship.aimAngle,
+          alive: ship.alive,
+        };
+        this.prevShipPoses.set(sid, pose);
+      } else {
+        pose.x = ship.x;
+        pose.y = ship.y;
+        pose.hullRotation = ship.hullRotation;
+        pose.aimAngle = ship.aimAngle;
+        pose.alive = ship.alive;
+      }
+    });
+
+    const projs = sim.state.projectiles;
+    this.prevProjectilePoses.forEach((_val, id) => {
+      if (!projs.has(id)) {
+        this.prevProjectilePoses.delete(id);
+      }
+    });
+    projs.forEach((proj, id) => {
+      let pose = this.prevProjectilePoses.get(id);
+      if (!pose) {
+        pose = { x: proj.x, y: proj.y, stuck: proj.stuck };
+        this.prevProjectilePoses.set(id, pose);
+      } else {
+        pose.x = proj.x;
+        pose.y = proj.y;
+        pose.stuck = proj.stuck;
+      }
+    });
   }
 
   public stepFrame(deltaMs: number): void {
@@ -151,6 +235,7 @@ export class LocalPvpTrainingService {
     const maxSubsteps = 4;
 
     while (this.accumulatorMs >= PVP_FIXED_TICK_MS && steps < maxSubsteps) {
+      this.capturePreviousPoses(this.simulation);
       this.simulation.step(PVP_FIXED_TICK_MS);
       this.accumulatorMs -= PVP_FIXED_TICK_MS;
       steps += 1;
@@ -163,23 +248,26 @@ export class LocalPvpTrainingService {
     const st = this.simulation.state;
     const human = this.simulation.getHumanShip();
     const cpu = this.simulation.getCpuShip();
-    const killsSig = `${human.kills}:${cpu.kills}`;
     const phaseChanged = st.phase !== this.lastEmittedPhase;
-    const killsChanged = killsSig !== this.lastEmittedKillsSignature;
 
     if (phaseChanged && st.phase === 'IN_GAME') {
       this.lastShopFeedback = null;
     }
 
+    const urgentSig = `${st.phase}|${st.roundNumber}|${human.kills}:${cpu.kills}|${Math.round(human.hp)}/${Math.round(human.shield)}|${human.credits}|${human.selectedAmmo}:${human.ammoReserves.RICOCHET}:${human.ammoReserves.AREA}:${human.ammoReserves.STICKY}|${human.activeTankId}:${human.pendingTankId}|${human.alive ? 1 : 0}`;
+    const hudSig = `${urgentSig}|${Math.ceil(st.remainingTimeMs / 1000)}|${Math.ceil(st.countdownRemainingMs / 1000)}|${Math.ceil(st.pauseRemainingMs / 100)}|${Math.ceil(human.laserCooldownRemainingMs / 100)}|${Math.ceil(human.dashCooldownRemainingMs / 100)}|${Math.round(cpu.hp)}`;
+
     this.hudEmitAccumulatorMs += clampedDelta;
-    if (
-      phaseChanged ||
-      killsChanged ||
-      this.hudEmitAccumulatorMs >= HUD_EMIT_INTERVAL_MS
-    ) {
+    const urgentChanged = urgentSig !== this.lastEmittedUrgentSignature;
+    const periodicChanged =
+      this.hudEmitAccumulatorMs >= HUD_EMIT_INTERVAL_MS &&
+      hudSig !== this.lastEmittedHudSignature;
+
+    if (phaseChanged || urgentChanged || periodicChanged) {
       this.hudEmitAccumulatorMs = 0;
       this.lastEmittedPhase = st.phase;
-      this.lastEmittedKillsSignature = killsSig;
+      this.lastEmittedUrgentSignature = urgentSig;
+      this.lastEmittedHudSignature = hudSig;
       this.emitSnapshotFromSimulation(this.simulation.getFinalResult());
     }
   }
@@ -216,6 +304,10 @@ export class LocalPvpTrainingService {
     this.accumulatorMs = 0;
     this.hudEmitAccumulatorMs = 0;
     this.lastShopFeedback = null;
+    this.lastEmittedUrgentSignature = '';
+    this.lastEmittedHudSignature = '';
+    this.prevShipPoses.clear();
+    this.prevProjectilePoses.clear();
     this.snapshot = createIdleTrainingSnapshot(prevDifficulty);
     this.notifyListeners();
   }
@@ -225,6 +317,7 @@ export class LocalPvpTrainingService {
   ): void {
     const sim = this.simulation;
     if (!sim) return;
+    this.hudEmitCount += 1;
 
     const st = sim.state;
     const players: PvpPlayerSnapshot[] = [];

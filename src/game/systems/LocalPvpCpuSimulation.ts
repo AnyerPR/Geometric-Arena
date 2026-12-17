@@ -74,6 +74,7 @@ export class LocalPvpCpuSimulation {
   private readonly onMatchFinished: (result: PvpMatchResultPayload) => void;
   private finalResult: PvpMatchResultPayload | null = null;
   private cpuInputSeq = 0;
+  private readonly projectileScratch: PvpEngineProjectile[] = [];
 
   constructor(options: {
     difficulty: PvpCpuDifficulty;
@@ -198,8 +199,16 @@ export class LocalPvpCpuSimulation {
     const human = this.getHumanShip();
 
     if (this.engine.phase === 'IN_GAME') {
-      const projectiles = Array.from(this.engine.projectiles.values());
-      const decision = this.aiController.update(safeDelta, cpu, human, projectiles);
+      this.projectileScratch.length = 0;
+      this.engine.projectiles.forEach((proj) => {
+        this.projectileScratch.push(proj);
+      });
+      const decision = this.aiController.update(
+        safeDelta,
+        cpu,
+        human,
+        this.projectileScratch
+      );
 
       if (decision.selectAmmo) {
         this.engine.selectAmmo(PVP_LOCAL_CPU_SESSION_ID, decision.selectAmmo);

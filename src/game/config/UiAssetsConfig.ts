@@ -2,7 +2,10 @@ import { SpecialAbilityKind } from '../types/GameTypes';
 
 /**
  * Catálogo centralizado de assets gráficos subidos por el usuario (public/assets/aistudio/).
- * Usa rutas relativas ("assets/aistudio/...") para compatibilidad total con Vite dev y GitHub Pages (base: './').
+ * Usa rutas relativas ("assets/aistudio/...") como base canónica y `resolvePublicAssetUrl`
+ * para construir URLs absolutas en tiempo de ejecución (compatible con Vite dev,
+ * despliegue raíz y GitHub Pages con `base: './'`, evitando que CSS externo en
+ * `dist/assets/*.css` duplique el prefijo `assets/assets/`).
  */
 
 export const UI_CHROME_ASSETS = {
@@ -18,6 +21,163 @@ export const UI_CHROME_ASSETS = {
   BAR_TRACK: 'assets/aistudio/Bar_1_f975930e.png',
   SLIDER_FILL: 'assets/aistudio/Slider_1_859e78dd.png',
 } as const;
+
+export interface ResolvePublicAssetUrlOptions {
+  readonly moduleUrl?: string;
+  readonly baseUri?: string;
+  readonly isProd?: boolean;
+}
+
+interface BrowserGlobalLike {
+  readonly location?: { readonly href?: string };
+  readonly document?: {
+    readonly baseURI?: string;
+    readonly documentElement?: {
+      readonly style?: {
+        setProperty(name: string, value: string): void;
+      };
+    };
+  };
+  readonly Image?: new () => { decoding: string; src: string };
+}
+
+function getBrowserGlobal(): BrowserGlobalLike | null {
+  const g = globalThis as unknown as BrowserGlobalLike;
+  if (!g || typeof g.document === 'undefined') {
+    return null;
+  }
+  return g;
+}
+
+/**
+ * Resuelve una ruta relativa de `public/` a una URL absoluta en navegador.
+ *
+ * Por qué es crítico para los botones en producción:
+ * En `vite build` con `base: './'`, `src/index.css` se extrae a `dist/assets/index-*.css`.
+ * Según la especificación de CSS Custom Properties, un `url("assets/...")` relativo dentro
+ * de una variable `--scifi-btn-*` se resuelve contra el archivo CSS (`./assets/index-*.css`),
+ * generando `./assets/assets/aistudio/...` (404). Al resolver a URL absoluta desde la raíz
+ * real de la app (`../` del bundle `assets/*.js` en producción o `document.baseURI` en dev),
+ * el navegador carga siempre la imagen real tanto en dominio raíz como en GitHub Pages (`/repo/`).
+ */
+export function resolvePublicAssetUrl(
+  relativePath: string,
+  options?: ResolvePublicAssetUrlOptions
+): string {
+  const cleanPath = relativePath.replace(/^\/+/, '');
+  if (/^(?:[a-z]+:)?\/\//i.test(relativePath) || relativePath.startsWith('data:')) {
+    return relativePath;
+  }
+
+  const browserGlobal = getBrowserGlobal();
+  const hasBrowserBase =
+    typeof options?.baseUri === 'string' || browserGlobal !== null;
+
+  if (!hasBrowserBase) {
+    return cleanPath;
+  }
+
+  try {
+    const isProd =
+      options?.isProd ??
+      (typeof import.meta !== 'undefined' &&
+        Boolean((import.meta as unknown as { env?: { PROD?: boolean } }).env?.PROD));
+
+    const moduleUrl =
+      options?.moduleUrl ??
+      (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string'
+        ? import.meta.url
+        : '');
+
+    if (isProd && /\/assets\/[^/]+(?:\?.*)?$/.test(moduleUrl)) {
+      return new URL(`../${cleanPath}`, moduleUrl).href;
+    }
+
+    const baseUri =
+      options?.baseUri ??
+      browserGlobal?.document?.baseURI ??
+      browserGlobal?.location?.href;
+
+    if (!baseUri) {
+      return cleanPath;
+    }
+
+    return new URL(cleanPath, baseUri).href;
+  } catch {
+    return cleanPath;
+  }
+}
+
+export interface SciFiButtonCssVars {
+  readonly '--scifi-btn-normal': string;
+  readonly '--scifi-btn-hover': string;
+  readonly '--scifi-btn-active': string;
+  readonly '--scifi-btn-disable': string;
+}
+
+let cachedSciFiButtonCssVars: SciFiButtonCssVars | null = null;
+let buttonSpritesPreloaded = false;
+
+export function getSciFiButtonCssVars(
+  options?: ResolvePublicAssetUrlOptions
+): SciFiButtonCssVars {
+  if (!options && cachedSciFiButtonCssVars) {
+    return cachedSciFiButtonCssVars;
+  }
+
+  const vars: SciFiButtonCssVars = {
+    '--scifi-btn-normal': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_NORMAL, options)}")`,
+    '--scifi-btn-hover': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_HOVER, options)}")`,
+    '--scifi-btn-active': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_ACTIVE, options)}")`,
+    '--scifi-btn-disable': `url("${resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_DISABLE, options)}")`,
+  };
+
+  if (!options && getBrowserGlobal() !== null) {
+    cachedSciFiButtonCssVars = vars;
+  }
+
+  return vars;
+}
+
+/**
+ * Precarga los 4 sprites originales de los botones (`Normal`, `Hover`, `Active`, `Disable`)
+ * y registra las variables CSS en `:root` para garantizar animaciones de hover y pulsación
+ * inmediatas sin parpadeos en producción.
+ */
+export function preloadSciFiButtonSprites(): void {
+  const browserGlobal = getBrowserGlobal();
+  if (buttonSpritesPreloaded || !browserGlobal) {
+    return;
+  }
+  buttonSpritesPreloaded = true;
+
+  const vars = getSciFiButtonCssVars();
+  const rootStyle = browserGlobal.document?.documentElement?.style;
+  if (rootStyle) {
+    rootStyle.setProperty('--scifi-btn-normal', vars['--scifi-btn-normal']);
+    rootStyle.setProperty('--scifi-btn-hover', vars['--scifi-btn-hover']);
+    rootStyle.setProperty('--scifi-btn-active', vars['--scifi-btn-active']);
+    rootStyle.setProperty('--scifi-btn-disable', vars['--scifi-btn-disable']);
+  }
+
+  const ImageCtor = browserGlobal.Image;
+  if (!ImageCtor) {
+    return;
+  }
+
+  const urls = [
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_NORMAL),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_HOVER),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_ACTIVE),
+    resolvePublicAssetUrl(UI_CHROME_ASSETS.BUTTON_DISABLE),
+  ];
+
+  for (const url of urls) {
+    const img = new ImageCtor();
+    img.decoding = 'async';
+    img.src = url;
+  }
+}
 
 export const UI_ICON_ASSETS = {
   PLUS: 'assets/aistudio/01_76e0afce.png',

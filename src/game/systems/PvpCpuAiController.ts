@@ -582,23 +582,35 @@ export class PvpCpuAiController {
     self: PvpEngineShip,
     opponent: PvpEngineShip
   ): number | null {
-    // Probar rebote contra paredes norte/sur o bloques cercanos para rodear cobertura
-    const wallTargets = [
-      { x: (self.x + opponent.x) / 2, y: 8 },
-      { x: (self.x + opponent.x) / 2, y: PVP_ARENA_HEIGHT - 8 },
-    ];
-    for (const pt of wallTargets) {
-      const blocked = checkProjectileAgainstSpaceBlocks(
+    // Probar rebote contra paredes norte/sur sin crear arreglos temporales por tick
+    const midX = (self.x + opponent.x) * 0.5;
+    const radius = PVP_AMMO_CONFIGS.RICOCHET.radius;
+
+    if (
+      !checkProjectileAgainstSpaceBlocks(
         self.x,
         self.y,
-        pt.x,
-        pt.y,
-        PVP_AMMO_CONFIGS.RICOCHET.radius,
+        midX,
+        8,
+        radius,
         PVP_ARENA_COVER_BLOCKS
-      );
-      if (!blocked) {
-        return Math.atan2(pt.y - self.y, pt.x - self.x);
-      }
+      )
+    ) {
+      return Math.atan2(8 - self.y, midX - self.x);
+    }
+
+    const southY = PVP_ARENA_HEIGHT - 8;
+    if (
+      !checkProjectileAgainstSpaceBlocks(
+        self.x,
+        self.y,
+        midX,
+        southY,
+        radius,
+        PVP_ARENA_COVER_BLOCKS
+      )
+    ) {
+      return Math.atan2(southY - self.y, midX - self.x);
     }
     return null;
   }
@@ -608,8 +620,12 @@ export class PvpCpuAiController {
     y: number,
     marginPx: number
   ): boolean {
-    for (const block of PVP_ARENA_COVER_BLOCKS) {
-      if (Math.hypot(x - block.x, y - block.y) <= block.radius + marginPx) {
+    for (let i = 0; i < PVP_ARENA_COVER_BLOCKS.length; i += 1) {
+      const block = PVP_ARENA_COVER_BLOCKS[i];
+      const dx = x - block.x;
+      const dy = y - block.y;
+      const limit = block.radius + marginPx;
+      if (dx * dx + dy * dy <= limit * limit) {
         return true;
       }
     }
