@@ -367,7 +367,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
@@ -894,7 +894,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera del Reactor */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
@@ -1381,7 +1381,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera de Seguridad */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-3.5 border-b border-teal-500/25">
@@ -2100,7 +2100,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-3.5 border-b border-teal-500/25">
@@ -2677,7 +2677,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-3.5 border-b border-teal-500/25">
@@ -3657,7 +3657,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera del Laboratorio */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-3.5 border-b border-teal-500/25">
@@ -4430,7 +4430,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera de Comunicaciones */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-3.5 border-b border-teal-500/25">
@@ -5137,7 +5137,7 @@ export const AegisStationTerminalsModal: React.FC<
       >
         <SciFiPanel
           variant="modal"
-          className="p-4 sm:p-6 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y"
+          className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         >
           {/* Cabecera del Centro de Operaciones */}
           <div className="flex items-start justify-between gap-3 pb-3.5 mb-3.5 border-b border-teal-500/25">

@@ -209,24 +209,53 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
       </div>
 
       {/* Barra Superior del Menú Principal */}
-      <header className="relative z-10 w-full max-w-6xl mx-auto px-3 sm:px-6 pt-3 sm:pt-4 flex items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#041418]/92 border border-emerald-400/35 shadow-lg">
-          <GreenBadgeIcon name="SHIELD" tone="emerald" size={22} />
-          <span className="text-[11px] sm:text-xs font-mono-tabular font-semibold tracking-wider uppercase text-teal-100 whitespace-nowrap">
-            Geometric Arena · Aegis-Hex
-          </span>
+      <header className="relative z-10 w-full max-w-6xl mx-auto px-2.5 sm:px-6 pt-2.5 sm:pt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 w-full sm:w-auto">
+          <div className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#041418]/92 border border-emerald-400/35 shadow-lg min-w-0">
+            <GreenBadgeIcon name="SHIELD" tone="emerald" size={20} />
+            <span className="text-[11px] sm:text-xs font-mono-tabular font-semibold tracking-wider uppercase text-teal-100 truncate">
+              Geometric Arena · Aegis-Hex
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleAudioMute}
+            aria-label={
+              isAudioMuted
+                ? 'Activar música de fondo (efectos activos)'
+                : 'Silenciar música de fondo (efectos activos)'
+            }
+            title={
+              isAudioMuted
+                ? 'Activar música (los efectos de sonido permanecen activos)'
+                : 'Silenciar solo la música (los efectos de sonido permanecen activos)'
+            }
+            className={`sm:hidden p-1.5 rounded-xl border transition-all cursor-pointer shrink-0 ${
+              isAudioMuted
+                ? 'bg-rose-950/75 border-rose-500/50'
+                : 'bg-[#05181c]/95 border-emerald-400/45'
+            }`}
+          >
+            <GreenBadgeIcon
+              name={isAudioMuted ? 'MUSIC_OFF' : 'MUSIC_ON'}
+              tone={isAudioMuted ? 'rose' : 'emerald'}
+              size={22}
+            />
+          </button>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap justify-end">
+        <div className="grid grid-cols-2 xs:grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 sm:flex-wrap sm:justify-end w-full sm:w-auto">
           {onOpenProfile && (
             <SciFiButton
               size="sm"
               tone="mint"
               onClick={onOpenProfile}
               data-testid="main-menu-profile-btn"
+              className="w-full sm:w-auto"
               title="Ver tu Perfil, Logros, Nivel y Posición de Ranking"
             >
-              <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={18} />
+              <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
               <span>PERFIL</span>
             </SciFiButton>
           )}
@@ -237,10 +266,11 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               tone="amber"
               onClick={onOpenMenuShop}
               data-testid="main-menu-shop-btn"
+              className="w-full sm:w-auto"
               title="Tienda de Skins, Estelas Láser, Títulos y Emblemas para Online y Offline"
             >
-              <GreenBadgeIcon name="SHOP" tone="amber" size={18} />
-              <span>
+              <GreenBadgeIcon name="SHOP" tone="amber" size={16} />
+              <span className="truncate">
                 TIENDA · {cosmetics.estelas.toLocaleString('es-ES')} ★
               </span>
             </SciFiButton>
@@ -252,9 +282,10 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               tone="mint"
               onClick={onOpenRanking}
               data-testid="main-menu-ranking-btn"
+              className="w-full sm:w-auto"
               title="Ver Ranking Global, PVP y Nivel"
             >
-              <GreenBadgeIcon name="STAR" tone="amber" size={18} />
+              <GreenBadgeIcon name="STAR" tone="amber" size={16} />
               <span>RANKING</span>
             </SciFiButton>
           )}
@@ -264,6 +295,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               size="sm"
               tone={accountSnapshot?.isAuthenticated ? 'mint' : 'amber'}
               onClick={onOpenAccountModal}
+              className="w-full sm:w-auto"
               title={
                 accountSnapshot?.isAuthenticated && accountSnapshot.account
                   ? `Cuenta @${accountSnapshot.account.username} · ${
@@ -277,14 +309,14 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               <GreenBadgeIcon
                 name={accountSnapshot?.isAuthenticated ? 'CHECK' : 'SHIELD'}
                 tone={accountSnapshot?.isAuthenticated ? 'emerald' : 'amber'}
-                size={18}
+                size={16}
               />
-              <span>
+              <span className="truncate">
                 {accountSnapshot?.isAuthenticated && accountSnapshot.account
                   ? `@${accountSnapshot.account.username}`
                   : accountSnapshot?.pendingGuestMigration
-                    ? 'Guardar Progreso'
-                    : 'Cuenta / Entrar'}
+                    ? 'Guardar'
+                    : 'Cuenta'}
               </span>
             </SciFiButton>
           )}
@@ -293,15 +325,16 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
             size="sm"
             tone="mint"
             onClick={onOpenControlsGuide}
-            title="Ver guía de controles para Teclado, Ratón, Táctil y Mando"
+            className="col-span-2 xs:col-span-1 w-full sm:w-auto"
+            title="Abrir Ajustes, Editor de HUD y guía de controles"
           >
-            <GreenBadgeIcon name="OPTIONS" tone="cyan" size={18} />
+            <GreenBadgeIcon name="OPTIONS" tone="cyan" size={16} />
             <span>
               {isGamepadConnected
-                ? 'Mando Activo'
+                ? 'Mando / HUD'
                 : isTouchDevice
-                  ? 'Táctil / Ajustes'
-                  : 'Controles'}
+                  ? 'Ajustes / HUD'
+                  : 'Ajustes / HUD'}
             </span>
           </SciFiButton>
 
@@ -318,7 +351,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 ? 'Activar música (los efectos de sonido permanecen activos)'
                 : 'Silenciar solo la música (los efectos de sonido permanecen activos)'
             }
-            className={`p-1.5 rounded-xl border transition-all cursor-pointer hover:scale-105 ${
+            className={`hidden sm:inline-flex p-1.5 rounded-xl border transition-all cursor-pointer hover:scale-105 ${
               isAudioMuted
                 ? 'bg-rose-950/75 border-rose-500/50'
                 : 'bg-[#05181c]/95 border-emerald-400/45 hover:border-emerald-300/80'
@@ -334,25 +367,25 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
       </header>
 
       {/* Sección Central: Cabecera Hero con Hangar de Tanques + 4 Tarjetas de Modo */}
-      <div className="relative z-10 w-full max-w-6xl mx-auto px-3 sm:px-6 py-3 sm:py-5 my-auto space-y-4 sm:space-y-5">
+      <div className="relative z-10 w-full max-w-6xl mx-auto px-2.5 sm:px-6 py-2.5 sm:py-5 pb-8 my-auto space-y-3 sm:space-y-5">
         <SciFiPanel
           variant="modal-header-line"
-          className="px-4 py-4 sm:px-8 sm:py-5 text-center relative overflow-hidden"
+          className="px-3 py-3 sm:px-8 sm:py-5 text-center relative overflow-hidden"
         >
-          <div className="flex flex-col items-center justify-center space-y-2.5">
-            <div className="inline-flex items-center gap-2.5 px-3.5 py-1 rounded-lg bg-[#031216]/90 border border-emerald-400/40">
-              <GreenBadgeIcon name="ATTACK_CROSSHAIR" tone="emerald" size={18} />
-              <span className="text-[11px] font-mono-tabular font-bold uppercase tracking-[0.2em] text-emerald-300">
+          <div className="flex flex-col items-center justify-center space-y-2">
+            <div className="inline-flex items-center gap-2 px-2.5 sm:px-3.5 py-1 rounded-lg bg-[#031216]/90 border border-emerald-400/40 max-w-full">
+              <GreenBadgeIcon name="ATTACK_CROSSHAIR" tone="emerald" size={16} />
+              <span className="text-[10px] sm:text-[11px] font-mono-tabular font-bold uppercase tracking-[0.14em] sm:tracking-[0.2em] text-emerald-300 truncate">
                 Sistema de Combate Geométrico
               </span>
-              <GreenBadgeIcon name="ATTACK_COMBAT" tone="cyan" size={18} />
+              <GreenBadgeIcon name="ATTACK_COMBAT" tone="cyan" size={16} />
             </div>
 
-            <h1 className="text-2xl sm:text-4xl md:text-5xl font-extrabold tracking-[0.12em] uppercase text-teal-50 drop-shadow-[0_2px_18px_rgba(52,211,153,0.4)]">
+            <h1 className="text-xl sm:text-4xl md:text-5xl font-extrabold tracking-[0.1em] sm:tracking-[0.12em] uppercase text-teal-50 drop-shadow-[0_2px_18px_rgba(52,211,153,0.4)]">
               GEOMETRIC ARENA
             </h1>
 
-            <p className="text-xs sm:text-sm md:text-base font-mono-tabular font-bold tracking-[0.22em] uppercase text-cyan-300">
+            <p className="text-[11px] sm:text-sm md:text-base font-mono-tabular font-bold tracking-[0.18em] sm:tracking-[0.22em] uppercase text-cyan-300">
               ELIGE TU MODO DE JUEGO
             </p>
 
@@ -367,14 +400,14 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
             </div>
 
             {/* Vitrina en vivo de los chasis vectoriales del juego (Base + 3 ramas Apex) */}
-            <div className="pt-1.5 flex flex-wrap items-end justify-center gap-2.5 sm:gap-4">
+            <div className="pt-1 grid grid-cols-4 sm:flex sm:flex-wrap items-end justify-center gap-1.5 sm:gap-4 w-full sm:w-auto">
               {showcaseEntries.map((entry) => (
                 <div
                   key={entry.id}
-                  className="flex flex-col items-center gap-1"
+                  className="flex flex-col items-center gap-1 min-w-0"
                 >
                   <div
-                    className={`rounded-2xl border p-1.5 sm:p-2 transition-transform duration-200 hover:scale-105 ${entry.ringClass}`}
+                    className={`rounded-xl sm:rounded-2xl border p-1 sm:p-2 transition-transform duration-200 hover:scale-105 ${entry.ringClass}`}
                     style={{
                       backgroundImage:
                         'radial-gradient(rgba(94,234,212,0.16) 1px, transparent 1px)',
@@ -384,13 +417,13 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                     <TankPreviewSvg
                       evolution={entry.def}
                       skinId={cosmetics.skinId}
-                      size={entry.size}
+                      size={Math.min(entry.size, 56)}
                     />
                   </div>
                   <span
-                    className={`text-[10px] font-mono-tabular font-bold uppercase tracking-wider ${entry.textClass}`}
+                    className={`text-[9px] sm:text-[10px] font-mono-tabular font-bold uppercase tracking-wider truncate max-w-full ${entry.textClass}`}
                   >
-                    {entry.label} · {entry.tag}
+                    {entry.label}
                   </span>
                 </div>
               ))}

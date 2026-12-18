@@ -108,40 +108,45 @@ export const RankingModal: React.FC<RankingModalProps> = ({
       aria-modal="true"
       aria-label="Ranking Global de Geometric Arena"
       data-testid="ranking-modal"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-5 select-none"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-5 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-4xl max-h-[92dvh] flex flex-col overflow-hidden"
+        className="w-full max-w-4xl max-h-[95dvh] sm:max-h-[92dvh] flex flex-col overflow-hidden"
       >
-        {/* Cabecera con Panel.png */}
-        <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
-          <div className="flex items-center gap-3 min-w-0">
-            <GreenBadgeIcon name="STAR" tone="amber" size={34} />
+        {/* Cabecera compacta fija de 1 fila */}
+        <SciFiHeaderStrip className="shrink-0 flex items-center justify-between gap-2 px-3 sm:px-6 py-2 sm:py-3.5 border-b border-teal-500/30">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <GreenBadgeIcon name="STAR" tone="amber" size={26} className="shrink-0" />
             <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
+              <h2 className="text-sm sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
                 RANKING DE PILOTOS
               </h2>
-              <p className="text-[11px] font-mono-tabular text-teal-300/80 truncate">
+              <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-300/80 truncate">
                 {activeTabMeta.subtitle}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <SciFiButton
               size="sm"
               tone="mint"
               disabled={isLoading}
               onClick={() => void loadRanking(category)}
             >
-              <span>{isLoading ? 'Actualizando...' : 'Actualizar'}</span>
+              <span>{isLoading ? '...' : 'Actualizar'}</span>
             </SciFiButton>
             {onOpenProfile && (
-              <SciFiButton size="sm" tone="mint" onClick={onOpenProfile}>
+              <SciFiButton
+                size="sm"
+                tone="mint"
+                onClick={onOpenProfile}
+                className="hidden md:inline-flex"
+              >
                 <span>Mi Perfil</span>
               </SciFiButton>
             )}
@@ -151,40 +156,56 @@ export const RankingModal: React.FC<RankingModalProps> = ({
           </div>
         </SciFiHeaderStrip>
 
-        {/* Pestañas de clasificación */}
-        <div className="flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-teal-500/20 bg-[#031014]/85 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap" role="tablist">
-            {RANKING_TABS.map((tab) => {
-              const active = category === tab.id;
-              return (
+        {/* Todo el cuerpo (pestañas + tu posición + tabla) en un único scroll limpio para que siempre sea visible en móviles */}
+        <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll">
+          {/* Pestañas de clasificación */}
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-3 sm:px-6 py-2 border-b border-teal-500/20 bg-[#031014]/85">
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto touch-scroll-x pb-0.5 sm:pb-0"
+              role="tablist"
+            >
+              {RANKING_TABS.map((tab) => {
+                const active = category === tab.id;
+                return (
+                  <SciFiButton
+                    key={tab.id}
+                    role="tab"
+                    aria-selected={active}
+                    size="sm"
+                    tone={active ? 'amber' : 'mint'}
+                    active={active}
+                    className="shrink-0"
+                    onClick={() => setCategory(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                  </SciFiButton>
+                );
+              })}
+              {onOpenProfile && (
                 <SciFiButton
-                  key={tab.id}
-                  role="tab"
-                  aria-selected={active}
                   size="sm"
-                  tone={active ? 'amber' : 'mint'}
-                  active={active}
-                  onClick={() => setCategory(tab.id)}
+                  tone="mint"
+                  onClick={onOpenProfile}
+                  className="md:hidden shrink-0"
                 >
-                  <span>{tab.label}</span>
+                  <span>Mi Perfil</span>
                 </SciFiButton>
-              );
-            })}
+              )}
+            </div>
+
+            <span className="text-[10px] sm:text-[11px] font-mono-tabular text-teal-300/80">
+              {rankingData
+                ? `${rankingData.totalPlayers.toLocaleString('es-ES')} pilotos clasificados`
+                : 'Clasificación global'}
+            </span>
           </div>
 
-          <span className="text-[11px] font-mono-tabular text-teal-300/80">
-            {rankingData
-              ? `${rankingData.totalPlayers.toLocaleString('es-ES')} pilotos clasificados`
-              : 'Clasificación global'}
-          </span>
-        </div>
-
-        {/* Tarjeta con la posición propia del jugador */}
-        <div className="px-4 sm:px-6 pt-3.5 pb-2">
-          <SciFiGlassTile
-            selected
-            className="border border-cyan-400/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-          >
+          {/* Tarjeta con la posición propia del jugador */}
+          <div className="px-3 sm:px-6 pt-3 pb-2">
+            <SciFiGlassTile
+              selected
+              className="border border-cyan-400/45 px-3 sm:px-4 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3"
+            >
             {accountSnapshot.isAuthenticated && myRank ? (
               <>
                 <div className="flex items-center gap-3 min-w-0">
@@ -253,8 +274,8 @@ export const RankingModal: React.FC<RankingModalProps> = ({
           </SciFiGlassTile>
         </div>
 
-        {/* Tabla del Ranking con scroll temático */}
-        <div className="flex-1 min-h-0 px-4 sm:px-6 pb-4 pt-2 overflow-y-auto touch-scroll-y scifi-scroll">
+        {/* Tabla del Ranking dentro del scroll unificado */}
+        <div className="px-3 sm:px-6 pb-4 pt-2">
           {errorText && (
             <div className="mb-3 px-3.5 py-2.5 rounded-lg border border-amber-400/50 bg-amber-950/55 text-xs font-mono-tabular text-amber-200">
               {errorText}
@@ -266,7 +287,7 @@ export const RankingModal: React.FC<RankingModalProps> = ({
               Cargando clasificación de pilotos...
             </div>
           ) : rankingData && rankingData.entries.length > 0 ? (
-            <div className="rounded-xl border border-teal-500/30 overflow-hidden bg-[#031014]/90">
+            <div className="rounded-xl border border-teal-500/30 overflow-x-auto touch-scroll-x bg-[#031014]/90">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-teal-500/25 bg-[#05181f] text-[10px] font-mono-tabular uppercase tracking-wider text-teal-300/85">
@@ -371,6 +392,7 @@ export const RankingModal: React.FC<RankingModalProps> = ({
               </p>
             </div>
           )}
+        </div>
         </div>
       </SciFiPanel>
     </div>

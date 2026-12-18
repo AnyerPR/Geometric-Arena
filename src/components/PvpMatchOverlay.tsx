@@ -10,6 +10,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldOff,
+  Sliders,
   Sparkles,
   Swords,
   Trophy,
@@ -34,6 +35,7 @@ import {
   type PvpMatchMode,
 } from '../../shared/config/PvpCpuConfig';
 import { getPvpTankEvolutionSpec } from '../game/config/PvpTankVisuals';
+import { useHudLayout } from '../game/systems/HudLayoutStore';
 import type { AccountClientSnapshot } from '../network/AccountClient';
 import type { PvpSessionSnapshot } from '../network/PvpClientService';
 import { PvpShopPanel } from './PvpShopPanel';
@@ -61,6 +63,7 @@ interface PvpMatchOverlayProps {
   readonly onBuyShopItem?: (itemId: PvpShopItemId) => void;
   readonly onLeaveToMainMenu: () => void;
   readonly onOpenAccountModal: () => void;
+  readonly onOpenHudEditor?: () => void;
 }
 
 export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
@@ -79,7 +82,12 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     onBuyShopItem,
     onLeaveToMainMenu,
     onOpenAccountModal,
+    onOpenHudEditor,
   }) => {
+    const hudLayout = useHudLayout(
+      isTouchControlsVisible || isCompactViewport ? 'MOBILE' : 'DESKTOP'
+    );
+    const pvpVitalsLayout = hudLayout.elements.pvpVitalsHud;
     const isCpuTraining = matchMode === 'CPU_TRAINING';
     const cpuProfile = PVP_CPU_DIFFICULTY_PROFILES[cpuDifficulty];
     const alternateDifficulty: PvpCpuDifficulty =
@@ -138,20 +146,21 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
         data-cpu-difficulty={isCpuTraining ? cpuDifficulty : undefined}
       >
         {/* ===================== BARRA SUPERIOR UNIFICADA GEOMETRIC ARENA ===================== */}
-        <header className="pointer-events-auto flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-5 py-2 bg-[#040f14]/92 backdrop-blur-md border-b border-teal-400/35 shadow-[0_8px_28px_rgba(0,0,0,0.55)]">
-          <div className="flex items-center gap-2 min-w-0">
+        <header className="pointer-events-auto flex items-center justify-between gap-1.5 sm:gap-3 px-2 sm:px-5 py-1.5 sm:py-2 bg-[#040f14]/92 backdrop-blur-md border-b border-teal-400/35 shadow-[0_8px_28px_rgba(0,0,0,0.55)]">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             {isCpuTraining ? (
               <>
                 <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-mono-tabular font-extrabold uppercase tracking-wider ${
+                  className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md border text-[10px] sm:text-[11px] font-mono-tabular font-extrabold uppercase tracking-wider ${
                     cpuDifficulty === 'COMPETITOR'
                       ? 'bg-amber-950/80 border-amber-400/60 text-amber-200'
                       : 'bg-emerald-950/80 border-emerald-400/60 text-emerald-200'
                   }`}
                   data-testid="pvp-training-difficulty-badge"
                 >
-                  <Bot className="w-3.5 h-3.5" />
-                  <span>PVP CPU · {cpuProfile.label}</span>
+                  <Bot className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">CPU</span>
+                  <span className="hidden sm:inline">PVP CPU · {cpuProfile.label}</span>
                 </span>
                 <span className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-teal-500/35 bg-[#051821]/90 text-[11px] font-mono-tabular text-teal-200">
                   <ShieldOff className="w-3.5 h-3.5 text-amber-300" />
@@ -160,9 +169,10 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
               </>
             ) : (
               <>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-950/75 border border-rose-400/50 text-[11px] font-mono-tabular font-extrabold uppercase tracking-wider text-rose-200">
-                  <Swords className="w-3.5 h-3.5" />
-                  <span>ONLINE PVP · 1 VS 1</span>
+                <span className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md bg-rose-950/75 border border-rose-400/50 text-[10px] sm:text-[11px] font-mono-tabular font-extrabold uppercase tracking-wider text-rose-200">
+                  <Swords className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">PVP</span>
+                  <span className="hidden sm:inline">ONLINE PVP · 1 VS 1</span>
                 </span>
                 {accountSnapshot.isAuthenticated && accountSnapshot.account ? (
                   <button
@@ -268,6 +278,18 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                   <span>{localPlayer.credits}</span>
                 </span>
               )}
+            {onOpenHudEditor && (
+              <SciFiButton
+                size="sm"
+                tone="amber"
+                onClick={onOpenHudEditor}
+                aria-label="Editar diseño de HUD"
+                title="Personalizar posición y tamaño del HUD"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">HUD</span>
+              </SciFiButton>
+            )}
             <SciFiButton
               size="sm"
               tone="mint"
@@ -301,14 +323,23 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
           </div>
         </header>
 
-        {/* Barra compacta superior de Casco/Escudo cuando los controles táctiles ocupan las esquinas inferiores */}
+        {/* Barra compacta de Casco/Escudo con posición y escala personalizable desde Editor HUD */}
         {localPlayer &&
           pvpSession.phase === 'IN_GAME' &&
-          isTouchControlsVisible && (
-            <div className="pointer-events-none flex justify-center px-2 pt-1.5">
+          isTouchControlsVisible &&
+          pvpVitalsLayout.visible && (
+            <div
+              className="pointer-events-none fixed z-25 w-[min(320px,82vw)]"
+              style={{
+                left: `${pvpVitalsLayout.xPct}%`,
+                top: `${pvpVitalsLayout.yPct}%`,
+                opacity: pvpVitalsLayout.opacity,
+                transform: `translate(-50%, -50%) scale(${pvpVitalsLayout.scale})`,
+              }}
+            >
               <SciFiPanel
                 variant="bar"
-                className="flex items-center gap-2.5 px-3 py-1 max-w-[340px] w-full"
+                className="flex items-center gap-2.5 px-3 py-1 w-full"
               >
                 <div className="flex-1 min-w-0 space-y-0.5">
                   <div className="flex items-center justify-between text-[9px] font-mono-tabular">
@@ -343,14 +374,14 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
           )}
 
         {/* ===================== ESTADOS CENTRALES ===================== */}
-        <div className="flex-1 flex items-center justify-center p-2 sm:p-4 overflow-hidden">
+        <div className="flex-1 min-h-0 flex items-center justify-center p-1.5 sm:p-4 overflow-y-auto touch-scroll-y">
           {/* 1. EMPAREJAMIENTO / BUSCANDO RIVAL */}
           {(pvpSession.connectionState === 'CONNECTING' ||
             (pvpSession.connectionState === 'CONNECTED' &&
               pvpSession.phase === 'MATCHMAKING')) && (
             <SciFiPanel
               variant="modal-header-line"
-              className="pointer-events-auto w-full max-w-lg p-6 space-y-5 text-center"
+              className="pointer-events-auto w-full max-w-lg max-h-[calc(100dvh-4.25rem)] overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-3.5 sm:space-y-5 text-center"
               data-testid="pvp-matchmaking-panel"
             >
               <div className="mx-auto w-16 h-16 rounded-full border-2 border-teal-400/70 bg-[#051c24]/80 flex items-center justify-center relative">
@@ -528,7 +559,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
           {pvpSession.phase === 'FINISHED' && (
             <SciFiPanel
               variant="modal-header-line"
-              className="pointer-events-auto w-full max-w-xl p-6 space-y-5"
+              className="pointer-events-auto w-full max-w-xl max-h-[calc(100dvh-4.25rem)] overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-3.5 sm:space-y-5"
               data-testid="pvp-results-screen"
             >
               <div className="text-center space-y-2">

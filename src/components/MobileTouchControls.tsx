@@ -8,6 +8,7 @@ import {
   ShipCombatTelemetryState,
 } from '../game/types/GameTypes';
 import { TouchOneShotAction } from '../game/systems/InputController';
+import { useHudLayout } from '../game/systems/HudLayoutStore';
 import { SkillArtIcon, UiIcon } from './SciFiUiKit';
 
 export interface MobileLockedTargetBadge {
@@ -227,9 +228,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   const isSlot2Active = slot2State.status === 'ACTIVE';
   const isSlot2Empty = slot2State.status === 'EMPTY';
 
+  const hudLayout = useHudLayout('MOBILE');
+  const moveStickLayout = hudLayout.elements.moveStick;
+  const aimClusterLayout = hudLayout.elements.aimCluster;
+  const targetLockLayout = hudLayout.elements.targetLockBtn;
+  const contextualLayout = hudLayout.elements.contextualBtn;
+
   const hasLockedTarget = Boolean(allowAutoTargetLock && lockedTargetInfo);
-  const compactClusterScale =
-    isShortLandscape || isVeryNarrow ? 'scale-[0.84]' : 'scale-100';
+  const compactScaleFactor = isShortLandscape || isVeryNarrow ? 0.85 : 1;
 
   return (
     <div
@@ -238,7 +244,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       className="pointer-events-none fixed inset-0 z-15 select-none"
     >
       {/* Botón extra de Apuntado / Selección de Objetivo (EXCLUSIVO de modos NO ONLINE) */}
-      {allowAutoTargetLock && onCycleTargetLock && (
+      {allowAutoTargetLock && onCycleTargetLock && targetLockLayout.visible && (
         <button
           type="button"
           data-testid="mobile-target-lock-btn"
@@ -247,17 +253,17 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onCycleTargetLock();
           }}
-          className={`pointer-events-auto fixed left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3 py-1.5 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-mono-tabular font-bold active:scale-95 transition-all cursor-pointer ${
+          className={`pointer-events-auto fixed min-h-[44px] px-3 py-1.5 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-mono-tabular font-bold active:scale-95 transition-colors cursor-pointer ${
             hasLockedTarget
               ? 'border-cyan-300 bg-cyan-950/92 text-cyan-50 shadow-[0_0_18px_rgba(34,211,238,0.45)]'
               : 'border-cyan-400/65 bg-[#04161b]/88 text-cyan-200'
           }`}
           style={{
             touchAction: 'none',
-            bottom:
-              isShortLandscape || isVeryNarrow
-                ? 'calc(max(0.75rem, env(safe-area-inset-bottom)) + 106px)'
-                : 'calc(max(1rem, env(safe-area-inset-bottom)) + 126px)',
+            left: `${targetLockLayout.xPct}%`,
+            top: `${targetLockLayout.yPct}%`,
+            opacity: targetLockLayout.opacity,
+            transform: `translate(-50%, -50%) scale(${targetLockLayout.scale * compactScaleFactor})`,
           }}
           aria-label="Seleccionar o cambiar al siguiente enemigo más cercano"
         >
@@ -275,73 +281,83 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         </button>
       )}
 
-      {/* Botón contextual de Terminal cercana en Aegis-Hex (Hangar o Taller) */}
-      {nearbyStationTerminalName && (
-        <button
-          type="button"
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            onOpenNearbyStation();
+      {/* Botones contextuales (Terminal, Embarque o Estación cercana) usando el ancla personalizable */}
+      {(nearbyStationTerminalName || embarkPromptLabel || nearbyStation) && (
+        <div
+          className="pointer-events-none fixed flex flex-col items-center gap-1.5"
+          style={{
+            left: `${contextualLayout.xPct}%`,
+            top: `${contextualLayout.yPct}%`,
+            opacity: contextualLayout.opacity,
+            transform: `translate(-50%, -50%) scale(${contextualLayout.scale * compactScaleFactor})`,
           }}
-          className="pointer-events-auto fixed bottom-[max(14.5rem,calc(env(safe-area-inset-bottom)+13.5rem))] left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
         >
-          <UiIcon name="SHOP" size={15} />
-          <span className="whitespace-nowrap">{nearbyStationTerminalName}</span>
-        </button>
-      )}
+          {nearbyStationTerminalName && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onOpenNearbyStation();
+              }}
+              className="pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+            >
+              <UiIcon name="SHOP" size={15} />
+              <span className="whitespace-nowrap">{nearbyStationTerminalName}</span>
+            </button>
+          )}
 
-      {/* Botón contextual de Embarque / Desembarque en Aegis-Hex */}
-      {embarkPromptLabel && onToggleEmbark && (
-        <button
-          type="button"
-          disabled={!canToggleEmbark}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            if (canToggleEmbark) {
-              onToggleEmbark();
-            }
-          }}
-          className={`pointer-events-auto fixed bottom-[max(11.35rem,calc(env(safe-area-inset-bottom)+10.35rem))] left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
-            controlMode === 'PILOT'
-              ? 'bg-emerald-950/92 border-emerald-400/80 text-emerald-100'
-              : 'bg-cyan-950/92 border-cyan-400/80 text-cyan-100'
-          }`}
-        >
-          <UiIcon name={controlMode === 'PILOT' ? 'STAR' : 'SHIELD'} size={15} />
-          <span className="whitespace-nowrap">{embarkPromptLabel}</span>
-        </button>
-      )}
+          {embarkPromptLabel && onToggleEmbark && (
+            <button
+              type="button"
+              disabled={!canToggleEmbark}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                if (canToggleEmbark) {
+                  onToggleEmbark();
+                }
+              }}
+              className={`pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
+                controlMode === 'PILOT'
+                  ? 'bg-emerald-950/92 border-emerald-400/80 text-emerald-100'
+                  : 'bg-cyan-950/92 border-cyan-400/80 text-cyan-100'
+              }`}
+            >
+              <UiIcon name={controlMode === 'PILOT' ? 'STAR' : 'SHIELD'} size={15} />
+              <span className="whitespace-nowrap">{embarkPromptLabel}</span>
+            </button>
+          )}
 
-      {/* Botón contextual de Estación cercana */}
-      {!embarkPromptLabel && nearbyStation && (
-        <button
-          type="button"
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            onOpenNearbyStation();
-          }}
-          className={`pointer-events-auto fixed bottom-[max(11.35rem,calc(env(safe-area-inset-bottom)+10.35rem))] left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
-            nearbyStation === 'REPAIR_STATION'
-              ? 'bg-[#051d1a]/92 border-teal-400/80 text-teal-100'
-              : nearbyStation === 'INVENTORY_STATION'
-                ? 'bg-amber-950/90 border-amber-400/80 text-amber-100'
-                : 'bg-violet-950/90 border-violet-400/80 text-violet-100'
-          }`}
-        >
-          <UiIcon
-            name={
-              nearbyStation === 'REPAIR_STATION'
-                ? 'HEART'
-                : nearbyStation === 'INVENTORY_STATION'
-                  ? 'STAR'
-                  : 'SHOP'
-            }
-            size={15}
-          />
-          <span className="whitespace-nowrap">
-            {nearbyStationName ?? 'Estación'}
-          </span>
-        </button>
+          {!embarkPromptLabel && nearbyStation && (
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onOpenNearbyStation();
+              }}
+              className={`pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
+                nearbyStation === 'REPAIR_STATION'
+                  ? 'bg-[#051d1a]/92 border-teal-400/80 text-teal-100'
+                  : nearbyStation === 'INVENTORY_STATION'
+                    ? 'bg-amber-950/90 border-amber-400/80 text-amber-100'
+                    : 'bg-violet-950/90 border-violet-400/80 text-violet-100'
+              }`}
+            >
+              <UiIcon
+                name={
+                  nearbyStation === 'REPAIR_STATION'
+                    ? 'HEART'
+                    : nearbyStation === 'INVENTORY_STATION'
+                      ? 'STAR'
+                      : 'SHOP'
+                }
+                size={15}
+              />
+              <span className="whitespace-nowrap">
+                {nearbyStationName ?? 'Estación'}
+              </span>
+            </button>
+          )}
+        </div>
       )}
 
       {/* Joystick Izquierdo: Movimiento 360° */}
@@ -350,12 +366,18 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         onPointerMove={handleMovePointerMove}
         onPointerUp={handleMovePointerEnd}
         onPointerCancel={handleMovePointerEnd}
-        className={`pointer-events-auto fixed bottom-[max(0.85rem,env(safe-area-inset-bottom))] left-[max(0.85rem,env(safe-area-inset-left))] w-[116px] h-[116px] origin-bottom-left ${compactClusterScale} rounded-full backdrop-blur-[2px] border flex items-center justify-center transition-colors ${
+        className={`pointer-events-auto fixed w-[116px] h-[116px] rounded-full backdrop-blur-[2px] border flex items-center justify-center transition-colors ${
           moveKnob.active
             ? 'bg-sky-950/40 border-sky-400/75'
             : 'bg-slate-950/30 border-slate-400/30'
         }`}
-        style={{ touchAction: 'none' }}
+        style={{
+          touchAction: 'none',
+          left: `${moveStickLayout.xPct}%`,
+          top: `${moveStickLayout.yPct}%`,
+          opacity: moveStickLayout.opacity,
+          transform: `translate(-50%, -50%) scale(${moveStickLayout.scale * compactScaleFactor})`,
+        }}
       >
         {/* Guías direccionales sutiles */}
         <span className="w-1.5 h-1.5 rounded-full bg-sky-300/35 absolute top-2.5" />
@@ -382,7 +404,13 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 
       {/* Grupo Derecho: Botones de Habilidades en Arco (solo en modo SHIP) + Joystick Derecho */}
       <div
-        className={`pointer-events-none fixed bottom-[max(0.85rem,env(safe-area-inset-bottom))] right-[max(0.85rem,env(safe-area-inset-right))] w-[198px] h-[186px] origin-bottom-right ${compactClusterScale}`}
+        className="pointer-events-none fixed w-[198px] h-[186px]"
+        style={{
+          left: `${aimClusterLayout.xPct}%`,
+          top: `${aimClusterLayout.yPct}%`,
+          opacity: aimClusterLayout.opacity,
+          transform: `translate(-50%, -50%) scale(${aimClusterLayout.scale * compactScaleFactor})`,
+        }}
       >
         {controlMode === 'SHIP' && (
           <>

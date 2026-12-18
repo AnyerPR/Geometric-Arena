@@ -72,8 +72,8 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
   isAnyOverlayModalOpen,
   onCampaignAction,
 }) => {
-  const [collapsed, setCollapsed] = useState(false);
-  const [accessExpanded, setAccessExpanded] = useState(true);
+  const [collapsed, setCollapsed] = useState(() => isCompactViewport);
+  const [accessExpanded, setAccessExpanded] = useState(() => !isCompactViewport);
   const [visibleBanner, setVisibleBanner] =
     useState<CampaignBannerSnapshot | null>(null);
   const lastBannerSeqRef = useRef<number>(0);
@@ -272,10 +272,10 @@ export const CampaignHudOverlay: React.FC<CampaignHudOverlayProps> = ({
       {showCombatHud && !isAnyOverlayModalOpen && (
         <aside
           aria-label="Objetivo de campaña cooperativa"
-          className={`pointer-events-auto fixed z-15 rounded-lg bg-slate-950/88 border border-slate-700/80 shadow-xl backdrop-blur-md text-slate-100 ${
+          className={`pointer-events-auto fixed z-15 rounded-lg bg-slate-950/88 border border-slate-700/80 shadow-xl backdrop-blur-md text-slate-100 overflow-y-auto touch-scroll-y scifi-scroll ${
             isCompactViewport
-              ? 'top-12 left-2 w-56 px-2.5 py-2'
-              : 'top-12 left-3 w-68 px-3 py-2.5'
+              ? 'top-[6.75rem] left-2 w-[min(14rem,calc(100vw-6.5rem))] max-h-[42dvh] px-2.5 py-1.5'
+              : 'top-12 left-3 w-68 max-h-[65dvh] px-3 py-2.5'
           }`}
         >
           {/* Cabecera compacta de fase */}

@@ -430,11 +430,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       aria-modal="true"
       data-gameplay-modal="true"
       aria-label="Cuenta de Piloto de Geometric Arena"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#02080d]/85 backdrop-blur-sm p-2.5 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#02080d]/85 backdrop-blur-sm p-1.5 sm:p-4"
     >
       <SciFiPanel
         variant="modal"
-        className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto touch-scroll-y p-4 sm:p-6 text-slate-100"
+        className="w-full max-w-2xl max-h-[95dvh] sm:max-h-[92dvh] overflow-y-auto touch-scroll-y scifi-scroll p-3 sm:p-6 text-slate-100"
       >
         {/* Cabecera */}
         <div className="flex items-start justify-between gap-3 pb-3 border-b border-teal-500/30">

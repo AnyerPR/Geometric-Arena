@@ -39,10 +39,12 @@ import {
   Check,
   Users,
   LogOut,
+  Sliders,
 } from 'lucide-react';
 import { AccountModal } from './components/AccountModal';
 import { AegisStationTerminalsModal } from './components/AegisStationTerminalsModal';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
+import { HudLayoutEditorModal } from './components/HudLayoutEditorModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
 import { MenuShopModal } from './components/MenuShopModal';
 import {
@@ -94,6 +96,10 @@ import {
   getSciFiButtonCssVars,
 } from './game/config/UiAssetsConfig';
 import { TouchOneShotAction } from './game/systems/InputController';
+import {
+  useHudLayout,
+  type HudLayoutProfileKey,
+} from './game/systems/HudLayoutStore';
 import { ARENA_CONFIG } from './game/config/ArenaConfig';
 import {
   ALL_BOSS_ARCHETYPE_IDS,
@@ -887,6 +893,7 @@ export default function App() {
   } | null>(null);
   const [showMobileMenu, setShowMobileMenu] = useState<boolean>(false);
   const [showControlsGuide, setShowControlsGuide] = useState<boolean>(false);
+  const [showHudEditor, setShowHudEditor] = useState<boolean>(false);
   const [isAudioMuted, setIsAudioMuted] = useState<boolean>(false);
   const [dismissedShipHint, setDismissedShipHint] = useState<boolean>(() => {
     try {
@@ -1301,6 +1308,7 @@ export default function App() {
       (showProfileModal ? 1 : 0) +
       (showEvolutionTree ? 1 : 0) +
       (showControlsGuide ? 1 : 0) +
+      (showHudEditor ? 1 : 0) +
       (showMobileMenu ? 1 : 0) +
       (showOnlineSquadPanel ? 1 : 0) +
       (showReturnToMainMenuConfirm ? 1 : 0) +
@@ -1319,6 +1327,7 @@ export default function App() {
     showProfileModal,
     showEvolutionTree,
     showControlsGuide,
+    showHudEditor,
     showMobileMenu,
     showOnlineSquadPanel,
     showReturnToMainMenuConfirm,
@@ -1478,6 +1487,7 @@ export default function App() {
       showRankingModal ||
       showProfileModal ||
       showControlsGuide ||
+      showHudEditor ||
       showMobileMenu ||
       showOnlineSquadPanel ||
       telemetry.economy.activeStationModal !== null ||
@@ -1505,6 +1515,7 @@ export default function App() {
     showRankingModal,
     showProfileModal,
     showControlsGuide,
+    showHudEditor,
     showMobileMenu,
     showOnlineSquadPanel,
     telemetry.economy.activeStationModal,
@@ -2600,6 +2611,7 @@ export default function App() {
     showArchitecturePanel ||
     showMobileMenu ||
     showControlsGuide ||
+    showHudEditor ||
     showOnlineModal;
 
   const isTouchControlsWanted =
@@ -2616,6 +2628,14 @@ export default function App() {
 
   const isTouchControlsVisible =
     isTouchControlsWanted && !isAnyOverlayModalOpen;
+
+  const activeHudProfile: HudLayoutProfileKey =
+    touchControlsMode === 'ON' || isTouchDevice || isCompactViewport
+      ? 'MOBILE'
+      : 'DESKTOP';
+  const hudLayout = useHudLayout(activeHudProfile);
+  const combatStatusHudLayout = hudLayout.elements.combatStatusHud;
+  const minimapHudLayout = hudLayout.elements.minimapHud;
 
   const cycleTouchControlsMode = () => {
     setTouchControlsMode((prev) =>
@@ -2676,6 +2696,7 @@ export default function App() {
             onBuyShopItem={(itemId) => pvpClientService.buyShopItem(itemId)}
             onLeaveToMainMenu={() => void handleLeavePvpToMainMenu()}
             onOpenAccountModal={() => setShowAccountModal(true)}
+            onOpenHudEditor={() => setShowHudEditor(true)}
           />
           <MobilePvpTouchControls
             visible={isTouchControlsVisible && pvpSession.phase === 'IN_GAME'}
@@ -2720,6 +2741,7 @@ export default function App() {
             }
             onLeaveToMainMenu={handleLeavePvpCpuToMainMenu}
             onOpenAccountModal={() => setShowAccountModal(true)}
+            onOpenHudEditor={() => setShowHudEditor(true)}
           />
           <MobilePvpTouchControls
             visible={
@@ -2748,11 +2770,11 @@ export default function App() {
         sessionMode !== 'PVP_CPU_TRAINING' && (
         <>
           {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
-          <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
-        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-1.5 sm:gap-4 px-2 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
+        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 shrink">
           <span className="inline-flex items-center gap-1.5 text-xs sm:text-base font-bold tracking-tight text-teal-50 whitespace-nowrap shrink-0">
             <UiIcon name="TARGET" size={16} className="hidden sm:inline-block" />
-            <span className="sm:hidden">G. Arena</span>
+            <span className="sm:hidden">G.A.</span>
             <span className="hidden sm:inline">Geometric Arena</span>
           </span>
           {!isLocalOfflineStation && (
@@ -2796,11 +2818,12 @@ export default function App() {
           {isLocalOfflineStation && (
             <span
               data-testid="hud-offline-local-badge"
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/60 text-[10px] font-mono-tabular font-bold text-emerald-200 shrink-0"
+              className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/60 text-[10px] font-mono-tabular font-bold text-emerald-200 shrink-0"
               title="Modo OFFLINE local · Sin conexión a servidor · Guardado automático en este dispositivo"
             >
-              <ShieldCheck className="w-3 h-3 text-emerald-300" />
-              <span>OFFLINE · LOCAL</span>
+              <ShieldCheck className="w-3 h-3 text-emerald-300 shrink-0" />
+              <span className="sm:hidden">OFF</span>
+              <span className="hidden sm:inline">OFFLINE · LOCAL</span>
             </span>
           )}
           {sessionMode === 'ONLINE_COOP' && !isLocalOfflineStation && (
@@ -3160,7 +3183,7 @@ export default function App() {
       {showMobileMenu && (
         <SciFiPanel
           variant="hud"
-          className="pointer-events-auto fixed top-11 right-2 z-30 w-68 max-h-[calc(100dvh-3.5rem)] overflow-y-auto touch-scroll-y p-3.5 space-y-2.5 text-xs"
+          className="pointer-events-auto fixed top-11 right-1.5 z-30 w-[min(17.5rem,calc(100vw-0.75rem))] max-h-[calc(100dvh-3.25rem)] overflow-y-auto touch-scroll-y scifi-scroll p-3 space-y-2 text-xs"
         >
           <div className="flex items-center justify-between pb-1.5 border-b border-teal-500/25">
             <span className="font-semibold text-teal-50 inline-flex items-center gap-1.5">
@@ -3349,6 +3372,23 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              setShowMobileMenu(false);
+              setShowHudEditor(true);
+            }}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-amber-950/55 border border-amber-400/55 text-amber-100 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <Sliders className="w-3.5 h-3.5 text-amber-300" />
+              <span>Editar HUD</span>
+            </span>
+            <span className="font-mono-tabular text-[10px] text-amber-200">
+              Personalizar
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setShowControlsGuide(true);
               setShowMobileMenu(false);
             }}
@@ -3356,14 +3396,14 @@ export default function App() {
           >
             <span className="inline-flex items-center gap-1.5">
               <UiIcon name="GAMEPAD_CHAT" size={14} />
-              <span>Controles y Mando</span>
+              <span>Ajustes y Controles</span>
             </span>
             <span
               className={`font-mono-tabular text-[10px] ${
                 inputDevice.connected ? 'text-emerald-300' : 'text-teal-200/60'
               }`}
             >
-              {inputDevice.connected ? 'Conectado' : 'Guía'}
+              {inputDevice.connected ? 'Conectado' : 'Abrir'}
             </span>
           </button>
 
@@ -4158,11 +4198,11 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Estación de Reparación de la Zona Segura"
-            className="pointer-events-auto fixed top-12 sm:top-24 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-2.5 sm:px-4"
+            className="pointer-events-auto fixed top-11 sm:top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-1.5 sm:px-4"
           >
             <SciFiPanel
               variant="modal"
-              className="p-5 sm:p-6 max-h-[calc(100dvh-4rem)] overflow-y-auto touch-scroll-y"
+              className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] sm:max-h-[calc(100dvh-5.5rem)] overflow-y-auto touch-scroll-y scifi-scroll"
             >
               <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
                 <div className="flex items-center gap-2.5">
@@ -4384,11 +4424,11 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Máquina de Habilidades de la Zona Segura"
-            className="pointer-events-auto fixed top-12 sm:top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-2.5 sm:px-4"
+            className="pointer-events-auto fixed top-11 sm:top-20 left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-1.5 sm:px-4"
           >
             <SciFiPanel
               variant="modal"
-              className="p-5 sm:p-6 max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-6.5rem)] overflow-y-auto touch-scroll-y"
+              className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] sm:max-h-[calc(100dvh-6rem)] overflow-y-auto touch-scroll-y scifi-scroll"
             >
               <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
                 <div className="flex items-center gap-2.5">
@@ -4705,11 +4745,11 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Inventario de Habilidades Únicas de Jefes"
-            className="pointer-events-auto fixed top-12 sm:top-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-2.5 sm:px-4"
+            className="pointer-events-auto fixed top-11 sm:top-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-1.5 sm:px-4"
           >
             <SciFiPanel
               variant="modal"
-              className="p-5 sm:p-6 max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-5.5rem)] overflow-y-auto touch-scroll-y"
+              className="p-3 sm:p-6 max-h-[calc(100dvh-3.25rem)] sm:max-h-[calc(100dvh-5.5rem)] overflow-y-auto touch-scroll-y scifi-scroll"
             >
               <div className="flex items-start justify-between gap-3 pb-3.5 mb-4 border-b border-teal-500/25">
                 <div className="flex items-center gap-2.5">
@@ -5032,10 +5072,17 @@ export default function App() {
       {showCombatHud &&
         isCompactViewport &&
         !isOnlinePilotMode &&
-        !isAnyOverlayModalOpen && (
+        !isAnyOverlayModalOpen &&
+        combatStatusHudLayout.visible && (
         <aside
           aria-label="Indicadores compactos de Vida y Nivel"
-          className="pointer-events-none fixed top-11 left-2 z-10 w-38 sm:w-44"
+          className="pointer-events-none fixed z-10 w-38 sm:w-44"
+          style={{
+            left: `${combatStatusHudLayout.xPct}%`,
+            top: `${combatStatusHudLayout.yPct}%`,
+            opacity: combatStatusHudLayout.opacity,
+            transform: `translate(-50%, -50%) scale(${combatStatusHudLayout.scale})`,
+          }}
         >
           <SciFiPanel variant="hud" className="p-2 space-y-1">
             <div className="flex items-center justify-between gap-1 text-[9px] font-mono-tabular">
@@ -5130,11 +5177,20 @@ export default function App() {
           </SciFiPanel>
         )}
 
-      {/* HUD de Combate de NAVE en el borde inferior izquierdo (Escritorio; exclusivo de modo SHIP) */}
-      {showCombatHud && !isCompactViewport && !isOnlinePilotMode && (
+      {/* HUD de Combate de NAVE (Escritorio; exclusivo de modo SHIP, personalizable desde Editor HUD) */}
+      {showCombatHud &&
+        !isCompactViewport &&
+        !isOnlinePilotMode &&
+        combatStatusHudLayout.visible && (
         <aside
           aria-label="Panel de combate: Vida, Nivel, Parry y Habilidades (Tecla V para mostrar u ocultar)"
-          className="pointer-events-none fixed bottom-3 left-3 z-10 w-72 sm:w-80 flex flex-col gap-1.5"
+          className="pointer-events-none fixed z-10 w-72 sm:w-80 flex flex-col gap-1.5"
+          style={{
+            left: `${combatStatusHudLayout.xPct}%`,
+            top: `${combatStatusHudLayout.yPct}%`,
+            opacity: combatStatusHudLayout.opacity,
+            transform: `translate(-50%, -50%) scale(${combatStatusHudLayout.scale})`,
+          }}
         >
           {/* Panel opcional de estadísticas avanzadas del tanque y familias IA */}
           {showTacticalDetails && (
@@ -5637,13 +5693,17 @@ export default function App() {
         </aside>
       )}
 
-      {/* Minimapa táctico con marco Card_X3 */}
-      {showMinimap && !isAnyOverlayModalOpen && (
+      {/* Minimapa táctico con marco Card_X3 (personalizable desde Editor HUD) */}
+      {showMinimap && !isAnyOverlayModalOpen && minimapHudLayout.visible && (
         <aside
           aria-label="Minimapa táctico en esquina (Tecla M para mostrar u ocultar)"
-          className={`pointer-events-none fixed z-10 flex flex-col items-end ${
-            isCompactViewport ? 'top-11 right-2' : 'bottom-3 right-3'
-          }`}
+          className="pointer-events-none fixed z-10 flex flex-col items-end"
+          style={{
+            left: `${minimapHudLayout.xPct}%`,
+            top: `${minimapHudLayout.yPct}%`,
+            opacity: minimapHudLayout.opacity,
+            transform: `translate(-50%, -50%) scale(${minimapHudLayout.scale})`,
+          }}
         >
           <SciFiPanel variant="hud" className="p-2 sm:p-2.5">
             <div className="flex items-center justify-between gap-2 mb-1 text-[9px] sm:text-[10px] text-teal-200/75">
@@ -5999,37 +6059,63 @@ export default function App() {
           aria-modal="true"
           role="dialog"
           aria-label="Ajustes de cámara, HUD, evoluciones y controles"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/80 backdrop-blur-sm p-3 sm:p-4"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/82 backdrop-blur-sm p-1.5 sm:p-4"
         >
           <SciFiPanel
             variant="modal"
-            className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-5 sm:p-6 space-y-4"
+            className="w-full max-w-lg max-h-[95dvh] sm:max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y scifi-scroll p-3.5 sm:p-6 space-y-3.5 sm:space-y-4"
           >
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-teal-500/25">
-              <div className="flex items-center gap-3">
+            <div className="flex items-start justify-between gap-2.5 pb-2.5 sm:pb-3 border-b border-teal-500/25">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <GreenBadgeIcon
                   name="OPTIONS"
                   tone="emerald"
-                  size={38}
+                  size={32}
                   className="shrink-0"
                 />
-                <div>
-                  <h2 className="text-sm sm:text-base font-bold text-teal-50">
-                    Ajustes
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-bold text-teal-50 truncate">
+                    Configuración y Controles
                   </h2>
-                  <p className="text-[11px] text-teal-200/70">
-                    Cámara, mapa, HUD, evoluciones y controles para PC, móvil y mando
+                  <p className="text-[11px] text-teal-200/70 truncate">
+                    Personaliza tu HUD, cámara, mapa y controles
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowControlsGuide(false)}
-                className="p-1 rounded-lg hover:scale-105 transition-transform cursor-pointer"
+                className="p-1 rounded-lg hover:scale-105 transition-transform cursor-pointer shrink-0"
                 aria-label="Cerrar ajustes"
               >
                 <GreenBadgeIcon name="CLOSE" tone="slate" size={22} />
               </button>
+            </div>
+
+            {/* Acción destacada: Editor interactivo de HUD */}
+            <div className="rounded-xl border border-amber-400/50 bg-amber-950/30 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                  <Sliders className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span>Diseño del HUD Personalizable</span>
+                </div>
+                <p className="text-[11px] text-amber-100/80 mt-0.5 leading-snug">
+                  Arrastra joysticks, botones táctiles, vida y minimapa para ajustar posición, tamaño y opacidad en móvil o PC.
+                </p>
+              </div>
+              <SciFiButton
+                size="sm"
+                tone="amber"
+                onClick={() => {
+                  setShowControlsGuide(false);
+                  setShowHudEditor(true);
+                }}
+                data-testid="settings-open-hud-editor-btn"
+                className="shrink-0 w-full sm:w-auto"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Editar HUD</span>
+              </SciFiButton>
             </div>
 
             <div
@@ -7194,9 +7280,9 @@ export default function App() {
           aria-modal="true"
           role="dialog"
           aria-label="Confirmar regreso al Menú Principal"
-          className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-4"
+          className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-2 sm:p-4"
         >
-          <SciFiPanel variant="modal" className="w-full max-w-md p-6 space-y-4">
+          <SciFiPanel variant="modal" className="w-full max-w-md max-h-[94dvh] overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-3.5 sm:space-y-4">
             <div className="flex items-center gap-3 pb-3 border-b border-teal-500/25">
               <GreenBadgeIcon
                 name="EXIT"
@@ -7272,9 +7358,9 @@ export default function App() {
             aria-modal="true"
             role="dialog"
             aria-label="Conexión perdida con la sala"
-            className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-4"
+            className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-2 sm:p-4"
           >
-            <SciFiPanel variant="modal" className="w-full max-w-md p-6 space-y-4">
+            <SciFiPanel variant="modal" className="w-full max-w-md max-h-[94dvh] overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-3.5 sm:space-y-4">
               <div className="flex items-center gap-3 pb-3 border-b border-teal-500/25">
                 <div className="p-2 rounded-xl bg-rose-500/15 border border-rose-400/50">
                   <UiIcon name="ALERT" size={22} />
@@ -7383,6 +7469,13 @@ export default function App() {
           setShowProfileModal(false);
           setShowAccountModal(true);
         }}
+      />
+
+      {/* Editor interactivo de HUD (posición, tamaño, opacidad y presets para Móvil y PC) */}
+      <HudLayoutEditorModal
+        isOpen={showHudEditor}
+        initialProfile={activeHudProfile}
+        onClose={() => setShowHudEditor(false)}
       />
     </div>
   );

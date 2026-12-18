@@ -167,47 +167,52 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
       aria-modal="true"
       aria-label="Tienda de Skins y Cosméticos"
       data-testid="menu-shop-modal"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-5 select-none"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-5 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden"
+        className="w-full max-w-5xl max-h-[95dvh] sm:max-h-[92dvh] flex flex-col overflow-hidden"
       >
-        {/* Encabezado con Panel.png */}
-        <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
-          <div className="flex items-center gap-3 min-w-0">
-            <GreenBadgeIcon name="SHOP" tone="amber" size={34} />
+        {/* Encabezado compacto de una sola fila en móvil */}
+        <SciFiHeaderStrip className="shrink-0 flex items-center justify-between gap-2 px-3 sm:px-6 py-2 sm:py-3.5 border-b border-teal-500/30">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <GreenBadgeIcon name="SHOP" tone="amber" size={26} className="shrink-0" />
             <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
+              <h2 className="text-sm sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
                 TIENDA DEL HANGAR
               </h2>
-              <p className="text-[11px] font-mono-tabular text-teal-300/80 truncate">
+              <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-300/80 truncate">
                 Skins, estelas láser, títulos y emblemas aplicables en Online y Offline
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 flex-wrap justify-end">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <SciFiGlassTile
-              className="inline-flex items-center gap-2 px-3 py-1.5 border border-amber-400/55"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1 border border-amber-400/55"
               data-testid="menu-shop-estelas-balance"
             >
-              <GreenBadgeIcon name="STAR" tone="amber" size={18} />
+              <GreenBadgeIcon name="STAR" tone="amber" size={15} />
               <div className="leading-tight">
-                <span className="block text-[9px] font-mono-tabular uppercase tracking-wider text-amber-300/80">
+                <span className="hidden sm:block text-[9px] font-mono-tabular uppercase tracking-wider text-amber-300/80">
                   Estelas
                 </span>
-                <span className="text-sm font-mono-tabular font-extrabold text-amber-100">
+                <span className="text-xs sm:text-sm font-mono-tabular font-extrabold text-amber-100">
                   {cosmetics.estelas.toLocaleString('es-ES')}
                 </span>
               </div>
             </SciFiGlassTile>
 
             {onOpenProfile && (
-              <SciFiButton size="sm" tone="mint" onClick={onOpenProfile}>
+              <SciFiButton
+                size="sm"
+                tone="mint"
+                onClick={onOpenProfile}
+                className="hidden md:inline-flex"
+              >
                 <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
                 <span>Logros (+Estelas)</span>
               </SciFiButton>
@@ -219,74 +224,89 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
           </div>
         </SciFiHeaderStrip>
 
-        {/* Pestañas de categoría */}
-        <div className="flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-teal-500/20 bg-[#031014]/70 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap" role="tablist">
-            {SHOP_TABS.map((tab) => {
-              const active = activeCategory === tab.id;
-              return (
+        {/* Cuerpo desplazable único en móvil (pestañas + vista previa + catálogo); 2 columnas en escritorio */}
+        <div className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden touch-scroll-y scifi-scroll">
+          {/* Pestañas de categoría */}
+          <div className="shrink-0 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-3 sm:px-6 py-2 border-b border-teal-500/20 bg-[#031014]/75">
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto touch-scroll-x pb-0.5 sm:pb-0"
+              role="tablist"
+            >
+              {SHOP_TABS.map((tab) => {
+                const active = activeCategory === tab.id;
+                return (
+                  <SciFiButton
+                    key={tab.id}
+                    role="tab"
+                    aria-selected={active}
+                    size="sm"
+                    tone={active ? 'amber' : 'mint'}
+                    active={active}
+                    className="shrink-0"
+                    onClick={() => {
+                      setActiveCategory(tab.id);
+                      const first = COSMETIC_SHOP_CATALOG.find(
+                        (i) => i.category === tab.id
+                      );
+                      if (first) setSelectedItemId(first.id);
+                    }}
+                  >
+                    <span>{tab.label}</span>
+                  </SciFiButton>
+                );
+              })}
+              {onOpenProfile && (
                 <SciFiButton
-                  key={tab.id}
-                  role="tab"
-                  aria-selected={active}
                   size="sm"
-                  tone={active ? 'amber' : 'mint'}
-                  active={active}
-                  onClick={() => {
-                    setActiveCategory(tab.id);
-                    const first = COSMETIC_SHOP_CATALOG.find(
-                      (i) => i.category === tab.id
-                    );
-                    if (first) setSelectedItemId(first.id);
-                  }}
+                  tone="mint"
+                  onClick={onOpenProfile}
+                  className="md:hidden shrink-0"
                 >
-                  <span>{tab.label}</span>
+                  <span>Logros ★</span>
                 </SciFiButton>
-              );
-            })}
+              )}
+            </div>
+
+            <span className="text-[10px] sm:text-[11px] font-mono-tabular text-teal-300/80">
+              {accountSnapshot.isAuthenticated
+                ? 'Sincronizado Online y Offline'
+                : 'Guardado local (Online y Offline)'}
+            </span>
           </div>
 
-          <span className="text-[11px] font-mono-tabular text-teal-300/80">
-            {accountSnapshot.isAuthenticated
-              ? 'Sincronizado con tu cuenta (Online y Offline)'
-              : 'Guardado local activo (disponible en Offline y al entrar Online)'}
-          </span>
-        </div>
+          <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-12">
+            {/* Panel de vista previa en vivo */}
+            <aside className="lg:col-span-4 p-3 sm:p-5 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031115]/90 flex flex-col justify-between gap-2.5 sm:gap-4 shrink-0 lg:overflow-y-auto scifi-scroll">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300/80">
+                    Vista previa en vivo
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded border text-[10px] font-mono-tabular font-bold uppercase ${RARITY_STYLES[selectedItem.rarity]}`}
+                  >
+                    {selectedItem.rarity}
+                  </span>
+                </div>
 
-        {/* Cuerpo dividido: Vista previa a la izquierda + Catálogo a la derecha */}
-        <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 overflow-y-auto lg:overflow-hidden touch-scroll-y scifi-scroll">
-          {/* Panel de vista previa en vivo */}
-          <aside className="lg:col-span-4 p-3.5 sm:p-5 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031115]/90 flex flex-col justify-between gap-3 sm:gap-4 shrink-0">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300/80">
-                  Vista previa en vivo
-                </span>
-                <span
-                  className={`px-2 py-0.5 rounded border text-[10px] font-mono-tabular font-bold uppercase ${RARITY_STYLES[selectedItem.rarity]}`}
-                >
-                  {selectedItem.rarity}
-                </span>
-              </div>
-
-              {/* Escenario de previsualización con loseta de cristal */}
-              <SciFiGlassTile
-                selected
-                className="relative border border-teal-500/35 p-5 flex flex-col items-center justify-center min-h-[190px] overflow-hidden"
-                style={{
-                  backgroundImage:
-                    'radial-gradient(rgba(45, 212, 191, 0.16) 1px, transparent 1px)',
-                  backgroundSize: '14px 14px',
-                }}
-              >
-                {/* Halo de estela láser */}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 opacity-25"
+                {/* Escenario de previsualización con loseta de cristal */}
+                <SciFiGlassTile
+                  selected
+                  className="relative border border-teal-500/35 p-3 sm:p-5 flex flex-col items-center justify-center min-h-[125px] sm:min-h-[180px] overflow-hidden"
                   style={{
-                    background: `radial-gradient(circle at 50% 50%, ${activePreviewTrailHex} 0%, transparent 64%)`,
+                    backgroundImage:
+                      'radial-gradient(rgba(45, 212, 191, 0.16) 1px, transparent 1px)',
+                    backgroundSize: '14px 14px',
                   }}
-                />
+                >
+                  {/* Halo de estela láser */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 opacity-25"
+                    style={{
+                      background: `radial-gradient(circle at 50% 50%, ${activePreviewTrailHex} 0%, transparent 64%)`,
+                    }}
+                  />
 
                 {selectedItem.category === 'BADGE' && selectedItem.badgeIconName ? (
                   <div className="relative z-10 flex flex-col items-center gap-3">
@@ -429,8 +449,8 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
           </aside>
 
           {/* Cuadrícula de artículos con scroll temático Bar_1 + Slider_1 */}
-          <div className="lg:col-span-8 p-4 sm:p-5 overflow-y-auto touch-scroll-y scifi-scroll">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="lg:col-span-8 p-3 sm:p-5 lg:overflow-y-auto lg:touch-scroll-y scifi-scroll">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
               {itemsInCategory.map((item) => {
                 const owned = isOwned(item);
                 const equipped = isEquipped(item);
@@ -527,6 +547,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                 );
               })}
             </div>
+          </div>
           </div>
         </div>
       </SciFiPanel>

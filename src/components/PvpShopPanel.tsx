@@ -107,26 +107,26 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
     return (
       <SciFiPanel
         variant="modal-header-line"
-        className="pointer-events-auto w-full max-w-4xl p-3 sm:p-5 space-y-3 sm:space-y-3.5 max-h-[82dvh] overflow-y-auto touch-scroll-y"
+        className="pointer-events-auto w-full max-w-4xl p-2.5 sm:p-5 space-y-2.5 sm:space-y-3.5 max-h-[calc(100dvh-4rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         data-testid="pvp-shop-panel"
       >
         {/* Cabecera sincronizada de pausa de 7 segundos */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-teal-500/25 pb-3">
-          <div className="flex items-start gap-2.5">
-            <GreenBadgeIcon name="SHOP" tone="cyan" size={34} className="mt-0.5" />
-            <div className="space-y-0.5">
-              <div className="inline-flex items-center gap-1.5 text-[10px] font-mono-tabular uppercase tracking-wider text-emerald-300 font-bold">
-                <Shield className="w-3.5 h-3.5" />
-                <span>
-                  ZONA SEGURA PROTEGIDA · RONDA {roundNumber} · SIN DAÑO ACTIVO
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-teal-500/25 pb-2 sm:pb-3">
+          <div className="flex items-start gap-2 min-w-0">
+            <GreenBadgeIcon name="SHOP" tone="cyan" size={28} className="mt-0.5 shrink-0" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="inline-flex items-center gap-1.5 text-[9px] sm:text-[10px] font-mono-tabular uppercase tracking-wider text-emerald-300 font-bold">
+                <Shield className="w-3 h-3 shrink-0" />
+                <span className="truncate">
+                  ZONA SEGURA · RONDA {roundNumber}
                 </span>
               </div>
-              <h2 className="text-base sm:text-lg font-extrabold text-teal-50 flex items-center gap-2 tracking-wide">
-                <ShoppingCart className="w-4 h-4 text-cyan-300" />
-                <span>TIENDA TÁCTICA DE COMBATE</span>
+              <h2 className="text-sm sm:text-lg font-extrabold text-teal-50 flex items-center gap-1.5 tracking-wide">
+                <ShoppingCart className="w-4 h-4 text-cyan-300 shrink-0" />
+                <span className="truncate">TIENDA TÁCTICA</span>
               </h2>
               {eliminatedName && (
-                <p className="text-[11px] font-mono-tabular text-teal-200/80">
+                <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-200/80">
                   {killerName
                     ? `${killerName} eliminó a ${eliminatedName}. Mejoras activas al reanudar.`
                     : `${eliminatedName} fue eliminado. Mejoras activas al reanudar.`}
@@ -135,31 +135,31 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             {/* Saldo temporal de créditos */}
             <div
-              className="rounded-lg border border-amber-400/50 bg-[#141005]/90 px-3 py-1.5 text-right"
+              className="rounded-lg border border-amber-400/50 bg-[#141005]/90 px-2.5 sm:px-3 py-1 sm:py-1.5 text-right"
               data-testid="pvp-shop-credits"
             >
-              <div className="text-[10px] font-mono-tabular uppercase text-amber-300/90 flex items-center justify-end gap-1">
+              <div className="text-[9px] sm:text-[10px] font-mono-tabular uppercase text-amber-300/90 flex items-center justify-end gap-1">
                 <Coins className="w-3 h-3" />
-                <span>Créditos temporales</span>
+                <span>Créditos</span>
               </div>
-              <div className="text-lg font-black font-mono-tabular text-amber-200">
+              <div className="text-sm sm:text-lg font-black font-mono-tabular text-amber-200">
                 {localPlayer.credits} CR
               </div>
             </div>
 
             {/* Cuenta atrás sincronizada de 7 s */}
             <div
-              className="rounded-lg border border-cyan-400/55 bg-[#041822]/90 px-3.5 py-1.5 text-center min-w-[92px]"
+              className="rounded-lg border border-cyan-400/55 bg-[#041822]/90 px-2.5 sm:px-3.5 py-1 sm:py-1.5 text-center min-w-[74px] sm:min-w-[92px]"
               data-testid="pvp-pause-countdown"
             >
-              <div className="text-[10px] font-mono-tabular uppercase text-cyan-300 flex items-center justify-center gap-1">
+              <div className="text-[9px] sm:text-[10px] font-mono-tabular uppercase text-cyan-300 flex items-center justify-center gap-1">
                 <Timer className="w-3 h-3" />
                 <span>Reanuda</span>
               </div>
-              <div className="text-xl font-black font-mono-tabular text-cyan-100">
+              <div className="text-base sm:text-xl font-black font-mono-tabular text-cyan-100">
                 {secondsLeft.toFixed(1)}s
               </div>
             </div>

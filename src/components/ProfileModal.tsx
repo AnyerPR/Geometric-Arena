@@ -166,44 +166,60 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       aria-modal="true"
       aria-label="Perfil del Piloto"
       data-testid="profile-modal"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-5 select-none"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-5 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden"
+        className="w-full max-w-5xl max-h-[95dvh] sm:max-h-[92dvh] flex flex-col overflow-hidden"
       >
-        {/* Cabecera con Panel.png */}
-        <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Cabecera compacta de una sola fila en móvil */}
+        <SciFiHeaderStrip className="shrink-0 flex items-center justify-between gap-2 px-3 sm:px-6 py-2 sm:py-3.5 border-b border-teal-500/30">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <GreenBadgeIcon
               name={equippedBadge?.badgeIconName ?? 'SHIELD'}
               tone={equippedBadge?.badgeTone ?? 'emerald'}
-              size={34}
+              size={28}
+              className="shrink-0"
             />
             <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
+              <h2 className="text-sm sm:text-lg font-extrabold tracking-wider uppercase text-teal-50 truncate">
                 PERFIL DE PILOTO
               </h2>
-              <p className="text-[11px] font-mono-tabular text-teal-300/80 truncate">
+              <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-300/80 truncate">
                 Nivel, posición de ranking, estadísticas y logros con recompensa en Estelas
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            <SciFiButton size="sm" tone="amber" onClick={onOpenShop}>
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <SciFiButton
+              size="sm"
+              tone="amber"
+              onClick={onOpenShop}
+              className="hidden md:inline-flex"
+            >
               <GreenBadgeIcon name="SHOP" tone="amber" size={16} />
               <span>Tienda</span>
             </SciFiButton>
-            <SciFiButton size="sm" tone="mint" onClick={onOpenRanking}>
+            <SciFiButton
+              size="sm"
+              tone="mint"
+              onClick={onOpenRanking}
+              className="hidden md:inline-flex"
+            >
               <GreenBadgeIcon name="STAR" tone="cyan" size={16} />
               <span>Ranking</span>
             </SciFiButton>
             {onOpenAccountModal && (
-              <SciFiButton size="sm" tone="mint" onClick={onOpenAccountModal}>
+              <SciFiButton
+                size="sm"
+                tone="mint"
+                onClick={onOpenAccountModal}
+                className="hidden md:inline-flex"
+              >
                 <span>
                   {accountSnapshot.isAuthenticated ? 'Cuenta' : 'Iniciar Sesión'}
                 </span>
@@ -216,9 +232,28 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         </SciFiHeaderStrip>
 
         {/* Contenido desplazable con scroll temático Bar_1 + Slider_1 */}
-        <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-5">
+        <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll p-3 sm:p-6 space-y-4 sm:space-y-5">
+          {/* Accesos rápidos en móvil dentro del scroll para no robar altura fija */}
+          <div className="flex md:hidden items-center gap-1.5 flex-wrap">
+            <SciFiButton size="sm" tone="amber" onClick={onOpenShop}>
+              <GreenBadgeIcon name="SHOP" tone="amber" size={15} />
+              <span>Tienda</span>
+            </SciFiButton>
+            <SciFiButton size="sm" tone="mint" onClick={onOpenRanking}>
+              <GreenBadgeIcon name="STAR" tone="cyan" size={15} />
+              <span>Ranking</span>
+            </SciFiButton>
+            {onOpenAccountModal && (
+              <SciFiButton size="sm" tone="mint" onClick={onOpenAccountModal}>
+                <span>
+                  {accountSnapshot.isAuthenticated ? 'Cuenta' : 'Entrar'}
+                </span>
+              </SciFiButton>
+            )}
+          </div>
+
           {/* Resumen principal: Nave equipada + Nivel + Ranking */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-4">
             {/* Identidad y nave */}
             <SciFiGlassTile
               selected

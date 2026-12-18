@@ -411,7 +411,7 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
       aria-modal="true"
       role="dialog"
       aria-label="Árbol visual de evoluciones"
-      className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/84 backdrop-blur-sm p-2 sm:p-4"
+      className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/84 backdrop-blur-sm p-1.5 sm:p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) {
           onClose();
@@ -420,46 +420,46 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
     >
       <SciFiPanel
         variant="modal"
-        className="w-full max-w-[1440px] max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden"
+        className="w-full max-w-[1440px] max-h-[95dvh] sm:max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden"
       >
-        {/* Encabezado sci-fi limpio y directo */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/25 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Encabezado sci-fi limpio y compacto en móviles */}
+        <div className="flex items-center justify-between gap-2 px-3 sm:px-6 py-2 sm:py-3.5 border-b border-teal-500/25 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <GreenBadgeIcon
               name="EXPERIENCE"
               tone={evolution.hasAvailableEvolution ? 'amber' : 'emerald'}
-              size={34}
+              size={28}
               className="shrink-0"
             />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h2 className="text-base sm:text-lg font-bold text-teal-50 tracking-tight truncate">
+                <h2 className="text-sm sm:text-lg font-bold text-teal-50 tracking-tight truncate">
                   Árbol de Evoluciones
                 </h2>
               </div>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-teal-200/70 mt-0.5 font-mono-tabular">
-                <span>Nivel {playerLevel}</span>
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] sm:text-xs text-teal-200/70 mt-0.5 font-mono-tabular">
+                <span>Nv.{playerLevel}</span>
                 <span aria-hidden="true">·</span>
-                <span className="text-teal-50 font-sans">
-                  Actual: {evolution.currentEvolutionName}
+                <span className="text-teal-50 font-sans truncate max-w-[130px] sm:max-w-none">
+                  {evolution.currentEvolutionName}
                 </span>
-                <span aria-hidden="true">·</span>
+                <span className="hidden sm:inline" aria-hidden="true">·</span>
                 <span
-                  className={
+                  className={`hidden sm:inline ${
                     evolution.selectedBranch
                       ? getBranchStyle(evolution.selectedBranch).text
                       : 'text-teal-200'
-                  }
+                  }`}
                 >
                   {evolution.selectedBranch
-                    ? `Rama fijada: ${EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]}`
-                    : 'Rama sin elegir (Nv. 5)'}
+                    ? `Rama: ${EVOLUTION_BRANCH_LABELS[evolution.selectedBranch]}`
+                    : 'Rama libre (Nv. 5)'}
                 </span>
                 {evolution.hasAvailableEvolution && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="text-amber-300 font-semibold font-sans">
-                      Evolución disponible para confirmar
+                      ¡Evolución lista!
                     </span>
                   </>
                 )}
@@ -470,33 +470,35 @@ export const EvolutionTreeModal: React.FC<EvolutionTreeModalProps> = ({
           <SciFiButton
             size="sm"
             onClick={onClose}
+            className="shrink-0"
             title="Cerrar árbol de evoluciones (Tecla T o Escape)"
           >
-            <span>Cerrar [T / Esc]</span>
+            <span className="hidden sm:inline">Cerrar [T / Esc]</span>
+            <span className="sm:hidden">Cerrar</span>
             <GreenBadgeIcon name="CLOSE" tone="slate" size={16} />
           </SciFiButton>
         </div>
 
         {/* Contenido principal en dos columnas (Diagrama de Árbol + Inspector Independiente) */}
-        <div className="flex-1 min-h-0 flex flex-col overflow-y-auto touch-scroll-y lg:overflow-hidden lg:grid lg:grid-cols-[minmax(0,1fr)_356px] xl:grid-cols-[minmax(0,1fr)_392px] 2xl:grid-cols-[minmax(0,1fr)_410px] lg:grid-rows-[minmax(0,1fr)] divide-y lg:divide-y-0 lg:divide-x divide-teal-500/25">
+        <div className="flex-1 min-h-0 flex flex-col overflow-y-auto touch-scroll-y scifi-scroll lg:overflow-hidden lg:grid lg:grid-cols-[minmax(0,1fr)_356px] xl:grid-cols-[minmax(0,1fr)_392px] 2xl:grid-cols-[minmax(0,1fr)_410px] lg:grid-rows-[minmax(0,1fr)] divide-y lg:divide-y-0 lg:divide-x divide-teal-500/25">
           {/* COLUMNA IZQUIERDA: Árbol Visual Conectado estilo Diep.io */}
-          <div className="shrink-0 p-3 sm:p-4 lg:p-5 flex flex-col gap-3 min-w-0 lg:min-h-0 lg:h-full lg:overflow-hidden bg-[#040d11]/90">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-teal-200/70 shrink-0">
+          <div className="shrink-0 p-2.5 sm:p-4 lg:p-5 flex flex-col gap-2 sm:gap-3 min-w-0 lg:min-h-0 lg:h-full lg:overflow-hidden bg-[#040d11]/90">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] sm:text-xs text-teal-200/70 shrink-0">
               <span>
-                Selecciona cualquier nodo para inspeccionar chasis, armas y habilidades sin modificar tu tanque.
+                Toca un tanque para ver sus estadísticas abajo sin cambiar tu chasis.
               </span>
               {isHorizontallyScrollable && (
-                <span className="text-[11px] text-sky-300 font-medium">
-                  Desplaza horizontalmente para ver los 4 niveles →
+                <span className="text-[10px] sm:text-[11px] text-sky-300 font-medium">
+                  Desliza → para ver los 4 niveles
                 </span>
               )}
             </div>
 
-            {/* Lienzo interactivo del árbol con autoescala y scroll horizontal seguro */}
+            {/* Lienzo interactivo del árbol con autoescala y scroll horizontal+vertical seguro en móvil */}
             <div
               ref={treeViewportRef}
               aria-label="Diagrama del árbol de evoluciones"
-              className="flex min-w-0 w-full lg:flex-1 lg:min-h-0 overflow-x-auto lg:overflow-y-auto touch-pan-x px-1 py-1"
+              className="flex min-w-0 w-full lg:flex-1 lg:min-h-0 overflow-x-auto lg:overflow-y-auto touch-scroll-both px-1 py-1"
             >
               <div
                 className="relative shrink-0 m-auto"

@@ -11,6 +11,7 @@ import {
   PVP_AMMO_CONFIGS,
   PVP_TANK_ABILITIES,
 } from '../../shared/config/PvpConfig';
+import { useHudLayout } from '../game/systems/HudLayoutStore';
 import type { PvpPlayerSnapshot } from '../network/PvpClientService';
 
 export interface MobilePvpLockedTargetInfo {
@@ -68,6 +69,12 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
       const [aimKnob, setAimKnob] = useState<StickOffset>({ x: 0, y: 0 });
       const [moveActive, setMoveActive] = useState(false);
       const [aimActive, setAimActive] = useState(false);
+
+      const hudLayout = useHudLayout('MOBILE');
+      const moveStickLayout = hudLayout.elements.moveStick;
+      const aimClusterLayout = hudLayout.elements.aimCluster;
+      const pvpAmmoLayout = hudLayout.elements.pvpAmmoBtn;
+      const targetLockLayout = hudLayout.elements.targetLockBtn;
 
       const hasLockedTarget = Boolean(allowAutoTargetLock && lockedTargetInfo);
       const compactSticks = isShortLandscape || isVeryNarrow;
@@ -251,8 +258,10 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           <div
             className="pointer-events-auto fixed flex flex-col items-center gap-1"
             style={{
-              left: 'max(0.75rem, env(safe-area-inset-left))',
-              bottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+              left: `${moveStickLayout.xPct}%`,
+              top: `${moveStickLayout.yPct}%`,
+              opacity: moveStickLayout.opacity,
+              transform: `translate(-50%, -50%) scale(${moveStickLayout.scale})`,
             }}
           >
             <div
@@ -282,16 +291,8 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
             </span>
           </div>
 
-          {/* Botones auxiliares sobre el lado izquierdo (Cambio rápido de balas + Objetivo en CPU) */}
-          <div
-            className="pointer-events-auto fixed flex items-center gap-2"
-            style={{
-              left: 'max(0.75rem, env(safe-area-inset-left))',
-              bottom: compactSticks
-                ? 'calc(max(0.75rem, env(safe-area-inset-bottom)) + 114px)'
-                : 'calc(max(0.75rem, env(safe-area-inset-bottom)) + 132px)',
-            }}
-          >
+          {/* Botón rápido de cambio de munición PVP */}
+          {pvpAmmoLayout.visible && (
             <button
               type="button"
               data-touch-combat-control="true"
@@ -301,7 +302,13 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
                 e.stopPropagation();
                 onTriggerAction('CYCLE_AMMO');
               }}
-              className="min-w-[48px] min-h-[44px] px-2.5 py-1.5 rounded-xl border border-amber-400/60 bg-[#0c161b]/88 active:scale-95 flex items-center gap-1.5 shadow-lg touch-none"
+              style={{
+                left: `${pvpAmmoLayout.xPct}%`,
+                top: `${pvpAmmoLayout.yPct}%`,
+                opacity: pvpAmmoLayout.opacity,
+                transform: `translate(-50%, -50%) scale(${pvpAmmoLayout.scale})`,
+              }}
+              className="pointer-events-auto fixed min-w-[48px] min-h-[44px] px-2.5 py-1.5 rounded-xl border border-amber-400/60 bg-[#0c161b]/88 active:scale-95 flex items-center gap-1.5 shadow-lg touch-none"
               aria-label="Cambiar tipo de munición"
             >
               <RefreshCw className="w-3.5 h-3.5 text-amber-300 shrink-0" />
@@ -314,48 +321,57 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
                 </div>
               </div>
             </button>
+          )}
 
-            {allowAutoTargetLock && (
-              <button
-                type="button"
-                data-touch-combat-control="true"
-                data-testid="mobile-target-lock-btn"
-                onPointerDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onTriggerAction('TARGET_LOCK');
-                }}
-                className={`min-w-[48px] min-h-[44px] px-2.5 py-1.5 rounded-xl border active:scale-95 flex items-center gap-1.5 shadow-lg touch-none transition-all ${
-                  hasLockedTarget
-                    ? 'border-cyan-300 bg-cyan-900/85 text-cyan-50 shadow-[0_0_16px_rgba(34,211,238,0.55)]'
-                    : 'border-cyan-400/55 bg-[#041820]/88 text-cyan-200'
+          {/* Botón APUNTAR (exclusivo de PVP contra CPU, nunca en PVP Online) */}
+          {allowAutoTargetLock && targetLockLayout.visible && (
+            <button
+              type="button"
+              data-touch-combat-control="true"
+              data-testid="mobile-target-lock-btn"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onTriggerAction('TARGET_LOCK');
+              }}
+              style={{
+                left: `${targetLockLayout.xPct}%`,
+                top: `${targetLockLayout.yPct}%`,
+                opacity: targetLockLayout.opacity,
+                transform: `translate(-50%, -50%) scale(${targetLockLayout.scale})`,
+              }}
+              className={`pointer-events-auto fixed min-w-[48px] min-h-[44px] px-2.5 py-1.5 rounded-xl border active:scale-95 flex items-center gap-1.5 shadow-lg touch-none transition-colors ${
+                hasLockedTarget
+                  ? 'border-cyan-300 bg-cyan-900/85 text-cyan-50 shadow-[0_0_16px_rgba(34,211,238,0.55)]'
+                  : 'border-cyan-400/55 bg-[#041820]/88 text-cyan-200'
+              }`}
+              aria-label="Fijar o cambiar objetivo enemigo"
+            >
+              <Crosshair
+                className={`w-4 h-4 shrink-0 ${
+                  hasLockedTarget ? 'text-amber-300 animate-spin' : 'text-cyan-300'
                 }`}
-                aria-label="Fijar o cambiar objetivo enemigo"
-              >
-                <Crosshair
-                  className={`w-4 h-4 shrink-0 ${
-                    hasLockedTarget ? 'text-amber-300 animate-spin' : 'text-cyan-300'
-                  }`}
-                  style={hasLockedTarget ? { animationDuration: '5s' } : undefined}
-                />
-                <div className="text-left leading-tight">
-                  <div className="text-[9px] font-mono-tabular uppercase font-extrabold">
-                    {hasLockedTarget ? 'Fijado' : 'Apuntar'}
-                  </div>
-                  <div className="text-[9px] font-mono-tabular opacity-85 truncate max-w-[66px]">
-                    {lockedTargetInfo ? lockedTargetInfo.label : 'Auto'}
-                  </div>
+                style={hasLockedTarget ? { animationDuration: '5s' } : undefined}
+              />
+              <div className="text-left leading-tight">
+                <div className="text-[9px] font-mono-tabular uppercase font-extrabold">
+                  {hasLockedTarget ? 'Fijado' : 'Apuntar'}
                 </div>
-              </button>
-            )}
-          </div>
+                <div className="text-[9px] font-mono-tabular opacity-85 truncate max-w-[66px]">
+                  {lockedTargetInfo ? lockedTargetInfo.label : 'Auto'}
+                </div>
+              </div>
+            </button>
+          )}
 
           {/* Bloque Derecho: Arco ergonómico de habilidades + Joystick de Apuntado y Disparo */}
           <div
             className="pointer-events-none fixed flex items-end gap-2.5"
             style={{
-              right: 'max(0.75rem, env(safe-area-inset-right))',
-              bottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+              left: `${aimClusterLayout.xPct}%`,
+              top: `${aimClusterLayout.yPct}%`,
+              opacity: aimClusterLayout.opacity,
+              transform: `translate(-50%, -50%) scale(${aimClusterLayout.scale})`,
             }}
           >
             {/* Columna táctica izquierda del pulgar derecho: DASH + LÁSER */}

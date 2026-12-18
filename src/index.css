@@ -15,13 +15,18 @@
     height: 100dvh;
     overflow: hidden;
     overscroll-behavior: none;
-    touch-action: none;
+    touch-action: manipulation;
     background-color: #070b14;
     color: #f8fafc;
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  canvas,
+  [data-touch-combat-control='true'] {
+    touch-action: none;
   }
 
   #root {
@@ -39,11 +44,19 @@
   .touch-scroll-y {
     touch-action: pan-y;
     -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
   }
 
   .touch-scroll-x {
     touch-action: pan-x;
     -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+
+  .touch-scroll-both {
+    touch-action: pan-x pan-y;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
   }
 }
 
