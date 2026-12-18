@@ -89,6 +89,10 @@ import {
 import { EnemyTankEntity } from '../entities/EnemyTankEntity';
 import { GroundEnemyEntity } from '../entities/GroundEnemyEntity';
 import { PilotEntity } from '../entities/PilotEntity';
+import {
+  ensurePilotSpriteAnimations,
+  preloadPilotSpriteSheets,
+} from '../config/PilotSpriteConfig';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
   applySkinPaletteToHullSpec,
@@ -590,6 +594,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.load.image(HEIGHT.key, HEIGHT.url);
     }
     OnlineAudioController.preloadAssets(this);
+    preloadPilotSpriteSheets(this);
   }
 
   public create(): void {
@@ -607,6 +612,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.processedEventIds.clear();
     this.processedEventOrder.length = 0;
 
+    ensurePilotSpriteAnimations(this);
     this.input.setDefaultCursor('crosshair');
 
     const initialSnap = onlineRoomService.getSnapshot();
@@ -1645,6 +1651,10 @@ export class OnlineArenaScene extends Phaser.Scene {
         return false;
       }
       this.activeStationTerminal = this.nearbyStationTerminal;
+      const localActor = localPlayer?.sessionId
+        ? this.actors.get(localPlayer.sessionId)
+        : null;
+      localActor?.pilotEntity.triggerInteractAnimation();
       this.inputController?.setGameplayInputBlocked(true);
       this.inputController?.resetTouchControls();
       this.syncCombatBlockedToServer();
@@ -1672,6 +1682,10 @@ export class OnlineArenaScene extends Phaser.Scene {
       return false;
     }
     this.activeStationTerminal = terminalId;
+    const localActor = localPlayer?.sessionId
+      ? this.actors.get(localPlayer.sessionId)
+      : null;
+    localActor?.pilotEntity.triggerInteractAnimation();
     this.inputController?.setGameplayInputBlocked(true);
     this.inputController?.resetTouchControls();
     this.syncCombatBlockedToServer();
