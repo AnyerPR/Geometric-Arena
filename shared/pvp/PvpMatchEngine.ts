@@ -41,8 +41,22 @@ import {
 import {
   checkProjectileAgainstSpaceBlocks,
   resolveEntityAgainstSpaceBlocks,
+  type SpaceBlockObstacle,
 } from '../math/SolidBlockPhysics';
 import { resolveCircleAgainstSolidCircle } from '../math/StationCollisionMath';
+import {
+  getMeteoriteMaxHp,
+  METEORITE_CONTACT_COOLDOWN_MS,
+  METEORITE_CONTACT_KNOCKBACK_IMPULSE,
+  METEORITE_PLAYER_OBSTACLE_SHARE,
+  METEORITE_SPAWN_LIMITS,
+  METEORITE_TIER_STATS,
+  pickMeteoriteVariant,
+  pickRandomMeteoriteTier,
+  rollMeteoriteLoot,
+  type MeteoriteColor,
+  type MeteoriteTier,
+} from '../config/MeteoriteConfig';
 
 export interface PvpEngineAmmoReserves {
   RICOCHET: number;
@@ -144,6 +158,22 @@ export interface PvpEngineProjectile {
   stickyTimerMs: number;
 }
 
+export interface PvpEngineMeteorite {
+  id: string;
+  variantKey: string;
+  tier: MeteoriteTier;
+  color: MeteoriteColor;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  rotation: number;
+  rotSpeed: number;
+  radius: number;
+  hp: number;
+  maxHp: number;
+}
+
 export interface PvpEngineInputState {
   seq: number;
   moveX: number;
@@ -201,6 +231,7 @@ export class PvpMatchEngine {
   public readonly ships = new Map<string, PvpEngineShip>();
   public readonly inputs = new Map<string, PvpEngineInputState>();
   public readonly projectiles = new Map<string, PvpEngineProjectile>();
+  public readonly meteorites = new Map<string, PvpEngineMeteorite>();
 
   private readonly onCombatEvent: (event: PvpCombatEventPayload) => void;
   private readonly onMatchEnd: (
@@ -208,6 +239,10 @@ export class PvpMatchEngine {
   ) => void;
 
   private projectileCounter = 0;
+  private meteoriteCounter = 0;
+  private meteoriteRespawnAccMs = 0;
+  private elapsedInGameMs = 0;
+  private readonly meteoriteContactCooldownUntil = new Map<string, number>();
   private ended = false;
 
   // Telemetría interna para diagnósticos y pruebas automatizadas
@@ -227,9 +262,13 @@ export class PvpMatchEngine {
   // Buffers reutilizables para eliminar asignaciones por tick (cero jitter GC)
   private readonly shipsScratch: PvpEngineShip[] = [];
   private readonly toRemoveScratch: string[] = [];
-  private readonly singleTargetObstacle = [
-    { id: '', x: 0, y: 0, radius: PVP_PLAYER_RADIUS },
-  ];
+  private readonly meteorObstaclesScratch: SpaceBlockObstacle[] = [];
+  private readonly singleTargetObstacle: Array<{
+    id: string;
+    x: number;
+    y: number;
+    radius: number;
+  }> = [{ id: '', x: 0, y: 0, radius: PVP_PLAYER_RADIUS }];
   private readonly effectiveMovementScratch = {
     maxSpeed: 0,
     acceleration: 0,
@@ -339,6 +378,7 @@ export class PvpMatchEngine {
     this.lastEliminatedSessionId = '';
     this.lastKillerSessionId = '';
     this.projectiles.clear();
+    this.spawnInitialMeteorites();
 
     this.ships.forEach((ship) => {
       this.commitPendingUpgradesForShip(ship);
@@ -747,6 +787,7 @@ export class PvpMatchEngine {
     }
 
     // Fase IN_GAME: cronómetro oficial de 2:30 (se pausa durante ROUND_PAUSE)
+    this.elapsedInGameMs += safeDelta;
     this.remainingTimeMs = Math.max(0, this.remainingTimeMs - safeDelta);
 
     if (this.remainingTimeMs <= 0.001) {
@@ -756,6 +797,10 @@ export class PvpMatchEngine {
     }
 
     this.stepShipsInCombat(safeDelta);
+    if ((this.phase as PvpPhase) !== 'IN_GAME') return;
+
+    this.stepMeteorites(safeDelta);
+    this.resolveAllShipsAgainstMeteorites();
     if ((this.phase as PvpPhase) !== 'IN_GAME') return;
 
     this.stepProjectiles(safeDelta);
@@ -947,6 +992,7 @@ export class PvpMatchEngine {
 
   private resumeFromRoundPause(): void {
     this.projectiles.clear();
+    this.meteoriteContactCooldownUntil.clear();
     this.pauseRemainingMs = 0;
     this.phase = 'IN_GAME';
 
@@ -1196,6 +1242,11 @@ export class PvpMatchEngine {
       ship.aimAngle = nextAimAngle;
       ship.lastProcessedInputSeq = runtime.seq;
       ship.inSafeZone = false;
+
+      // Colisión física sólida + daño mutuo contra meteoritos (con barrido anti-tunelización para dash)
+      this.resolveShipAgainstMeteorites(ship, prevX, prevY);
+      if ((this.phase as PvpPhase) !== 'IN_GAME') return;
+      if (!ship.alive) continue;
 
       // Impacto cinético si Impulso Cinético está activo en su ventana de embestida
       if (ship.kineticBurstRemainingMs > 0 && !ship.kineticHitApplied) {
@@ -1544,6 +1595,37 @@ export class PvpMatchEngine {
       const damage = Math.round(ship.derived.laserMeleeDamage);
       this.applyDamageToShip(ship, target, damage, 'LASER_HIT');
     });
+
+    // El barrido láser también puede destrozar meteoritos del espacio exterior
+    const meteorEntries = Array.from(this.meteorites.values());
+    for (let i = 0; i < meteorEntries.length; i += 1) {
+      const meteor = meteorEntries[i];
+      if (meteor.hp <= 0) continue;
+      const dx = meteor.x - ship.x;
+      const dy = meteor.y - ship.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > reach + meteor.radius + 8) continue;
+      const angleToMeteor = Math.atan2(dy, dx);
+      const angleDiff = Math.abs(
+        shortestAngleDeltaRad(ship.laserAimAngle, angleToMeteor)
+      );
+      if (angleDiff > halfArc + 0.14) continue;
+      const blocked = checkProjectileAgainstSpaceBlocks(
+        ship.x,
+        ship.y,
+        meteor.x,
+        meteor.y,
+        4,
+        PVP_ARENA_COVER_BLOCKS
+      );
+      if (blocked) continue;
+      this.damageMeteorite(
+        meteor.id,
+        Math.round(ship.derived.laserMeleeDamage),
+        ship,
+        angleToMeteor
+      );
+    }
   }
 
   private spawnProjectileForShip(
@@ -1865,6 +1947,46 @@ export class PvpMatchEngine {
         continue;
       }
 
+      // 2e. Impacto contra meteoritos destructibles del espacio exterior
+      let hitMeteor: PvpEngineMeteorite | null = null;
+      let hitMeteorX = nextX;
+      let hitMeteorY = nextY;
+      this.meteorites.forEach((meteor) => {
+        if (hitMeteor || meteor.hp <= 0) return;
+        const targetObj = this.singleTargetObstacle[0];
+        targetObj.id = meteor.id;
+        targetObj.x = meteor.x;
+        targetObj.y = meteor.y;
+        targetObj.radius = meteor.radius;
+
+        const mHit = checkProjectileAgainstSpaceBlocks(
+          prevX,
+          prevY,
+          nextX,
+          nextY,
+          proj.radius,
+          this.singleTargetObstacle
+        );
+        if (mHit) {
+          hitMeteor = meteor;
+          hitMeteorX = mHit.hitX;
+          hitMeteorY = mHit.hitY;
+        }
+      });
+
+      if (hitMeteor) {
+        const targetMeteor: PvpEngineMeteorite = hitMeteor;
+        toRemove.push(projId);
+        if (proj.ammoType === 'AREA') {
+          this.detonateAreaProjectile(proj, hitMeteorX, hitMeteorY);
+          continue;
+        }
+        const attacker = this.ships.get(proj.ownerSessionId);
+        const hitAngle = Math.atan2(proj.vy, proj.vx);
+        this.damageMeteorite(targetMeteor.id, proj.damage, attacker, hitAngle);
+        continue;
+      }
+
       proj.x = nextX;
       proj.y = nextY;
     }
@@ -1970,6 +2092,17 @@ export class PvpMatchEngine {
       const dmg = Math.max(1, Math.round(proj.damage * scale));
       this.applyDamageToShip(attacker, candidate, dmg, 'HIT', 'AREA');
     });
+
+    const meteorIds = Array.from(this.meteorites.keys());
+    for (let i = 0; i < meteorIds.length; i += 1) {
+      const meteor = this.meteorites.get(meteorIds[i]);
+      if (!meteor || meteor.hp <= 0) continue;
+      const dist = Math.hypot(meteor.x - cx, meteor.y - cy);
+      if (dist <= blastRadius + meteor.radius) {
+        const hitAngle = Math.atan2(meteor.y - cy, meteor.x - cx);
+        this.damageMeteorite(meteor.id, Math.max(1, Math.round(proj.damage)), attacker, hitAngle);
+      }
+    }
   }
 
   private detonateStickyProjectile(proj: PvpEngineProjectile): void {
@@ -2011,6 +2144,17 @@ export class PvpMatchEngine {
       const dmg = Math.max(1, Math.round(proj.damage * scale));
       this.applyDamageToShip(attacker, candidate, dmg, 'HIT', 'STICKY');
     });
+
+    const meteorIds = Array.from(this.meteorites.keys());
+    for (let i = 0; i < meteorIds.length; i += 1) {
+      const meteor = this.meteorites.get(meteorIds[i]);
+      if (!meteor || meteor.hp <= 0) continue;
+      const dist = Math.hypot(meteor.x - proj.x, meteor.y - proj.y);
+      if (dist <= blastRadius + meteor.radius) {
+        const hitAngle = Math.atan2(meteor.y - proj.y, meteor.x - proj.x);
+        this.damageMeteorite(meteor.id, Math.max(1, Math.round(proj.damage)), attacker, hitAngle);
+      }
+    }
   }
 
   private applyDamageToShip(
@@ -2138,5 +2282,464 @@ export class PvpMatchEngine {
     this.phase = 'FINISHED';
     this.projectiles.clear();
     this.onMatchEnd(reason);
+  }
+
+  private isPvpMeteoritePositionValid(
+    x: number,
+    y: number,
+    radius: number
+  ): boolean {
+    const limits = METEORITE_SPAWN_LIMITS.PVP;
+    const pad = radius + 36;
+    if (
+      x < pad ||
+      x > PVP_ARENA_WIDTH - pad ||
+      y < pad ||
+      y > PVP_ARENA_HEIGHT - pad
+    ) {
+      return false;
+    }
+
+    // Nunca invadir las Zonas Seguras de la arena PVP
+    for (let i = 0; i < PVP_SAFE_ZONES.length; i += 1) {
+      const z = PVP_SAFE_ZONES[i];
+      const m = radius + limits.safeZoneClearancePx;
+      if (
+        x >= z.x - m &&
+        x <= z.x + z.width + m &&
+        y >= z.y - m &&
+        y <= z.y + z.height + m
+      ) {
+        return false;
+      }
+    }
+
+    // Mantener despejados los puntos iniciales de aparición de los tanques
+    for (let i = 0; i < PVP_PRIMARY_SPAWN_POINTS.length; i += 1) {
+      const sp = PVP_PRIMARY_SPAWN_POINTS[i];
+      const minDist = radius + PVP_PLAYER_RADIUS + 130;
+      const dx = x - sp.x;
+      const dy = y - sp.y;
+      if (dx * dx + dy * dy < minDist * minDist) {
+        return false;
+      }
+    }
+
+    // Evitar solapamiento con bloques sólidos de cobertura
+    for (let i = 0; i < PVP_ARENA_COVER_BLOCKS.length; i += 1) {
+      const blk = PVP_ARENA_COVER_BLOCKS[i];
+      const minDist = radius + blk.radius + limits.blockClearancePx;
+      const dx = x - blk.x;
+      const dy = y - blk.y;
+      if (dx * dx + dy * dy < minDist * minDist) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  private spawnInitialMeteorites(): void {
+    this.meteorites.clear();
+    this.meteoriteContactCooldownUntil.clear();
+    this.meteoriteRespawnAccMs = 0;
+    const count = METEORITE_SPAWN_LIMITS.PVP.targetCount;
+    for (let i = 0; i < count; i += 1) {
+      const tier = pickRandomMeteoriteTier('PVP');
+      this.spawnPvpMeteorite(tier);
+    }
+  }
+
+  private spawnPvpMeteorite(
+    tier: MeteoriteTier,
+    options?: {
+      x?: number;
+      y?: number;
+      color?: MeteoriteColor;
+      vx?: number;
+      vy?: number;
+    }
+  ): PvpEngineMeteorite {
+    const variant = pickMeteoriteVariant(tier, options?.color);
+    const tierStats = METEORITE_TIER_STATS[tier];
+    const maxHp = getMeteoriteMaxHp(tier, 'PVP');
+
+    let spawnX = options?.x;
+    let spawnY = options?.y;
+    if (spawnX === undefined || spawnY === undefined) {
+      let chosenX = PVP_ARENA_WIDTH * 0.5;
+      let chosenY = 180;
+      for (let attempt = 0; attempt < 48; attempt += 1) {
+        const cx = 140 + Math.random() * (PVP_ARENA_WIDTH - 280);
+        const cy = 90 + Math.random() * (PVP_ARENA_HEIGHT - 180);
+        if (this.isPvpMeteoritePositionValid(cx, cy, tierStats.radiusPx)) {
+          chosenX = cx;
+          chosenY = cy;
+          break;
+        }
+      }
+      spawnX = chosenX;
+      spawnY = chosenY;
+    }
+
+    const driftAngle = Math.random() * Math.PI * 2;
+    const driftSpeed =
+      (tierStats.driftSpeedMinPx +
+        Math.random() * (tierStats.driftSpeedMaxPx - tierStats.driftSpeedMinPx)) *
+      0.85;
+    const rotDir = Math.random() < 0.5 ? -1 : 1;
+
+    const id = `pm_${++this.meteoriteCounter}`;
+    const meteor: PvpEngineMeteorite = {
+      id,
+      variantKey: variant.variantKey,
+      tier,
+      color: variant.color,
+      x: Math.round(spawnX * 10) / 10,
+      y: Math.round(spawnY * 10) / 10,
+      vx: options?.vx ?? Math.cos(driftAngle) * driftSpeed,
+      vy: options?.vy ?? Math.sin(driftAngle) * driftSpeed,
+      rotation: Math.round(Math.random() * Math.PI * 2 * 1000) / 1000,
+      rotSpeed: (0.3 + Math.random() * 0.7) * tierStats.rotSpeedMaxRad * rotDir,
+      radius: tierStats.radiusPx,
+      hp: maxHp,
+      maxHp,
+    };
+    this.meteorites.set(id, meteor);
+    return meteor;
+  }
+
+  private stepMeteorites(deltaMs: number): void {
+    const dtSec = deltaMs / 1000;
+    const limits = METEORITE_SPAWN_LIMITS.PVP;
+
+    this.meteorites.forEach((meteor) => {
+      if (meteor.hp <= 0) return;
+
+      let nx = meteor.x + meteor.vx * dtSec;
+      let ny = meteor.y + meteor.vy * dtSec;
+
+      const margin = meteor.radius + 20;
+      if (nx < margin) {
+        nx = margin;
+        meteor.vx = Math.abs(meteor.vx);
+      } else if (nx > PVP_ARENA_WIDTH - margin) {
+        nx = PVP_ARENA_WIDTH - margin;
+        meteor.vx = -Math.abs(meteor.vx);
+      }
+      if (ny < margin) {
+        ny = margin;
+        meteor.vy = Math.abs(meteor.vy);
+      } else if (ny > PVP_ARENA_HEIGHT - margin) {
+        ny = PVP_ARENA_HEIGHT - margin;
+        meteor.vy = -Math.abs(meteor.vy);
+      }
+
+      // Rebotar suavemente contra bloques sólidos de cobertura
+      for (let i = 0; i < PVP_ARENA_COVER_BLOCKS.length; i += 1) {
+        const blk = PVP_ARENA_COVER_BLOCKS[i];
+        const minDist = meteor.radius + blk.radius + 8;
+        const dx = nx - blk.x;
+        const dy = ny - blk.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < minDist * minDist) {
+          const dist = Math.sqrt(distSq) || 0.001;
+          const ox = dx / dist;
+          const oy = dy / dist;
+          nx = blk.x + ox * minDist;
+          ny = blk.y + oy * minDist;
+          const speed = Math.hypot(meteor.vx, meteor.vy) || 22;
+          meteor.vx = ox * speed;
+          meteor.vy = oy * speed;
+        }
+      }
+
+      // Mantener fuera de zonas seguras PVP
+      for (let i = 0; i < PVP_SAFE_ZONES.length; i += 1) {
+        const z = PVP_SAFE_ZONES[i];
+        const pad = meteor.radius + 26;
+        if (
+          nx >= z.x - pad &&
+          nx <= z.x + z.width + pad &&
+          ny >= z.y - pad &&
+          ny <= z.y + z.height + pad
+        ) {
+          const pushDirX = z.slotIndex === 0 ? 1 : -1;
+          nx = z.slotIndex === 0 ? z.x + z.width + pad : z.x - pad;
+          meteor.vx = Math.abs(meteor.vx) * pushDirX;
+        }
+      }
+
+      meteor.x = Math.round(nx * 10) / 10;
+      meteor.y = Math.round(ny * 10) / 10;
+      meteor.rotation = normalizeAngleRad(meteor.rotation + meteor.rotSpeed * dtSec);
+    });
+
+    this.meteoriteRespawnAccMs += deltaMs;
+    if (this.meteoriteRespawnAccMs >= limits.respawnIntervalMs) {
+      this.meteoriteRespawnAccMs = 0;
+      if (this.meteorites.size < limits.targetCount) {
+        const tier = pickRandomMeteoriteTier('PVP');
+        this.spawnPvpMeteorite(tier);
+      }
+    }
+  }
+
+  private buildPvpMeteoriteObstacles(): readonly SpaceBlockObstacle[] {
+    const buf = this.meteorObstaclesScratch;
+    buf.length = 0;
+    this.meteorites.forEach((meteor) => {
+      if (meteor.hp <= 0) return;
+      buf.push({
+        id: meteor.id,
+        x: meteor.x,
+        y: meteor.y,
+        radius: meteor.radius,
+      });
+    });
+    return buf;
+  }
+
+  private resolveAllShipsAgainstMeteorites(): void {
+    if (this.phase !== 'IN_GAME' || this.meteorites.size === 0) return;
+    const shipsList = Array.from(this.ships.values());
+    for (let i = 0; i < shipsList.length; i += 1) {
+      if ((this.phase as PvpPhase) !== 'IN_GAME') return;
+      const ship = shipsList[i];
+      if (!ship.alive || ship.inSafeZone) continue;
+      this.resolveShipAgainstMeteorites(ship, ship.x, ship.y);
+    }
+  }
+
+  private resolveShipAgainstMeteorites(
+    ship: PvpEngineShip,
+    prevX: number,
+    prevY: number
+  ): void {
+    if (
+      this.phase !== 'IN_GAME' ||
+      !ship.alive ||
+      ship.inSafeZone ||
+      this.meteorites.size === 0
+    ) {
+      return;
+    }
+
+    const obstacles = this.buildPvpMeteoriteObstacles();
+    if (obstacles.length === 0) return;
+
+    const res = resolveEntityAgainstSpaceBlocks(
+      prevX,
+      prevY,
+      ship.x,
+      ship.y,
+      PVP_PLAYER_RADIUS,
+      ship.vx,
+      ship.vy,
+      obstacles,
+      METEORITE_PLAYER_OBSTACLE_SHARE,
+      METEORITE_CONTACT_KNOCKBACK_IMPULSE
+    );
+
+    if (!res.collided) return;
+
+    // Re-validar contra bloques sólidos de cobertura y límites del mapa para no incrustar la nave
+    const coverRes = resolveEntityAgainstSpaceBlocks(
+      res.x,
+      res.y,
+      res.x,
+      res.y,
+      PVP_PLAYER_RADIUS,
+      res.vx,
+      res.vy,
+      PVP_ARENA_COVER_BLOCKS,
+      0,
+      0
+    );
+    const boundedShip = clampCircleWithinRect(
+      coverRes.x,
+      coverRes.y,
+      PVP_PLAYER_RADIUS,
+      PVP_ARENA_WIDTH,
+      PVP_ARENA_HEIGHT,
+      coverRes.vx,
+      coverRes.vy
+    );
+
+    ship.x = boundedShip.x;
+    ship.y = boundedShip.y;
+    ship.vx = boundedShip.vx;
+    ship.vy = boundedShip.vy;
+
+    for (let i = 0; i < res.impacts.length; i += 1) {
+      if ((this.phase as PvpPhase) !== 'IN_GAME' || !ship.alive) return;
+      const impact = res.impacts[i];
+      const meteor = this.meteorites.get(impact.blockId);
+      if (!meteor || meteor.hp <= 0) continue;
+
+      // 1. Empuje sólido e impulso al meteorito respetando bordes, bloques y zonas seguras
+      let mx = meteor.x + impact.blockDeltaX;
+      let my = meteor.y + impact.blockDeltaY;
+      const margin = meteor.radius + 20;
+      mx = clamp(mx, margin, PVP_ARENA_WIDTH - margin);
+      my = clamp(my, margin, PVP_ARENA_HEIGHT - margin);
+
+      for (let b = 0; b < PVP_ARENA_COVER_BLOCKS.length; b += 1) {
+        const blk = PVP_ARENA_COVER_BLOCKS[b];
+        const minDist = meteor.radius + blk.radius + 6;
+        const dx = mx - blk.x;
+        const dy = my - blk.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < minDist * minDist) {
+          const dist = Math.sqrt(distSq) || 0.001;
+          mx = blk.x + (dx / dist) * minDist;
+          my = blk.y + (dy / dist) * minDist;
+        }
+      }
+
+      for (let zIdx = 0; zIdx < PVP_SAFE_ZONES.length; zIdx += 1) {
+        const z = PVP_SAFE_ZONES[zIdx];
+        const pad = meteor.radius + 24;
+        if (
+          mx >= z.x - pad &&
+          mx <= z.x + z.width + pad &&
+          my >= z.y - pad &&
+          my <= z.y + z.height + pad
+        ) {
+          mx = z.slotIndex === 0 ? z.x + z.width + pad : z.x - pad;
+        }
+      }
+
+      meteor.x = Math.round(mx * 10) / 10;
+      meteor.y = Math.round(my * 10) / 10;
+      meteor.vx = clamp(meteor.vx + impact.blockImpulseVx, -220, 220);
+      meteor.vy = clamp(meteor.vy + impact.blockImpulseVy, -220, 220);
+
+      // 2. Daño mutuo con cooldown independiente por par (nave, meteorito)
+      const pairKey = `${ship.sessionId}:${meteor.id}`;
+      const cooldownUntil = this.meteoriteContactCooldownUntil.get(pairKey) ?? 0;
+      if (this.elapsedInGameMs < cooldownUntil) continue;
+      this.meteoriteContactCooldownUntil.set(
+        pairKey,
+        this.elapsedInGameMs + METEORITE_CONTACT_COOLDOWN_MS
+      );
+
+      const tierStats =
+        METEORITE_TIER_STATS[meteor.tier] ?? METEORITE_TIER_STATS.MED;
+      const pushAngle = Math.atan2(-impact.normalY, -impact.normalX);
+
+      // Daño leve propio al meteorito por el choque
+      this.damageMeteorite(
+        meteor.id,
+        tierStats.selfContactDamage,
+        ship,
+        pushAngle
+      );
+
+      // Daño por contacto a la nave (respeta escudo de reaparición, habilidad Aegis, escudo pasivo y HP)
+      if (!isPointInPvpSafeZone(ship.x, ship.y)) {
+        this.applyDamageToShip(
+          undefined,
+          ship,
+          tierStats.contactDamage,
+          'HIT'
+        );
+      }
+    }
+  }
+
+  public damageMeteorite(
+    meteorId: string,
+    rawDamage: number,
+    attacker: PvpEngineShip | undefined,
+    hitAngleRad: number = 0
+  ): boolean {
+    const meteor = this.meteorites.get(meteorId);
+    if (!meteor || meteor.hp <= 0) return false;
+
+    const dmg = Math.max(1, Math.round(rawDamage));
+    meteor.hp = Math.max(0, meteor.hp - dmg);
+
+    if (meteor.hp > 0) {
+      this.onCombatEvent({
+        kind: 'METEORITE_HIT',
+        x: meteor.x,
+        y: meteor.y,
+        actorSessionId: attacker?.sessionId ?? '',
+        damage: dmg,
+        radius: meteor.radius,
+        meteoriteColor: meteor.color,
+      });
+      return false;
+    }
+
+    const deathX = meteor.x;
+    const deathY = meteor.y;
+    const tier = meteor.tier;
+    const color = meteor.color;
+    const tierStats = METEORITE_TIER_STATS[tier];
+    const loot = rollMeteoriteLoot('PVP', tier, color);
+
+    if (attacker && attacker.alive) {
+      attacker.credits += loot.pvpCredits;
+      if (loot.pvpShieldRestore > 0) {
+        attacker.shield = Math.min(
+          attacker.maxShield,
+          attacker.shield + loot.pvpShieldRestore
+        );
+      }
+      if (loot.pvpBonusAmmoType && loot.pvpBonusAmmoAmount > 0) {
+        const ammoCfg = PVP_AMMO_CONFIGS[loot.pvpBonusAmmoType];
+        attacker.ammoReserves[loot.pvpBonusAmmoType] = Math.min(
+          ammoCfg.maxReserve,
+          attacker.ammoReserves[loot.pvpBonusAmmoType] + loot.pvpBonusAmmoAmount
+        );
+      }
+    }
+
+    this.onCombatEvent({
+      kind: 'METEORITE_DESTROYED',
+      x: deathX,
+      y: deathY,
+      actorSessionId: attacker?.sessionId ?? '',
+      radius: tierStats.radiusPx,
+      label: loot.label,
+      meteoriteColor: color,
+    });
+
+    this.meteorites.delete(meteorId);
+
+    if (
+      tierStats.splitIntoTier &&
+      tierStats.splitCount > 0 &&
+      this.meteorites.size + tierStats.splitCount <=
+        METEORITE_SPAWN_LIMITS.PVP.maxCountWithSplits
+    ) {
+      const splitStats = METEORITE_TIER_STATS[tierStats.splitIntoTier];
+      for (let i = 0; i < tierStats.splitCount; i += 1) {
+        const spreadAngle =
+          hitAngleRad + (i === 0 ? 1 : -1) * (0.65 + Math.random() * 0.5);
+        const speed =
+          splitStats.driftSpeedMinPx +
+          Math.random() * (splitStats.driftSpeedMaxPx - splitStats.driftSpeedMinPx);
+        this.spawnPvpMeteorite(tierStats.splitIntoTier, {
+          x: clamp(
+            deathX + Math.cos(spreadAngle) * (splitStats.radiusPx + 12),
+            splitStats.radiusPx + 24,
+            PVP_ARENA_WIDTH - splitStats.radiusPx - 24
+          ),
+          y: clamp(
+            deathY + Math.sin(spreadAngle) * (splitStats.radiusPx + 12),
+            splitStats.radiusPx + 24,
+            PVP_ARENA_HEIGHT - splitStats.radiusPx - 24
+          ),
+          color,
+          vx: Math.cos(spreadAngle) * speed,
+          vy: Math.sin(spreadAngle) * speed,
+        });
+      }
+    }
+
+    return true;
   }
 }

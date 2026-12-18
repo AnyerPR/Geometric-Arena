@@ -545,6 +545,28 @@ export class EconomySystem {
   }
 
   /**
+   * Otorga Módulos y/o Piezas al destruir un meteorito del espacio exterior en Supervivencia.
+   * Bloquea recompensas duplicadas para el mismo targetId.
+   */
+  public awardMeteoriteResources(
+    targetId: string,
+    displayName: string,
+    modulesToAdd: number,
+    partsToAdd: number,
+    worldPosition: Vector2D,
+    currentTimeMs: number
+  ): ResourceAwardResult {
+    return this.grantTargetResources(
+      targetId,
+      displayName,
+      modulesToAdd,
+      partsToAdd,
+      worldPosition,
+      currentTimeMs
+    );
+  }
+
+  /**
    * Otorga una gran cantidad de Módulos y Piezas al derrotar a un Jefe de Familia.
    * Bloquea recompensas duplicadas para el mismo targetId.
    */

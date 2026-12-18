@@ -20,6 +20,7 @@ import {
 } from '../../../shared/config/PvpCpuConfig';
 import {
   PvpMatchEngine,
+  type PvpEngineMeteorite,
   type PvpEngineProjectile,
   type PvpEngineShip,
   type PvpEngineTelemetry,
@@ -42,6 +43,7 @@ export interface LocalPvpSimulationState {
   rewardsSettled: boolean;
   players: Map<string, PvpEngineShip>;
   projectiles: Map<string, PvpEngineProjectile>;
+  meteorites: Map<string, PvpEngineMeteorite>;
 }
 
 export interface LocalPvpTrainingTelemetry {
@@ -132,6 +134,7 @@ export class LocalPvpCpuSimulation {
       rewardsSettled: false,
       players: this.engine.ships,
       projectiles: this.engine.projectiles,
+      meteorites: this.engine.meteorites,
     };
   }
 

@@ -8,6 +8,12 @@ import {
 } from '../../../shared/math/PlayerPhysicsMath';
 import { isPointInsideCircle } from '../../../shared/math/GeometryMath';
 import {
+  MobileTargetLockController,
+  type LockableEnemyCandidate,
+  type LockedTargetResult,
+} from '../systems/MobileTargetLock';
+import { drawMobileTargetLockReticle } from '../systems/TargetLockRenderer';
+import {
   getHangarBayByIndex,
   getPilotEquipmentItemById,
   getShipCalibrationProfileById,
@@ -93,6 +99,13 @@ import {
   ensurePilotSpriteAnimations,
   preloadPilotSpriteSheets,
 } from '../config/PilotSpriteConfig';
+import { METEORITE_TIER_STATS } from '../../../shared/config/MeteoriteConfig';
+import {
+  ensureSpaceVfxAnimations,
+  getMeteoriteTextureKey,
+  playPunchSwooshVfx,
+  preloadSpaceVfxAndMeteorAssets,
+} from '../config/SpaceVfxAndMeteorAssets';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
   applySkinPaletteToHullSpec,
@@ -141,6 +154,7 @@ import {
   onlineRoomService,
   type OnlineEnemySnapshot,
   type OnlineGroundEnemySnapshot,
+  type OnlineMeteoriteSnapshot,
   type OnlinePlayerSnapshot,
   type OnlinePolygonSnapshot,
   type OnlineProjectileSnapshot,
@@ -309,6 +323,19 @@ interface SyncedPolygonActor {
   maxHp: number;
 }
 
+interface SyncedMeteoriteActor {
+  readonly id: string;
+  readonly sprite: Phaser.GameObjects.Image;
+  readonly color: 'BROWN' | 'GREY';
+  readonly radius: number;
+  serverX: number;
+  serverY: number;
+  serverRotation: number;
+  hp: number;
+  maxHp: number;
+  hitFlashUntilMs: number;
+}
+
 interface SyncedEnemyActor {
   readonly id: string;
   readonly entity: EnemyTankEntity;
@@ -425,6 +452,9 @@ export class OnlineArenaScene extends Phaser.Scene {
   private readonly stationLabels: Phaser.GameObjects.Text[] = [];
   private inputController!: InputController;
   private aimSystem!: AimSystem;
+  private targetLockGraphics?: Phaser.GameObjects.Graphics;
+  private readonly mobileTargetLock = new MobileTargetLockController();
+  private activeLockedTarget: LockedTargetResult | null = null;
   private cameraSystem!: CameraSystem;
   private audioController?: OnlineAudioController;
   private vfxSystem?: OnlineVfxSystem;
@@ -432,6 +462,7 @@ export class OnlineArenaScene extends Phaser.Scene {
 
   private readonly actors = new Map<string, SyncedTankActor>();
   private readonly polygonActors = new Map<string, SyncedPolygonActor>();
+  private readonly meteoriteActors = new Map<string, SyncedMeteoriteActor>();
   private readonly enemyActors = new Map<string, SyncedEnemyActor>();
   private readonly groundEnemyActors = new Map<string, GroundEnemyEntity>();
   private readonly dyingGroundEnemyIds = new Set<string>();
@@ -595,6 +626,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     }
     OnlineAudioController.preloadAssets(this);
     preloadPilotSpriteSheets(this);
+    preloadSpaceVfxAndMeteorAssets(this);
   }
 
   public create(): void {
@@ -613,6 +645,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.processedEventOrder.length = 0;
 
     ensurePilotSpriteAnimations(this);
+    ensureSpaceVfxAnimations(this);
     this.input.setDefaultCursor('crosshair');
 
     const initialSnap = onlineRoomService.getSnapshot();
@@ -660,6 +693,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.inputController = new InputController(this);
     this.inputController.setGameplayInputBlocked(this.externalModalBlocked);
     this.aimSystem = new AimSystem(this, PLAYER_BASE_CONFIG.aimTurnLerp);
+    this.targetLockGraphics = this.add.graphics().setDepth(38);
     const initialExteriorSpawn = CAMPAIGN_EXTERIOR_SHIP_SPAWN_POINTS[0];
     this.cameraSystem = new CameraSystem(
       this,
@@ -873,6 +907,52 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.inputController.isGameplayInputBlocked() ||
         localPlayerSnap.isDefeated ||
         isInitialEntryProtected;
+
+      const isLocalOfflineForLock = onlineRoomService.isLocalOfflineActive();
+      const inputModeForLock =
+        this.inputController.getInputDeviceTelemetry().activeInputMode;
+
+      if (
+        !isLocalOfflineForLock ||
+        isActionBlocked ||
+        inputModeForLock === 'KEYBOARD_MOUSE' ||
+        this.inputController.isTouchManualAimActive(0.42)
+      ) {
+        if (this.mobileTargetLock.hasLock()) {
+          this.mobileTargetLock.clear();
+        }
+        this.activeLockedTarget = null;
+      } else if (this.mobileTargetLock.hasLock()) {
+        this.activeLockedTarget = this.mobileTargetLock.resolve(
+          this.localPredicted.x,
+          this.localPredicted.y,
+          this.collectOfflineLockableCandidates(isPilotMode)
+        );
+      } else {
+        this.activeLockedTarget = null;
+      }
+
+      if (this.activeLockedTarget && isLocalOfflineForLock) {
+        rawInput.aimWorldX = this.activeLockedTarget.x;
+        rawInput.aimWorldY = this.activeLockedTarget.y;
+        this.inputController.setVirtualAimAngle(
+          Math.atan2(
+            this.activeLockedTarget.y - this.localPredicted.y,
+            this.activeLockedTarget.x - this.localPredicted.x
+          )
+        );
+      }
+
+      if (this.targetLockGraphics) {
+        drawMobileTargetLockReticle(
+          this.targetLockGraphics,
+          this.localPredicted.x,
+          this.localPredicted.y,
+          isLocalOfflineForLock ? this.activeLockedTarget : null,
+          timeMs,
+          isPilotMode ? 0xf59e0b : 0x22d3ee
+        );
+      }
 
       const desiredAimAngle = isInitialEntryProtected
         ? localActor.serverAimAngle
@@ -1445,6 +1525,53 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
     });
 
+    const meteorLerpAlpha = Math.min(1, safeDeltaMs * 0.014);
+    this.meteoriteActors.forEach((meteor) => {
+      const inCamera =
+        !hasCullView ||
+        (meteor.serverX + 220 >= cullLeft &&
+          meteor.serverX - 220 <= cullRight &&
+          meteor.serverY + 220 >= cullTop &&
+          meteor.serverY - 220 <= cullBottom);
+      if (!inCamera) {
+        if (meteor.sprite.visible) {
+          meteor.sprite.setVisible(false);
+        }
+        meteor.sprite.setPosition(meteor.serverX, meteor.serverY);
+        meteor.sprite.setRotation(meteor.serverRotation);
+        return;
+      }
+      if (!meteor.sprite.visible) {
+        meteor.sprite.setVisible(true);
+      }
+      if (isLocalOfflineVisual) {
+        meteor.sprite.setPosition(meteor.serverX, meteor.serverY);
+        meteor.sprite.setRotation(meteor.serverRotation);
+      } else {
+        meteor.sprite.x = Phaser.Math.Linear(
+          meteor.sprite.x,
+          meteor.serverX,
+          meteorLerpAlpha
+        );
+        meteor.sprite.y = Phaser.Math.Linear(
+          meteor.sprite.y,
+          meteor.serverY,
+          meteorLerpAlpha
+        );
+        meteor.sprite.setRotation(
+          lerpAngleRad(
+            meteor.sprite.rotation,
+            meteor.serverRotation,
+            onlinePolyRotAlpha
+          )
+        );
+      }
+      if (meteor.hitFlashUntilMs > 0 && timeMs >= meteor.hitFlashUntilMs) {
+        meteor.hitFlashUntilMs = 0;
+        meteor.sprite.clearTint().setTintMode(Phaser.TintModes.MULTIPLY);
+      }
+    });
+
     this.enemyActors.forEach((enemy) => {
       const inCamera =
         !hasCullView ||
@@ -1726,6 +1853,82 @@ export class OnlineArenaScene extends Phaser.Scene {
       return;
     }
     this.inputController?.queueTouchAction(action);
+  }
+
+  private collectOfflineLockableCandidates(
+    isPilotMode: boolean
+  ): LockableEnemyCandidate[] {
+    const candidates: LockableEnemyCandidate[] = [];
+    if (isPilotMode) {
+      this.groundEnemyActors.forEach((groundEnemy, id) => {
+        if (this.dyingGroundEnemyIds.has(id)) return;
+        const pos = groundEnemy.getPosition();
+        candidates.push({
+          id,
+          x: pos.x,
+          y: pos.y,
+          radius: 22,
+          label: 'Invasor',
+        });
+      });
+    } else {
+      this.enemyActors.forEach((enemy) => {
+        if (enemy.hp <= 0) return;
+        const pos = enemy.entity.getPosition();
+        candidates.push({
+          id: enemy.id,
+          x: pos.x,
+          y: pos.y,
+          radius: enemy.entity.getRadius(),
+          label: 'Nave enemiga',
+        });
+      });
+    }
+    return candidates;
+  }
+
+  /**
+   * Exclusivo del modo Aegis-Hex OFFLINE. En Online Co-op nunca se activa.
+   */
+  public cycleMobileTargetLock(): LockedTargetResult | null {
+    if (!onlineRoomService.isLocalOfflineActive() || !this.localPredicted) {
+      this.mobileTargetLock.clear();
+      this.activeLockedTarget = null;
+      this.targetLockGraphics?.clear();
+      return null;
+    }
+    const localActor = this.latestSessionSnapshot.localSessionId
+      ? this.actors.get(this.latestSessionSnapshot.localSessionId)
+      : undefined;
+    const isPilotMode =
+      this.stationLayoutActive && localActor?.controlMode === 'PILOT';
+    const candidates = this.collectOfflineLockableCandidates(isPilotMode);
+    const locked = this.mobileTargetLock.cycleNext(
+      this.localPredicted.x,
+      this.localPredicted.y,
+      candidates
+    );
+    this.activeLockedTarget = locked;
+    if (locked) {
+      this.inputController?.setVirtualAimAngle(
+        Math.atan2(
+          locked.y - this.localPredicted.y,
+          locked.x - this.localPredicted.x
+        )
+      );
+    }
+    return locked;
+  }
+
+  public clearMobileTargetLock(): void {
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
+    this.targetLockGraphics?.clear();
+  }
+
+  public getMobileTargetLock(): LockedTargetResult | null {
+    if (!onlineRoomService.isLocalOfflineActive()) return null;
+    return this.activeLockedTarget;
   }
 
   public triggerSpecialAbility(movementHint?: {
@@ -2025,6 +2228,15 @@ export class OnlineArenaScene extends Phaser.Scene {
         x: poly.serverX,
         y: poly.serverY,
         radius: poly.entity.getRadius(),
+      });
+    });
+    this.meteoriteActors.forEach((meteor) => {
+      if (meteor.hp <= 0) return;
+      buf.push({
+        id: meteor.id,
+        x: meteor.serverX,
+        y: meteor.serverY,
+        radius: meteor.radius,
       });
     });
     return buf;
@@ -2864,6 +3076,13 @@ export class OnlineArenaScene extends Phaser.Scene {
             this.cameras?.main?.shake(110, 0.004);
           }
         } else {
+          playPunchSwooshVfx(
+            this,
+            event.x + Math.cos(event.angleRad ?? 0) * 18,
+            event.y + Math.sin(event.angleRad ?? 0) * 18,
+            event.angleRad ?? 0,
+            { scale: 1.35, depth: 36 }
+          );
           this.vfxSystem?.spawnShockwave(
             event.x + Math.cos(event.angleRad ?? 0) * 18,
             event.y + Math.sin(event.angleRad ?? 0) * 18,
@@ -2903,6 +3122,13 @@ export class OnlineArenaScene extends Phaser.Scene {
             this.cameras?.main?.shake(105, 0.0038);
           }
         } else {
+          playPunchSwooshVfx(
+            this,
+            event.x + Math.cos(event.angleRad ?? 0) * 16,
+            event.y + Math.sin(event.angleRad ?? 0) * 16,
+            event.angleRad ?? 0,
+            { scale: 1.25, depth: 36 }
+          );
           this.vfxSystem?.spawnShockwave(
             event.x + Math.cos(event.angleRad ?? 0) * 14,
             event.y + Math.sin(event.angleRad ?? 0) * 14,
@@ -2927,6 +3153,23 @@ export class OnlineArenaScene extends Phaser.Scene {
               now
             );
           }
+        }
+        return;
+      }
+
+      case 'METEORITE_DESTROYED': {
+        const mColor = event.meteoriteColor === 'GREY' ? 'GREY' : 'BROWN';
+        this.vfxSystem?.spawnMeteoriteDestruction(
+          event.x,
+          event.y,
+          event.radiusPx ?? 26,
+          mColor,
+          event.label ?? '+1 Pzs.',
+          isLocal,
+          now
+        );
+        if (isLocal) {
+          this.cameras?.main?.shake(95, 0.0032);
         }
         return;
       }
@@ -3552,6 +3795,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.applyWorldModeFromSnapshot(snapshot);
     this.syncPlayersFromSnapshot(snapshot);
     this.syncPolygonsFromSnapshot(snapshot.polygons);
+    this.syncMeteoritesFromSnapshot(snapshot.meteorites);
     this.syncEnemiesFromSnapshot(snapshot.enemies);
     this.syncGroundEnemiesFromSnapshot(snapshot.groundEnemies);
     this.syncProjectilesFromSnapshot(snapshot.projectiles);
@@ -3616,6 +3860,9 @@ export class OnlineArenaScene extends Phaser.Scene {
         existing.isShipDocked = player.isShipDocked;
         existing.shipCurrentHp = player.shipCurrentHp;
         existing.shipMaxHp = player.shipMaxHp;
+        existing.entity.setHullDamageRatio(
+          player.shipMaxHp > 0 ? player.shipCurrentHp / player.shipMaxHp : 1
+        );
         existing.pilotCurrentHp = player.pilotCurrentHp;
         existing.pilotMaxHp = player.pilotMaxHp;
         existing.shipX = player.shipX;
@@ -3831,6 +4078,56 @@ export class OnlineArenaScene extends Phaser.Scene {
       if (!activeIds.has(id)) {
         actor.entity.destroy();
         this.polygonActors.delete(id);
+      }
+    });
+  }
+
+  private syncMeteoritesFromSnapshot(
+    meteorites: readonly OnlineMeteoriteSnapshot[]
+  ): void {
+    const activeIds = new Set<string>();
+    const now = this.currentFrameTimeMs;
+
+    for (const meteor of meteorites) {
+      activeIds.add(meteor.id);
+      const existing = this.meteoriteActors.get(meteor.id);
+      if (!existing) {
+        const texKey = getMeteoriteTextureKey(meteor.variantKey);
+        const tierStats =
+          METEORITE_TIER_STATS[meteor.tier] ?? METEORITE_TIER_STATS.MED;
+        const sprite = this.add.image(meteor.x, meteor.y, texKey);
+        sprite.setDepth(14);
+        sprite.setScale(tierStats.displayScale);
+        sprite.setRotation(meteor.rotation);
+        this.meteoriteActors.set(meteor.id, {
+          id: meteor.id,
+          sprite,
+          color: meteor.color,
+          radius: meteor.radius,
+          serverX: meteor.x,
+          serverY: meteor.y,
+          serverRotation: meteor.rotation,
+          hp: meteor.hp,
+          maxHp: meteor.maxHp,
+          hitFlashUntilMs: 0,
+        });
+      } else {
+        if (meteor.hp < existing.hp && meteor.hp > 0) {
+          existing.sprite.setTint(0xf8fafc).setTintMode(Phaser.TintModes.FILL);
+          existing.hitFlashUntilMs = now + 75;
+        }
+        existing.serverX = meteor.x;
+        existing.serverY = meteor.y;
+        existing.serverRotation = meteor.rotation;
+        existing.hp = meteor.hp;
+        existing.maxHp = meteor.maxHp;
+      }
+    }
+
+    this.meteoriteActors.forEach((actor, id) => {
+      if (!activeIds.has(id)) {
+        actor.sprite.destroy();
+        this.meteoriteActors.delete(id);
       }
     });
   }
@@ -4175,6 +4472,36 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.worldEffectsGraphics.fillStyle(0x020617, 0.82);
       this.worldEffectsGraphics.fillRect(x - 1, y - 1, w + 2, h + 2);
       this.worldEffectsGraphics.fillStyle(0xfbbf24, 0.95);
+      this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
+    });
+
+    // 1B. Barras de vida de meteoritos dañados en el espacio exterior
+    this.meteoriteActors.forEach((meteor) => {
+      if (meteor.hp >= meteor.maxHp || meteor.maxHp <= 0 || !meteor.sprite.visible) {
+        return;
+      }
+      const mx = meteor.sprite.x;
+      const my = meteor.sprite.y;
+      if (
+        hasCullView &&
+        (mx + 90 < cullLeft ||
+          mx - 90 > cullRight ||
+          my + 90 < cullTop ||
+          my - 90 > cullBottom)
+      ) {
+        return;
+      }
+      const ratio = Math.max(0, Math.min(1, meteor.hp / meteor.maxHp));
+      const w = Math.max(28, meteor.radius * 1.55);
+      const h = 5;
+      const x = mx - w / 2;
+      const y = my + meteor.radius + 10;
+      this.worldEffectsGraphics.fillStyle(0x020617, 0.85);
+      this.worldEffectsGraphics.fillRect(x - 1, y - 1, w + 2, h + 2);
+      this.worldEffectsGraphics.fillStyle(
+        meteor.color === 'GREY' ? 0x38bdf8 : 0xf59e0b,
+        0.96
+      );
       this.worldEffectsGraphics.fillRect(x, y, w * ratio, h);
     });
 
@@ -5742,6 +6069,11 @@ export class OnlineArenaScene extends Phaser.Scene {
     });
     this.polygonActors.clear();
 
+    this.meteoriteActors.forEach((meteor) => {
+      meteor.sprite.destroy();
+    });
+    this.meteoriteActors.clear();
+
     this.enemyActors.forEach((enemy) => {
       enemy.entity.destroy();
     });
@@ -5775,6 +6107,10 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.pendingInputs.length = 0;
     this.localPredicted = null;
     this.inputController?.destroy();
+    this.targetLockGraphics?.destroy();
+    this.targetLockGraphics = undefined;
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
     this.aimSystem?.destroy();
     this.cameraSystem?.destroy();
     this.spaceStationRenderer?.destroy();

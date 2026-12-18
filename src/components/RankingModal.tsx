@@ -108,14 +108,14 @@ export const RankingModal: React.FC<RankingModalProps> = ({
       aria-modal="true"
       aria-label="Ranking Global de Geometric Arena"
       data-testid="ranking-modal"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 select-none"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-5 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden"
+        className="w-full max-w-4xl max-h-[92dvh] flex flex-col overflow-hidden"
       >
         {/* Cabecera con Panel.png */}
         <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">

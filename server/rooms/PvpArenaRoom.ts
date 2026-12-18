@@ -36,6 +36,7 @@ import {
 import { SlidingWindowRateLimiter } from '../validation/MessageValidator';
 import {
   PvpBlockSchema,
+  PvpMeteoriteSchema,
   PvpPlayerSchema,
   PvpProjectileSchema,
   PvpRoomState,
@@ -141,6 +142,7 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
   private simulationAccumulatorMs = 0;
   private readonly seenPlayersScratch = new Set<string>();
   private readonly seenProjectilesScratch = new Set<string>();
+  private readonly seenMeteoritesScratch = new Set<string>();
   private readonly ownedTanksCsvCache = new Map<string, { size: number; csv: string }>();
 
   public async onCreate(): Promise<void> {
@@ -688,6 +690,34 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     st.projectiles.forEach((_p, pid) => {
       if (!seenProjectiles.has(pid)) {
         st.projectiles.delete(pid);
+      }
+    });
+
+    // Sincronizar meteoritos destructibles del espacio exterior
+    const seenMeteorites = this.seenMeteoritesScratch;
+    seenMeteorites.clear();
+    this.engine.meteorites.forEach((meteor, mid) => {
+      seenMeteorites.add(mid);
+      let schemaMeteor = st.meteorites.get(mid);
+      if (!schemaMeteor) {
+        schemaMeteor = new PvpMeteoriteSchema();
+        schemaMeteor.id = mid;
+        st.meteorites.set(mid, schemaMeteor);
+      }
+      schemaMeteor.variantKey = meteor.variantKey;
+      schemaMeteor.tier = meteor.tier;
+      schemaMeteor.color = meteor.color;
+      schemaMeteor.x = meteor.x;
+      schemaMeteor.y = meteor.y;
+      schemaMeteor.rotation = meteor.rotation;
+      schemaMeteor.radius = meteor.radius;
+      schemaMeteor.hp = Math.max(0, Math.round(meteor.hp));
+      schemaMeteor.maxHp = Math.max(1, Math.round(meteor.maxHp));
+    });
+
+    st.meteorites.forEach((_m, mid) => {
+      if (!seenMeteorites.has(mid)) {
+        st.meteorites.delete(mid);
       }
     });
   }

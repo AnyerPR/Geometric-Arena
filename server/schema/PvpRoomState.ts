@@ -108,6 +108,24 @@ export const PvpBlockSchema = schema(
 
 export type PvpBlockSchema = SchemaType<typeof PvpBlockSchema>;
 
+export const PvpMeteoriteSchema = schema(
+  {
+    id: t.string().default(''),
+    variantKey: t.string().default('meteorBrown_med1'),
+    tier: t.string().default('MED'),
+    color: t.string().default('BROWN'),
+    x: t.number().default(0),
+    y: t.number().default(0),
+    rotation: t.number().default(0),
+    radius: t.number().default(23),
+    hp: t.uint16().default(44),
+    maxHp: t.uint16().default(44),
+  },
+  'PvpMeteoriteSchema'
+);
+
+export type PvpMeteoriteSchema = SchemaType<typeof PvpMeteoriteSchema>;
+
 export const PvpRoomState = schema(
   {
     matchId: t.string().default(''),
@@ -129,6 +147,7 @@ export const PvpRoomState = schema(
     players: t.map(PvpPlayerSchema),
     projectiles: t.map(PvpProjectileSchema),
     blocks: t.map(PvpBlockSchema),
+    meteorites: t.map(PvpMeteoriteSchema),
   },
   'PvpRoomState'
 );

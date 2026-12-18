@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Crosshair } from 'lucide-react';
 import {
   AuxiliarySlotTelemetryState,
   PlayerAbilityState,
@@ -8,6 +9,12 @@ import {
 } from '../game/types/GameTypes';
 import { TouchOneShotAction } from '../game/systems/InputController';
 import { SkillArtIcon, UiIcon } from './SciFiUiKit';
+
+export interface MobileLockedTargetBadge {
+  readonly label: string;
+  readonly rankIndex: number;
+  readonly totalCandidates: number;
+}
 
 interface MobileTouchControlsProps {
   readonly visible: boolean;
@@ -24,6 +31,12 @@ interface MobileTouchControlsProps {
   readonly activePilotWeaponSlot?: 'SLOT_1' | 'SLOT_2' | 'UNARMED';
   readonly embarkPromptLabel?: string | null;
   readonly canToggleEmbark?: boolean;
+  /** Solo true en modos NO ONLINE (Supervivencia y Aegis-Hex Offline). */
+  readonly allowAutoTargetLock?: boolean;
+  readonly lockedTargetInfo?: MobileLockedTargetBadge | null;
+  readonly onCycleTargetLock?: () => void;
+  readonly isShortLandscape?: boolean;
+  readonly isVeryNarrow?: boolean;
   readonly onToggleEmbark?: () => void;
   readonly onMoveChange: (x: number, y: number) => void;
   readonly onAimChange: (x: number, y: number, isFiring: boolean) => void;
@@ -55,6 +68,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   activePilotWeaponSlot = 'SLOT_1',
   embarkPromptLabel = null,
   canToggleEmbark = false,
+  allowAutoTargetLock = false,
+  lockedTargetInfo = null,
+  onCycleTargetLock,
+  isShortLandscape = false,
+  isVeryNarrow = false,
   onToggleEmbark,
   onMoveChange,
   onAimChange,
@@ -155,11 +173,12 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     const normX = kx / STICK_MAX_OFFSET_PX;
     const normY = ky / STICK_MAX_OFFSET_PX;
     const normMag = Math.hypot(normX, normY);
+    const hasLockedTarget = Boolean(allowAutoTargetLock && lockedTargetInfo);
     // En modo PILOTO (a pie) el stick derecho solo orienta al piloto sin disparar
     const firing =
       controlMode === 'PILOT'
         ? false
-        : normMag >= AIM_AUTOFIRE_THRESHOLD || normMag < 0.22;
+        : normMag >= AIM_AUTOFIRE_THRESHOLD || normMag < 0.22 || hasLockedTarget;
 
     setAimKnob({ x: kx, y: ky, active: true, firing });
     onAimChange(normX, normY, firing);
@@ -208,12 +227,54 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   const isSlot2Active = slot2State.status === 'ACTIVE';
   const isSlot2Empty = slot2State.status === 'EMPTY';
 
+  const hasLockedTarget = Boolean(allowAutoTargetLock && lockedTargetInfo);
+  const compactClusterScale =
+    isShortLandscape || isVeryNarrow ? 'scale-[0.84]' : 'scale-100';
+
   return (
     <div
       data-touch-combat-control="true"
       aria-label="Controles táctiles de movimiento, apuntado y habilidades"
       className="pointer-events-none fixed inset-0 z-15 select-none"
     >
+      {/* Botón extra de Apuntado / Selección de Objetivo (EXCLUSIVO de modos NO ONLINE) */}
+      {allowAutoTargetLock && onCycleTargetLock && (
+        <button
+          type="button"
+          data-testid="mobile-target-lock-btn"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onCycleTargetLock();
+          }}
+          className={`pointer-events-auto fixed left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3 py-1.5 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-mono-tabular font-bold active:scale-95 transition-all cursor-pointer ${
+            hasLockedTarget
+              ? 'border-cyan-300 bg-cyan-950/92 text-cyan-50 shadow-[0_0_18px_rgba(34,211,238,0.45)]'
+              : 'border-cyan-400/65 bg-[#04161b]/88 text-cyan-200'
+          }`}
+          style={{
+            touchAction: 'none',
+            bottom:
+              isShortLandscape || isVeryNarrow
+                ? 'calc(max(0.75rem, env(safe-area-inset-bottom)) + 106px)'
+                : 'calc(max(1rem, env(safe-area-inset-bottom)) + 126px)',
+          }}
+          aria-label="Seleccionar o cambiar al siguiente enemigo más cercano"
+        >
+          <Crosshair
+            className={`w-4 h-4 shrink-0 ${
+              hasLockedTarget ? 'text-amber-300 animate-spin' : 'text-cyan-300'
+            }`}
+            style={hasLockedTarget ? { animationDuration: '5s' } : undefined}
+          />
+          <span className="whitespace-nowrap">
+            {lockedTargetInfo
+              ? `OBJ ${lockedTargetInfo.rankIndex + 1}/${lockedTargetInfo.totalCandidates}`
+              : 'APUNTAR'}
+          </span>
+        </button>
+      )}
+
       {/* Botón contextual de Terminal cercana en Aegis-Hex (Hangar o Taller) */}
       {nearbyStationTerminalName && (
         <button
@@ -222,7 +283,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onOpenNearbyStation();
           }}
-          className="pointer-events-auto fixed bottom-[max(12.4rem,calc(env(safe-area-inset-bottom)+11.4rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+          className="pointer-events-auto fixed bottom-[max(14.5rem,calc(env(safe-area-inset-bottom)+13.5rem))] left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
         >
           <UiIcon name="SHOP" size={15} />
           <span className="whitespace-nowrap">{nearbyStationTerminalName}</span>
@@ -240,7 +301,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               onToggleEmbark();
             }
           }}
-          className={`pointer-events-auto fixed bottom-[max(9.25rem,calc(env(safe-area-inset-bottom)+8.25rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
+          className={`pointer-events-auto fixed bottom-[max(11.35rem,calc(env(safe-area-inset-bottom)+10.35rem))] left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
             controlMode === 'PILOT'
               ? 'bg-emerald-950/92 border-emerald-400/80 text-emerald-100'
               : 'bg-cyan-950/92 border-cyan-400/80 text-cyan-100'
@@ -259,7 +320,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onOpenNearbyStation();
           }}
-          className={`pointer-events-auto fixed bottom-[max(9.25rem,calc(env(safe-area-inset-bottom)+8.25rem))] left-[max(1rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
+          className={`pointer-events-auto fixed bottom-[max(11.35rem,calc(env(safe-area-inset-bottom)+10.35rem))] left-[max(0.85rem,env(safe-area-inset-left))] min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
             nearbyStation === 'REPAIR_STATION'
               ? 'bg-[#051d1a]/92 border-teal-400/80 text-teal-100'
               : nearbyStation === 'INVENTORY_STATION'
@@ -289,7 +350,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         onPointerMove={handleMovePointerMove}
         onPointerUp={handleMovePointerEnd}
         onPointerCancel={handleMovePointerEnd}
-        className={`pointer-events-auto fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-[max(1rem,env(safe-area-inset-left))] w-[116px] h-[116px] rounded-full backdrop-blur-[2px] border flex items-center justify-center transition-colors ${
+        className={`pointer-events-auto fixed bottom-[max(0.85rem,env(safe-area-inset-bottom))] left-[max(0.85rem,env(safe-area-inset-left))] w-[116px] h-[116px] origin-bottom-left ${compactClusterScale} rounded-full backdrop-blur-[2px] border flex items-center justify-center transition-colors ${
           moveKnob.active
             ? 'bg-sky-950/40 border-sky-400/75'
             : 'bg-slate-950/30 border-slate-400/30'
@@ -320,7 +381,9 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       </div>
 
       {/* Grupo Derecho: Botones de Habilidades en Arco (solo en modo SHIP) + Joystick Derecho */}
-      <div className="pointer-events-none fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-[max(1rem,env(safe-area-inset-right))] w-[198px] h-[186px]">
+      <div
+        className={`pointer-events-none fixed bottom-[max(0.85rem,env(safe-area-inset-bottom))] right-[max(0.85rem,env(safe-area-inset-right))] w-[198px] h-[186px] origin-bottom-right ${compactClusterScale}`}
+      >
         {controlMode === 'SHIP' && (
           <>
         {/* Botón Parry [E] (arriba-izquierda del stick derecho) */}

@@ -456,7 +456,8 @@ export type OnlineCombatEventKind =
   | 'STUN_GRENADE_DETONATED'
   | 'STUN_MINE_DEPLOYED'
   | 'STUN_MINE_DETONATED'
-  | 'ENEMY_STUNNED';
+  | 'ENEMY_STUNNED'
+  | 'METEORITE_DESTROYED';
 
 export interface OnlineCombatEventPayload {
   readonly eventId: string;
@@ -490,6 +491,7 @@ export interface OnlineCombatEventPayload {
   readonly isHeavyFinisher?: boolean;
   readonly isMeleeHit?: boolean;
   readonly stunDurationMs?: number;
+  readonly meteoriteColor?: 'BROWN' | 'GREY';
 }
 
 export type OnlineCombatEventInput = Omit<OnlineCombatEventPayload, 'eventId'>;

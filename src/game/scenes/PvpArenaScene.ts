@@ -38,12 +38,24 @@ import {
   resolveTankAudioProfile,
   TANK_AUDIO_ASSETS,
 } from '../config/TankAudioConfig';
+import { METEORITE_TIER_STATS } from '../../../shared/config/MeteoriteConfig';
+import {
+  ensureSpaceVfxAnimations,
+  getMeteoriteTextureKey,
+  preloadSpaceVfxAndMeteorAssets,
+} from '../config/SpaceVfxAndMeteorAssets';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
   applySkinPaletteToHullSpec,
   playerCosmeticStore,
 } from '../systems/PlayerCosmeticStore';
 import { CameraSystem } from '../systems/CameraSystem';
+import {
+  MobileTargetLockController,
+  type LockableEnemyCandidate,
+  type LockedTargetResult,
+} from '../systems/MobileTargetLock';
+import { drawMobileTargetLockReticle } from '../systems/TargetLockRenderer';
 import { OnlineAudioController } from '../systems/OnlineAudioController';
 import { OnlineVfxSystem } from '../systems/OnlineVfxSystem';
 import {
@@ -180,6 +192,29 @@ interface RawServerProjectile {
   stickyTimerMs?: number;
 }
 
+interface RawServerMeteorite {
+  id?: string;
+  variantKey?: string;
+  tier?: string;
+  color?: string;
+  x?: number;
+  y?: number;
+  rotation?: number;
+  radius?: number;
+  hp?: number;
+  maxHp?: number;
+}
+
+interface MeteoriteVisualState {
+  readonly id: string;
+  readonly sprite: Phaser.GameObjects.Image;
+  color: 'BROWN' | 'GREY';
+  radius: number;
+  hp: number;
+  maxHp: number;
+  hitFlashUntilMs: number;
+}
+
 interface RawServerState {
   phase?: string;
   players?: {
@@ -187,6 +222,9 @@ interface RawServerState {
   };
   projectiles?: {
     forEach?: (cb: (proj: RawServerProjectile, key: string) => void) => void;
+  };
+  meteorites?: {
+    forEach?: (cb: (meteor: RawServerMeteorite, key: string) => void) => void;
   };
 }
 
@@ -266,6 +304,13 @@ export class PvpArenaScene extends Phaser.Scene {
   private readonly shipEntities = new Map<string, PlayerEntity>();
   private readonly shipAppliedTank = new Map<string, PvpTankId>();
   private readonly shipLabels = new Map<string, Phaser.GameObjects.Text>();
+  private readonly meteoriteVisuals = new Map<string, MeteoriteVisualState>();
+  private readonly predictedMeteorObstacles: Array<{
+    id: string;
+    x: number;
+    y: number;
+    radius: number;
+  }> = [];
   private readonly onlineProjectileVisuals = new Map<
     string,
     PvpExtrapolatedProjectileVisual
@@ -289,6 +334,7 @@ export class PvpArenaScene extends Phaser.Scene {
   // Buffers reutilizables (0 asignaciones por frame en el bucle caliente)
   private readonly seenShipIdsScratch = new Set<string>();
   private readonly seenProjIdsScratch = new Set<string>();
+  private readonly seenMeteoriteIdsScratch = new Set<string>();
   private readonly diamondPtsScratch: Phaser.Math.Vector2[] = [
     new Phaser.Math.Vector2(0, 0),
     new Phaser.Math.Vector2(0, 0),
@@ -343,6 +389,18 @@ export class PvpArenaScene extends Phaser.Scene {
   private lastSentFiring = false;
   private lastAimAngle = 0;
   private pointerDown = false;
+  private touchMoveX = 0;
+  private touchMoveY = 0;
+  private touchAimX = 0;
+  private touchAimY = 0;
+  private touchFiring = false;
+  private touchControlActive = false;
+  private readonly mobileTargetLock = new MobileTargetLockController({
+    maxAcquireRangePx: 2600,
+    maxKeepRangePx: 3000,
+  });
+  private targetLockGraphics?: Phaser.GameObjects.Graphics;
+  private activeLockedTarget: LockedTargetResult | null = null;
   private lastWheelAmmoSwitchAtMs = -Infinity;
   private lastLocalDashPredictedAtMs = -Infinity;
   private unsubscribeCombatEvents: (() => void) | null = null;
@@ -373,6 +431,7 @@ export class PvpArenaScene extends Phaser.Scene {
 
   public preload(): void {
     OnlineAudioController.preloadAssets(this);
+    preloadSpaceVfxAndMeteorAssets(this);
   }
 
   public setAudioMuted(muted: boolean): void {
@@ -402,8 +461,125 @@ export class PvpArenaScene extends Phaser.Scene {
     this.cameraSystem.resetZoomToDefault();
   }
 
+  public setTouchMoveInput(x: number, y: number): void {
+    this.touchMoveX = Phaser.Math.Clamp(x, -1, 1);
+    this.touchMoveY = Phaser.Math.Clamp(y, -1, 1);
+    if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
+      this.touchControlActive = true;
+    }
+  }
+
+  public setTouchAimInput(x: number, y: number, isFiring: boolean): void {
+    this.touchAimX = Phaser.Math.Clamp(x, -1, 1);
+    this.touchAimY = Phaser.Math.Clamp(y, -1, 1);
+    this.touchFiring = isFiring;
+    const mag = Math.hypot(this.touchAimX, this.touchAimY);
+    if (mag > 0.12 || isFiring) {
+      this.touchControlActive = true;
+    }
+    if (mag >= 0.42 && this.mobileTargetLock.hasLock()) {
+      this.mobileTargetLock.clear();
+      this.activeLockedTarget = null;
+      this.targetLockGraphics?.clear();
+    }
+  }
+
+  public resetTouchInputs(): void {
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.touchAimX = 0;
+    this.touchAimY = 0;
+    this.touchFiring = false;
+  }
+
+  public triggerTouchAction(
+    action: 'DASH' | 'ABILITY' | 'LASER' | 'CYCLE_AMMO' | 'TARGET_LOCK'
+  ): void {
+    this.touchControlActive = true;
+    switch (action) {
+      case 'DASH':
+        this.dispatchDash();
+        break;
+      case 'ABILITY':
+        this.dispatchAbility();
+        break;
+      case 'LASER':
+        this.dispatchLaser();
+        break;
+      case 'CYCLE_AMMO':
+        this.handleWheelAmmoSwitch(1);
+        break;
+      case 'TARGET_LOCK':
+        this.cycleMobileTargetLock();
+        break;
+    }
+  }
+
+  private collectCpuLockableCandidates(): LockableEnemyCandidate[] {
+    if (this.runtimeMode !== 'CPU_TRAINING') return [];
+    const candidates: LockableEnemyCandidate[] = [];
+    const localId = PVP_LOCAL_HUMAN_SESSION_ID;
+    this.renderShips.forEach((ship, sid) => {
+      if (sid === localId || !ship.alive) return;
+      candidates.push({
+        id: ship.sessionId,
+        x: ship.x,
+        y: ship.y,
+        radius: PVP_PLAYER_RADIUS,
+        label: ship.name || 'CPU',
+      });
+    });
+    return candidates;
+  }
+
+  /**
+   * Fijado táctil de objetivo en PVP: estrictamente disponible SOLO en PVP contra CPU
+   * (nunca en PVP Online Competitivo).
+   */
+  public cycleMobileTargetLock(): LockedTargetResult | null {
+    if (this.runtimeMode !== 'CPU_TRAINING') {
+      this.mobileTargetLock.clear();
+      this.activeLockedTarget = null;
+      this.targetLockGraphics?.clear();
+      return null;
+    }
+    const localShip = this.renderShips.get(PVP_LOCAL_HUMAN_SESSION_ID);
+    if (!localShip || !localShip.alive) {
+      this.mobileTargetLock.clear();
+      this.activeLockedTarget = null;
+      this.targetLockGraphics?.clear();
+      return null;
+    }
+    const candidates = this.collectCpuLockableCandidates();
+    const locked = this.mobileTargetLock.cycleNext(
+      localShip.x,
+      localShip.y,
+      candidates
+    );
+    this.activeLockedTarget = locked;
+    if (locked) {
+      this.lastAimAngle = Math.atan2(
+        locked.y - localShip.y,
+        locked.x - localShip.x
+      );
+    }
+    return locked;
+  }
+
+  public clearMobileTargetLock(): void {
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
+    this.targetLockGraphics?.clear();
+  }
+
+  public getMobileTargetLock(): LockedTargetResult | null {
+    if (this.runtimeMode !== 'CPU_TRAINING') return null;
+    return this.activeLockedTarget;
+  }
+
   public create(): void {
     this.cameras.main.setBackgroundColor(PVP_ARENA_VISUAL_CONFIG.backgroundHex);
+    ensureSpaceVfxAnimations(this);
 
     // 1. Escenario espacial oficial de Geometric Arena (mismo ArenaMapBuilder que OFFLINE / ONLINE COOP)
     this.mapBuilder = new ArenaMapBuilder(this, PVP_ARENA_VISUAL_CONFIG);
@@ -431,6 +607,7 @@ export class PvpArenaScene extends Phaser.Scene {
     this.projectileGraphics = this.add.graphics().setDepth(16);
     this.vfxSystem = new OnlineVfxSystem(this);
     this.shipHudGraphics = this.add.graphics().setDepth(26);
+    this.targetLockGraphics = this.add.graphics().setDepth(32);
 
     // 5. Cámara táctica oficial (zoom responsivo 0.75 + look-ahead suavizado)
     this.cameraSystem = new CameraSystem(
@@ -526,6 +703,10 @@ export class PvpArenaScene extends Phaser.Scene {
     }
 
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      if (pointer.wasTouch) return;
+      const evtTarget = pointer.event?.target as HTMLElement | null;
+      if (evtTarget?.closest?.('[data-touch-combat-control="true"]')) return;
+      this.touchControlActive = false;
       if (pointer.rightButtonDown()) {
         this.dispatchLaser();
         return;
@@ -535,8 +716,14 @@ export class PvpArenaScene extends Phaser.Scene {
       }
     });
     this.input.on('pointerup', (pointer: Phaser.Input.Pointer) => {
+      if (pointer.wasTouch) return;
       if (!pointer.leftButtonDown()) {
         this.pointerDown = false;
+      }
+    });
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      if (!pointer.wasTouch && (Math.abs(pointer.velocity.x) > 0.5 || Math.abs(pointer.velocity.y) > 0.5)) {
+        this.touchControlActive = false;
       }
     });
     this.input.on(
@@ -669,6 +856,8 @@ export class PvpArenaScene extends Phaser.Scene {
     this.shipAppliedTank.clear();
     this.shipLabels.forEach((label) => label.destroy());
     this.shipLabels.clear();
+    this.meteoriteVisuals.forEach((m) => m.sprite.destroy());
+    this.meteoriteVisuals.clear();
     this.renderShips.clear();
     this.onlineProjectileVisuals.clear();
     this.pendingInputs.length = 0;
@@ -676,6 +865,10 @@ export class PvpArenaScene extends Phaser.Scene {
       this.coverBlocks[i].container.destroy();
     }
     this.coverBlocks.length = 0;
+    this.targetLockGraphics?.destroy();
+    this.targetLockGraphics = undefined;
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
     this.vfxSystem?.destroy();
     this.cameraSystem?.destroy();
     this.mapBuilder?.destroy();
@@ -1011,6 +1204,16 @@ export class PvpArenaScene extends Phaser.Scene {
               abilityKind,
               abilityActiveRemainingMs
             );
+            this.predictedMeteorObstacles.length = 0;
+            this.meteoriteVisuals.forEach((m) => {
+              if (m.hp <= 0) return;
+              this.predictedMeteorObstacles.push({
+                id: m.id,
+                x: m.sprite.x,
+                y: m.sprite.y,
+                radius: m.radius,
+              });
+            });
             predictAndReconcileLocalPvpShip(
               local,
               {
@@ -1029,7 +1232,8 @@ export class PvpArenaScene extends Phaser.Scene {
               this.lastAimAngle,
               safeDelta,
               movement,
-              rawState.phase === 'IN_GAME'
+              rawState.phase === 'IN_GAME',
+              this.predictedMeteorObstacles
             );
           } else {
             smoothRemotePvpShip(
@@ -1064,7 +1268,10 @@ export class PvpArenaScene extends Phaser.Scene {
       (rawState?.phase === 'IN_GAME' || rawState?.phase === 'ROUND_PAUSE') &&
       localShip
     ) {
-      const firing = rawState.phase === 'IN_GAME' ? this.pointerDown : false;
+      const firing =
+        rawState.phase === 'IN_GAME'
+          ? this.pointerDown || this.touchFiring
+          : false;
       const inputEdgeChanged =
         moveInput.moveX !== this.lastSentMoveX ||
         moveInput.moveY !== this.lastSentMoveY ||
@@ -1106,7 +1313,7 @@ export class PvpArenaScene extends Phaser.Scene {
         localShip.abilityKind === 'DEVASTATOR_CANNON';
       if (
         rawState.phase === 'IN_GAME' &&
-        this.pointerDown &&
+        (this.pointerDown || this.touchFiring) &&
         localShip.alive &&
         !localShip.inSafeZone &&
         !isChargingDevastator
@@ -1155,12 +1362,7 @@ export class PvpArenaScene extends Phaser.Scene {
     const preHuman = preState?.players.get(localSessionId);
 
     if (preHuman) {
-      const pointer = this.input.activePointer;
-      const worldPt = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-      this.lastAimAngle = Math.atan2(
-        worldPt.y - preHuman.y,
-        worldPt.x - preHuman.x
-      );
+      this.resolveLocalAimAngle(preHuman.x, preHuman.y, moveInput);
     }
 
     if (preState?.phase === 'IN_GAME' || preState?.phase === 'ROUND_PAUSE') {
@@ -1170,7 +1372,10 @@ export class PvpArenaScene extends Phaser.Scene {
         moveX: moveInput.moveX,
         moveY: moveInput.moveY,
         aimAngle: this.lastAimAngle,
-        firing: preState.phase === 'IN_GAME' ? this.pointerDown : false,
+        firing:
+          preState.phase === 'IN_GAME'
+            ? this.pointerDown || this.touchFiring
+            : false,
       });
     }
 
@@ -1294,6 +1499,7 @@ export class PvpArenaScene extends Phaser.Scene {
       ? {
           phase: simState.phase,
           projectiles: simState.projectiles,
+          meteorites: simState.meteorites,
         }
       : null;
 
@@ -1322,16 +1528,60 @@ export class PvpArenaScene extends Phaser.Scene {
     });
   }
 
+  private resolveLocalAimAngle(
+    originX: number,
+    originY: number,
+    moveInput: { moveX: number; moveY: number }
+  ): { aimWorldX: number; aimWorldY: number } {
+    if (this.runtimeMode === 'CPU_TRAINING' && this.mobileTargetLock.hasLock()) {
+      this.activeLockedTarget = this.mobileTargetLock.resolve(
+        originX,
+        originY,
+        this.collectCpuLockableCandidates()
+      );
+      if (this.activeLockedTarget) {
+        this.lastAimAngle = Math.atan2(
+          this.activeLockedTarget.y - originY,
+          this.activeLockedTarget.x - originX
+        );
+        return {
+          aimWorldX: this.activeLockedTarget.x,
+          aimWorldY: this.activeLockedTarget.y,
+        };
+      }
+    } else {
+      this.activeLockedTarget = null;
+    }
+
+    if (this.touchControlActive) {
+      const touchAimMag = Math.hypot(this.touchAimX, this.touchAimY);
+      const touchMoveMag = Math.hypot(moveInput.moveX, moveInput.moveY);
+      if (touchAimMag > 0.14) {
+        this.lastAimAngle = Math.atan2(this.touchAimY, this.touchAimX);
+      } else if (!this.touchFiring && touchMoveMag > 0.25) {
+        this.lastAimAngle = Math.atan2(moveInput.moveY, moveInput.moveX);
+      }
+      return {
+        aimWorldX: originX + Math.cos(this.lastAimAngle) * 260,
+        aimWorldY: originY + Math.sin(this.lastAimAngle) * 260,
+      };
+    }
+
+    const pointer = this.input.activePointer;
+    const worldPt = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+    this.lastAimAngle = Math.atan2(worldPt.y - originY, worldPt.x - originX);
+    return { aimWorldX: worldPt.x, aimWorldY: worldPt.y };
+  }
+
   private updateCameraAndAim(
     localShip: RenderShipState,
     moveInput: { moveX: number; moveY: number },
     nowMs: number
   ): void {
-    const pointer = this.input.activePointer;
-    const worldPt = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-    this.lastAimAngle = Math.atan2(
-      worldPt.y - localShip.y,
-      worldPt.x - localShip.x
+    const { aimWorldX, aimWorldY } = this.resolveLocalAimAngle(
+      localShip.x,
+      localShip.y,
+      moveInput
     );
 
     if (!this.cameraInitialized) {
@@ -1341,8 +1591,8 @@ export class PvpArenaScene extends Phaser.Scene {
 
     this.cameraInputScratch.moveX = moveInput.moveX;
     this.cameraInputScratch.moveY = moveInput.moveY;
-    this.cameraInputScratch.aimWorldX = worldPt.x;
-    this.cameraInputScratch.aimWorldY = worldPt.y;
+    this.cameraInputScratch.aimWorldX = aimWorldX;
+    this.cameraInputScratch.aimWorldY = aimWorldY;
     this.cameraInputScratch.timestamp = nowMs;
     this.cameraSystem.updateForTargetPosition(
       localShip,
@@ -1359,6 +1609,17 @@ export class PvpArenaScene extends Phaser.Scene {
     if (this.keys.d?.isDown || this.keys.right?.isDown) moveX += 1;
     if (this.keys.w?.isDown || this.keys.up?.isDown) moveY -= 1;
     if (this.keys.s?.isDown || this.keys.down?.isDown) moveY += 1;
+
+    if (moveX !== 0 || moveY !== 0) {
+      this.touchControlActive = false;
+    }
+
+    const touchMag = Math.hypot(this.touchMoveX, this.touchMoveY);
+    if (touchMag > 0.08) {
+      moveX = this.touchMoveX;
+      moveY = this.touchMoveY;
+    }
+
     return { moveX, moveY };
   }
 
@@ -1445,6 +1706,9 @@ export class PvpArenaScene extends Phaser.Scene {
     // 0. Estelas geométricas del Dash [SHIFT] e Impulso Cinético [ESPACIO]
     this.renderDashAfterimages(nowMs);
 
+    // 0B. Meteoritos destructibles del espacio exterior (Online PvP y CPU Training)
+    this.renderMeteorites(rawState, nowMs, deltaMs, isCpuTraining);
+
     // 1. Proyectiles unificados con estelas direccionales (estilo ProjectileEntity / OnlineArenaScene)
     this.renderProjectiles(rawState, deltaMs, isCpuTraining, cpuRenderAlpha);
 
@@ -1480,6 +1744,9 @@ export class PvpArenaScene extends Phaser.Scene {
       entity.setPosition(ship.x, ship.y);
       entity.setHullRotation(ship.hullRotation);
       entity.setAimAngle(ship.aimAngle);
+      entity.setHullDamageRatio(
+        ship.maxHp > 0 ? ship.hp / ship.maxHp : 1
+      );
       entity.updateVisualEffects(deltaMs, nowMs);
 
       if (label.text !== ship.name) {
@@ -1633,7 +1900,118 @@ export class PvpArenaScene extends Phaser.Scene {
       }
     });
 
+    if (this.targetLockGraphics) {
+      const localShipForLock = localSessionId
+        ? this.renderShips.get(localSessionId)
+        : undefined;
+      drawMobileTargetLockReticle(
+        this.targetLockGraphics,
+        localShipForLock?.x ?? 0,
+        localShipForLock?.y ?? 0,
+        this.runtimeMode === 'CPU_TRAINING' && localShipForLock?.alive
+          ? this.activeLockedTarget
+          : null,
+        nowMs,
+        0x22d3ee
+      );
+    }
+
     this.vfxSystem.finishFrame(nowMs, deltaMs);
+  }
+
+  private renderMeteorites(
+    rawState: RawServerState | null,
+    nowMs: number,
+    deltaMs: number,
+    isCpuTraining: boolean
+  ): void {
+    const seen = this.seenMeteoriteIdsScratch;
+    seen.clear();
+    const lerpAlpha = isCpuTraining ? 1 : Math.min(1, deltaMs * 0.016);
+
+    if (rawState?.meteorites?.forEach) {
+      rawState.meteorites.forEach((m, key) => {
+        const id = m.id || key;
+        seen.add(id);
+
+        const x = Number(m.x ?? 0);
+        const y = Number(m.y ?? 0);
+        const rotation = Number(m.rotation ?? 0);
+        const radius = Number(m.radius ?? 23);
+        const hp = Number(m.hp ?? 44);
+        const maxHp = Math.max(1, Number(m.maxHp ?? 44));
+        const color: 'BROWN' | 'GREY' = m.color === 'GREY' ? 'GREY' : 'BROWN';
+        const rawTier = m.tier || 'MED';
+        const tierKey =
+          rawTier === 'BIG' || rawTier === 'MED' || rawTier === 'SMALL' || rawTier === 'TINY'
+            ? rawTier
+            : 'MED';
+
+        let visual = this.meteoriteVisuals.get(id);
+        if (!visual) {
+          const texKey = getMeteoriteTextureKey(m.variantKey || 'meteorBrown_med1');
+          const sprite = this.add.image(x, y, texKey);
+          sprite.setDepth(12);
+          sprite.setScale(METEORITE_TIER_STATS[tierKey].displayScale);
+          sprite.setRotation(rotation);
+          visual = {
+            id,
+            sprite,
+            color,
+            radius,
+            hp,
+            maxHp,
+            hitFlashUntilMs: 0,
+          };
+          this.meteoriteVisuals.set(id, visual);
+        } else {
+          if (hp < visual.hp && hp > 0) {
+            visual.sprite.setTint(0xf8fafc).setTintMode(Phaser.TintModes.FILL);
+            visual.hitFlashUntilMs = nowMs + 75;
+          }
+          visual.hp = hp;
+          visual.maxHp = maxHp;
+          visual.radius = radius;
+          visual.color = color;
+          if (lerpAlpha >= 1) {
+            visual.sprite.setPosition(x, y);
+            visual.sprite.setRotation(rotation);
+          } else {
+            visual.sprite.x = Phaser.Math.Linear(visual.sprite.x, x, lerpAlpha);
+            visual.sprite.y = Phaser.Math.Linear(visual.sprite.y, y, lerpAlpha);
+            visual.sprite.setRotation(
+              lerpAngleRad(visual.sprite.rotation, rotation, lerpAlpha)
+            );
+          }
+          if (visual.hitFlashUntilMs > 0 && nowMs >= visual.hitFlashUntilMs) {
+            visual.hitFlashUntilMs = 0;
+            visual.sprite.clearTint().setTintMode(Phaser.TintModes.MULTIPLY);
+          }
+        }
+
+        if (hp < maxHp) {
+          const ratio = Math.max(0, Math.min(1, hp / maxHp));
+          const w = Math.max(28, radius * 1.5);
+          const h = 4;
+          const bx = visual.sprite.x - w / 2;
+          const by = visual.sprite.y + radius + 9;
+          this.shipHudGraphics.fillStyle(0x020617, 0.86);
+          this.shipHudGraphics.fillRect(bx - 1, by - 1, w + 2, h + 2);
+          this.shipHudGraphics.fillStyle(
+            color === 'GREY' ? 0x38bdf8 : 0xf59e0b,
+            0.96
+          );
+          this.shipHudGraphics.fillRect(bx, by, w * ratio, h);
+        }
+      });
+    }
+
+    this.meteoriteVisuals.forEach((visual, id) => {
+      if (!seen.has(id)) {
+        visual.sprite.destroy();
+        this.meteoriteVisuals.delete(id);
+      }
+    });
   }
 
   private spawnDashAfterimage(
@@ -2102,6 +2480,44 @@ export class PvpArenaScene extends Phaser.Scene {
           });
         }
         break;
+
+      case 'METEORITE_HIT':
+        this.vfxSystem.spawnProjectileImpact(
+          evt.x,
+          evt.y,
+          8,
+          evt.meteoriteColor === 'GREY' ? 0x94a3b8 : 0xd97706,
+          nowMs
+        );
+        if (nowMs - this.lastImpactSoundAtMs >= IMPACT_AUDIO_THROTTLE_MS) {
+          this.lastImpactSoundAtMs = nowMs;
+          this.tryPlayAudioKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
+            volume: 0.18 * spatialGain,
+            detune: -280,
+          });
+        }
+        break;
+
+      case 'METEORITE_DESTROYED': {
+        const mColor = evt.meteoriteColor === 'GREY' ? 'GREY' : 'BROWN';
+        this.vfxSystem.spawnMeteoriteDestruction(
+          evt.x,
+          evt.y,
+          evt.radius ?? 26,
+          mColor,
+          evt.label ?? '+20 CR',
+          isLocalActor,
+          nowMs
+        );
+        if (isLocalActor) {
+          this.cameras.main.shake(85, 0.003);
+        }
+        this.tryPlayAudioKey(TANK_AUDIO_ASSETS.ARTILLERY_MK2_BASIC.key, {
+          volume: (isLocalActor ? 0.44 : 0.25) * spatialGain,
+          detune: -320,
+        });
+        break;
+      }
 
       case 'BOUNCE':
         this.vfxSystem.spawnProjectileImpact(evt.x, evt.y, 9, 0x34d399, nowMs);

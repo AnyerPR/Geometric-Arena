@@ -44,7 +44,7 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#02090d]/85 backdrop-blur-md p-3 sm:p-5 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#02090d]/85 backdrop-blur-md p-2 sm:p-5 overflow-y-auto touch-scroll-y"
       role="dialog"
       aria-modal="true"
       aria-labelledby="pvp-mode-selector-title"
@@ -52,7 +52,7 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
     >
       <SciFiPanel
         variant="modal"
-        className="w-full max-w-4xl p-5 sm:p-6 space-y-5 border border-rose-400/45 shadow-[0_0_50px_rgba(244,63,94,0.18)] my-auto"
+        className="w-full max-w-4xl max-h-[92dvh] overflow-y-auto touch-scroll-y p-4 sm:p-6 space-y-4 sm:space-y-5 border border-rose-400/45 shadow-[0_0_50px_rgba(244,63,94,0.18)] my-auto"
       >
         {/* Cabecera */}
         <div className="flex items-start justify-between gap-3 border-b border-teal-500/25 pb-4">

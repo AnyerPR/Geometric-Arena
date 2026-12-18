@@ -17,7 +17,10 @@ import {
   shortestAngleDeltaRad,
   stepTankMovement,
 } from '../../../shared/math/PlayerPhysicsMath';
-import { resolveEntityAgainstSpaceBlocks } from '../../../shared/math/SolidBlockPhysics';
+import {
+  resolveEntityAgainstSpaceBlocks,
+  type SpaceBlockObstacle,
+} from '../../../shared/math/SolidBlockPhysics';
 import type { MovementStatsConfig } from '../../../shared/types/SimulationTypes';
 
 export interface PvpPendingInputEntry {
@@ -104,7 +107,8 @@ export function stepPvpShipPhysicsLocal(
   moveY: number,
   aimAngle: number,
   deltaMs: number,
-  movement: MovementStatsConfig
+  movement: MovementStatsConfig,
+  extraObstacles?: readonly SpaceBlockObstacle[]
 ): void {
   const prevX = pose.x;
   const prevY = pose.y;
@@ -158,7 +162,7 @@ export function stepPvpShipPhysicsLocal(
     nextHullRotation = stepped.hullRotation;
   }
 
-  const blockRes = resolveEntityAgainstSpaceBlocks(
+  let blockRes = resolveEntityAgainstSpaceBlocks(
     prevX,
     prevY,
     candidateX,
@@ -170,6 +174,34 @@ export function stepPvpShipPhysicsLocal(
     0,
     0
   );
+  if (extraObstacles && extraObstacles.length > 0) {
+    const meteorRes = resolveEntityAgainstSpaceBlocks(
+      prevX,
+      prevY,
+      blockRes.x,
+      blockRes.y,
+      PVP_PLAYER_RADIUS,
+      blockRes.vx,
+      blockRes.vy,
+      extraObstacles,
+      0,
+      0
+    );
+    if (meteorRes.collided) {
+      blockRes = resolveEntityAgainstSpaceBlocks(
+        meteorRes.x,
+        meteorRes.y,
+        meteorRes.x,
+        meteorRes.y,
+        PVP_PLAYER_RADIUS,
+        meteorRes.vx,
+        meteorRes.vy,
+        PVP_ARENA_COVER_BLOCKS,
+        0,
+        0
+      );
+    }
+  }
   const bounded = clampCircleWithinRect(
     blockRes.x,
     blockRes.y,
@@ -246,7 +278,8 @@ export function predictAndReconcileLocalPvpShip(
   currentAimAngle: number,
   deltaMs: number,
   movement: MovementStatsConfig,
-  isInGame: boolean
+  isInGame: boolean,
+  extraObstacles?: readonly SpaceBlockObstacle[]
 ): PvpReconciliationMetrics {
   // Descartar inputs ya procesados por el servidor
   let dropCount = 0;
@@ -296,7 +329,8 @@ export function predictAndReconcileLocalPvpShip(
     currentMoveY,
     currentAimAngle,
     deltaMs,
-    movement
+    movement,
+    extraObstacles
   );
 
   // Paso 2: Calcular pose autoritativa esperada reproduciendo inputs aún no confirmados
@@ -317,7 +351,8 @@ export function predictAndReconcileLocalPvpShip(
       inp.moveY,
       inp.aimAngle,
       inp.dtMs,
-      movement
+      movement,
+      extraObstacles
     );
   }
 

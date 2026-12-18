@@ -167,14 +167,14 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
       aria-modal="true"
       aria-label="Tienda de Skins y Cosméticos"
       data-testid="menu-shop-modal"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 select-none"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-5 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden"
+        className="w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden"
       >
         {/* Encabezado con Panel.png */}
         <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
@@ -254,9 +254,9 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
         </div>
 
         {/* Cuerpo dividido: Vista previa a la izquierda + Catálogo a la derecha */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 overflow-y-auto lg:overflow-hidden touch-scroll-y scifi-scroll">
           {/* Panel de vista previa en vivo */}
-          <aside className="lg:col-span-4 p-4 sm:p-5 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031115]/90 flex flex-col justify-between gap-4">
+          <aside className="lg:col-span-4 p-3.5 sm:p-5 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031115]/90 flex flex-col justify-between gap-3 sm:gap-4 shrink-0">
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300/80">

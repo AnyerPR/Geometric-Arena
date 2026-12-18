@@ -57,6 +57,12 @@ import {
   InputController,
   TouchOneShotAction,
 } from '../systems/InputController';
+import {
+  MobileTargetLockController,
+  type LockableEnemyCandidate,
+  type LockedTargetResult,
+} from '../systems/MobileTargetLock';
+import { drawMobileTargetLockReticle } from '../systems/TargetLockRenderer';
 import { MovementSystem } from '../systems/MovementSystem';
 import { ParryActivationResult, ParrySystem } from '../systems/ParrySystem';
 import { PolygonSystem } from '../systems/PolygonSystem';
@@ -65,6 +71,13 @@ import { SafeZoneSystem } from '../systems/SafeZoneSystem';
 import { WeaponHeatSystem } from '../systems/WeaponHeatSystem';
 import { WeaponSystem } from '../systems/WeaponSystem';
 import { OnlineVfxSystem } from '../systems/OnlineVfxSystem';
+import { MeteoriteFieldSystem } from '../systems/MeteoriteFieldSystem';
+import {
+  ensureSpaceVfxAnimations,
+  playParryHolyVfx,
+  playShieldHitVfx,
+  preloadSpaceVfxAndMeteorAssets,
+} from '../config/SpaceVfxAndMeteorAssets';
 import {
   ArenaTelemetryState,
   AuxiliarySkillSlotKey,
@@ -217,6 +230,10 @@ export class ArenaScene extends Phaser.Scene {
   private abilitySystem!: AbilitySystem;
   private collisionSystem!: CollisionSystem;
   private cameraSystem!: CameraSystem;
+  private readonly mobileTargetLock = new MobileTargetLockController();
+  private targetLockGraphics?: Phaser.GameObjects.Graphics;
+  private activeLockedTarget: LockedTargetResult | null = null;
+  private lastTouchManualAimReleasedLock: boolean = false;
 
   private unsubscribeLevelUp?: () => void;
   private telemetryListener?: TelemetryListener;
@@ -241,6 +258,7 @@ export class ArenaScene extends Phaser.Scene {
 
   // Combate en nave ampliado (Láser cuerpo a cuerpo + Granadas y Minas aturdidoras + ambiente espacial)
   private soloVfxSystem?: OnlineVfxSystem;
+  private meteoriteFieldSystem?: MeteoriteFieldSystem;
   private soloTacticalGraphics?: Phaser.GameObjects.Graphics;
   private soloAmbientSound: Phaser.Sound.BaseSound | null = null;
   private isMusicMuted: boolean = false;
@@ -321,6 +339,69 @@ export class ArenaScene extends Phaser.Scene {
     this.inputController?.resetTouchControls();
   }
 
+  private collectLockableEnemyCandidates(): LockableEnemyCandidate[] {
+    const candidates: LockableEnemyCandidate[] = [];
+    if (this.enemySystem) {
+      const enemies = this.enemySystem.getActiveEnemies();
+      for (let i = 0; i < enemies.length; i += 1) {
+        const enemy = enemies[i];
+        if (!enemy.isAlive()) continue;
+        const pos = enemy.getPosition();
+        candidates.push({
+          id: enemy.id,
+          x: pos.x,
+          y: pos.y,
+          radius: enemy.getRadius(),
+          label: 'Enemigo',
+        });
+      }
+    }
+    const activeBoss = this.bossSystem?.getActiveBoss();
+    if (activeBoss && activeBoss.isAlive()) {
+      const pos = activeBoss.getPosition();
+      candidates.push({
+        id: activeBoss.id,
+        x: pos.x,
+        y: pos.y,
+        radius: activeBoss.getRadius(),
+        label: 'Jefe',
+      });
+    }
+    return candidates;
+  }
+
+  public cycleMobileTargetLock(): LockedTargetResult | null {
+    if (!this.player || this.healthSystem?.isDefeated()) {
+      this.mobileTargetLock.clear();
+      this.activeLockedTarget = null;
+      this.targetLockGraphics?.clear();
+      return null;
+    }
+    const origin = this.player.getPosition();
+    const candidates = this.collectLockableEnemyCandidates();
+    const locked = this.mobileTargetLock.cycleNext(
+      origin.x,
+      origin.y,
+      candidates
+    );
+    this.activeLockedTarget = locked;
+    if (locked) {
+      const angle = Math.atan2(locked.y - origin.y, locked.x - origin.x);
+      this.inputController?.setVirtualAimAngle(angle);
+    }
+    return locked;
+  }
+
+  public clearMobileTargetLock(): void {
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
+    this.targetLockGraphics?.clear();
+  }
+
+  public getMobileTargetLock(): LockedTargetResult | null {
+    return this.activeLockedTarget;
+  }
+
   public setAudioMuted(muted: boolean): void {
     this.isMusicMuted = muted;
     if (this.sound) {
@@ -354,6 +435,9 @@ export class ArenaScene extends Phaser.Scene {
     for (const paverTexture of ALL_SAFE_ZONE_PAVER_TEXTURES) {
       this.load.image(paverTexture.key, paverTexture.url);
     }
+
+    // 3. Precargar VFX (buff_up, parry_holy, shield_hit, punch_swoosh), meteoritos y daño de casco
+    preloadSpaceVfxAndMeteorAssets(this);
   }
 
   public create(): void {
@@ -416,8 +500,9 @@ export class ArenaScene extends Phaser.Scene {
       ARENA_CONFIG
     );
 
-    // 7. Inicializar sistema de apuntado al cursor
+    // 7. Inicializar sistema de apuntado al cursor y retícula táctil offline
     this.aimSystem = new AimSystem(this, PLAYER_BASE_CONFIG.aimTurnLerp);
+    this.targetLockGraphics = this.add.graphics().setDepth(38);
 
     // 8. Inicializar sistema modular de proyectiles
     this.projectileSystem = new ProjectileSystem(this, ARENA_CONFIG);
@@ -772,6 +857,10 @@ export class ArenaScene extends Phaser.Scene {
           shieldBroken,
           timeMs
         );
+        playShieldHitVfx(this, impactPos.x, impactPos.y, {
+          scale: shieldBroken ? 1.35 : 1.1,
+          tint: shieldBroken ? 0xfde047 : undefined,
+        });
       },
       (playerPos, timeMs) => {
         const intercept = this.parrySystem.tryInterceptIncomingAttack(
@@ -811,8 +900,63 @@ export class ArenaScene extends Phaser.Scene {
     this.abilitySystem.syncWithEvolution(initialEvolution, this.player);
     this.weaponHeatSystem.applyEvolutionThermalProfile(initialEvolution);
 
-    // Inicializar capa VFX, gráficos tácticos de lanzadores y audio ambiental espacial
+    // Inicializar capa VFX, gráficos tácticos de lanzadores, campo de meteoritos y audio ambiental espacial
+    ensureSpaceVfxAnimations(this);
     this.soloVfxSystem = new OnlineVfxSystem(this);
+    this.meteoriteFieldSystem = new MeteoriteFieldSystem(
+      this,
+      ARENA_CONFIG,
+      SAFE_ZONE_CONFIG,
+      {
+        onMeteoriteDestroyed: ({ meteoriteId, xpReward, x, y }) => {
+          this.experienceSystem.awardExperienceFromTarget(
+            meteoriteId,
+            xpReward,
+            'POLYGON'
+          );
+          if (xpReward > 0) {
+            this.soloVfxSystem?.spawnFloatingLabel(
+              x,
+              y - 16,
+              `+${xpReward} XP`,
+              '#38bdf8',
+              '12px',
+              24,
+              760,
+              this.currentFrameTimeMs
+            );
+          }
+          this.playSoloSafeAudio(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, 0.34);
+        },
+        onDropCollected: ({ dropId, sourceLabel, modules, parts, x, y }) => {
+          this.economySystem.awardMeteoriteResources(
+            dropId,
+            sourceLabel,
+            modules,
+            parts,
+            { x, y },
+            this.currentFrameTimeMs
+          );
+          const partsLabel: string[] = [];
+          if (modules > 0) partsLabel.push(`+${modules} Mód.`);
+          if (parts > 0) partsLabel.push(`+${parts} Pzs.`);
+          if (partsLabel.length > 0) {
+            this.soloVfxSystem?.spawnFloatingLabel(
+              x,
+              y - 24,
+              partsLabel.join(' · '),
+              modules > 0 ? '#38bdf8' : '#fbbf24',
+              '13px',
+              30,
+              960,
+              this.currentFrameTimeMs
+            );
+          }
+          this.playSoloSafeAudio(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, 0.28);
+        },
+      }
+    );
+    this.meteoriteFieldSystem.populateInitialField();
     this.soloTacticalGraphics = this.add.graphics();
     this.soloTacticalGraphics.setDepth(28);
     this.soloShipMeleeCooldownMs = 0;
@@ -931,7 +1075,52 @@ export class ArenaScene extends Phaser.Scene {
       // 2b. Actualizar movimiento físico y colisión con límites
       this.movementSystem.update(this.player, effectiveInputSnapshot, delta);
 
-      // 3. Actualizar apuntado hacia coordenadas del mundo del ratón
+      // 3. Resolver fijado de objetivo móvil (exclusivo offline) y actualizar apuntado
+      const playerPosForAim = this.player.getPosition();
+      const inputMode =
+        this.inputController.getInputDeviceTelemetry().activeInputMode;
+      const manualTouchAimDrag = this.inputController.isTouchManualAimActive(0.42);
+      if (manualTouchAimDrag || inputMode === 'KEYBOARD_MOUSE') {
+        if (this.mobileTargetLock.hasLock() && !this.lastTouchManualAimReleasedLock) {
+          this.mobileTargetLock.clear();
+          this.activeLockedTarget = null;
+          this.lastTouchManualAimReleasedLock = true;
+        }
+      } else {
+        this.lastTouchManualAimReleasedLock = false;
+      }
+
+      if (this.mobileTargetLock.hasLock()) {
+        this.activeLockedTarget = this.mobileTargetLock.resolve(
+          playerPosForAim.x,
+          playerPosForAim.y,
+          this.collectLockableEnemyCandidates()
+        );
+      } else {
+        this.activeLockedTarget = null;
+      }
+
+      if (this.activeLockedTarget) {
+        effectiveInputSnapshot.aimWorldX = this.activeLockedTarget.x;
+        effectiveInputSnapshot.aimWorldY = this.activeLockedTarget.y;
+        this.inputController.setVirtualAimAngle(
+          Math.atan2(
+            this.activeLockedTarget.y - playerPosForAim.y,
+            this.activeLockedTarget.x - playerPosForAim.x
+          )
+        );
+      }
+      if (this.targetLockGraphics) {
+        drawMobileTargetLockReticle(
+          this.targetLockGraphics,
+          playerPosForAim.x,
+          playerPosForAim.y,
+          this.activeLockedTarget,
+          time,
+          0x22d3ee
+        );
+      }
+
       this.aimSystem.update(this.player, effectiveInputSnapshot);
 
       // 4. Evaluar activación de Parry Perfecto (tecla E, pulsación única)
@@ -1101,8 +1290,12 @@ export class ArenaScene extends Phaser.Scene {
       }
     }
 
-    // Actualizar recuperación de efectos visuales del chasis (destello de impacto, pulso de evolución y retroceso)
+    // Actualizar recuperación de efectos visuales del chasis (destello de impacto, pulso de evolución, grietas de daño y retroceso)
     this.player.updateVisualEffects(delta, time);
+    const hpState = this.healthSystem.getState();
+    this.player.setHullDamageRatio(
+      hpState.maxHp > 0 ? hpState.currentHp / hpState.maxHp : 1
+    );
 
     // 8b. Actualizar Zona Segura permanente, Estaciones y ciclo de vida/VFX de habilidades auxiliares [1] y [2]
     this.safeZoneSystem.update(this.player.getPosition(), time, delta);
@@ -1126,6 +1319,16 @@ export class ArenaScene extends Phaser.Scene {
     // 10. Actualizar polígonos destructibles (rotación, deriva, destellos de daño y reposición)
     this.polygonSystem.update(time, delta, this.player.getPosition());
 
+    // 10a. Actualizar meteoritos del espacio exterior y colisiones con proyectiles del jugador
+    this.meteoriteFieldSystem?.update(
+      time,
+      delta,
+      this.player.getPosition(),
+      this.player.getHullRadius(),
+      isPlayerDefeated
+    );
+    this.resolveSoloProjectileMeteoriteCollisions(time);
+
     // 10b. Moderar generación de enemigos normales mientras hay un jefe activo y actualizar tanques IA
     this.enemySystem.setBossEncounterActive(
       this.bossSystem.hasActiveOrIncomingBoss()
@@ -1140,6 +1343,7 @@ export class ArenaScene extends Phaser.Scene {
 
     // 11. Resolver colisiones proyectil-barrera/jefe/enemigo/polígono/jugador y contacto con Parry/Escudo/Zona Segura
     this.collisionSystem.update(this.player, time);
+    this.resolveSoloPlayerMeteoriteCollisions(time, this.healthSystem.isDefeated());
 
     // 12. Actualizar seguimiento e interpolación de cámara
     this.cameraSystem.update(this.player, inputSnapshot);
@@ -3244,6 +3448,17 @@ export class ArenaScene extends Phaser.Scene {
       }
     }
 
+    // Golpear meteoritos espaciales en arco frontal
+    this.meteoriteFieldSystem?.applyLaserMeleeSweep(
+      playerPos,
+      aimAngle,
+      rangePx,
+      halfArcRad,
+      SHIP_MELEE_CONFIG.damage,
+      timeMs,
+      this.soloVfxSystem
+    );
+
     // Golpear Jefe activo si está en rango
     const activeBoss = this.bossSystem.getActiveBoss();
     if (activeBoss && activeBoss.isAlive()) {
@@ -3332,11 +3547,145 @@ export class ArenaScene extends Phaser.Scene {
         260,
         timeMs
       );
+      playParryHolyVfx(this, pPos.x, pPos.y, { scale: 2.35 });
     }
 
     if (deflectedAny) {
       this.playSoloSafeAudio(TANK_AUDIO_ASSETS.PERFECT_PARRY_SUCCESS.key, 0.85);
       this.cameras?.main?.shake(75, 0.0048);
+    }
+  }
+
+  private resolveSoloProjectileMeteoriteCollisions(timeMs: number): void {
+    if (!this.meteoriteFieldSystem || !this.projectileSystem) return;
+    const meteorites = this.meteoriteFieldSystem.getActiveMeteorites();
+    if (meteorites.length === 0) return;
+
+    const projectiles = this.projectileSystem.getActiveProjectiles();
+    for (let i = projectiles.length - 1; i >= 0; i -= 1) {
+      const proj = projectiles[i];
+      if (!proj || proj.isDestroyed() || proj.isEnemyProjectile()) continue;
+      const pPos = proj.getPosition();
+      const pRadius = proj.getRadius();
+      for (let mIdx = meteorites.length - 1; mIdx >= 0; mIdx -= 1) {
+        const m = meteorites[mIdx];
+        if (!m) continue;
+        const dx = m.x - pPos.x;
+        const dy = m.y - pPos.y;
+        const hitDist = m.radius + pRadius;
+        if (dx * dx + dy * dy <= hitDist * hitDist) {
+          const hitAngle = Math.atan2(dy, dx);
+          this.soloVfxSystem?.spawnProjectileImpact(
+            pPos.x,
+            pPos.y,
+            Math.max(7, pRadius),
+            m.color === 'GREY' ? 0x38bdf8 : 0xf59e0b,
+            timeMs
+          );
+          this.meteoriteFieldSystem.applyDamageToMeteorite(
+            m.id,
+            proj.getDamage(),
+            hitAngle,
+            timeMs,
+            this.soloVfxSystem
+          );
+          this.projectileSystem.destroyProjectileOnCollision(
+            proj.id,
+            timeMs
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  private resolveSoloPlayerMeteoriteCollisions(
+    timeMs: number,
+    isPlayerDefeated: boolean
+  ): void {
+    if (!this.meteoriteFieldSystem || !this.player) return;
+
+    const playerPos = this.player.getPosition();
+    const playerRadius = this.player.getHullRadius();
+    const playerBody = this.player.getPhysicsBody();
+
+    const res = this.meteoriteFieldSystem.resolvePlayerCollisions(
+      playerPos,
+      playerRadius,
+      playerBody.velocity.x,
+      playerBody.velocity.y,
+      isPlayerDefeated,
+      timeMs,
+      (contact) => {
+        if (this.healthSystem.isDefeated() || this.safeZoneSystem.isPlayerInside()) {
+          return;
+        }
+
+        const parryRes = this.parrySystem.tryInterceptIncomingAttack(
+          { x: contact.playerX, y: contact.playerY },
+          true,
+          timeMs
+        );
+        if (parryRes.parried) {
+          return;
+        }
+
+        const damageEvent = this.healthSystem.tryApplyContactDamage(
+          contact.meteoriteId,
+          contact.displayName,
+          contact.contactDamage,
+          contact.cooldownMs,
+          timeMs
+        );
+        if (!damageEvent.applied) return;
+
+        if (damageEvent.absorbedByShield > 0) {
+          const impactPos = {
+            x: contact.playerX - contact.normalX * (playerRadius + 14),
+            y: contact.playerY - contact.normalY * (playerRadius + 14),
+          };
+          this.abilitySystem.notifyShieldImpact(
+            impactPos,
+            damageEvent.absorbedByShield,
+            damageEvent.shieldBroken,
+            timeMs
+          );
+          playShieldHitVfx(this, impactPos.x, impactPos.y, {
+            scale: damageEvent.shieldBroken ? 1.35 : 1.1,
+            tint: damageEvent.shieldBroken ? 0xfde047 : undefined,
+          });
+          this.polygonSystem.spawnFloatingShieldText(
+            contact.playerX,
+            contact.playerY - playerRadius - 26,
+            damageEvent.absorbedByShield,
+            damageEvent.shieldBroken,
+            timeMs
+          );
+        }
+
+        if (damageEvent.damageApplied > 0) {
+          this.player.triggerDamageImpactVisual(timeMs);
+          this.polygonSystem.spawnFloatingDamageText(
+            contact.playerX,
+            contact.playerY - playerRadius - 12,
+            damageEvent.damageApplied,
+            timeMs
+          );
+          this.cameras?.main?.shake(95, 0.0055);
+        }
+
+        if (damageEvent.justDefeated) {
+          this.player.setDefeatedVisualState(true);
+          playerBody.setVelocity(0, 0);
+          playerBody.setAcceleration(0, 0);
+        }
+      },
+      this.soloVfxSystem
+    );
+
+    if (res.collided && !this.healthSystem.isDefeated()) {
+      this.player.setPosition(res.x, res.y);
+      playerBody.setVelocity(res.vx, res.vy);
     }
   }
 
@@ -3556,16 +3905,25 @@ export class ArenaScene extends Phaser.Scene {
           Math.atan2(bPos.y - dep.y, bPos.x - dep.x),
           timeMs
         );
-        if (dmgRes.destroyed) {
-          this.soloBossStun = null;
-          this.bossSystem.handleBossDefeated(
-            activeBoss.id,
-            dmgRes.xpReward,
-            timeMs
-          );
+          if (dmgRes.destroyed) {
+            this.soloBossStun = null;
+            this.bossSystem.handleBossDefeated(
+              activeBoss.id,
+              dmgRes.xpReward,
+              timeMs
+            );
+          }
         }
       }
-    }
+
+    // Dañar meteoritos cercanos dentro del radio de explosión táctico
+    this.meteoriteFieldSystem?.applyAreaDamage(
+      { x: dep.x, y: dep.y },
+      dep.blastRadiusPx,
+      Math.max(24, cfg.directDamage * 2),
+      timeMs,
+      this.soloVfxSystem
+    );
   }
 
   private stepSoloShipCombatAndTacticalEffects(
@@ -3845,6 +4203,8 @@ export class ArenaScene extends Phaser.Scene {
     }
     this.soloVfxSystem?.destroy();
     this.soloVfxSystem = undefined;
+    this.meteoriteFieldSystem?.destroy();
+    this.meteoriteFieldSystem = undefined;
     this.soloTacticalGraphics?.destroy();
     this.soloTacticalGraphics = undefined;
     this.soloDeployables.length = 0;
@@ -3863,6 +4223,10 @@ export class ArenaScene extends Phaser.Scene {
     this.parrySystem?.destroy();
     this.weaponHeatSystem?.destroy();
     this.inputController?.destroy();
+    this.targetLockGraphics?.destroy();
+    this.targetLockGraphics = undefined;
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
     this.aimSystem?.destroy();
     this.weaponSystem?.destroy();
     this.collisionSystem?.destroy();

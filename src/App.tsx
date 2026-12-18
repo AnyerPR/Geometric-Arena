@@ -45,7 +45,13 @@ import { AegisStationTerminalsModal } from './components/AegisStationTerminalsMo
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
 import { MenuShopModal } from './components/MenuShopModal';
-import { MobileTouchControls } from './components/MobileTouchControls';
+import {
+  MobilePvpTouchControls,
+} from './components/MobilePvpTouchControls';
+import {
+  MobileTouchControls,
+  type MobileLockedTargetBadge,
+} from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
 import { ProfileModal } from './components/ProfileModal';
@@ -53,6 +59,7 @@ import { PvpMatchOverlay } from './components/PvpMatchOverlay';
 import { PvpModeSelectorModal } from './components/PvpModeSelectorModal';
 import { RankingModal } from './components/RankingModal';
 import { CampaignHudOverlay } from './components/CampaignHudOverlay';
+import { useDeviceProfile } from './game/systems/DeviceProfile';
 import { playerCosmeticStore } from './game/systems/PlayerCosmeticStore';
 import { uiAudioController } from './game/systems/UiAudioController';
 import {
@@ -505,54 +512,7 @@ const INITIAL_TELEMETRY: ArenaTelemetryState = {
 
 function detectCompactViewport(): boolean {
   if (typeof window === 'undefined') return false;
-  return window.innerWidth < 768 || window.innerHeight < 520;
-}
-
-/**
- * Comprueba si el dispositivo dispone de capacidades táctiles reales en hardware/navegador.
- */
-function hasHardwareTouchCapability(): boolean {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
-    return false;
-  }
-  const hasMaxTouchPoints = (navigator.maxTouchPoints ?? 0) > 0;
-  const hasCoarsePointer =
-    typeof window.matchMedia === 'function' &&
-    (window.matchMedia('(pointer: coarse)').matches ||
-      window.matchMedia('(any-pointer: coarse)').matches);
-  const hasOnTouchStart = 'ontouchstart' in window;
-  return hasMaxTouchPoints || hasCoarsePointer || hasOnTouchStart;
-}
-
-/**
- * Detección fiable de dispositivo táctil activo:
- * - No depende del ancho de pantalla (un navegador de PC estrecho nunca activa controles táctiles).
- * - En móviles y tablets (pointer: coarse + maxTouchPoints > 0 / ontouchstart), activa controles táctiles.
- * - En PC sin pantalla táctil, devuelve siempre false.
- * - En portátiles híbridos (puntero primario fine con pantalla táctil secundaria), mantiene ocultos
- *   los controles táctiles mientras se usa teclado y ratón, y los muestra si se detecta interacción táctil real.
- */
-function detectTouchDevice(hasObservedTouchInteraction = false): boolean {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
-    return false;
-  }
-  if (!hasHardwareTouchCapability()) {
-    return false;
-  }
-  const isPrimaryPointerCoarse =
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(pointer: coarse)').matches;
-  const isPrimaryPointerFine =
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(pointer: fine)').matches;
-
-  if (isPrimaryPointerCoarse) {
-    return true;
-  }
-  if (isPrimaryPointerFine) {
-    return hasObservedTouchInteraction;
-  }
-  return (navigator.maxTouchPoints ?? 0) > 0 || 'ontouchstart' in window;
+  return window.innerWidth < 768 || window.innerHeight < 540;
 }
 
 function getBranchAccentTextClass(branch: EvolutionBranch): string {
@@ -816,7 +776,6 @@ export default function App() {
   const onlineSceneRef = useRef<OnlineArenaScene | null>(null);
   const pvpSceneRef = useRef<PvpArenaScene | null>(null);
   const wasInOnlineGameRef = useRef<boolean>(false);
-  const hasObservedTouchRef = useRef<boolean>(false);
   const [isInMainMenu, setIsInMainMenu] = useState<boolean>(true);
   const [showReturnToMainMenuConfirm, setShowReturnToMainMenuConfirm] =
     useState<boolean>(false);
@@ -909,12 +868,11 @@ export default function App() {
   const [copiedRoomCode, setCopiedRoomCode] = useState<boolean>(false);
   const [telemetry, setTelemetry] =
     useState<ArenaTelemetryState>(INITIAL_TELEMETRY);
-  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
-    detectCompactViewport()
-  );
-  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(() =>
-    detectTouchDevice(false)
-  );
+  const deviceProfile = useDeviceProfile();
+  const isCompactViewport = deviceProfile.isCompactViewport;
+  const isTouchDevice = deviceProfile.isTouchPreferred;
+  const [mobileLockedTarget, setMobileLockedTarget] =
+    useState<MobileLockedTargetBadge | null>(null);
   const [touchControlsMode, setTouchControlsMode] = useState<
     'AUTO' | 'ON' | 'OFF'
   >('AUTO');
@@ -985,58 +943,39 @@ export default function App() {
   const [phase2SuiteResult, setPhase2SuiteResult] =
     useState<Phase2AuxiliaryVerificationSuiteResult | null>(null);
 
+  // Mantener sincronizada la insignia del objetivo fijado en móvil (modos NO ONLINE)
   useEffect(() => {
-    const updateViewportAndTouch = () => {
-      setIsCompactViewport(detectCompactViewport());
-      setIsTouchDevice(detectTouchDevice(hasObservedTouchRef.current));
-    };
-
-    const handleTouchObserved = () => {
-      if (!hasObservedTouchRef.current) {
-        hasObservedTouchRef.current = true;
-        setIsTouchDevice(detectTouchDevice(true));
-      }
-    };
-
-    const handlePointerDown = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') {
-        handleTouchObserved();
+    if (isInMainMenu || !mobileLockedTarget) return;
+    const timer = window.setInterval(() => {
+      const currentLock =
+        sessionMode === 'OFFLINE'
+          ? sceneRef.current?.getMobileTargetLock() ?? null
+          : sessionMode === 'ONLINE_COOP' && onlineRoomService.isLocalOfflineActive()
+            ? onlineSceneRef.current?.getMobileTargetLock() ?? null
+            : sessionMode === 'PVP_CPU_TRAINING'
+              ? pvpSceneRef.current?.getMobileTargetLock() ?? null
+              : null;
+      if (!currentLock) {
+        setMobileLockedTarget(null);
       } else if (
-        event.pointerType === 'mouse' &&
-        hasObservedTouchRef.current &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(pointer: fine)').matches &&
-        !window.matchMedia('(pointer: coarse)').matches
+        currentLock.rankIndex !== mobileLockedTarget.rankIndex ||
+        currentLock.totalCandidates !== mobileLockedTarget.totalCandidates ||
+        currentLock.label !== mobileLockedTarget.label
       ) {
-        // En portátiles híbridos con ratón principal, volver a ocultar los sticks si el usuario retoma el ratón
-        hasObservedTouchRef.current = false;
-        setIsTouchDevice(detectTouchDevice(false));
+        setMobileLockedTarget({
+          label: currentLock.label,
+          rankIndex: currentLock.rankIndex,
+          totalCandidates: currentLock.totalCandidates,
+        });
       }
-    };
+    }, 180);
+    return () => window.clearInterval(timer);
+  }, [isInMainMenu, mobileLockedTarget, sessionMode]);
 
-    const coarseMediaQuery =
-      typeof window.matchMedia === 'function'
-        ? window.matchMedia('(pointer: coarse)')
-        : null;
-
-    window.addEventListener('resize', updateViewportAndTouch);
-    window.addEventListener('orientationchange', updateViewportAndTouch);
-    window.addEventListener('touchstart', handleTouchObserved, {
-      passive: true,
-    });
-    window.addEventListener('pointerdown', handlePointerDown, {
-      passive: true,
-    });
-    coarseMediaQuery?.addEventListener?.('change', updateViewportAndTouch);
-
-    return () => {
-      window.removeEventListener('resize', updateViewportAndTouch);
-      window.removeEventListener('orientationchange', updateViewportAndTouch);
-      window.removeEventListener('touchstart', handleTouchObserved);
-      window.removeEventListener('pointerdown', handlePointerDown);
-      coarseMediaQuery?.removeEventListener?.('change', updateViewportAndTouch);
-    };
-  }, []);
+  // Limpiar fijado táctil al cambiar de modo o volver al menú principal
+  useEffect(() => {
+    setMobileLockedTarget(null);
+  }, [isInMainMenu, sessionMode]);
 
   // Suscripción reactiva al servicio Colyseus y resultados autoritativos de evolución
   useEffect(() => {
@@ -2022,6 +1961,71 @@ export default function App() {
     [sessionMode]
   );
 
+  const handleCycleOfflineTargetLock = useCallback(() => {
+    if (sessionMode === 'OFFLINE') {
+      const locked = sceneRef.current?.cycleMobileTargetLock() ?? null;
+      setMobileLockedTarget(
+        locked
+          ? {
+              label: locked.label,
+              rankIndex: locked.rankIndex,
+              totalCandidates: locked.totalCandidates,
+            }
+          : null
+      );
+      return;
+    }
+    if (sessionMode === 'ONLINE_COOP' && onlineRoomService.isLocalOfflineActive()) {
+      const locked = onlineSceneRef.current?.cycleMobileTargetLock() ?? null;
+      setMobileLockedTarget(
+        locked
+          ? {
+              label: locked.label,
+              rankIndex: locked.rankIndex,
+              totalCandidates: locked.totalCandidates,
+            }
+          : null
+      );
+      return;
+    }
+    setMobileLockedTarget(null);
+  }, [sessionMode]);
+
+  const handlePvpTouchMove = useCallback((x: number, y: number) => {
+    pvpSceneRef.current?.setTouchMoveInput(x, y);
+  }, []);
+
+  const handlePvpTouchAim = useCallback(
+    (x: number, y: number, isFiring: boolean) => {
+      pvpSceneRef.current?.setTouchAimInput(x, y, isFiring);
+    },
+    []
+  );
+
+  const handlePvpTouchAction = useCallback(
+    (action: 'DASH' | 'ABILITY' | 'LASER' | 'CYCLE_AMMO' | 'TARGET_LOCK') => {
+      if (action === 'TARGET_LOCK') {
+        if (sessionMode !== 'PVP_CPU_TRAINING') {
+          setMobileLockedTarget(null);
+          return;
+        }
+        const locked = pvpSceneRef.current?.cycleMobileTargetLock() ?? null;
+        setMobileLockedTarget(
+          locked
+            ? {
+                label: locked.label,
+                rankIndex: locked.rankIndex,
+                totalCandidates: locked.totalCandidates,
+              }
+            : null
+        );
+        return;
+      }
+      pvpSceneRef.current?.triggerTouchAction(action);
+    },
+    [sessionMode]
+  );
+
   const handlePilotCombatAction = useCallback(
     (action: PilotCombatActionKind, targetSlot?: PilotWeaponSlotId) => {
       if (sessionMode !== 'ONLINE_COOP') return;
@@ -2644,6 +2648,7 @@ export default function App() {
           onToggleAudioMute={handleToggleAudioMute}
           onOpenControlsGuide={() => setShowControlsGuide(true)}
           isTouchDevice={isTouchDevice}
+          devicePlatformLabel={deviceProfile.platformLabel}
           isGamepadConnected={inputDevice.connected}
           accountSnapshot={accountSnapshot}
           onOpenAccountModal={() => setShowAccountModal(true)}
@@ -2655,36 +2660,87 @@ export default function App() {
 
       {/* Modo independiente ONLINE PVP 1 vs 1 (Competitivo) */}
       {!isInMainMenu && sessionMode === 'ONLINE_PVP' && (
-        <PvpMatchOverlay
-          pvpSession={pvpSession}
-          matchMode="ONLINE_COMPETITIVE"
-          accountSnapshot={accountSnapshot}
-          isAudioMuted={isAudioMuted}
-          onToggleAudioMute={handleToggleAudioMute}
-          onFindAnotherMatch={handleFindAnotherPvpMatch}
-          onSelectAmmo={(ammoType) => pvpClientService.selectAmmo(ammoType)}
-          onBuyShopItem={(itemId) => pvpClientService.buyShopItem(itemId)}
-          onLeaveToMainMenu={() => void handleLeavePvpToMainMenu()}
-          onOpenAccountModal={() => setShowAccountModal(true)}
-        />
+        <>
+          <PvpMatchOverlay
+            pvpSession={pvpSession}
+            matchMode="ONLINE_COMPETITIVE"
+            accountSnapshot={accountSnapshot}
+            isAudioMuted={isAudioMuted}
+            isTouchControlsVisible={
+              isTouchControlsVisible && pvpSession.phase === 'IN_GAME'
+            }
+            isCompactViewport={isCompactViewport}
+            onToggleAudioMute={handleToggleAudioMute}
+            onFindAnotherMatch={handleFindAnotherPvpMatch}
+            onSelectAmmo={(ammoType) => pvpClientService.selectAmmo(ammoType)}
+            onBuyShopItem={(itemId) => pvpClientService.buyShopItem(itemId)}
+            onLeaveToMainMenu={() => void handleLeavePvpToMainMenu()}
+            onOpenAccountModal={() => setShowAccountModal(true)}
+          />
+          <MobilePvpTouchControls
+            visible={isTouchControlsVisible && pvpSession.phase === 'IN_GAME'}
+            localPlayer={
+              pvpSession.players.find(
+                (p) => p.sessionId === pvpSession.localSessionId
+              ) ??
+              pvpSession.players[0] ??
+              null
+            }
+            allowAutoTargetLock={false}
+            isShortLandscape={deviceProfile.isShortLandscape}
+            isVeryNarrow={deviceProfile.isVeryNarrow}
+            onMoveChange={handlePvpTouchMove}
+            onAimChange={handlePvpTouchAim}
+            onTriggerAction={handlePvpTouchAction}
+          />
+        </>
       )}
 
       {/* Modo independiente ENTRENAMIENTO CPU 1 vs 1 (Local, sin recompensas) */}
       {!isInMainMenu && sessionMode === 'PVP_CPU_TRAINING' && (
-        <PvpMatchOverlay
-          pvpSession={pvpTrainingSession}
-          matchMode="CPU_TRAINING"
-          cpuDifficulty={pvpTrainingSession.cpuDifficulty}
-          accountSnapshot={accountSnapshot}
-          isAudioMuted={isAudioMuted}
-          onToggleAudioMute={handleToggleAudioMute}
-          onFindAnotherMatch={handleRestartPvpCpuTraining}
-          onSwitchCpuDifficulty={handleSwitchPvpCpuDifficulty}
-          onSelectAmmo={(ammoType) => localPvpTrainingService.selectAmmo(ammoType)}
-          onBuyShopItem={(itemId) => localPvpTrainingService.buyShopItem(itemId)}
-          onLeaveToMainMenu={handleLeavePvpCpuToMainMenu}
-          onOpenAccountModal={() => setShowAccountModal(true)}
-        />
+        <>
+          <PvpMatchOverlay
+            pvpSession={pvpTrainingSession}
+            matchMode="CPU_TRAINING"
+            cpuDifficulty={pvpTrainingSession.cpuDifficulty}
+            accountSnapshot={accountSnapshot}
+            isAudioMuted={isAudioMuted}
+            isTouchControlsVisible={
+              isTouchControlsVisible && pvpTrainingSession.phase === 'IN_GAME'
+            }
+            isCompactViewport={isCompactViewport}
+            onToggleAudioMute={handleToggleAudioMute}
+            onFindAnotherMatch={handleRestartPvpCpuTraining}
+            onSwitchCpuDifficulty={handleSwitchPvpCpuDifficulty}
+            onSelectAmmo={(ammoType) =>
+              localPvpTrainingService.selectAmmo(ammoType)
+            }
+            onBuyShopItem={(itemId) =>
+              localPvpTrainingService.buyShopItem(itemId)
+            }
+            onLeaveToMainMenu={handleLeavePvpCpuToMainMenu}
+            onOpenAccountModal={() => setShowAccountModal(true)}
+          />
+          <MobilePvpTouchControls
+            visible={
+              isTouchControlsVisible && pvpTrainingSession.phase === 'IN_GAME'
+            }
+            localPlayer={
+              pvpTrainingSession.players.find(
+                (p) => p.sessionId === pvpTrainingSession.localSessionId
+              ) ??
+              pvpTrainingSession.players[0] ??
+              null
+            }
+            allowAutoTargetLock={true}
+            lockedTargetInfo={mobileLockedTarget}
+            isShortLandscape={deviceProfile.isShortLandscape}
+            isVeryNarrow={deviceProfile.isVeryNarrow}
+            onMoveChange={handlePvpTouchMove}
+            onAimChange={handlePvpTouchAim}
+            onTriggerAction={handlePvpTouchAction}
+          />
+        </>
       )}
 
       {!isInMainMenu &&
@@ -5916,6 +5972,17 @@ export default function App() {
         canToggleEmbark={
           isOnlineStationActive ? onlineExtras.canToggleEmbark : false
         }
+        allowAutoTargetLock={
+          sessionMode === 'OFFLINE' || isLocalOfflineStation
+        }
+        lockedTargetInfo={
+          sessionMode === 'OFFLINE' || isLocalOfflineStation
+            ? mobileLockedTarget
+            : null
+        }
+        onCycleTargetLock={handleCycleOfflineTargetLock}
+        isShortLandscape={deviceProfile.isShortLandscape}
+        isVeryNarrow={deviceProfile.isVeryNarrow}
         onToggleEmbark={handleToggleEmbark}
         onMoveChange={handleTouchMove}
         onAimChange={handleTouchAim}
@@ -5975,13 +6042,15 @@ export default function App() {
               <span className="truncate">
                 {inputDevice.connected
                   ? `Mando detectado: ${inputDevice.id ?? 'Controlador estándar'}`
-                  : 'Ningún mando activo: conéctalo por Bluetooth/USB y pulsa cualquier botón.'}
+                  : `Entorno detectado: ${deviceProfile.platformLabel} (${deviceProfile.viewportWidth}×${deviceProfile.viewportHeight})`}
               </span>
               <span className="font-mono-tabular text-[10px] shrink-0 px-1.5 py-0.5 rounded bg-[#041013] border border-teal-500/35 text-teal-200">
                 {inputDevice.activeInputMode === 'GAMEPAD'
                   ? 'MANDO'
-                  : inputDevice.activeInputMode === 'TOUCH'
-                    ? 'TÁCTIL'
+                  : deviceProfile.isTouchPreferred
+                    ? deviceProfile.deviceClass === 'TABLET'
+                      ? 'TABLET'
+                      : 'MÓVIL'
                     : 'PC'}
               </span>
             </div>
@@ -6020,7 +6089,7 @@ export default function App() {
                     handleToggleEvolutionTree();
                   }}
                   className="w-full h-full"
-                  title="Abrir o cerrar el Árbol de Evoluciones (Tecla T)"
+                  title="Abrir o cerrar el Árbol de Evoluciones"
                 >
                   <UiIcon
                     name="TREE"
@@ -6033,8 +6102,12 @@ export default function App() {
                   />
                   <span>
                     {evolution.hasAvailableEvolution
-                      ? 'Evolución [T]!'
-                      : 'Evoluciones [T]'}
+                      ? isTouchDevice
+                        ? 'Evolución lista!'
+                        : 'Evolución [T]!'
+                      : isTouchDevice
+                        ? 'Árbol Evoluciones'
+                        : 'Evoluciones [T]'}
                   </span>
                 </SciFiButton>
               </div>
@@ -6045,12 +6118,12 @@ export default function App() {
               <SciFiSwitch
                 checked={showCombatHud}
                 onChange={() => setShowCombatHud((prev) => !prev)}
-                label="HUD [V]"
+                label={isTouchDevice ? 'HUD' : 'HUD [V]'}
               />
               <SciFiSwitch
                 checked={showMinimap}
                 onChange={() => setShowMinimap((prev) => !prev)}
-                label="Mapa [M]"
+                label={isTouchDevice ? 'Mapa' : 'Mapa [M]'}
               />
               <SciFiSwitch
                 checked={!isAudioMuted}
@@ -6060,22 +6133,59 @@ export default function App() {
             </div>
 
             <div className="space-y-3 text-xs">
+              {deviceProfile.isTouchPreferred && (
+                <div>
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300 mb-1.5">
+                    <span>◈</span>
+                    <span>Controles Táctiles (Móvil / Tablet)</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {[
+                      ['🕹 Mover / Apuntar y Disparar', 'Joysticks Izq. / Der.'],
+                      ['⌖ Botón APUNTAR (Offline)', 'Fija al enemigo cercano / cambia'],
+                      ['✦ Habilidad / Dash / Láser', 'Botones táctiles derechos'],
+                      ['⇅ Munición / Armas', 'Botón rápido en pantalla'],
+                    ].map(([action, binding]) => (
+                      <div
+                        key={action}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-amber-400/25"
+                      >
+                        <span className="text-teal-100/90">{action}</span>
+                        <span className="font-mono-tabular text-[10px] font-semibold text-amber-300 text-right shrink-0">
+                          {binding}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div>
                 <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-cyan-300 mb-1.5">
                   <span>▲</span>
                   <span>Combate en Nave</span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  {[
-                    ['⚔ Láser cuerpo a cuerpo', 'Clic Izq. · RB'],
-                    ['⌖ Cañones de energía', 'Clic Der. · RT / R2'],
-                    ['⚡ Granada aturdidora', '[Q] · Botón táctil'],
-                    ['⬡ Mina aturdidora', '[C] · Botón táctil'],
-                    ['⛨ Parry defensivo', '[E] · LT / B (○)'],
-                    ['✦ Habilidad de chasis', '[ESPACIO] · A (✕)'],
-                    ['⚙ Auxiliares 1 / 2', '[1] / [2] · X / Y'],
-                    ['◎ Mapa / HUD / Árbol', '[M] · [V] · [T]'],
-                  ].map(([action, binding]) => (
+                  {(deviceProfile.isTouchPreferred
+                    ? [
+                        ['⌖ Cañones de energía', 'Joystick Der. / Tocar si fijado'],
+                        ['⚔ Láser / Parry', 'Botón LÁSER / PARRY'],
+                        ['⚡ Granada / Mina', 'Botones GRN / MIN'],
+                        ['✦ Habilidad de chasis', 'Botón Habilidad'],
+                        ['⚙ Auxiliares 1 / 2', 'Botones [1] / [2]'],
+                        ['⌖ Fijar Objetivo (Offline)', 'Botón APUNTAR'],
+                      ]
+                    : [
+                        ['⚔ Láser cuerpo a cuerpo', 'Clic Izq. · RB'],
+                        ['⌖ Cañones de energía', 'Clic Der. · RT / R2'],
+                        ['⚡ Granada aturdidora', '[Q]'],
+                        ['⬡ Mina aturdidora', '[C]'],
+                        ['⛨ Parry defensivo', '[E] · LT / B (○)'],
+                        ['✦ Habilidad / Dash PVP', '[ESPACIO] · [SHIFT]'],
+                        ['⚙ Auxiliares / Balas PVP', '[1][2] · Rueda Ratón'],
+                        ['◎ Mapa / HUD / Árbol', '[M] · [V] · [T]'],
+                      ]
+                  ).map(([action, binding]) => (
                     <div
                       key={action}
                       className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-cyan-500/20"
@@ -6095,14 +6205,22 @@ export default function App() {
                   <span>Combate a Pie (Estación)</span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  {[
-                    ['⇅ Cambiar arma equipada', 'Rueda Ratón · [1][2][3]'],
-                    ['★ Ataque / Combo 4 golpes', 'Clic Izq. (4º = Remate)'],
-                    ['⚡ Ataque pesado / Patada', '[Q]/[Esp] · [C]/[V]'],
-                    ['⛨ Bloqueo / Parry', 'Clic Der. · [E]'],
-                    ['⇢ Esquiva táctica', '[Shift] · A (✕)'],
-                    ['▲ Embarcar / Terminal', '[F] · LB / L1'],
-                  ].map(([action, binding]) => (
+                  {(deviceProfile.isTouchPreferred
+                    ? [
+                        ['⇅ Cambiar arma equipada', 'Botón ⇅ ARMA / [1][2]'],
+                        ['★ Ataque / Pesado / Patada', 'Botones táctiles'],
+                        ['⛨ Bloqueo / Parry / Esquiva', 'BLOQ · PARRY · DASH'],
+                        ['▲ Embarcar / Terminal', 'Botón contextual izq.'],
+                      ]
+                    : [
+                        ['⇅ Cambiar arma equipada', 'Rueda Ratón · [1][2][3]'],
+                        ['★ Ataque / Combo 4 golpes', 'Clic Izq. (4º = Remate)'],
+                        ['⚡ Ataque pesado / Patada', '[Q]/[Esp] · [C]/[V]'],
+                        ['⛨ Bloqueo / Parry', 'Clic Der. · [E]'],
+                        ['⇢ Esquiva táctica', '[Shift] · A (✕)'],
+                        ['▲ Embarcar / Terminal', '[F] · LB / L1'],
+                      ]
+                  ).map(([action, binding]) => (
                     <div
                       key={action}
                       className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#051518]/90 border border-emerald-500/20"

@@ -3,6 +3,11 @@ import { type PolygonType, type Vector2D } from '../types/GameTypes';
 import { POLYGON_ARCHETYPES } from '../config/PolygonConfig';
 import { ENEMY_ARCHETYPES } from '../config/EnemyConfig';
 import { type EnemyArchetypeId } from '../types/GameTypes';
+import {
+  playParryHolyVfx,
+  playPunchSwooshVfx,
+  playShieldHitVfx,
+} from '../config/SpaceVfxAndMeteorAssets';
 
 interface PolygonDestructionBurst {
   x: number;
@@ -365,6 +370,7 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
+    playParryHolyVfx(this.scene, x, y, { scale: 2.35 });
     this.pushShockwave({
       x,
       y,
@@ -609,6 +615,10 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
+    playShieldHitVfx(this.scene, x, y, {
+      scale: shieldBroken ? 1.4 : 1.15,
+      tint: shieldBroken ? 0xfde047 : undefined,
+    });
     this.pushShockwave({
       x,
       y,
@@ -630,6 +640,62 @@ export class OnlineVfxSystem {
         '13px',
         26,
         820,
+        nowMs
+      );
+    }
+  }
+
+  public spawnMeteoriteDestruction(
+    x: number,
+    y: number,
+    radiusPx: number,
+    color: 'BROWN' | 'GREY',
+    lootLabel: string | null,
+    showLabel: boolean,
+    nowMs: number
+  ): void {
+    if (this.destroyed) return;
+    const primaryRock = color === 'BROWN' ? 0xb45309 : 0x94a3b8;
+    const accentRock = color === 'BROWN' ? 0xf59e0b : 0x38bdf8;
+    const shardCount = Math.max(8, Math.min(18, Math.round(radiusPx * 0.35)));
+
+    this.pushShockwave({
+      x,
+      y,
+      maxRadius: Math.max(42, radiusPx * 2.1),
+      color: accentRock,
+      innerOctagon: radiusPx >= 30,
+      initialFlash: true,
+      createdAtMs: nowMs,
+      durationMs: 360,
+    });
+
+    for (let i = 0; i < shardCount; i += 1) {
+      const angle = (i * Math.PI * 2) / shardCount + (Math.random() - 0.5) * 0.4;
+      const speed = 95 + Math.random() * 175;
+      this.pushParticle({
+        x: x + Math.cos(angle) * (radiusPx * 0.35),
+        y: y + Math.sin(angle) * (radiusPx * 0.35),
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        radius: 2.8 + Math.random() * 3.4,
+        color: i % 3 === 0 ? accentRock : i % 2 === 0 ? primaryRock : 0xe2e8f0,
+        drag: 0.92,
+        diamond: i % 2 === 0,
+        createdAtMs: nowMs,
+        durationMs: 390,
+      });
+    }
+
+    if (showLabel && lootLabel) {
+      this.spawnFloatingLabel(
+        x,
+        y - Math.max(18, radiusPx * 0.65),
+        lootLabel,
+        color === 'GREY' ? '#38bdf8' : '#fbbf24',
+        '13px',
+        34,
+        1050,
         nowMs
       );
     }
@@ -742,6 +808,10 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
+    playPunchSwooshVfx(this.scene, x, y, angleRad, {
+      scale: 1.75,
+      offsetPx: Math.max(22, rangePx * 0.45),
+    });
     const hitX = x + Math.cos(angleRad) * Math.max(22, rangePx * 0.6);
     const hitY = y + Math.sin(angleRad) * Math.max(22, rangePx * 0.6);
 

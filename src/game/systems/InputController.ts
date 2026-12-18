@@ -472,6 +472,14 @@ export class InputController {
     this.queuedTouchActions.clear();
   }
 
+  public isTouchManualAimActive(threshold: number = 0.34): boolean {
+    return Math.hypot(this.touchState.aimX, this.touchState.aimY) >= threshold;
+  }
+
+  public setVirtualAimAngle(angleRad: number): void {
+    this.virtualAimAngleRad = angleRad;
+  }
+
   public getInputDeviceTelemetry(): GamepadTelemetryState {
     return {
       connected: this.gamepadConnected,

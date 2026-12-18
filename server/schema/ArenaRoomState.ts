@@ -214,6 +214,27 @@ export const PolygonSchema = schema(
 export type PolygonSchema = SchemaType<typeof PolygonSchema>;
 
 /**
+ * Estado sincronizado de cada meteorito destructible del espacio exterior.
+ */
+export const MeteoriteSchema = schema(
+  {
+    id: t.string().default(''),
+    variantKey: t.string().default('meteorBrown_med1'),
+    tier: t.string().default('MED'),
+    color: t.string().default('BROWN'),
+    x: t.number().default(0),
+    y: t.number().default(0),
+    rotation: t.number().default(0),
+    radius: t.uint8().default(23),
+    hp: t.uint16().default(70),
+    maxHp: t.uint16().default(70),
+  },
+  'MeteoriteSchema'
+);
+
+export type MeteoriteSchema = SchemaType<typeof MeteoriteSchema>;
+
+/**
  * Estado sincronizado de cada tanque enemigo IA del mundo compartido.
  */
 export const EnemySchema = schema(
@@ -511,6 +532,7 @@ export const ArenaRoomState = schema(
     campaign: StationCampaignSchema,
     players: t.map(PlayerSchema),
     polygons: t.map(PolygonSchema),
+    meteorites: t.map(MeteoriteSchema),
     enemies: t.map(EnemySchema),
     groundEnemies: t.map(GroundEnemySchema),
     projectiles: t.map(ProjectileSchema),

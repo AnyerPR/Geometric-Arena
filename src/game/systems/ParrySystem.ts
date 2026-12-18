@@ -5,6 +5,7 @@ import {
   computeCooldownProgressPercent,
 } from '../../../shared/math';
 import { PARRY_DEFAULT_CONFIG } from '../config/ParryConfig';
+import { playParryHolyVfx } from '../config/SpaceVfxAndMeteorAssets';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
   IReflectableEnemyProjectile,
@@ -407,6 +408,8 @@ export class ParrySystem {
     );
     bannerText.setOrigin(0.5, 0.5);
     bannerText.setDepth(35);
+
+    playParryHolyVfx(this.scene, position.x, position.y, { scale: 2.35 });
 
     this.banners.push({
       textObj: bannerText,

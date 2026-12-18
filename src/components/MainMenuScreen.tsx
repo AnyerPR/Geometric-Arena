@@ -37,6 +37,7 @@ interface MainMenuScreenProps {
   readonly onToggleAudioMute: () => void;
   readonly onOpenControlsGuide: () => void;
   readonly isTouchDevice: boolean;
+  readonly devicePlatformLabel?: string;
   readonly isGamepadConnected: boolean;
   readonly accountSnapshot?: AccountClientSnapshot;
   readonly onOpenAccountModal?: () => void;
@@ -91,6 +92,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   onToggleAudioMute,
   onOpenControlsGuide,
   isTouchDevice,
+  devicePlatformLabel,
   isGamepadConnected,
   accountSnapshot,
   onOpenAccountModal,
@@ -298,7 +300,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
               {isGamepadConnected
                 ? 'Mando Activo'
                 : isTouchDevice
-                  ? 'Controles Táctil/Mando'
+                  ? 'Táctil / Ajustes'
                   : 'Controles'}
             </span>
           </SciFiButton>
@@ -822,8 +824,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
             <GreenBadgeIcon name="INFO" tone="cyan" size={16} />
             <span>
               {isTouchDevice
-                ? 'Táctil activo · Joysticks en partida'
-                : 'PC: Clic Izq Láser · Clic Der Cañón · Q/C Aturdir · Rueda Armas'}
+                ? `${devicePlatformLabel ?? 'Móvil táctil'} · Joysticks en partida + Botón APUNTAR en modos Offline`
+                : `${devicePlatformLabel ?? 'PC'} · Clic Izq Láser · Clic Der Cañón · Q/C Aturdir · Rueda Armas/Balas`}
             </span>
           </div>
         </SciFiPanel>

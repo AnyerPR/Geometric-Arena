@@ -293,17 +293,20 @@ export class OnlineAudioController {
         return;
       }
 
-      case 'POLYGON_DESTROYED': {
+      case 'POLYGON_DESTROYED':
+      case 'METEORITE_DESTROYED': {
         if (nowMs - this.lastDestroySoundAtMs < 32) {
           return;
         }
         this.lastDestroySoundAtMs = nowMs;
         const detune =
-          event.polygonType === 'PENTAGON'
-            ? -260
-            : event.polygonType === 'TRIANGLE'
-              ? 180
-              : 420;
+          event.kind === 'METEORITE_DESTROYED'
+            ? -320
+            : event.polygonType === 'PENTAGON'
+              ? -260
+              : event.polygonType === 'TRIANGLE'
+                ? 180
+                : 420;
         const vol = (isLocal ? 0.34 : 0.2 * spatialGain);
         this.tryPlayKey(TANK_AUDIO_ASSETS.BASE_BASIC_SHOT.key, {
           volume: vol,

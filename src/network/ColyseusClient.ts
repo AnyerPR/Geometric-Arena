@@ -341,6 +341,19 @@ export interface OnlinePolygonSnapshot {
   readonly maxHp: number;
 }
 
+export interface OnlineMeteoriteSnapshot {
+  readonly id: string;
+  readonly variantKey: string;
+  readonly tier: 'BIG' | 'MED' | 'SMALL' | 'TINY';
+  readonly color: 'BROWN' | 'GREY';
+  readonly x: number;
+  readonly y: number;
+  readonly rotation: number;
+  readonly radius: number;
+  readonly hp: number;
+  readonly maxHp: number;
+}
+
 export interface OnlineEnemySnapshot {
   readonly id: string;
   readonly archetypeId: EnemyArchetypeId;
@@ -537,6 +550,7 @@ export interface OnlineSessionSnapshot {
   readonly campaign: CampaignHudStateSnapshot;
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
+  readonly meteorites: readonly OnlineMeteoriteSnapshot[];
   readonly enemies: readonly OnlineEnemySnapshot[];
   readonly groundEnemies: readonly OnlineGroundEnemySnapshot[];
   readonly projectiles: readonly OnlineProjectileSnapshot[];
@@ -746,6 +760,19 @@ interface RawColyseusGroundEnemyState {
   slowRemainingMs?: number;
 }
 
+interface RawColyseusMeteoriteState {
+  id?: string;
+  variantKey?: string;
+  tier?: string;
+  color?: string;
+  x?: number;
+  y?: number;
+  rotation?: number;
+  radius?: number;
+  hp?: number;
+  maxHp?: number;
+}
+
 interface RawColyseusTacticalDeployableState {
   id?: string;
   kind?: string;
@@ -893,6 +920,10 @@ interface RawColyseusArenaState {
   };
   polygons?: {
     forEach: (cb: (value: RawColyseusPolygonState, key: string) => void) => void;
+    size?: number;
+  };
+  meteorites?: {
+    forEach: (cb: (value: RawColyseusMeteoriteState, key: string) => void) => void;
     size?: number;
   };
   enemies?: {
@@ -1777,6 +1808,7 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     campaign: INITIAL_CAMPAIGN_HUD_STATE,
     players: [],
     polygons: [],
+    meteorites: [],
     enemies: [],
     groundEnemies: [],
     projectiles: [],
@@ -2260,6 +2292,39 @@ function extractPolygonsList(
       rotation: typeof poly.rotation === 'number' ? poly.rotation : 0,
       hp: typeof poly.hp === 'number' ? poly.hp : 50,
       maxHp: typeof poly.maxHp === 'number' ? poly.maxHp : 50,
+    });
+  });
+
+  return list;
+}
+
+function extractMeteoritesList(
+  rawState: RawColyseusArenaState | undefined
+): OnlineMeteoriteSnapshot[] {
+  const list: OnlineMeteoriteSnapshot[] = [];
+  if (!rawState?.meteorites || typeof rawState.meteorites.forEach !== 'function') {
+    return list;
+  }
+
+  rawState.meteorites.forEach((meteor, key) => {
+    const rawTier = meteor.tier || 'MED';
+    const tier: OnlineMeteoriteSnapshot['tier'] =
+      rawTier === 'BIG' || rawTier === 'MED' || rawTier === 'SMALL' || rawTier === 'TINY'
+        ? rawTier
+        : 'MED';
+    const color: OnlineMeteoriteSnapshot['color'] =
+      meteor.color === 'GREY' ? 'GREY' : 'BROWN';
+    list.push({
+      id: meteor.id || key,
+      variantKey: meteor.variantKey || 'meteorBrown_med1',
+      tier,
+      color,
+      x: typeof meteor.x === 'number' ? meteor.x : 0,
+      y: typeof meteor.y === 'number' ? meteor.y : 0,
+      rotation: typeof meteor.rotation === 'number' ? meteor.rotation : 0,
+      radius: typeof meteor.radius === 'number' ? meteor.radius : 23,
+      hp: typeof meteor.hp === 'number' ? meteor.hp : 60,
+      maxHp: typeof meteor.maxHp === 'number' ? meteor.maxHp : 60,
     });
   });
 
@@ -3170,6 +3235,7 @@ export class OnlineRoomService {
       const rawState = room.state as RawColyseusArenaState | undefined;
       const players = extractPlayersList(rawState);
       const polygons = extractPolygonsList(rawState);
+      const meteorites = extractMeteoritesList(rawState);
       const enemies = extractEnemiesList(rawState);
       const groundEnemies = extractGroundEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
@@ -3227,6 +3293,7 @@ export class OnlineRoomService {
         campaign,
         players,
         polygons,
+        meteorites,
         enemies,
         groundEnemies,
         projectiles,

@@ -52,6 +52,8 @@ interface PvpMatchOverlayProps {
   readonly cpuDifficulty?: PvpCpuDifficulty;
   readonly accountSnapshot: AccountClientSnapshot;
   readonly isAudioMuted: boolean;
+  readonly isTouchControlsVisible?: boolean;
+  readonly isCompactViewport?: boolean;
   readonly onToggleAudioMute: () => void;
   readonly onFindAnotherMatch: () => void;
   readonly onSwitchCpuDifficulty?: (difficulty: PvpCpuDifficulty) => void;
@@ -68,6 +70,8 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     cpuDifficulty = 'BEGINNER',
     accountSnapshot,
     isAudioMuted,
+    isTouchControlsVisible = false,
+    isCompactViewport = false,
     onToggleAudioMute,
     onFindAnotherMatch,
     onSwitchCpuDifficulty,
@@ -196,27 +200,27 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
             pvpSession.phase === 'FINISHED') && (
             <SciFiPanel
               variant="bar"
-              className="flex items-center gap-2 sm:gap-4 px-3 sm:px-4 py-1"
+              className="flex items-center gap-1.5 sm:gap-4 px-2 sm:px-4 py-1 max-w-full"
               data-testid="pvp-scoreboard"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-xs font-bold text-cyan-200 truncate max-w-[85px] sm:max-w-[125px]">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <span className="hidden xs:inline sm:inline text-[11px] sm:text-xs font-bold text-cyan-200 truncate max-w-[60px] sm:max-w-[125px]">
                   {localPlayer?.name ?? 'Tú'}
                 </span>
                 <span
-                  className="px-2 py-0.5 rounded bg-cyan-950/90 border border-cyan-400/50 text-sm sm:text-base font-extrabold font-mono-tabular text-cyan-100"
+                  className="px-1.5 sm:px-2 py-0.5 rounded bg-cyan-950/90 border border-cyan-400/50 text-xs sm:text-base font-extrabold font-mono-tabular text-cyan-100"
                   data-testid="pvp-local-kills"
                 >
                   {localPlayer?.kills ?? 0}
-                  <span className="text-[10px] text-cyan-400/80 ml-0.5">
+                  <span className="text-[9px] sm:text-[10px] text-cyan-400/80 ml-0.5">
                     /{pvpSession.targetKills}
                   </span>
                 </span>
               </div>
 
-              <div className="flex flex-col items-center">
+              <div className="flex flex-col items-center shrink-0">
                 <div
-                  className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border font-mono-tabular font-extrabold text-sm sm:text-base ${
+                  className={`flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-0.5 rounded-md border font-mono-tabular font-extrabold text-xs sm:text-base ${
                     pvpSession.phase === 'ROUND_PAUSE'
                       ? 'border-emerald-400/70 bg-emerald-950/80 text-emerald-200'
                       : isFinalSeconds
@@ -225,43 +229,43 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                   }`}
                   data-testid="pvp-timer"
                 >
-                  <Clock className="w-3.5 h-3.5" />
+                  <Clock className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   <span>{formattedClock}</span>
                 </div>
-                <span className="text-[9px] font-mono-tabular uppercase tracking-wider text-teal-300/85 mt-0.5">
+                <span className="hidden sm:block text-[9px] font-mono-tabular uppercase tracking-wider text-teal-300/85 mt-0.5">
                   {pvpSession.phase === 'ROUND_PAUSE'
                     ? `PAUSA ${(pvpSession.pauseRemainingMs / 1000).toFixed(1)}s`
                     : `META ${pvpSession.targetKills} BAJAS`}
                 </span>
               </div>
 
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                 <span
-                  className="px-2 py-0.5 rounded bg-rose-950/90 border border-rose-400/50 text-sm sm:text-base font-extrabold font-mono-tabular text-rose-100"
+                  className="px-1.5 sm:px-2 py-0.5 rounded bg-rose-950/90 border border-rose-400/50 text-xs sm:text-base font-extrabold font-mono-tabular text-rose-100"
                   data-testid="pvp-opponent-kills"
                 >
                   {opponentPlayer?.kills ?? 0}
-                  <span className="text-[10px] text-rose-400/80 ml-0.5">
+                  <span className="text-[9px] sm:text-[10px] text-rose-400/80 ml-0.5">
                     /{pvpSession.targetKills}
                   </span>
                 </span>
-                <span className="text-xs font-bold text-rose-200 truncate max-w-[85px] sm:max-w-[125px]">
+                <span className="hidden xs:inline sm:inline text-[11px] sm:text-xs font-bold text-rose-200 truncate max-w-[60px] sm:max-w-[125px]">
                   {opponentPlayer?.name ?? 'Rival'}
                 </span>
               </div>
             </SciFiPanel>
           )}
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {localPlayer &&
               (pvpSession.phase === 'IN_GAME' ||
                 pvpSession.phase === 'ROUND_PAUSE') && (
                 <span
-                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-400/45 bg-amber-950/40 text-xs font-mono-tabular font-bold text-amber-200"
+                  className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md border border-amber-400/45 bg-amber-950/40 text-[10px] sm:text-xs font-mono-tabular font-bold text-amber-200"
                   data-testid="pvp-header-credits"
                 >
-                  <Coins className="w-3.5 h-3.5 text-amber-300" />
-                  <span>{localPlayer.credits} CR</span>
+                  <Coins className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-300" />
+                  <span>{localPlayer.credits}</span>
                 </span>
               )}
             <SciFiButton
@@ -297,8 +301,49 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
           </div>
         </header>
 
+        {/* Barra compacta superior de Casco/Escudo cuando los controles táctiles ocupan las esquinas inferiores */}
+        {localPlayer &&
+          pvpSession.phase === 'IN_GAME' &&
+          isTouchControlsVisible && (
+            <div className="pointer-events-none flex justify-center px-2 pt-1.5">
+              <SciFiPanel
+                variant="bar"
+                className="flex items-center gap-2.5 px-3 py-1 max-w-[340px] w-full"
+              >
+                <div className="flex-1 min-w-0 space-y-0.5">
+                  <div className="flex items-center justify-between text-[9px] font-mono-tabular">
+                    <span className="text-emerald-300 font-bold">
+                      HP {localPlayer.hp}/{localPlayer.maxHp}
+                    </span>
+                    <span className="text-sky-300 font-bold">
+                      ESC {localPlayer.shield}/{localPlayer.maxShield}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <SciFiBar
+                      percent={
+                        (localPlayer.hp / Math.max(1, localPlayer.maxHp)) * 100
+                      }
+                      heightClass="h-1.5"
+                      useMintSpriteFill
+                    />
+                    <SciFiBar
+                      percent={
+                        (localPlayer.shield /
+                          Math.max(1, localPlayer.maxShield)) *
+                        100
+                      }
+                      heightClass="h-1.5"
+                      fillClassName="bg-sky-400"
+                    />
+                  </div>
+                </div>
+              </SciFiPanel>
+            </div>
+          )}
+
         {/* ===================== ESTADOS CENTRALES ===================== */}
-        <div className="flex-1 flex items-center justify-center p-3 sm:p-4 overflow-hidden">
+        <div className="flex-1 flex items-center justify-center p-2 sm:p-4 overflow-hidden">
           {/* 1. EMPAREJAMIENTO / BUSCANDO RIVAL */}
           {(pvpSession.connectionState === 'CONNECTING' ||
             (pvpSession.connectionState === 'CONNECTED' &&
@@ -662,13 +707,17 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
           )}
         </div>
 
-        {/* ===================== BARRA INFERIOR DE COMBATE UNIFICADA ===================== */}
-        {pvpSession.phase === 'IN_GAME' && localPlayer && (
-          <footer className="pointer-events-none flex flex-wrap items-end justify-between gap-2.5 px-3 sm:px-4 pb-3">
+        {/* ===================== BARRA INFERIOR DE COMBATE UNIFICADA (PC / SIN CONTROLES TÁCTILES) ===================== */}
+        {pvpSession.phase === 'IN_GAME' && localPlayer && !isTouchControlsVisible && (
+          <footer
+            className={`pointer-events-none flex flex-wrap items-end justify-between gap-2.5 ${
+              isCompactViewport ? 'px-2 pb-2' : 'px-3 sm:px-4 pb-3'
+            }`}
+          >
             {/* Izquierda: Vista previa real del tanque + Integridad y Escudo */}
             <SciFiPanel
               variant="hud"
-              className="flex items-center gap-3 px-3 py-2.5 w-[280px] sm:w-[300px]"
+              className="flex items-center gap-3 px-3 py-2.5 w-full sm:w-[290px] max-w-[300px]"
             >
               <div className="rounded-lg border border-teal-500/35 bg-[#030d14]/90 p-1 shrink-0">
                 <TankPreviewSvg evolution={localTankEvolution} size={46} />

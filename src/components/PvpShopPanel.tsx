@@ -107,7 +107,7 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
     return (
       <SciFiPanel
         variant="modal-header-line"
-        className="pointer-events-auto w-full max-w-4xl p-4 sm:p-5 space-y-3.5 max-h-[80vh] overflow-y-auto"
+        className="pointer-events-auto w-full max-w-4xl p-3 sm:p-5 space-y-3 sm:space-y-3.5 max-h-[82dvh] overflow-y-auto touch-scroll-y"
         data-testid="pvp-shop-panel"
       >
         {/* Cabecera sincronizada de pausa de 7 segundos */}

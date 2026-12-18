@@ -6,6 +6,10 @@ import {
   Vector2D,
   WeaponMountSpec,
 } from '../types/GameTypes';
+import {
+  getShipDamageOverlayTextureKey,
+  playEvolutionBuffUpVfx,
+} from '../config/SpaceVfxAndMeteorAssets';
 
 /**
  * PlayerEntity encapsula la representación visual y el contenedor físico del jugador.
@@ -20,6 +24,9 @@ export class PlayerEntity {
   private readonly turretContainer: Phaser.GameObjects.Container;
   private readonly hullContainer: Phaser.GameObjects.Container;
   private readonly hullGraphics: Phaser.GameObjects.Graphics;
+  private hullDamageOverlay: Phaser.GameObjects.Image | null = null;
+  private lastDamageOverlayKey: string | null = null;
+  private lastHpRatio: number = 1;
   private readonly barrelGraphicsMap: Map<string, Phaser.GameObjects.Graphics>;
   private readonly barrelRecoilOffsetMap: Map<string, number>;
 
@@ -162,6 +169,71 @@ export class PlayerEntity {
     this.evolutionPulseColor = evolution.hull.strokeColor;
     this.hullContainer.setScale(1.18);
     this.renderEvolutionPulse(currentTimeMs);
+
+    // Animación pixel-art buff_up sobre el tanque en cada evolución
+    playEvolutionBuffUpVfx(
+      this.scene,
+      this.rootContainer.x,
+      this.rootContainer.y,
+      {
+        scale: Phaser.Math.Clamp(evolution.hull.radius / 21, 1.05, 1.75),
+        followContainer: this.rootContainer,
+      }
+    );
+  }
+
+  /**
+   * Actualiza la capa progresiva de grietas del casco (playerShip1/2/3_damage1/2/3)
+   * según el porcentaje actual de salud del tanque.
+   */
+  public setHullDamageRatio(hpRatio: number): void {
+    this.lastHpRatio = hpRatio;
+    this.refreshHullDamageOverlay();
+  }
+
+  private resolveDamageShipGroup(): 1 | 2 | 3 {
+    const style = this.hullSpec.visualStyle ?? 'STANDARD';
+    if (style.startsWith('ARTILLERY_')) return 2;
+    if (style.startsWith('DEFENSE_')) return 3;
+    return 1;
+  }
+
+  private refreshHullDamageOverlay(): void {
+    if (this.isDefeatedVisual) {
+      if (this.hullDamageOverlay) {
+        this.hullDamageOverlay.setVisible(false);
+      }
+      this.lastDamageOverlayKey = null;
+      return;
+    }
+
+    const textureKey = getShipDamageOverlayTextureKey(
+      this.resolveDamageShipGroup(),
+      this.lastHpRatio
+    );
+    if (!textureKey || !this.scene.textures.exists(textureKey)) {
+      if (this.hullDamageOverlay) {
+        this.hullDamageOverlay.setVisible(false);
+      }
+      this.lastDamageOverlayKey = null;
+      return;
+    }
+
+    if (!this.hullDamageOverlay) {
+      this.hullDamageOverlay = this.scene.add.image(0, 0, textureKey);
+      this.hullDamageOverlay.setOrigin(0.5, 0.5);
+      this.hullDamageOverlay.setRotation(Math.PI / 2);
+      this.hullDamageOverlay.setAlpha(0.86);
+      this.hullContainer.add(this.hullDamageOverlay);
+    } else if (this.lastDamageOverlayKey !== textureKey) {
+      this.hullDamageOverlay.setTexture(textureKey);
+    }
+
+    this.lastDamageOverlayKey = textureKey;
+    const targetSpan = this.hullSpec.radius * 1.9;
+    const scale = targetSpan / Math.max(this.hullDamageOverlay.width, 76);
+    this.hullDamageOverlay.setScale(scale);
+    this.hullDamageOverlay.setVisible(true);
   }
 
   /**
@@ -183,6 +255,7 @@ export class PlayerEntity {
     this.hullContainer.setScale(1);
     this.turretContainer.setAlpha(defeated ? 0.35 : 1);
     this.renderHull(this.hullSpec, false, defeated);
+    this.refreshHullDamageOverlay();
   }
 
   /**
@@ -197,6 +270,7 @@ export class PlayerEntity {
       this.isCurrentlyFlashingDamage,
       this.isDefeatedVisual
     );
+    this.refreshHullDamageOverlay();
   }
 
   /**

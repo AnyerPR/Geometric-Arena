@@ -166,14 +166,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       aria-modal="true"
       aria-label="Perfil del Piloto"
       data-testid="profile-modal"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 select-none"
+      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-5 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden"
+        className="w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden"
       >
         {/* Cabecera con Panel.png */}
         <SciFiHeaderStrip className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-teal-500/30">
@@ -222,7 +222,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             {/* Identidad y nave */}
             <SciFiGlassTile
               selected
-              className="lg:col-span-5 border border-teal-500/35 p-4 flex items-center gap-4"
+              className="lg:col-span-5 border border-teal-500/35 p-3.5 sm:p-4 flex flex-col sm:flex-row items-center sm:items-center gap-3.5 sm:gap-4"
             >
               <div
                 className="w-24 h-24 rounded-2xl border border-emerald-400/50 bg-[#020c10] flex items-center justify-center shrink-0"

@@ -958,7 +958,9 @@ export interface PvpCombatEventPayload {
     | 'ABILITY_ACTIVATE'
     | 'ABILITY_DEVASTATOR_SHOT'
     | 'ABILITY_KINETIC_HIT'
-    | 'ABILITY_SHIELD_BREAK';
+    | 'ABILITY_SHIELD_BREAK'
+    | 'METEORITE_HIT'
+    | 'METEORITE_DESTROYED';
   readonly x: number;
   readonly y: number;
   readonly actorSessionId: string;
@@ -970,6 +972,8 @@ export interface PvpCombatEventPayload {
   readonly ammoType?: PvpAmmoType;
   readonly abilityKind?: PvpTankAbilityKind;
   readonly shieldAbsorbed?: number;
+  readonly label?: string;
+  readonly meteoriteColor?: 'BROWN' | 'GREY';
 }
 
 export interface PvpPlayerMatchResult {

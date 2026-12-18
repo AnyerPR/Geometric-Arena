@@ -53,9 +53,21 @@ import {
   type PolygonType,
 } from '../../shared/types/SimulationTypes';
 import {
+  getMeteoriteMaxHp,
+  METEORITE_CONTACT_COOLDOWN_MS,
+  METEORITE_SPAWN_LIMITS,
+  METEORITE_TIER_STATS,
+  pickMeteoriteVariant,
+  pickRandomMeteoriteTier,
+  rollMeteoriteLoot,
+  type MeteoriteColor,
+  type MeteoriteTier,
+} from '../../shared/config/MeteoriteConfig';
+import {
   type ArenaRoomState,
   EnemySchema,
   getInitialProtectionRemainingMs,
+  MeteoriteSchema,
   type PlayerSchema,
   PolygonSchema,
   TacticalDeployableSchema,
@@ -68,6 +80,13 @@ import {
 import { isSegmentBlockedByStationObstacle } from './ServerPilotCombatSystem';
 
 interface PolygonMotionState {
+  vx: number;
+  vy: number;
+  rotationSpeedRadPerSec: number;
+  radius: number;
+}
+
+interface MeteoriteMotionState {
   vx: number;
   vy: number;
   rotationSpeedRadPerSec: number;
@@ -234,6 +253,7 @@ function enforceExteriorEntityBoundaries(
  */
 export class ServerWorldSimulation {
   private readonly polygonMotion = new Map<string, PolygonMotionState>();
+  private readonly meteoriteMotion = new Map<string, MeteoriteMotionState>();
   private readonly enemyAI = new Map<string, EnemyAIStateRuntime>();
   private readonly enemySlowMultiplierById = new Map<string, number>();
   private readonly shipLauncherFireCooldownBySession = new Map<string, number>();
@@ -258,6 +278,8 @@ export class ServerWorldSimulation {
   private initialized: boolean = false;
   private elapsedMs: number = 0;
   private polygonSeqCounter: number = 0;
+  private meteoriteSeqCounter: number = 0;
+  private meteoriteRespawnAccumulatorMs: number = 0;
   private enemySeqCounter: number = 0;
   private deployableSeqCounter: number = 0;
 
@@ -267,6 +289,7 @@ export class ServerWorldSimulation {
     }
     this.initialized = true;
     this.spawnInitialPolygons(state);
+    this.spawnInitialMeteorites(state);
     this.spawnInitialEnemies(state);
   }
 
@@ -537,7 +560,7 @@ export class ServerWorldSimulation {
   }
 
   /**
-   * Devuelve la lista actual de bloques/polígonos sólidos para resolución continua de colisiones.
+   * Devuelve la lista actual de bloques/polígonos y meteoritos sólidos para resolución continua de colisiones.
    */
   public buildSolidPolygonObstacles(state: ArenaRoomState): SolidCircleObstacle[] {
     const obstacles: SolidCircleObstacle[] = [];
@@ -554,14 +577,25 @@ export class ServerWorldSimulation {
         radius: motion?.radius ?? polySpec.radius,
       });
     });
+    state.meteorites.forEach((meteor, meteorId) => {
+      if (meteor.hp <= 0) return;
+      const motion = this.meteoriteMotion.get(meteorId);
+      obstacles.push({
+        id: meteorId,
+        x: meteor.x,
+        y: meteor.y,
+        radius: motion?.radius ?? (meteor.radius || 22),
+      });
+    });
     return obstacles;
   }
 
   /**
    * Aplica inmediatamente los efectos físicos y de daño por contacto de los bloques espaciales
-   * impactados durante el barrido de movimiento de un jugador (idéntico a Supervivencia):
-   *  - Empuja el bloque (desplazamiento + impulso de velocidad de 55 px/s).
-   *  - Aplica daño por contacto respetando cooldown individual por bloque, Parry y Escudo.
+   * y meteoritos impactados durante el barrido de movimiento de un jugador (idéntico a Supervivencia):
+   *  - Empuja el bloque/meteorito (desplazamiento + impulso de velocidad).
+   *  - Aplica daño por contacto al jugador respetando cooldown individual, Parry y Escudo.
+   *  - En caso de meteorito, aplica también un daño moderado al propio meteorito.
    *  - Jamás interrumpe ni revierte la separación física sólida.
    */
   public applyPlayerSpaceBlockImpacts(
@@ -579,73 +613,155 @@ export class ServerWorldSimulation {
     for (let i = 0; i < impacts.length; i += 1) {
       const impact = impacts[i];
       const poly = state.polygons.get(impact.blockId);
-      if (!poly || poly.hp <= 0) continue;
+      if (poly && poly.hp > 0) {
+        const motion = this.polygonMotion.get(impact.blockId);
+        const polySpec =
+          POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+          POLYGON_ARCHETYPES.SQUARE;
+        const polyRadius = motion?.radius ?? polySpec.radius;
 
-      const motion = this.polygonMotion.get(impact.blockId);
-      const polySpec =
-        POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
-        POLYGON_ARCHETYPES.SQUARE;
-      const polyRadius = motion?.radius ?? polySpec.radius;
+        // 1. Separación física e impulso al bloque (idéntico a CollisionSystem de Supervivencia)
+        if (impact.blockDeltaX !== 0 || impact.blockDeltaY !== 0) {
+          const pushedPoly = clampCircleWithinRect(
+            poly.x + impact.blockDeltaX,
+            poly.y + impact.blockDeltaY,
+            polyRadius + 16,
+            worldWidth,
+            worldHeight
+          );
+          const polyExclusion = enforceExteriorEntityBoundaries(
+            state,
+            pushedPoly.x,
+            pushedPoly.y,
+            polyRadius,
+            24,
+            24
+          );
+          poly.x = Math.round(polyExclusion.position.x * 10) / 10;
+          poly.y = Math.round(polyExclusion.position.y * 10) / 10;
+        }
 
-      // 1. Separación física e impulso al bloque (idéntico a CollisionSystem de Supervivencia)
+        if (motion) {
+          motion.vx = clamp(motion.vx + impact.blockImpulseVx, -220, 220);
+          motion.vy = clamp(motion.vy + impact.blockImpulseVy, -220, 220);
+        }
+
+        // 2. Daño por contacto con cooldown independiente por bloque (nunca daño infinito)
+        const canTakePolyContact =
+          getInitialProtectionRemainingMs(state, player.sessionId) <= 0 &&
+          !isPlayerProtectedFromExteriorThreat(state, player) &&
+          progression.canTakeContactDamageFromSource(player.sessionId, impact.blockId);
+
+        if (canTakePolyContact) {
+          const applied = progression.applyDamageToPlayer(
+            state,
+            player,
+            polySpec.contactDamage,
+            polySpec.displayName
+          );
+          if (applied) {
+            progression.markContactDamageCooldownForSource(
+              player.sessionId,
+              impact.blockId,
+              polySpec.contactCooldownMs
+            );
+          }
+        }
+        continue;
+      }
+
+      // Colisión sólida contra meteoritos del espacio exterior: empuje + daño mutuo (jugador y meteorito)
+      const meteor = state.meteorites.get(impact.blockId);
+      if (!meteor || meteor.hp <= 0) continue;
+
+      const meteorMotion = this.meteoriteMotion.get(impact.blockId);
+      const tier = (meteor.tier as MeteoriteTier) || 'MED';
+      const tierStats = METEORITE_TIER_STATS[tier] ?? METEORITE_TIER_STATS.MED;
+      const meteorRadius = meteorMotion?.radius ?? (meteor.radius || tierStats.radiusPx);
+      const limits = METEORITE_SPAWN_LIMITS.STATION_COOP;
+
       if (impact.blockDeltaX !== 0 || impact.blockDeltaY !== 0) {
-        const pushedPoly = clampCircleWithinRect(
-          poly.x + impact.blockDeltaX,
-          poly.y + impact.blockDeltaY,
-          polyRadius + 16,
+        const pushedMeteor = clampCircleWithinRect(
+          meteor.x + impact.blockDeltaX,
+          meteor.y + impact.blockDeltaY,
+          meteorRadius + 24,
           worldWidth,
           worldHeight
         );
-        const polyExclusion = enforceExteriorEntityBoundaries(
+        const meteorExcl = enforceExteriorEntityBoundaries(
           state,
-          pushedPoly.x,
-          pushedPoly.y,
-          polyRadius,
-          24,
-          24
+          pushedMeteor.x,
+          pushedMeteor.y,
+          meteorRadius,
+          limits.safeZoneClearancePx * 0.55,
+          limits.stationHullClearancePx * 0.55
         );
-        poly.x = Math.round(polyExclusion.position.x * 10) / 10;
-        poly.y = Math.round(polyExclusion.position.y * 10) / 10;
+        meteor.x = Math.round(meteorExcl.position.x * 10) / 10;
+        meteor.y = Math.round(meteorExcl.position.y * 10) / 10;
       }
 
-      if (motion) {
-        motion.vx = clamp(motion.vx + impact.blockImpulseVx, -220, 220);
-        motion.vy = clamp(motion.vy + impact.blockImpulseVy, -220, 220);
+      if (meteorMotion) {
+        meteorMotion.vx = clamp(meteorMotion.vx + impact.blockImpulseVx, -220, 220);
+        meteorMotion.vy = clamp(meteorMotion.vy + impact.blockImpulseVy, -220, 220);
       }
 
-      // 2. Daño por contacto con cooldown independiente por bloque (nunca daño infinito)
-      const canTakePolyContact =
-        getInitialProtectionRemainingMs(state, player.sessionId) <= 0 &&
-        !isPlayerProtectedFromExteriorThreat(state, player) &&
-        progression.canTakeContactDamageFromSource(player.sessionId, impact.blockId);
-
-      if (canTakePolyContact) {
-        const applied = progression.applyDamageToPlayer(
-          state,
-          player,
-          polySpec.contactDamage,
-          polySpec.displayName
+      if (progression.canTakeContactDamageFromSource(player.sessionId, impact.blockId)) {
+        progression.markContactDamageCooldownForSource(
+          player.sessionId,
+          impact.blockId,
+          METEORITE_CONTACT_COOLDOWN_MS
         );
-        if (applied) {
-          progression.markContactDamageCooldownForSource(
-            player.sessionId,
-            impact.blockId,
-            polySpec.contactCooldownMs
+
+        const canHurtPlayer =
+          getInitialProtectionRemainingMs(state, player.sessionId) <= 0 &&
+          !isPlayerProtectedFromExteriorThreat(state, player);
+
+        if (canHurtPlayer) {
+          progression.applyDamageToPlayer(
+            state,
+            player,
+            tierStats.contactDamage,
+            tierStats.displayName
           );
+        }
+
+        const pushAngle = Math.atan2(-impact.normalY, -impact.normalX);
+        const destroyed = this.damageMeteorite(
+          state,
+          impact.blockId,
+          meteor,
+          tierStats.selfContactDamage,
+          player,
+          progression,
+          pushAngle
+        );
+        if (!destroyed) {
+          progression.emitCombatEvent({
+            kind: 'PROJECTILE_IMPACT',
+            sessionId: player.sessionId,
+            x: Math.round((meteor.x + impact.normalX * meteorRadius) * 10) / 10,
+            y: Math.round((meteor.y + impact.normalY * meteorRadius) * 10) / 10,
+            radiusPx: 9,
+            amount: tierStats.selfContactDamage,
+            colorHex: meteor.color === 'GREY' ? '#38bdf8' : '#f59e0b',
+            targetKind: 'POLYGON',
+          });
         }
       }
     }
   }
 
   /**
-   * Pasada final tras la deriva de polígonos (`stepWorld`) para garantizar que ningún bloque
-   * a la deriva termine el tick superpuesto sobre un jugador o enemigo estacionario.
+   * Pasada final tras la deriva de polígonos y meteoritos (`stepWorld`) para garantizar que ningún
+   * obstáculo a la deriva termine el tick superpuesto sobre un jugador o enemigo estacionario.
    */
   public resolvePostDriftSolidBlockContacts(
     state: ArenaRoomState,
     progression: ServerPlayerProgression
   ): void {
-    if (!this.initialized || state.polygons.size === 0) return;
+    if (!this.initialized || (state.polygons.size === 0 && state.meteorites.size === 0)) {
+      return;
+    }
 
     const { worldWidth, worldHeight } = getWorldDimensions(state);
     const solidPolygons = this.buildSolidPolygonObstacles(state);
@@ -727,26 +843,50 @@ export class ServerWorldSimulation {
         const impact = res.impacts[i];
         if (impact.blockDeltaX === 0 && impact.blockDeltaY === 0) continue;
         const poly = state.polygons.get(impact.blockId);
-        if (!poly || poly.hp <= 0) continue;
-        const motion = this.polygonMotion.get(impact.blockId);
-        const polyRadius = motion?.radius ?? 24;
-        const pushedPoly = clampCircleWithinRect(
-          poly.x + impact.blockDeltaX,
-          poly.y + impact.blockDeltaY,
-          polyRadius + 16,
+        if (poly && poly.hp > 0) {
+          const motion = this.polygonMotion.get(impact.blockId);
+          const polyRadius = motion?.radius ?? 24;
+          const pushedPoly = clampCircleWithinRect(
+            poly.x + impact.blockDeltaX,
+            poly.y + impact.blockDeltaY,
+            polyRadius + 16,
+            worldWidth,
+            worldHeight
+          );
+          const excl = enforceExteriorEntityBoundaries(
+            state,
+            pushedPoly.x,
+            pushedPoly.y,
+            polyRadius,
+            24,
+            24
+          );
+          poly.x = Math.round(excl.position.x * 10) / 10;
+          poly.y = Math.round(excl.position.y * 10) / 10;
+          continue;
+        }
+        const meteor = state.meteorites.get(impact.blockId);
+        if (!meteor || meteor.hp <= 0) continue;
+        const meteorMotion = this.meteoriteMotion.get(impact.blockId);
+        const meteorRadius = meteorMotion?.radius ?? (meteor.radius || 22);
+        const limits = METEORITE_SPAWN_LIMITS.STATION_COOP;
+        const pushedMeteor = clampCircleWithinRect(
+          meteor.x + impact.blockDeltaX,
+          meteor.y + impact.blockDeltaY,
+          meteorRadius + 24,
           worldWidth,
           worldHeight
         );
         const excl = enforceExteriorEntityBoundaries(
           state,
-          pushedPoly.x,
-          pushedPoly.y,
-          polyRadius,
-          24,
-          24
+          pushedMeteor.x,
+          pushedMeteor.y,
+          meteorRadius,
+          limits.safeZoneClearancePx * 0.55,
+          limits.stationHullClearancePx * 0.55
         );
-        poly.x = Math.round(excl.position.x * 10) / 10;
-        poly.y = Math.round(excl.position.y * 10) / 10;
+        meteor.x = Math.round(excl.position.x * 10) / 10;
+        meteor.y = Math.round(excl.position.y * 10) / 10;
       }
     });
   }
@@ -759,8 +899,10 @@ export class ServerWorldSimulation {
       return;
     }
 
-    const dtSec = Math.min(deltaMs, 250) / 1000;
+    const clampedMs = Math.min(deltaMs, 250);
+    const dtSec = clampedMs / 1000;
     this.stepPolygons(state, dtSec);
+    this.stepMeteorites(state, dtSec, clampedMs);
   }
 
   /**
@@ -1321,6 +1463,9 @@ export class ServerWorldSimulation {
         );
         if (enemyBlockHit) {
           const hitPoly = state.polygons.get(enemyBlockHit.blockId);
+          const hitMeteor = hitPoly
+            ? undefined
+            : state.meteorites.get(enemyBlockHit.blockId);
           rt.consumed = true;
           if (hitPoly && hitPoly.hp > 0) {
             this.damagePolygon(
@@ -1330,6 +1475,17 @@ export class ServerWorldSimulation {
               rt.damage,
               undefined,
               progression
+            );
+          } else if (hitMeteor && hitMeteor.hp > 0) {
+            const hitAngle = Math.atan2(nextY - prevY, nextX - prevX);
+            this.damageMeteorite(
+              state,
+              enemyBlockHit.blockId,
+              hitMeteor,
+              rt.damage,
+              undefined,
+              progression,
+              hitAngle
             );
           }
           progression.emitCombatEvent({
@@ -1470,6 +1626,25 @@ export class ServerWorldSimulation {
             owner,
             progression
           );
+        } else {
+          const hitMeteor = state.meteorites.get(playerBlockHit.blockId);
+          if (hitMeteor && hitMeteor.hp > 0) {
+            hit = true;
+            rt.consumed = true;
+            hitTargetKind = 'POLYGON';
+            proj.x = Math.round(playerBlockHit.hitX * 10) / 10;
+            proj.y = Math.round(playerBlockHit.hitY * 10) / 10;
+            const hitAngle = Math.atan2(nextY - prevY, nextX - prevX);
+            this.damageMeteorite(
+              state,
+              playerBlockHit.blockId,
+              hitMeteor,
+              rt.damage,
+              owner,
+              progression,
+              hitAngle
+            );
+          }
         }
       }
 
@@ -1501,6 +1676,39 @@ export class ServerWorldSimulation {
               rt.damage,
               owner,
               progression
+            );
+          }
+        });
+      }
+
+      // Colisión contra meteoritos destructibles del espacio exterior
+      if (!hit && !rt.consumed) {
+        const hitAngle = Math.atan2(nextY - prevY, nextX - prevX);
+        state.meteorites.forEach((meteor, meteorId) => {
+          if (hit || rt.consumed || meteor.hp <= 0) return;
+          const hitRadius = rt.radius + (meteor.radius || 22);
+          if (
+            pointToSegmentDistanceSq(
+              meteor.x,
+              meteor.y,
+              prevX,
+              prevY,
+              nextX,
+              nextY
+            ) <=
+            hitRadius * hitRadius
+          ) {
+            hit = true;
+            rt.consumed = true;
+            hitTargetKind = 'POLYGON';
+            this.damageMeteorite(
+              state,
+              meteorId,
+              meteor,
+              rt.damage,
+              owner,
+              progression,
+              hitAngle
             );
           }
         });
@@ -1786,6 +1994,48 @@ export class ServerWorldSimulation {
       }
     });
 
+    // Meteoritos cercanos en la trayectoria del impulso cinético
+    const impulseAngle = Math.atan2(dirY, dirX);
+    const meteorSnap: Array<{ id: string; meteor: MeteoriteSchema }> = [];
+    state.meteorites.forEach((meteor, id) => {
+      meteorSnap.push({ id, meteor });
+    });
+    for (const { id, meteor } of meteorSnap) {
+      if (alreadyHitIds.has(id) || meteor.hp <= 0) continue;
+      const mRadius = meteor.radius || 24;
+      const dist = distanceBetween(player.x, player.y, meteor.x, meteor.y);
+      if (dist > shipRadius + mRadius + 16) continue;
+      alreadyHitIds.add(id);
+      const pushed = clampCircleWithinRect(
+        meteor.x + dirX * pushDistance * 0.7,
+        meteor.y + dirY * pushDistance * 0.7,
+        mRadius + 20,
+        worldWidth,
+        worldHeight
+      );
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        pushed.x,
+        pushed.y,
+        mRadius,
+        METEORITE_SPAWN_LIMITS.STATION_COOP.safeZoneClearancePx * 0.5,
+        METEORITE_SPAWN_LIMITS.STATION_COOP.stationHullClearancePx * 0.5
+      );
+      meteor.x = Math.round(exclusion.position.x * 10) / 10;
+      meteor.y = Math.round(exclusion.position.y * 10) / 10;
+      if (collisionDamage > 0) {
+        this.damageMeteorite(
+          state,
+          id,
+          meteor,
+          collisionDamage,
+          player,
+          progression,
+          impulseAngle
+        );
+      }
+    }
+
     // Enemigos IA: ligeros desplazados de forma controlada; pesados resisten el empuje
     state.enemies.forEach((enemy, id) => {
       if (alreadyHitIds.has(id)) return;
@@ -2026,6 +2276,40 @@ export class ServerWorldSimulation {
       }
       const polyDmg = Math.round(baseDamage * cfg.polygonDamageMultiplier);
       this.damagePolygon(state, id, poly, polyDmg, player, progression);
+      hitCount += 1;
+    }
+
+    // 2B. Impacto contra meteoritos del espacio exterior
+    const meteoritesSnapshot: Array<{ id: string; meteor: MeteoriteSchema }> = [];
+    state.meteorites.forEach((meteor, id) => {
+      meteoritesSnapshot.push({ id, meteor });
+    });
+
+    for (const { id, meteor } of meteoritesSnapshot) {
+      if (meteor.hp <= 0) continue;
+      const meteorRadius = meteor.radius || 22;
+      const dist = distanceBetween(player.x, player.y, meteor.x, meteor.y);
+      if (dist > cfg.rangePx + meteorRadius + cfg.hitRadiusPaddingPx) {
+        continue;
+      }
+      const angleToMeteor = Math.atan2(meteor.y - player.y, meteor.x - player.x);
+      const angleDiff = Math.abs(shortestAngleDiff(aimAngle, angleToMeteor));
+      if (dist > shipRadius + meteorRadius + 14 && angleDiff > cfg.arcHalfAngleRad) {
+        continue;
+      }
+      if (this.isShipSegmentBlockedByWall(state, player.x, player.y, meteor.x, meteor.y)) {
+        continue;
+      }
+      const meteorDmg = Math.round(baseDamage * cfg.polygonDamageMultiplier);
+      this.damageMeteorite(
+        state,
+        id,
+        meteor,
+        meteorDmg,
+        player,
+        progression,
+        angleToMeteor
+      );
       hitCount += 1;
     }
 
@@ -3027,6 +3311,28 @@ export class ServerWorldSimulation {
         this.damageEnemy(state, id, enemy, splashDamage, owner, progression);
       }
     });
+    const meteorSnap: Array<{ id: string; meteor: MeteoriteSchema }> = [];
+    state.meteorites.forEach((meteor, id) => {
+      meteorSnap.push({ id, meteor });
+    });
+    for (const { id, meteor } of meteorSnap) {
+      if (meteor.hp <= 0) continue;
+      if (
+        distanceBetween(centerX, centerY, meteor.x, meteor.y) <=
+        explosionRadius + (meteor.radius || 20)
+      ) {
+        const hitAngle = Math.atan2(meteor.y - centerY, meteor.x - centerX);
+        this.damageMeteorite(
+          state,
+          id,
+          meteor,
+          splashDamage,
+          owner,
+          progression,
+          hitAngle
+        );
+      }
+    }
   }
 
   private damagePolygon(
@@ -3356,6 +3662,229 @@ export class ServerWorldSimulation {
         a.motion.vy = res.vy;
       }
     }
+  }
+
+  private spawnInitialMeteorites(state: ArenaRoomState): void {
+    const targetCount = METEORITE_SPAWN_LIMITS.STATION_COOP.targetCount;
+    for (let i = 0; i < targetCount; i += 1) {
+      const tier = pickRandomMeteoriteTier('STATION_COOP');
+      this.spawnMeteorite(state, tier);
+    }
+  }
+
+  public spawnMeteorite(
+    state: ArenaRoomState,
+    tier: MeteoriteTier,
+    options?: {
+      x?: number;
+      y?: number;
+      color?: MeteoriteColor;
+      vx?: number;
+      vy?: number;
+    }
+  ): MeteoriteSchema {
+    const variant = pickMeteoriteVariant(tier, options?.color);
+    const tierStats = METEORITE_TIER_STATS[tier];
+    const maxHp = getMeteoriteMaxHp(tier, 'STATION_COOP');
+    const { safeRadius } = getWorldDimensions(state);
+
+    let spawnX = options?.x;
+    let spawnY = options?.y;
+    if (spawnX === undefined || spawnY === undefined) {
+      const pos = this.findSafeWorldPosition(
+        state,
+        POLYGON_SPAWNER_CONFIG.mapPaddingPx + 40,
+        safeRadius + METEORITE_SPAWN_LIMITS.STATION_COOP.safeZoneClearancePx,
+        tierStats.radiusPx,
+        METEORITE_SPAWN_LIMITS.STATION_COOP.stationHullClearancePx
+      );
+      spawnX = pos.x;
+      spawnY = pos.y;
+    } else {
+      const excl = enforceExteriorEntityBoundaries(
+        state,
+        spawnX,
+        spawnY,
+        tierStats.radiusPx,
+        METEORITE_SPAWN_LIMITS.STATION_COOP.safeZoneClearancePx * 0.65,
+        METEORITE_SPAWN_LIMITS.STATION_COOP.stationHullClearancePx * 0.65
+      );
+      spawnX = excl.position.x;
+      spawnY = excl.position.y;
+    }
+
+    this.meteoriteSeqCounter += 1;
+    const id = `meteor-${this.meteoriteSeqCounter}`;
+    const meteor = new MeteoriteSchema();
+    meteor.id = id;
+    meteor.variantKey = variant.variantKey;
+    meteor.tier = tier;
+    meteor.color = variant.color;
+    meteor.x = Math.round(spawnX * 10) / 10;
+    meteor.y = Math.round(spawnY * 10) / 10;
+    meteor.rotation = Math.round(Math.random() * Math.PI * 2 * 1000) / 1000;
+    meteor.radius = tierStats.radiusPx;
+    meteor.hp = maxHp;
+    meteor.maxHp = maxHp;
+    state.meteorites.set(id, meteor);
+
+    const driftAngle = Math.random() * Math.PI * 2;
+    const driftSpeed =
+      tierStats.driftSpeedMinPx +
+      Math.random() * (tierStats.driftSpeedMaxPx - tierStats.driftSpeedMinPx);
+    const rotDir = Math.random() < 0.5 ? -1 : 1;
+    this.meteoriteMotion.set(id, {
+      vx: options?.vx ?? Math.cos(driftAngle) * driftSpeed,
+      vy: options?.vy ?? Math.sin(driftAngle) * driftSpeed,
+      rotationSpeedRadPerSec:
+        (0.3 + Math.random() * 0.7) * tierStats.rotSpeedMaxRad * rotDir,
+      radius: tierStats.radiusPx,
+    });
+
+    return meteor;
+  }
+
+  private stepMeteorites(
+    state: ArenaRoomState,
+    dtSec: number,
+    deltaMs: number
+  ): void {
+    const { worldWidth, worldHeight } = getWorldDimensions(state);
+    const limits = METEORITE_SPAWN_LIMITS.STATION_COOP;
+
+    state.meteorites.forEach((meteor, id) => {
+      const motion = this.meteoriteMotion.get(id);
+      if (!motion || meteor.hp <= 0) return;
+
+      let nextX = meteor.x + motion.vx * dtSec;
+      let nextY = meteor.y + motion.vy * dtSec;
+
+      const bounds = clampCircleWithinRect(
+        nextX,
+        nextY,
+        motion.radius + 24,
+        worldWidth,
+        worldHeight,
+        motion.vx,
+        motion.vy
+      );
+      if (bounds.clampedXAxis) motion.vx = -motion.vx;
+      if (bounds.clampedYAxis) motion.vy = -motion.vy;
+      nextX = bounds.x;
+      nextY = bounds.y;
+
+      const exclusion = enforceExteriorEntityBoundaries(
+        state,
+        nextX,
+        nextY,
+        motion.radius,
+        limits.safeZoneClearancePx * 0.55,
+        limits.stationHullClearancePx * 0.55
+      );
+      if (exclusion.clamped) {
+        nextX = exclusion.position.x;
+        nextY = exclusion.position.y;
+        const speed = Math.hypot(motion.vx, motion.vy) || 24;
+        motion.vx = exclusion.outwardNormal.x * speed;
+        motion.vy = exclusion.outwardNormal.y * speed;
+      }
+
+      meteor.x = Math.round(nextX * 10) / 10;
+      meteor.y = Math.round(nextY * 10) / 10;
+      meteor.rotation =
+        Math.round(
+          normalizeAngleRad(meteor.rotation + motion.rotationSpeedRadPerSec * dtSec) *
+            1000
+        ) / 1000;
+    });
+
+    this.meteoriteRespawnAccumulatorMs += deltaMs;
+    if (this.meteoriteRespawnAccumulatorMs >= limits.respawnIntervalMs) {
+      this.meteoriteRespawnAccumulatorMs = 0;
+      if (state.meteorites.size < limits.targetCount) {
+        const tier = pickRandomMeteoriteTier('STATION_COOP');
+        this.spawnMeteorite(state, tier);
+      }
+    }
+  }
+
+  public damageMeteorite(
+    state: ArenaRoomState,
+    meteorId: string,
+    meteor: MeteoriteSchema,
+    damage: number,
+    attacker: PlayerSchema | undefined,
+    progression: ServerPlayerProgression,
+    hitAngleRad: number = 0
+  ): boolean {
+    if (meteor.hp <= 0) return false;
+    const nextHp = Math.max(0, meteor.hp - Math.max(1, Math.round(damage)));
+    meteor.hp = nextHp;
+    if (nextHp > 0) return false;
+
+    const tier = (meteor.tier as MeteoriteTier) || 'MED';
+    const color = (meteor.color as MeteoriteColor) || 'BROWN';
+    const tierStats = METEORITE_TIER_STATS[tier] ?? METEORITE_TIER_STATS.MED;
+    const deathX = meteor.x;
+    const deathY = meteor.y;
+
+    const loot = rollMeteoriteLoot('STATION_COOP', tier, color);
+
+    if (attacker) {
+      if (loot.xp > 0) {
+        progression.grantXp(attacker, loot.xp);
+      }
+      if (loot.modules > 0 || loot.parts > 0) {
+        progression.grantResources(
+          attacker,
+          loot.modules,
+          loot.parts,
+          `${tierStats.displayName} (${loot.label})`
+        );
+      }
+    }
+
+    progression.emitCombatEvent({
+      kind: 'METEORITE_DESTROYED',
+      sessionId: attacker?.sessionId ?? '',
+      x: deathX,
+      y: deathY,
+      radiusPx: tierStats.radiusPx,
+      amount: loot.xp,
+      colorHex: color === 'GREY' ? '#38bdf8' : '#f59e0b',
+      label: loot.label,
+      meteoriteColor: color,
+    });
+
+    state.meteorites.delete(meteorId);
+    this.meteoriteMotion.delete(meteorId);
+
+    // Fragmentar meteoritos grandes (BIG -> 2 SMALL) en el espacio exterior
+    if (
+      tierStats.splitIntoTier &&
+      tierStats.splitCount > 0 &&
+      state.meteorites.size + tierStats.splitCount <=
+        METEORITE_SPAWN_LIMITS.STATION_COOP.maxCountWithSplits
+    ) {
+      const splitStats = METEORITE_TIER_STATS[tierStats.splitIntoTier];
+      for (let i = 0; i < tierStats.splitCount; i += 1) {
+        const spreadAngle =
+          hitAngleRad + (i === 0 ? 1 : -1) * (0.7 + Math.random() * 0.55);
+        const speed =
+          splitStats.driftSpeedMinPx +
+          Math.random() * (splitStats.driftSpeedMaxPx - splitStats.driftSpeedMinPx) +
+          18;
+        this.spawnMeteorite(state, tierStats.splitIntoTier, {
+          x: deathX + Math.cos(spreadAngle) * (splitStats.radiusPx + 14),
+          y: deathY + Math.sin(spreadAngle) * (splitStats.radiusPx + 14),
+          color,
+          vx: Math.cos(spreadAngle) * speed,
+          vy: Math.sin(spreadAngle) * speed,
+        });
+      }
+    }
+
+    return true;
   }
 
   private pickWeightedPolygonType(): PolygonType {
