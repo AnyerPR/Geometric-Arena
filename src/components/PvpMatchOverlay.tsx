@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   Bot,
   Clock,
   Coins,
@@ -17,6 +18,7 @@ import {
   UserCheck,
   Volume2,
   VolumeX,
+  WifiOff,
   Zap,
 } from 'lucide-react';
 import {
@@ -38,6 +40,7 @@ import { getPvpTankEvolutionSpec } from '../game/config/PvpTankVisuals';
 import { useHudLayout } from '../game/systems/HudLayoutStore';
 import type { AccountClientSnapshot } from '../network/AccountClient';
 import type { PvpSessionSnapshot } from '../network/PvpClientService';
+import { PvpNetworkDiagnosticsPanel } from './PvpNetworkDiagnosticsPanel';
 import { PvpShopPanel } from './PvpShopPanel';
 import {
   GreenBadgeIcon,
@@ -89,6 +92,22 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     );
     const pvpVitalsLayout = hudLayout.elements.pvpVitalsHud;
     const isCpuTraining = matchMode === 'CPU_TRAINING';
+    const [showNetDiagnostics, setShowNetDiagnostics] = useState(false);
+
+    useEffect(() => {
+      if (isCpuTraining || typeof window === 'undefined') return;
+      const handleKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'F3') {
+          e.preventDefault();
+          setShowNetDiagnostics((prev) => !prev);
+        }
+      };
+      window.addEventListener('keydown', handleKeyDown);
+      return () => {
+        window.removeEventListener('keydown', handleKeyDown);
+      };
+    }, [isCpuTraining]);
+
     const cpuProfile = PVP_CPU_DIFFICULTY_PROFILES[cpuDifficulty];
     const alternateDifficulty: PvpCpuDifficulty =
       cpuDifficulty === 'BEGINNER' ? 'COMPETITOR' : 'BEGINNER';
@@ -278,6 +297,19 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                   <span>{localPlayer.credits}</span>
                 </span>
               )}
+            {!isCpuTraining && (
+              <SciFiButton
+                size="sm"
+                tone={showNetDiagnostics ? 'mint' : 'amber'}
+                onClick={() => setShowNetDiagnostics((prev) => !prev)}
+                aria-label="Mostrar u ocultar diagnóstico de red PvP (F3)"
+                title="Diagnóstico de red en tiempo real (F3)"
+                data-testid="pvp-net-diag-toggle-btn"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Red</span>
+              </SciFiButton>
+            )}
             {onOpenHudEditor && (
               <SciFiButton
                 size="sm"
@@ -322,6 +354,25 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
             </SciFiButton>
           </div>
         </header>
+
+        {/* Panel opcional de diagnóstico de red en tiempo real (solo PVP Online, oculto por defecto) */}
+        {!isCpuTraining && (
+          <PvpNetworkDiagnosticsPanel
+            open={showNetDiagnostics}
+            onClose={() => setShowNetDiagnostics(false)}
+          />
+        )}
+
+        {/* Aviso no bloqueante durante reconexión automática ante microcorte */}
+        {!isCpuTraining && pvpSession.connectionState === 'RECONNECTING' && (
+          <div
+            className="pointer-events-none fixed top-14 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3.5 py-1.5 rounded-lg border border-amber-400/70 bg-amber-950/90 backdrop-blur-md text-xs font-mono-tabular font-bold text-amber-100 shadow-lg"
+            data-testid="pvp-reconnecting-banner"
+          >
+            <WifiOff className="w-3.5 h-3.5 text-amber-300 animate-pulse" />
+            <span>Reconectando con la arena PvP...</span>
+          </div>
+        )}
 
         {/* Barra compacta de Casco/Escudo con posición y escala personalizable desde Editor HUD */}
         {localPlayer &&

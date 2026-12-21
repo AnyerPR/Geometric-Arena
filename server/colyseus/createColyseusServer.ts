@@ -25,8 +25,16 @@ export interface ColyseusServerBundle {
 export function createColyseusServer(
   options: CreateColyseusServerOptions
 ): ColyseusServerBundle {
+  // Desactivar el algoritmo de Nagle (TCP_NODELAY) para eliminar retrasos de 40-200 ms
+  // al enviar paquetes pequeños de estado/entrada en tiempo real.
+  options.httpServer.on('connection', (socket) => {
+    socket.setNoDelay(true);
+  });
+
+  // Desactivar perMessageDeflate evita compresión zlib por paquete (CPU y jitter en Render)
   const transport = new WebSocketTransport({
     server: options.httpServer,
+    perMessageDeflate: false,
   });
 
   const gameServer = new Server({

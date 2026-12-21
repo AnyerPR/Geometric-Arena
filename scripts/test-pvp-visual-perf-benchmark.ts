@@ -101,7 +101,8 @@ async function runBenchmarkSuite(): Promise<void> {
     'OnlineAudioController',
     'TANK_AUDIO_ASSETS',
     'ARENA_CONFIG',
-    'predictAndReconcileLocalPvpShip',
+    'PvpLocalReconciler',
+    'PvpRemoteInterpolationBuffer',
     'stepOnlineProjectileVisual',
   ];
   for (const sym of requiredSceneImports) {

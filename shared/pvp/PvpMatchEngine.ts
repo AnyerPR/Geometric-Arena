@@ -182,6 +182,9 @@ export interface PvpEngineInputState {
   firing: boolean;
   fireCooldownMs: number;
   forfeited: boolean;
+  timeSinceLastInputMs: number;
+  staleInputsDiscarded: number;
+  inputTimeoutStops: number;
 }
 
 export interface PvpEngineTelemetry {
@@ -197,6 +200,8 @@ export interface PvpEngineTelemetry {
   readonly stickyDetonationsCount: number;
   readonly blockCollisionsBlocked: number;
   readonly projectileBlockHits: number;
+  readonly staleInputsDiscarded: number;
+  readonly inputTimeoutStops: number;
 }
 
 export interface PvpMatchEngineCallbacks {
@@ -204,6 +209,11 @@ export interface PvpMatchEngineCallbacks {
   readonly onMatchEnd?: (
     reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT'
   ) => void;
+  /**
+   * Si > 0, detiene automáticamente el movimiento/disparo residual de un jugador
+   * tras pasar tantos ms sin recibir entradas válidas (protección anti-atasco en PVP Online).
+   */
+  readonly inputTimeoutMs?: number;
 }
 
 /**
@@ -237,6 +247,7 @@ export class PvpMatchEngine {
   private readonly onMatchEnd: (
     reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT'
   ) => void;
+  private readonly inputTimeoutMs: number;
 
   private projectileCounter = 0;
   private meteoriteCounter = 0;
@@ -280,6 +291,12 @@ export class PvpMatchEngine {
     this.matchId = matchId;
     this.onCombatEvent = callbacks.onCombatEvent ?? (() => {});
     this.onMatchEnd = callbacks.onMatchEnd ?? (() => {});
+    this.inputTimeoutMs =
+      typeof callbacks.inputTimeoutMs === 'number' &&
+      Number.isFinite(callbacks.inputTimeoutMs) &&
+      callbacks.inputTimeoutMs > 0
+        ? callbacks.inputTimeoutMs
+        : 0;
   }
 
   public addParticipant(options: {
@@ -360,6 +377,9 @@ export class PvpMatchEngine {
       firing: false,
       fireCooldownMs: 0,
       forfeited: false,
+      timeSinceLastInputMs: 0,
+      staleInputsDiscarded: 0,
+      inputTimeoutStops: 0,
     });
 
     return ship;
@@ -429,17 +449,65 @@ export class PvpMatchEngine {
   public setParticipantInput(
     sessionId: string,
     input: PvpClientInputMessage
-  ): void {
+  ): boolean {
     const runtime = this.inputs.get(sessionId);
-    if (!runtime) return;
-    if (input.seq > 0 && input.seq < runtime.seq) return;
-    runtime.seq = Math.max(runtime.seq, Math.floor(input.seq));
-    runtime.moveX = Number.isFinite(input.moveX) ? clamp(input.moveX, -1, 1) : 0;
-    runtime.moveY = Number.isFinite(input.moveY) ? clamp(input.moveY, -1, 1) : 0;
+    if (!runtime) return false;
+    const incomingSeq = Number.isFinite(input.seq)
+      ? Math.max(0, Math.floor(input.seq))
+      : 0;
+    // Rechazar estrictamente paquetes desordenados, duplicados o sin secuencia
+    // una vez que el cliente comenzó a enviar entradas secuenciadas.
+    if (runtime.seq > 0 && incomingSeq <= runtime.seq) {
+      runtime.staleInputsDiscarded += 1;
+      return false;
+    }
+    if (incomingSeq > 0) {
+      runtime.seq = incomingSeq;
+    }
+    const rawMoveX = Number.isFinite(input.moveX) ? clamp(input.moveX, -1, 1) : 0;
+    const rawMoveY = Number.isFinite(input.moveY) ? clamp(input.moveY, -1, 1) : 0;
+    runtime.moveX = Math.abs(rawMoveX) < 0.05 ? 0 : rawMoveX;
+    runtime.moveY = Math.abs(rawMoveY) < 0.05 ? 0 : rawMoveY;
     runtime.aimAngle = Number.isFinite(input.aimAngle)
       ? normalizeAngleRad(input.aimAngle)
       : runtime.aimAngle;
     runtime.firing = input.firing === true;
+    runtime.timeSinceLastInputMs = 0;
+    return true;
+  }
+
+  /**
+   * Detiene inmediatamente movimiento y disparo residual de un jugador (desconexión,
+   * reconexión o cambio de fase) sin retroceder `seq`, de modo que paquetes viejos
+   * todavía en tránsito sigan siendo rechazados.
+   */
+  public clearParticipantInput(sessionId: string): void {
+    const runtime = this.inputs.get(sessionId);
+    if (!runtime) return;
+    runtime.moveX = 0;
+    runtime.moveY = 0;
+    runtime.firing = false;
+    runtime.timeSinceLastInputMs = 0;
+  }
+
+  public getInputDiagnostics(sessionId?: string): {
+    readonly staleInputsDiscarded: number;
+    readonly inputTimeoutStops: number;
+  } {
+    if (sessionId) {
+      const rt = this.inputs.get(sessionId);
+      return {
+        staleInputsDiscarded: rt?.staleInputsDiscarded ?? 0,
+        inputTimeoutStops: rt?.inputTimeoutStops ?? 0,
+      };
+    }
+    let staleInputsDiscarded = 0;
+    let inputTimeoutStops = 0;
+    this.inputs.forEach((rt) => {
+      staleInputsDiscarded += rt.staleInputsDiscarded;
+      inputTimeoutStops += rt.inputTimeoutStops;
+    });
+    return { staleInputsDiscarded, inputTimeoutStops };
   }
 
   public selectAmmo(sessionId: string, ammoType: PvpAmmoType): boolean {
@@ -465,6 +533,17 @@ export class PvpMatchEngine {
     const runtime = this.inputs.get(sessionId);
     if (!ship || !runtime || !ship.alive || ship.inSafeZone) return false;
     if (ship.dashCooldownRemainingMs > 0) return false;
+
+    if (
+      hint &&
+      typeof hint.seq === 'number' &&
+      Number.isFinite(hint.seq) &&
+      runtime.seq > 0 &&
+      Math.floor(hint.seq) < runtime.seq
+    ) {
+      runtime.staleInputsDiscarded += 1;
+      return false;
+    }
 
     const hintMoveX =
       hint && typeof hint.moveX === 'number' && Number.isFinite(hint.moveX)
@@ -524,6 +603,20 @@ export class PvpMatchEngine {
       return false;
     }
 
+    // Rechazar paquetes ABILITY atrasados (seq < runtime.seq) para evitar impulsos involuntarios tras detenerse
+    if (
+      hint &&
+      typeof hint.seq === 'number' &&
+      Number.isFinite(hint.seq) &&
+      runtime.seq > 0 &&
+      Math.floor(hint.seq) < runtime.seq
+    ) {
+      runtime.staleInputsDiscarded += 1;
+      return false;
+    }
+
+    let impulseMoveX = runtime.moveX;
+    let impulseMoveY = runtime.moveY;
     if (hint) {
       if (typeof hint.aimAngle === 'number' && Number.isFinite(hint.aimAngle)) {
         const normalizedAim = normalizeAngleRad(hint.aimAngle);
@@ -531,10 +624,10 @@ export class PvpMatchEngine {
         ship.aimAngle = normalizedAim;
       }
       if (typeof hint.moveX === 'number' && Number.isFinite(hint.moveX)) {
-        runtime.moveX = clamp(hint.moveX, -1, 1);
+        impulseMoveX = clamp(hint.moveX, -1, 1);
       }
       if (typeof hint.moveY === 'number' && Number.isFinite(hint.moveY)) {
-        runtime.moveY = clamp(hint.moveY, -1, 1);
+        impulseMoveY = clamp(hint.moveY, -1, 1);
       }
     }
 
@@ -547,9 +640,9 @@ export class PvpMatchEngine {
     ship.kineticHitApplied = false;
 
     if (spec.kind === 'KINETIC_IMPULSE') {
-      const hasMove = Math.hypot(runtime.moveX, runtime.moveY) > 0.1;
-      const dirX = hasMove ? runtime.moveX : Math.cos(ship.aimAngle);
-      const dirY = hasMove ? runtime.moveY : Math.sin(ship.aimAngle);
+      const hasMove = Math.hypot(impulseMoveX, impulseMoveY) > 0.1;
+      const dirX = hasMove ? impulseMoveX : Math.cos(ship.aimAngle);
+      const dirY = hasMove ? impulseMoveY : Math.sin(ship.aimAngle);
       const mag = Math.hypot(dirX, dirY) || 1;
       const nx = dirX / mag;
       const ny = dirY / mag;
@@ -596,10 +689,22 @@ export class PvpMatchEngine {
     if (!ship || !ship.alive || ship.inSafeZone) return false;
     if (ship.laserCooldownRemainingMs > 0) return false;
 
-    if (hint && typeof hint.aimAngle === 'number' && Number.isFinite(hint.aimAngle)) {
+    const runtime = this.inputs.get(sessionId);
+    const hintIsFresh =
+      !hint ||
+      !runtime ||
+      hint.seq === undefined ||
+      !Number.isFinite(hint.seq) ||
+      Math.floor(hint.seq) >= runtime.seq;
+
+    if (
+      hint &&
+      hintIsFresh &&
+      typeof hint.aimAngle === 'number' &&
+      Number.isFinite(hint.aimAngle)
+    ) {
       const normalizedAim = normalizeAngleRad(hint.aimAngle);
       ship.aimAngle = normalizedAim;
-      const runtime = this.inputs.get(sessionId);
       if (runtime) {
         runtime.aimAngle = normalizedAim;
       }
@@ -820,6 +925,7 @@ export class PvpMatchEngine {
   }
 
   public getTelemetry(): PvpEngineTelemetry {
+    const inputDiag = this.getInputDiagnostics();
     return {
       shotsFiredBySession: { ...this.shotsFiredBySession },
       hitsLandedBySession: { ...this.hitsLandedBySession },
@@ -833,7 +939,23 @@ export class PvpMatchEngine {
       stickyDetonationsCount: this.stickyDetonationsCount,
       blockCollisionsBlocked: this.blockCollisionsBlocked,
       projectileBlockHits: this.projectileBlockHits,
+      staleInputsDiscarded: inputDiag.staleInputsDiscarded,
+      inputTimeoutStops: inputDiag.inputTimeoutStops,
     };
+  }
+
+  private applyInputWatchdog(runtime: PvpEngineInputState, deltaMs: number): void {
+    if (this.inputTimeoutMs <= 0) return;
+    runtime.timeSinceLastInputMs += deltaMs;
+    if (
+      runtime.timeSinceLastInputMs >= this.inputTimeoutMs &&
+      (runtime.moveX !== 0 || runtime.moveY !== 0 || runtime.firing)
+    ) {
+      runtime.moveX = 0;
+      runtime.moveY = 0;
+      runtime.firing = false;
+      runtime.inputTimeoutStops += 1;
+    }
   }
 
   private mapShopItemToUpgradeKey(
@@ -888,6 +1010,7 @@ export class PvpMatchEngine {
     this.ships.forEach((ship) => {
       const runtime = this.inputs.get(ship.sessionId);
       if (!runtime) return;
+      this.applyInputWatchdog(runtime, deltaMs);
 
       const zone = PVP_SAFE_ZONES[ship.slotIndex];
       const stepped = stepTankMovement(
@@ -977,7 +1100,10 @@ export class PvpMatchEngine {
       const rt = this.inputs.get(ship.sessionId);
       if (rt) {
         rt.fireCooldownMs = 0;
+        rt.moveX = 0;
+        rt.moveY = 0;
         rt.firing = false;
+        rt.timeSinceLastInputMs = 0;
       }
     });
 
@@ -1022,6 +1148,14 @@ export class PvpMatchEngine {
       ship.kineticBurstRemainingMs = 0;
       ship.kineticHitApplied = false;
 
+      const rt = this.inputs.get(ship.sessionId);
+      if (rt) {
+        rt.moveX = 0;
+        rt.moveY = 0;
+        rt.firing = false;
+        rt.timeSinceLastInputMs = 0;
+      }
+
       this.onCombatEvent({
         kind: 'ROUND_RESUME',
         x: ship.x,
@@ -1041,6 +1175,7 @@ export class PvpMatchEngine {
       const ship = shipsList[i];
       const runtime = this.inputs.get(ship.sessionId);
       if (!runtime) continue;
+      this.applyInputWatchdog(runtime, deltaMs);
 
       if (runtime.fireCooldownMs > 0) {
         runtime.fireCooldownMs = Math.max(0, runtime.fireCooldownMs - deltaMs);

@@ -5,6 +5,7 @@ import {
   PVP_CLIENT_MESSAGES,
   PVP_ECONOMY_CONFIG,
   PVP_MATCH_DURATION_MS,
+  PVP_NETWORK_CONFIG,
   PVP_PLAYER_BASE_SHIELD,
   PVP_PREMATCH_COUNTDOWN_MS,
   PVP_ROOM_NAME,
@@ -16,6 +17,7 @@ import {
   type PvpCombatEventPayload,
   type PvpMatchResultPayload,
   type PvpPhase,
+  type PvpPongMessage,
   type PvpShopItemId,
   type PvpShopPurchaseResult,
   type PvpTankAbilityKind,
@@ -25,7 +27,49 @@ import {
 import { accountClient } from './AccountClient';
 import { resolveColyseusEndpoints } from './ColyseusClient';
 
-export type PvpConnectionState = 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'ERROR';
+export type PvpConnectionState =
+  | 'IDLE'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'ERROR';
+
+export type PvpConnectionQuality =
+  | 'EXCELLENT'
+  | 'GOOD'
+  | 'FAIR'
+  | 'POOR'
+  | 'OFFLINE';
+
+export interface PvpNetworkDiagnosticsSnapshot {
+  readonly connectionState: PvpConnectionState;
+  readonly quality: PvpConnectionQuality;
+  readonly pingMs: number;
+  readonly minPingMs: number;
+  readonly maxPingMs: number;
+  readonly jitterMs: number;
+  readonly serverTickHz: number;
+  readonly stateReceiveHz: number;
+  readonly staleInputsDiscarded: number;
+  readonly inputTimeoutStops: number;
+  readonly positionCorrections: number;
+  readonly hardSnaps: number;
+  readonly lastCorrectionPx: number;
+  readonly pendingInputsCount: number;
+  readonly remoteInterpDelayMs: number;
+  readonly disconnectCount: number;
+  readonly reconnectCount: number;
+  readonly clientFps: number;
+}
+
+export interface PvpSceneTelemetryReport {
+  readonly fps: number;
+  readonly positionCorrections: number;
+  readonly hardSnaps: number;
+  readonly lastCorrectionPx: number;
+  readonly pendingInputsCount: number;
+  readonly remoteInterpDelayMs: number;
+}
 
 export interface PvpPlayerSnapshot {
   readonly sessionId: string;
@@ -93,6 +137,8 @@ export interface PvpSessionSnapshot {
 
 type PvpSnapshotListener = (snapshot: PvpSessionSnapshot) => void;
 type PvpCombatEventListener = (event: PvpCombatEventPayload) => void;
+type PvpDiagnosticsListener = (diag: PvpNetworkDiagnosticsSnapshot) => void;
+type PvpReconnectListener = () => void;
 
 interface RawPvpPlayer {
   sessionId?: string;
@@ -185,6 +231,41 @@ function createInitialPvpSnapshot(): PvpSessionSnapshot {
   };
 }
 
+function createInitialDiagnosticsSnapshot(): PvpNetworkDiagnosticsSnapshot {
+  return {
+    connectionState: 'IDLE',
+    quality: 'OFFLINE',
+    pingMs: 0,
+    minPingMs: 0,
+    maxPingMs: 0,
+    jitterMs: 0,
+    serverTickHz: 0,
+    stateReceiveHz: 0,
+    staleInputsDiscarded: 0,
+    inputTimeoutStops: 0,
+    positionCorrections: 0,
+    hardSnaps: 0,
+    lastCorrectionPx: 0,
+    pendingInputsCount: 0,
+    remoteInterpDelayMs: 64,
+    disconnectCount: 0,
+    reconnectCount: 0,
+    clientFps: 0,
+  };
+}
+
+function resolveConnectionQuality(
+  state: PvpConnectionState,
+  pingMs: number,
+  jitterMs: number
+): PvpConnectionQuality {
+  if (state !== 'CONNECTED') return 'OFFLINE';
+  if (pingMs <= 60 && jitterMs <= 15) return 'EXCELLENT';
+  if (pingMs <= 110 && jitterMs <= 30) return 'GOOD';
+  if (pingMs <= 175 && jitterMs <= 55) return 'FAIR';
+  return 'POOR';
+}
+
 function parsePhase(raw: unknown): PvpPhase {
   if (
     raw === 'MATCHMAKING' ||
@@ -268,22 +349,61 @@ function mapPvpErrorToSpanish(err: unknown): string {
 }
 
 const ONLINE_HUD_EMIT_INTERVAL_MS = 95;
+const DIAGNOSTICS_EMIT_INTERVAL_MS = 350;
+const RECONNECT_BACKOFF_MS = [400, 900, 1600] as const;
 
 export class PvpClientService {
   private snapshot: PvpSessionSnapshot = createInitialPvpSnapshot();
+  private diagnostics: PvpNetworkDiagnosticsSnapshot =
+    createInitialDiagnosticsSnapshot();
   private readonly listeners = new Set<PvpSnapshotListener>();
   private readonly combatEventListeners = new Set<PvpCombatEventListener>();
+  private readonly diagnosticsListeners = new Set<PvpDiagnosticsListener>();
+  private readonly reconnectListeners = new Set<PvpReconnectListener>();
+
+  private activeClient: Client | null = null;
   private activeRoom: Room | null = null;
+  private lastReconnectionToken = '';
+  private reconnectingInFlight = false;
   private refreshedMatchIds = new Set<string>();
   private leavingIntentionally = false;
+
   private lastHudEmitAtMs = 0;
   private lastUrgentSignature = '';
   private lastHudSignature = '';
   private hudEmitCount = 0;
   private rawStatePatchCount = 0;
 
+  // Diagnóstico de red en tiempo real (RTT, Jitter RFC 3550, Hz de recepción)
+  private pingIntervalId: ReturnType<typeof setInterval> | null = null;
+  private lastDiagEmitAtMs = 0;
+  private hasPingSample = false;
+  private lastRawPingMs = 0;
+  private smoothedPingMs = 0;
+  private minPingMs = 0;
+  private maxPingMs = 0;
+  private jitterMs = 0;
+  private serverTickHz = 0;
+  private staleInputsDiscarded = 0;
+  private inputTimeoutStops = 0;
+  private disconnectCount = 0;
+  private reconnectCount = 0;
+  private readonly stateReceiveTimestamps: number[] = [];
+  private sceneTelemetry: PvpSceneTelemetryReport = {
+    fps: 0,
+    positionCorrections: 0,
+    hardSnaps: 0,
+    lastCorrectionPx: 0,
+    pendingInputsCount: 0,
+    remoteInterpDelayMs: 64,
+  };
+
   public getSnapshot(): PvpSessionSnapshot {
     return this.snapshot;
+  }
+
+  public getDiagnostics(): PvpNetworkDiagnosticsSnapshot {
+    return this.diagnostics;
   }
 
   public getActiveRoom(): Room | null {
@@ -313,6 +433,167 @@ export class PvpClientService {
     };
   }
 
+  public subscribeDiagnostics(listener: PvpDiagnosticsListener): () => void {
+    this.diagnosticsListeners.add(listener);
+    this.refreshDiagnostics(true);
+    listener(this.diagnostics);
+    return () => {
+      this.diagnosticsListeners.delete(listener);
+    };
+  }
+
+  public subscribeReconnect(listener: PvpReconnectListener): () => void {
+    this.reconnectListeners.add(listener);
+    return () => {
+      this.reconnectListeners.delete(listener);
+    };
+  }
+
+  public reportSceneTelemetry(report: PvpSceneTelemetryReport): void {
+    this.sceneTelemetry = report;
+    this.refreshDiagnostics(false);
+  }
+
+  private nowMs(): number {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+
+  private computeStateReceiveHz(nowMs: number): number {
+    const cutoff = nowMs - 1000;
+    while (
+      this.stateReceiveTimestamps.length > 0 &&
+      this.stateReceiveTimestamps[0] < cutoff
+    ) {
+      this.stateReceiveTimestamps.shift();
+    }
+    return this.stateReceiveTimestamps.length;
+  }
+
+  private refreshDiagnostics(forceEmit: boolean): void {
+    const now = this.nowMs();
+    const stateReceiveHz = this.computeStateReceiveHz(now);
+    const pingRounded = Math.round(this.smoothedPingMs);
+    const jitterRounded = Math.round(this.jitterMs * 10) / 10;
+
+    this.diagnostics = {
+      connectionState: this.snapshot.connectionState,
+      quality: resolveConnectionQuality(
+        this.snapshot.connectionState,
+        pingRounded,
+        jitterRounded
+      ),
+      pingMs: pingRounded,
+      minPingMs: Math.round(this.minPingMs),
+      maxPingMs: Math.round(this.maxPingMs),
+      jitterMs: jitterRounded,
+      serverTickHz: this.serverTickHz,
+      stateReceiveHz,
+      staleInputsDiscarded: this.staleInputsDiscarded,
+      inputTimeoutStops: this.inputTimeoutStops,
+      positionCorrections: this.sceneTelemetry.positionCorrections,
+      hardSnaps: this.sceneTelemetry.hardSnaps,
+      lastCorrectionPx: this.sceneTelemetry.lastCorrectionPx,
+      pendingInputsCount: this.sceneTelemetry.pendingInputsCount,
+      remoteInterpDelayMs: this.sceneTelemetry.remoteInterpDelayMs,
+      disconnectCount: this.disconnectCount,
+      reconnectCount: this.reconnectCount,
+      clientFps: Math.round(this.sceneTelemetry.fps),
+    };
+
+    if (this.diagnosticsListeners.size === 0) return;
+    if (!forceEmit && now - this.lastDiagEmitAtMs < DIAGNOSTICS_EMIT_INTERVAL_MS) {
+      return;
+    }
+    this.lastDiagEmitAtMs = now;
+    this.diagnosticsListeners.forEach((listener) => {
+      try {
+        listener(this.diagnostics);
+      } catch {
+        // Ignorar errores de suscriptores de diagnóstico
+      }
+    });
+  }
+
+  private resetNetworkMetrics(): void {
+    this.hasPingSample = false;
+    this.lastRawPingMs = 0;
+    this.smoothedPingMs = 0;
+    this.minPingMs = 0;
+    this.maxPingMs = 0;
+    this.jitterMs = 0;
+    this.serverTickHz = 0;
+    this.staleInputsDiscarded = 0;
+    this.inputTimeoutStops = 0;
+    this.disconnectCount = 0;
+    this.reconnectCount = 0;
+    this.stateReceiveTimestamps.length = 0;
+    this.sceneTelemetry = {
+      fps: 0,
+      positionCorrections: 0,
+      hardSnaps: 0,
+      lastCorrectionPx: 0,
+      pendingInputsCount: 0,
+      remoteInterpDelayMs: 64,
+    };
+    this.diagnostics = createInitialDiagnosticsSnapshot();
+  }
+
+  private stopPingProbe(): void {
+    if (this.pingIntervalId !== null) {
+      clearInterval(this.pingIntervalId);
+      this.pingIntervalId = null;
+    }
+  }
+
+  private startPingProbe(): void {
+    this.stopPingProbe();
+    const sendPing = () => {
+      if (!this.activeRoom) return;
+      try {
+        this.activeRoom.send(PVP_CLIENT_MESSAGES.PING, {
+          clientTimeMs: this.nowMs(),
+        });
+      } catch {
+        // Ignorar si el socket se está cerrando
+      }
+    };
+    sendPing();
+    this.pingIntervalId = setInterval(
+      sendPing,
+      PVP_NETWORK_CONFIG.pingIntervalMs
+    );
+  }
+
+  private handlePong(payload: PvpPongMessage): void {
+    if (!payload || typeof payload.clientTimeMs !== 'number') return;
+    const rawRtt = Math.max(0, Math.min(5000, this.nowMs() - payload.clientTimeMs));
+    if (!this.hasPingSample) {
+      this.hasPingSample = true;
+      this.smoothedPingMs = rawRtt;
+      this.minPingMs = rawRtt;
+      this.maxPingMs = rawRtt;
+      this.jitterMs = 0;
+    } else {
+      // RFC 3550 smoothed jitter estimator: J = J + (|D| - J) / 16
+      const delta = Math.abs(rawRtt - this.lastRawPingMs);
+      this.jitterMs += (delta - this.jitterMs) / 4;
+      this.smoothedPingMs = this.smoothedPingMs * 0.72 + rawRtt * 0.28;
+      if (rawRtt < this.minPingMs) this.minPingMs = rawRtt;
+      if (rawRtt > this.maxPingMs) this.maxPingMs = rawRtt;
+    }
+    this.lastRawPingMs = rawRtt;
+    if (Number.isFinite(payload.serverTickHz)) {
+      this.serverTickHz = payload.serverTickHz;
+    }
+    if (Number.isFinite(payload.staleInputsDiscarded)) {
+      this.staleInputsDiscarded = payload.staleInputsDiscarded;
+    }
+    if (Number.isFinite(payload.inputTimeoutStops)) {
+      this.inputTimeoutStops = payload.inputTimeoutStops;
+    }
+    this.refreshDiagnostics(true);
+  }
+
   private updateSnapshot(partial: Partial<PvpSessionSnapshot>): void {
     this.hudEmitCount += 1;
     this.snapshot = { ...this.snapshot, ...partial };
@@ -323,17 +604,350 @@ export class PvpClientService {
         // Ignorar errores de suscriptores individuales
       }
     });
+    if (partial.connectionState !== undefined) {
+      this.refreshDiagnostics(true);
+    }
+  }
+
+  private bindRoomHandlers(room: Room): void {
+    this.activeRoom = room;
+    this.lastReconnectionToken = room.reconnectionToken || this.lastReconnectionToken;
+
+    const syncFromState = (rawState: unknown, forceImmediate = false): void => {
+      if (!rawState || typeof rawState !== 'object') return;
+      const nowMs = this.nowMs();
+      this.rawStatePatchCount += 1;
+      this.stateReceiveTimestamps.push(nowMs);
+      if (this.stateReceiveTimestamps.length > 90) {
+        this.stateReceiveTimestamps.splice(
+          0,
+          this.stateReceiveTimestamps.length - 90
+        );
+      }
+
+      const st = rawState as RawPvpRoomState;
+      const phase = parsePhase(st.phase);
+      const matchId = st.matchId || this.snapshot.matchId;
+      const roundNumber = Number(st.roundNumber ?? 1);
+      const remainingTimeMs = Number(st.remainingTimeMs ?? PVP_MATCH_DURATION_MS);
+      const countdownRemainingMs = Number(
+        st.countdownRemainingMs ?? PVP_PREMATCH_COUNTDOWN_MS
+      );
+      const pauseRemainingMs = Number(st.pauseRemainingMs ?? 0);
+      const outcomeType = parseOutcomeType(st.outcomeType);
+      const winnerSessionId = st.winnerSessionId || '';
+      const rewardsSettled = Boolean(st.rewardsSettled);
+
+      // Construir firmas ligeras antes de clonar objetos para evitar re-renders de React a 30 Hz
+      // cuando solo cambian posiciones/velocidades (que PvpArenaScene lee directamente de room.state).
+      let urgentSig = `${phase}|${roundNumber}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
+      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
+
+      st.players?.forEach?.((p, sid) => {
+        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
+        periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
+      });
+
+      const hudSig = urgentSig + periodicExtra;
+      const urgentChanged = urgentSig !== this.lastUrgentSignature;
+      const periodicDue =
+        nowMs - this.lastHudEmitAtMs >= ONLINE_HUD_EMIT_INTERVAL_MS &&
+        hudSig !== this.lastHudSignature;
+
+      if (!forceImmediate && !urgentChanged && !periodicDue) {
+        if (phase === 'FINISHED' && rewardsSettled && matchId) {
+          this.refreshAccountProfileOnce(matchId);
+        }
+        return;
+      }
+
+      this.lastHudEmitAtMs = nowMs;
+      this.lastUrgentSignature = urgentSig;
+      this.lastHudSignature = hudSig;
+
+      const players: PvpPlayerSnapshot[] = [];
+      st.players?.forEach?.((p, sid) => {
+        players.push({
+          sessionId: p.sessionId || sid,
+          accountId: p.accountId || '',
+          isAuthenticated: Boolean(p.isAuthenticated),
+          name: p.name || 'Piloto',
+          slotIndex: Number(p.slotIndex ?? 0),
+          connected: p.connected !== false,
+          hp: Math.max(0, Math.round(Number(p.hp ?? 0))),
+          maxHp: Math.max(1, Math.round(Number(p.maxHp ?? 120))),
+          shield: Math.max(0, Math.round(Number(p.shield ?? 0))),
+          maxShield: Math.max(
+            0,
+            Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))
+          ),
+          alive: p.alive !== false,
+          inSafeZone: Boolean(p.inSafeZone),
+          respawnRemainingMs: Number(p.respawnRemainingMs ?? 0),
+          spawnShieldRemainingMs: Number(p.spawnShieldRemainingMs ?? 0),
+          dashCooldownRemainingMs: Number(p.dashCooldownRemainingMs ?? 0),
+          dashBurstRemainingMs: Number(p.dashBurstRemainingMs ?? 0),
+          laserCooldownRemainingMs: Number(p.laserCooldownRemainingMs ?? 0),
+          laserActiveRemainingMs: Number(p.laserActiveRemainingMs ?? 0),
+          parryWindowRemainingMs: Number(p.parryWindowRemainingMs ?? 0),
+          abilityKind: parseAbilityKind(p.abilityKind),
+          abilityActiveRemainingMs: Number(p.abilityActiveRemainingMs ?? 0),
+          abilityCooldownRemainingMs: Number(p.abilityCooldownRemainingMs ?? 0),
+          abilityShieldHp: Math.max(0, Math.round(Number(p.abilityShieldHp ?? 0))),
+          abilityShieldMaxHp: Math.max(
+            0,
+            Math.round(Number(p.abilityShieldMaxHp ?? 0))
+          ),
+          kills: Number(p.kills ?? 0),
+          deaths: Number(p.deaths ?? 0),
+          parriesCount: Number(p.parriesCount ?? 0),
+          credits: Number(p.credits ?? PVP_ECONOMY_CONFIG.startingCredits),
+          activeTankId: parseTankId(p.activeTankId),
+          pendingTankId: parseTankId(p.pendingTankId),
+          ownedTanks: parseOwnedTanks(p.ownedTanksCsv),
+          selectedAmmo: parseAmmo(p.selectedAmmo),
+          ammoReserves: {
+            RICOCHET: Number(p.ammoRicochet ?? 0),
+            AREA: Number(p.ammoArea ?? 0),
+            STICKY: Number(p.ammoSticky ?? 0),
+          },
+          upgrades: {
+            hull: Number(p.upgHull ?? INITIAL_PVP_UPGRADE_TIERS.hull),
+            mobility: Number(p.upgMobility ?? INITIAL_PVP_UPGRADE_TIERS.mobility),
+            damage: Number(p.upgDamage ?? INITIAL_PVP_UPGRADE_TIERS.damage),
+            fireRate: Number(p.upgFireRate ?? INITIAL_PVP_UPGRADE_TIERS.fireRate),
+            shield: Number(p.upgShield ?? INITIAL_PVP_UPGRADE_TIERS.shield),
+            parry: Number(p.upgParry ?? INITIAL_PVP_UPGRADE_TIERS.parry),
+            laser: Number(p.upgLaser ?? INITIAL_PVP_UPGRADE_TIERS.laser),
+            cooldown: Number(p.upgCooldown ?? INITIAL_PVP_UPGRADE_TIERS.cooldown),
+            shieldEff: Number(
+              p.upgShieldEff ?? INITIAL_PVP_UPGRADE_TIERS.shieldEff
+            ),
+          },
+        });
+      });
+      players.sort((a, b) => a.slotIndex - b.slotIndex);
+
+      this.updateSnapshot({
+        phase,
+        matchId,
+        targetKills: Number(st.targetKills ?? PVP_TARGET_KILLS),
+        roundNumber,
+        matchDurationMs: Number(st.matchDurationMs ?? PVP_MATCH_DURATION_MS),
+        remainingTimeMs,
+        countdownRemainingMs,
+        pauseRemainingMs,
+        lastEliminatedSessionId: st.lastEliminatedSessionId || '',
+        lastKillerSessionId: st.lastKillerSessionId || '',
+        outcomeType,
+        winnerSessionId,
+        rewardsSettled,
+        players,
+        shopFeedback: phase === 'IN_GAME' ? null : this.snapshot.shopFeedback,
+      });
+
+      if (phase === 'FINISHED' && rewardsSettled && matchId) {
+        this.refreshAccountProfileOnce(matchId);
+      }
+    };
+
+    room.onStateChange((state) => {
+      syncFromState(state, false);
+    });
+
+    if (room.state) {
+      syncFromState(room.state, true);
+    }
+
+    room.onMessage(
+      PVP_SERVER_MESSAGES.COMBAT_EVENT,
+      (payload: PvpCombatEventPayload) => {
+        this.combatEventListeners.forEach((listener) => {
+          try {
+            listener(payload);
+          } catch {
+            // Ignorar errores de suscriptores de VFX
+          }
+        });
+      }
+    );
+
+    room.onMessage(
+      PVP_SERVER_MESSAGES.SHOP_FEEDBACK,
+      (payload: PvpShopPurchaseResult) => {
+        this.updateSnapshot({ shopFeedback: payload });
+      }
+    );
+
+    room.onMessage(
+      PVP_SERVER_MESSAGES.MATCH_RESULT,
+      (payload: PvpMatchResultPayload) => {
+        this.updateSnapshot({
+          phase: 'FINISHED',
+          matchId: payload.matchId,
+          outcomeType: payload.outcomeType,
+          winnerSessionId: payload.winnerSessionId,
+          rewardsSettled: true,
+          matchResult: payload,
+        });
+        this.refreshAccountProfileOnce(payload.matchId);
+      }
+    );
+
+    room.onMessage(PVP_SERVER_MESSAGES.PONG, (payload: PvpPongMessage) => {
+      this.handlePong(payload);
+    });
+
+    room.onDrop((_code) => {
+      if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') {
+        return;
+      }
+      this.disconnectCount += 1;
+      this.stopPingProbe();
+      this.updateSnapshot({
+        connectionState: 'RECONNECTING',
+        errorMessage: null,
+      });
+    });
+
+    room.onReconnect(() => {
+      if (this.leavingIntentionally) return;
+      this.reconnectCount += 1;
+      this.lastReconnectionToken =
+        room.reconnectionToken || this.lastReconnectionToken;
+      this.lastUrgentSignature = '';
+      this.lastHudSignature = '';
+      this.startPingProbe();
+      this.updateSnapshot({
+        connectionState: 'CONNECTED',
+        roomId: room.roomId,
+        localSessionId: room.sessionId,
+        errorMessage: null,
+      });
+      this.reconnectListeners.forEach((listener) => {
+        try {
+          listener();
+        } catch {
+          // Ignorar errores en listeners de reconexión
+        }
+      });
+    });
+
+    room.onLeave((code) => {
+      if (this.activeRoom === room) {
+        this.activeRoom = null;
+      }
+      this.stopPingProbe();
+
+      if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') {
+        return;
+      }
+
+      // Si onDrop no llegó a contar esta caída (corte sin intento nativo), contabilizarla
+      if (this.snapshot.connectionState !== 'RECONNECTING') {
+        this.disconnectCount += 1;
+      }
+
+      const canFallbackReconnect =
+        code !== 1000 &&
+        this.snapshot.connectionState !== 'RECONNECTING' &&
+        Boolean(this.lastReconnectionToken) &&
+        Boolean(this.activeClient) &&
+        (this.snapshot.phase === 'IN_GAME' ||
+          this.snapshot.phase === 'ROUND_PAUSE' ||
+          this.snapshot.phase === 'COUNTDOWN');
+
+      if (canFallbackReconnect && !this.reconnectingInFlight) {
+        void this.attemptAutomaticReconnect();
+        return;
+      }
+
+      this.updateSnapshot({
+        connectionState: 'ERROR',
+        errorMessage:
+          code === 1000
+            ? 'La sala PvP se cerró.'
+            : 'Se perdió la conexión con la partida PvP.',
+      });
+    });
+
+    this.startPingProbe();
+  }
+
+  private async attemptAutomaticReconnect(): Promise<void> {
+    if (this.reconnectingInFlight || this.leavingIntentionally) return;
+    const client = this.activeClient;
+    const token = this.lastReconnectionToken;
+    if (!client || !token) return;
+
+    this.reconnectingInFlight = true;
+    this.updateSnapshot({
+      connectionState: 'RECONNECTING',
+      errorMessage: null,
+    });
+
+    try {
+      for (let attempt = 0; attempt < RECONNECT_BACKOFF_MS.length; attempt += 1) {
+        if (this.leavingIntentionally) return;
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, RECONNECT_BACKOFF_MS[attempt])
+        );
+        if (this.leavingIntentionally) return;
+
+        try {
+          const reconnected = await client.reconnect(token);
+          if (this.leavingIntentionally) {
+            void reconnected.leave(true);
+            return;
+          }
+          this.reconnectCount += 1;
+          this.lastUrgentSignature = '';
+          this.lastHudSignature = '';
+          this.bindRoomHandlers(reconnected);
+          this.updateSnapshot({
+            connectionState: 'CONNECTED',
+            roomId: reconnected.roomId,
+            localSessionId: reconnected.sessionId,
+            errorMessage: null,
+          });
+          this.reconnectListeners.forEach((listener) => {
+            try {
+              listener();
+            } catch {
+              // Ignorar errores en listeners de reconexión
+            }
+          });
+          return;
+        } catch {
+          // Intentar siguiente backoff dentro de la ventana de gracia del servidor
+        }
+      }
+
+      if (!this.leavingIntentionally && this.snapshot.phase !== 'FINISHED') {
+        this.updateSnapshot({
+          connectionState: 'ERROR',
+          errorMessage:
+            'No se pudo restablecer la conexión con la partida PvP tras la desconexión.',
+        });
+      }
+    } finally {
+      this.reconnectingInFlight = false;
+    }
   }
 
   public async findMatch(options?: { playerName?: string }): Promise<boolean> {
     await this.leaveMatch();
 
     this.leavingIntentionally = false;
+    this.reconnectingInFlight = false;
+    this.lastReconnectionToken = '';
     this.lastHudEmitAtMs = 0;
     this.lastUrgentSignature = '';
     this.lastHudSignature = '';
     this.hudEmitCount = 0;
     this.rawStatePatchCount = 0;
+    this.resetNetworkMetrics();
+
     this.updateSnapshot({
       ...createInitialPvpSnapshot(),
       connectionState: 'CONNECTING',
@@ -342,6 +956,8 @@ export class PvpClientService {
     try {
       const endpoints = resolveColyseusEndpoints();
       const client = new Client(endpoints.wsEndpoint);
+      this.activeClient = client;
+
       const accessToken = await accountClient.getValidAccessToken();
       const accountSnap = accountClient.getSnapshot();
       const playerName =
@@ -357,206 +973,17 @@ export class PvpClientService {
       }
 
       const room = await client.joinOrCreate(PVP_ROOM_NAME, joinOptions);
-      this.activeRoom = room;
-
       this.updateSnapshot({
         connectionState: 'CONNECTED',
         roomId: room.roomId,
         localSessionId: room.sessionId,
         errorMessage: null,
       });
-
-      const syncFromState = (rawState: unknown, forceImmediate = false): void => {
-        if (!rawState || typeof rawState !== 'object') return;
-        this.rawStatePatchCount += 1;
-        const st = rawState as RawPvpRoomState;
-        const phase = parsePhase(st.phase);
-        const matchId = st.matchId || this.snapshot.matchId;
-        const roundNumber = Number(st.roundNumber ?? 1);
-        const remainingTimeMs = Number(st.remainingTimeMs ?? PVP_MATCH_DURATION_MS);
-        const countdownRemainingMs = Number(
-          st.countdownRemainingMs ?? PVP_PREMATCH_COUNTDOWN_MS
-        );
-        const pauseRemainingMs = Number(st.pauseRemainingMs ?? 0);
-        const outcomeType = parseOutcomeType(st.outcomeType);
-        const winnerSessionId = st.winnerSessionId || '';
-        const rewardsSettled = Boolean(st.rewardsSettled);
-
-        // Construir firmas ligeras antes de clonar objetos para evitar re-renders de React a 20-30 Hz
-        // cuando solo cambian posiciones/velocidades (que PvpArenaScene lee directamente de room.state).
-        let urgentSig = `${phase}|${roundNumber}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
-        let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
-
-        st.players?.forEach?.((p, sid) => {
-          urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
-          periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
-        });
-
-        const hudSig = urgentSig + periodicExtra;
-        const nowMs =
-          typeof performance !== 'undefined' ? performance.now() : Date.now();
-        const urgentChanged = urgentSig !== this.lastUrgentSignature;
-        const periodicDue =
-          nowMs - this.lastHudEmitAtMs >= ONLINE_HUD_EMIT_INTERVAL_MS &&
-          hudSig !== this.lastHudSignature;
-
-        if (!forceImmediate && !urgentChanged && !periodicDue) {
-          if (phase === 'FINISHED' && rewardsSettled && matchId) {
-            this.refreshAccountProfileOnce(matchId);
-          }
-          return;
-        }
-
-        this.lastHudEmitAtMs = nowMs;
-        this.lastUrgentSignature = urgentSig;
-        this.lastHudSignature = hudSig;
-
-        const players: PvpPlayerSnapshot[] = [];
-        st.players?.forEach?.((p, sid) => {
-          players.push({
-            sessionId: p.sessionId || sid,
-            accountId: p.accountId || '',
-            isAuthenticated: Boolean(p.isAuthenticated),
-            name: p.name || 'Piloto',
-            slotIndex: Number(p.slotIndex ?? 0),
-            connected: p.connected !== false,
-            hp: Math.max(0, Math.round(Number(p.hp ?? 0))),
-            maxHp: Math.max(1, Math.round(Number(p.maxHp ?? 120))),
-            shield: Math.max(0, Math.round(Number(p.shield ?? 0))),
-            maxShield: Math.max(0, Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))),
-            alive: p.alive !== false,
-            inSafeZone: Boolean(p.inSafeZone),
-            respawnRemainingMs: Number(p.respawnRemainingMs ?? 0),
-            spawnShieldRemainingMs: Number(p.spawnShieldRemainingMs ?? 0),
-            dashCooldownRemainingMs: Number(p.dashCooldownRemainingMs ?? 0),
-            dashBurstRemainingMs: Number(p.dashBurstRemainingMs ?? 0),
-            laserCooldownRemainingMs: Number(p.laserCooldownRemainingMs ?? 0),
-            laserActiveRemainingMs: Number(p.laserActiveRemainingMs ?? 0),
-            parryWindowRemainingMs: Number(p.parryWindowRemainingMs ?? 0),
-            abilityKind: parseAbilityKind(p.abilityKind),
-            abilityActiveRemainingMs: Number(p.abilityActiveRemainingMs ?? 0),
-            abilityCooldownRemainingMs: Number(p.abilityCooldownRemainingMs ?? 0),
-            abilityShieldHp: Math.max(0, Math.round(Number(p.abilityShieldHp ?? 0))),
-            abilityShieldMaxHp: Math.max(
-              0,
-              Math.round(Number(p.abilityShieldMaxHp ?? 0))
-            ),
-            kills: Number(p.kills ?? 0),
-            deaths: Number(p.deaths ?? 0),
-            parriesCount: Number(p.parriesCount ?? 0),
-            credits: Number(p.credits ?? PVP_ECONOMY_CONFIG.startingCredits),
-            activeTankId: parseTankId(p.activeTankId),
-            pendingTankId: parseTankId(p.pendingTankId),
-            ownedTanks: parseOwnedTanks(p.ownedTanksCsv),
-            selectedAmmo: parseAmmo(p.selectedAmmo),
-            ammoReserves: {
-              RICOCHET: Number(p.ammoRicochet ?? 0),
-              AREA: Number(p.ammoArea ?? 0),
-              STICKY: Number(p.ammoSticky ?? 0),
-            },
-            upgrades: {
-              hull: Number(p.upgHull ?? INITIAL_PVP_UPGRADE_TIERS.hull),
-              mobility: Number(p.upgMobility ?? INITIAL_PVP_UPGRADE_TIERS.mobility),
-              damage: Number(p.upgDamage ?? INITIAL_PVP_UPGRADE_TIERS.damage),
-              fireRate: Number(p.upgFireRate ?? INITIAL_PVP_UPGRADE_TIERS.fireRate),
-              shield: Number(p.upgShield ?? INITIAL_PVP_UPGRADE_TIERS.shield),
-              parry: Number(p.upgParry ?? INITIAL_PVP_UPGRADE_TIERS.parry),
-              laser: Number(p.upgLaser ?? INITIAL_PVP_UPGRADE_TIERS.laser),
-              cooldown: Number(p.upgCooldown ?? INITIAL_PVP_UPGRADE_TIERS.cooldown),
-              shieldEff: Number(
-                p.upgShieldEff ?? INITIAL_PVP_UPGRADE_TIERS.shieldEff
-              ),
-            },
-          });
-        });
-        players.sort((a, b) => a.slotIndex - b.slotIndex);
-
-        this.updateSnapshot({
-          phase,
-          matchId,
-          targetKills: Number(st.targetKills ?? PVP_TARGET_KILLS),
-          roundNumber,
-          matchDurationMs: Number(st.matchDurationMs ?? PVP_MATCH_DURATION_MS),
-          remainingTimeMs,
-          countdownRemainingMs,
-          pauseRemainingMs,
-          lastEliminatedSessionId: st.lastEliminatedSessionId || '',
-          lastKillerSessionId: st.lastKillerSessionId || '',
-          outcomeType,
-          winnerSessionId,
-          rewardsSettled,
-          players,
-          shopFeedback:
-            phase === 'IN_GAME' ? null : this.snapshot.shopFeedback,
-        });
-
-        if (phase === 'FINISHED' && rewardsSettled && matchId) {
-          this.refreshAccountProfileOnce(matchId);
-        }
-      };
-
-      room.onStateChange((state) => {
-        syncFromState(state, false);
-      });
-
-      if (room.state) {
-        syncFromState(room.state, true);
-      }
-
-      room.onMessage(
-        PVP_SERVER_MESSAGES.COMBAT_EVENT,
-        (payload: PvpCombatEventPayload) => {
-          this.combatEventListeners.forEach((listener) => {
-            try {
-              listener(payload);
-            } catch {
-              // Ignorar errores de suscriptores de VFX
-            }
-          });
-        }
-      );
-
-      room.onMessage(
-        PVP_SERVER_MESSAGES.SHOP_FEEDBACK,
-        (payload: PvpShopPurchaseResult) => {
-          this.updateSnapshot({ shopFeedback: payload });
-        }
-      );
-
-      room.onMessage(
-        PVP_SERVER_MESSAGES.MATCH_RESULT,
-        (payload: PvpMatchResultPayload) => {
-          this.updateSnapshot({
-            phase: 'FINISHED',
-            matchId: payload.matchId,
-            outcomeType: payload.outcomeType,
-            winnerSessionId: payload.winnerSessionId,
-            rewardsSettled: true,
-            matchResult: payload,
-          });
-          this.refreshAccountProfileOnce(payload.matchId);
-        }
-      );
-
-      room.onLeave((code) => {
-        if (this.activeRoom === room) {
-          this.activeRoom = null;
-        }
-        if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') {
-          return;
-        }
-        this.updateSnapshot({
-          connectionState: 'ERROR',
-          errorMessage:
-            code === 1000
-              ? 'La sala PvP se cerró.'
-              : 'Se perdió la conexión con la partida PvP.',
-        });
-      });
-
+      this.bindRoomHandlers(room);
       return true;
     } catch (err) {
       this.activeRoom = null;
+      this.stopPingProbe();
       this.updateSnapshot({
         connectionState: 'ERROR',
         errorMessage: mapPvpErrorToSpanish(err),
@@ -629,8 +1056,12 @@ export class PvpClientService {
 
   public async leaveMatch(): Promise<void> {
     this.leavingIntentionally = true;
+    this.reconnectingInFlight = false;
+    this.lastReconnectionToken = '';
+    this.stopPingProbe();
     const room = this.activeRoom;
     this.activeRoom = null;
+    this.activeClient = null;
     if (room) {
       try {
         await room.leave(true);
@@ -638,6 +1069,7 @@ export class PvpClientService {
         // Ignorar errores al desconectar
       }
     }
+    this.resetNetworkMetrics();
     this.updateSnapshot(createInitialPvpSnapshot());
   }
 }

@@ -900,12 +900,38 @@ export const PVP_CLIENT_MESSAGES = {
   ABILITY: 'pvp_ability',
   SELECT_AMMO: 'pvp_select_ammo',
   SHOP_BUY: 'pvp_shop_buy',
+  PING: 'pvp_ping',
 } as const;
 
 export const PVP_SERVER_MESSAGES = {
   COMBAT_EVENT: 'pvp_combat_event',
   MATCH_RESULT: 'pvp_match_result',
   SHOP_FEEDBACK: 'pvp_shop_feedback',
+  PONG: 'pvp_pong',
+} as const;
+
+/**
+ * Parámetros de red y estabilidad para PVP ONLINE competitivo.
+ * Mantiene los 30 Hz de simulación y las reglas competitivas intactas,
+ * añadiendo protección contra entradas perdidas/atrasadas y reconexión segura.
+ */
+export const PVP_NETWORK_CONFIG = {
+  /** Cadencia base de envío de input activo del cliente (30 Hz, alineado al tick). */
+  inputSendIntervalMs: 33,
+  /** Cadencia de latido cuando el tanque está quieto sin cambios (evita tráfico redundante). */
+  inputIdleKeepaliveMs: 150,
+  /** Confirmación redundante de parada (0,0) para evitar tanque atascado por pérdida puntual. */
+  stopConfirmDelayMs: 45,
+  /** Cuantización de ejes analógicos táctiles para evitar tormentas de 60-120 msg/s. */
+  moveQuantizeStep: 0.02,
+  /** Zona muerta de movimiento para garantizar parada limpia en 0. */
+  moveDeadzone: 0.08,
+  /** Tiempo máximo sin recibir input en PVP Online antes de frenar movimiento residual. */
+  inputWatchdogTimeoutMs: 350,
+  /** Ventana de gracia del servidor para reconexión automática ante microcortes (segundos). */
+  reconnectionGraceSeconds: 8,
+  /** Intervalo de sonda RTT/Jitter (ms). */
+  pingIntervalMs: 1000,
 } as const;
 
 export interface PvpClientInputMessage {
@@ -917,9 +943,22 @@ export interface PvpClientInputMessage {
 }
 
 export interface PvpActionHintMessage {
+  readonly seq?: number;
   readonly moveX?: number;
   readonly moveY?: number;
   readonly aimAngle?: number;
+}
+
+export interface PvpPingMessage {
+  readonly clientTimeMs: number;
+}
+
+export interface PvpPongMessage {
+  readonly clientTimeMs: number;
+  readonly serverTimeMs: number;
+  readonly serverTickHz: number;
+  readonly staleInputsDiscarded: number;
+  readonly inputTimeoutStops: number;
 }
 
 export interface PvpSelectAmmoMessage {

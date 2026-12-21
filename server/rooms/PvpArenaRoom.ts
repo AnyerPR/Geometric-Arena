@@ -9,6 +9,7 @@ import {
   PVP_FIXED_TICK_MS,
   PVP_MATCH_DURATION_MS,
   PVP_MAX_PLAYERS,
+  PVP_NETWORK_CONFIG,
   PVP_PATCH_RATE_MS,
   PVP_PREMATCH_COUNTDOWN_MS,
   PVP_SERVER_MESSAGES,
@@ -21,6 +22,7 @@ import {
   type PvpCombatEventPayload,
   type PvpMatchResultPayload,
   type PvpPlayerMatchResult,
+  type PvpPongMessage,
   type PvpShopItemId,
 } from '../../shared/config/PvpConfig';
 import { clamp } from '../../shared/math/GeometryMath';
@@ -93,6 +95,10 @@ function parseShopItemId(raw: unknown): PvpShopItemId | null {
 function parseActionHint(raw: unknown): PvpActionHintMessage | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
+  const seq =
+    typeof obj.seq === 'number' && Number.isFinite(obj.seq)
+      ? Math.max(0, Math.floor(obj.seq))
+      : undefined;
   const moveX =
     typeof obj.moveX === 'number' && Number.isFinite(obj.moveX)
       ? clamp(obj.moveX, -1, 1)
@@ -105,10 +111,31 @@ function parseActionHint(raw: unknown): PvpActionHintMessage | undefined {
     typeof obj.aimAngle === 'number' && Number.isFinite(obj.aimAngle)
       ? normalizeAngleRad(obj.aimAngle)
       : undefined;
-  if (moveX === undefined && moveY === undefined && aimAngle === undefined) {
+  if (
+    seq === undefined &&
+    moveX === undefined &&
+    moveY === undefined &&
+    aimAngle === undefined
+  ) {
     return undefined;
   }
-  return { moveX, moveY, aimAngle };
+  return { seq, moveX, moveY, aimAngle };
+}
+
+function quantize1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+function quantizeHalf(v: number): number {
+  return Math.round(v * 2) / 2;
+}
+
+function quantizeAngle3(v: number): number {
+  return Math.round(v * 500) / 500;
+}
+
+function quantizeAngle2(v: number): number {
+  return Math.round(v * 50) / 50;
 }
 
 /**
@@ -133,27 +160,48 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
   }
 
   private readonly authService: AccountAuthService = getSharedAccountAuthService();
-  private readonly inputRateLimiter = new SlidingWindowRateLimiter(75, 1000);
+  // Permite ráfagas breves de red sin cortar controles legítimos; los paquetes de parada (0,0) nunca se limitan.
+  private readonly inputRateLimiter = new SlidingWindowRateLimiter(95, 1000);
   private readonly actionRateLimiter = new SlidingWindowRateLimiter(30, 1000);
+  private readonly pingRateLimiter = new SlidingWindowRateLimiter(6, 1000);
 
   private engine!: PvpMatchEngine;
   private settlementPromise: Promise<PvpMatchResultPayload> | null = null;
   private finalResultPayload: PvpMatchResultPayload | null = null;
   private simulationAccumulatorMs = 0;
+  private reconnectionGraceSeconds: number =
+    PVP_NETWORK_CONFIG.reconnectionGraceSeconds;
+  private tickWindowStartMs = Date.now();
+  private tickWindowCount = 0;
+  private measuredServerTickHz = 30;
   private readonly seenPlayersScratch = new Set<string>();
   private readonly seenProjectilesScratch = new Set<string>();
   private readonly seenMeteoritesScratch = new Set<string>();
   private readonly ownedTanksCsvCache = new Map<string, { size: number; csv: string }>();
 
-  public async onCreate(): Promise<void> {
+  public async onCreate(rawOptions?: unknown): Promise<void> {
     this.maxClients = PVP_MAX_PLAYERS;
     this.autoDispose = true;
     this.patchRate = PVP_PATCH_RATE_MS;
+
+    const createOpts =
+      rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+    if (
+      typeof createOpts.reconnectionGraceSeconds === 'number' &&
+      Number.isFinite(createOpts.reconnectionGraceSeconds) &&
+      createOpts.reconnectionGraceSeconds >= 0 &&
+      createOpts.reconnectionGraceSeconds <= 30
+    ) {
+      this.reconnectionGraceSeconds = createOpts.reconnectionGraceSeconds;
+    }
 
     await this.setPrivate(false);
 
     const matchId = generatePvpMatchId();
     this.engine = new PvpMatchEngine(matchId, {
+      inputTimeoutMs: PVP_NETWORK_CONFIG.inputWatchdogTimeoutMs,
       onCombatEvent: (evt) => this.broadcastCombatEvent(evt),
       onMatchEnd: (reason) => {
         void this.settleMatchRewardsOnce(reason);
@@ -192,9 +240,17 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     PvpArenaRoom.activeRoomsById.set(this.roomId, this);
 
     this.onMessage(PVP_CLIENT_MESSAGES.INPUT, (client, rawMessage) => {
-      if (!this.inputRateLimiter.allow(client.sessionId)) return;
       const parsed = parsePvpInput(rawMessage);
       if (!parsed) return;
+      // Garantía crítica: un paquete explícito de parada (move=0, firing=false)
+      // JAMÁS es descartado por el rate limiter (sigue protegido por seq monotónico).
+      const isStopPacket =
+        Math.abs(parsed.moveX) < 0.05 &&
+        Math.abs(parsed.moveY) < 0.05 &&
+        !parsed.firing;
+      if (!isStopPacket && !this.inputRateLimiter.allow(client.sessionId)) {
+        return;
+      }
       this.engine.setParticipantInput(client.sessionId, parsed);
     });
 
@@ -231,6 +287,27 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       const result = this.engine.purchaseShopItem(client.sessionId, itemId);
       this.syncEngineToSchema();
       client.send(PVP_SERVER_MESSAGES.SHOP_FEEDBACK, result);
+    });
+
+    this.onMessage(PVP_CLIENT_MESSAGES.PING, (client, rawMessage) => {
+      if (!this.pingRateLimiter.allow(client.sessionId)) return;
+      const obj =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as Record<string, unknown>)
+          : {};
+      const clientTimeMs =
+        typeof obj.clientTimeMs === 'number' && Number.isFinite(obj.clientTimeMs)
+          ? obj.clientTimeMs
+          : Date.now();
+      const diag = this.engine.getInputDiagnostics(client.sessionId);
+      const pong: PvpPongMessage = {
+        clientTimeMs,
+        serverTimeMs: Date.now(),
+        serverTickHz: this.measuredServerTickHz,
+        staleInputsDiscarded: diag.staleInputsDiscarded,
+        inputTimeoutStops: diag.inputTimeoutStops,
+      };
+      client.send(PVP_SERVER_MESSAGES.PONG, pong);
     });
 
     this.setSimulationInterval((deltaMs) => {
@@ -342,10 +419,42 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     this.syncEngineToSchema();
   }
 
-  public async onLeave(client: Client): Promise<void> {
+  public onDrop(client: Client, _code?: number): void {
     const ship = this.engine.ships.get(client.sessionId);
     if (!ship) return;
 
+    // Detener inmediatamente cualquier entrada residual para que el tanque nunca siga moviéndose solo
+    this.engine.clearParticipantInput(client.sessionId);
+    ship.connected = false;
+    this.syncEngineToSchema();
+
+    if (
+      (this.engine.phase === 'IN_GAME' || this.engine.phase === 'ROUND_PAUSE') &&
+      this.reconnectionGraceSeconds > 0
+    ) {
+      // Colyseus 0.18 mantiene el asiento reservado y llamará a onReconnect() o a onLeave() al expirar.
+      void this.allowReconnection(client, this.reconnectionGraceSeconds).catch(
+        () => {
+          // Expiración gestionada automáticamente por onLeave()
+        }
+      );
+    }
+  }
+
+  public onReconnect(client: Client): void {
+    const ship = this.engine.ships.get(client.sessionId);
+    if (!ship || this.engine.phase === 'FINISHED') return;
+
+    ship.connected = true;
+    this.engine.clearParticipantInput(client.sessionId);
+    this.syncEngineToSchema();
+  }
+
+  public async onLeave(client: Client, _code?: number): Promise<void> {
+    const ship = this.engine.ships.get(client.sessionId);
+    if (!ship) return;
+
+    this.engine.clearParticipantInput(client.sessionId);
     ship.connected = false;
 
     if (this.engine.phase === 'MATCHMAKING') {
@@ -383,6 +492,16 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
    * Avanza la simulación autoritativa del servidor por `deltaMs`.
    */
   public stepSimulation(deltaMs: number): void {
+    this.tickWindowCount += 1;
+    const now = Date.now();
+    const elapsed = now - this.tickWindowStartMs;
+    if (elapsed >= 1000) {
+      this.measuredServerTickHz = Math.round(
+        (this.tickWindowCount * 1000) / Math.max(1, elapsed)
+      );
+      this.tickWindowStartMs = now;
+      this.tickWindowCount = 0;
+    }
     this.engine.step(deltaMs);
     this.syncEngineToSchema();
   }
@@ -539,18 +658,34 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
 
   private syncEngineToSchema(): void {
     const st = this.state;
-    st.phase = this.engine.phase;
-    st.roundNumber = this.engine.roundNumber;
-    st.remainingTimeMs = Math.max(0, Math.ceil(this.engine.remainingTimeMs));
-    st.countdownRemainingMs = Math.max(
-      0,
-      Math.ceil(this.engine.countdownRemainingMs)
-    );
-    st.pauseRemainingMs = Math.max(0, Math.ceil(this.engine.pauseRemainingMs));
-    st.lastEliminatedSessionId = this.engine.lastEliminatedSessionId;
-    st.lastKillerSessionId = this.engine.lastKillerSessionId;
+    if (st.phase !== this.engine.phase) st.phase = this.engine.phase;
+    if (st.roundNumber !== this.engine.roundNumber) {
+      st.roundNumber = this.engine.roundNumber;
+    }
 
-    // Sincronizar jugadores (sin asignaciones de Set por tick)
+    // Cuantizar temporizador global (100 ms > 10 s, exacto <= 10 s) para evitar
+    // ensuciar la raíz del esquema en cada tick de 33 ms innecesariamente.
+    const rawRem = Math.max(0, Math.ceil(this.engine.remainingTimeMs));
+    const quantRem =
+      rawRem > 10_000 ? Math.ceil(rawRem / 100) * 100 : rawRem;
+    if (st.remainingTimeMs !== quantRem) st.remainingTimeMs = quantRem;
+
+    const rawCd = Math.max(0, Math.ceil(this.engine.countdownRemainingMs));
+    const quantCd = rawCd > 0 ? Math.ceil(rawCd / 50) * 50 : 0;
+    if (st.countdownRemainingMs !== quantCd) st.countdownRemainingMs = quantCd;
+
+    const rawPause = Math.max(0, Math.ceil(this.engine.pauseRemainingMs));
+    const quantPause = rawPause > 0 ? Math.ceil(rawPause / 50) * 50 : 0;
+    if (st.pauseRemainingMs !== quantPause) st.pauseRemainingMs = quantPause;
+
+    if (st.lastEliminatedSessionId !== this.engine.lastEliminatedSessionId) {
+      st.lastEliminatedSessionId = this.engine.lastEliminatedSessionId;
+    }
+    if (st.lastKillerSessionId !== this.engine.lastKillerSessionId) {
+      st.lastKillerSessionId = this.engine.lastKillerSessionId;
+    }
+
+    // Sincronizar jugadores con cuantización y asignación solo si cambió (delta mínimo)
     const seenPlayers = this.seenPlayersScratch;
     seenPlayers.clear();
     this.engine.ships.forEach((ship, sid) => {
@@ -562,73 +697,115 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
         st.players.set(sid, schemaPlayer);
       }
 
-      schemaPlayer.accountId = ship.accountId;
-      schemaPlayer.isAuthenticated = ship.isAuthenticated;
-      schemaPlayer.name = ship.name;
-      schemaPlayer.slotIndex = ship.slotIndex;
-      schemaPlayer.connected = ship.connected;
-      schemaPlayer.x = ship.x;
-      schemaPlayer.y = ship.y;
-      schemaPlayer.vx = ship.vx;
-      schemaPlayer.vy = ship.vy;
-      schemaPlayer.hullRotation = ship.hullRotation;
-      schemaPlayer.aimAngle = ship.aimAngle;
-      schemaPlayer.hp = Math.max(0, Math.round(ship.hp));
-      schemaPlayer.maxHp = Math.max(1, Math.round(ship.maxHp));
-      schemaPlayer.shield = Math.max(0, Math.round(ship.shield));
-      schemaPlayer.maxShield = Math.max(0, Math.round(ship.maxShield));
-      schemaPlayer.alive = ship.alive;
-      schemaPlayer.inSafeZone = ship.inSafeZone;
-      schemaPlayer.respawnRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.respawnRemainingMs)
-      );
-      schemaPlayer.spawnShieldRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.spawnShieldRemainingMs)
-      );
-      schemaPlayer.dashCooldownRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.dashCooldownRemainingMs)
-      );
-      schemaPlayer.dashBurstRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.dashBurstRemainingMs)
-      );
-      schemaPlayer.laserCooldownRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.laserCooldownRemainingMs)
-      );
-      schemaPlayer.laserActiveRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.laserActiveRemainingMs)
-      );
-      schemaPlayer.parryWindowRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.parryWindowRemainingMs)
-      );
-      schemaPlayer.laserAimAngle = ship.laserAimAngle;
-      schemaPlayer.abilityKind = ship.abilityKind;
-      schemaPlayer.abilityActiveRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.abilityActiveRemainingMs)
-      );
-      schemaPlayer.abilityCooldownRemainingMs = Math.max(
-        0,
-        Math.ceil(ship.abilityCooldownRemainingMs)
-      );
-      schemaPlayer.abilityShieldHp = Math.max(0, Math.round(ship.abilityShieldHp));
-      schemaPlayer.abilityShieldMaxHp = Math.max(
-        0,
-        Math.round(ship.abilityShieldMaxHp)
-      );
-      schemaPlayer.kills = ship.kills;
-      schemaPlayer.deaths = ship.deaths;
-      schemaPlayer.parriesCount = ship.parriesCount;
-      schemaPlayer.lastProcessedInputSeq = ship.lastProcessedInputSeq;
-      schemaPlayer.credits = ship.credits;
-      schemaPlayer.activeTankId = ship.activeTankId;
-      schemaPlayer.pendingTankId = ship.pendingTankId;
+      if (schemaPlayer.accountId !== ship.accountId) {
+        schemaPlayer.accountId = ship.accountId;
+      }
+      if (schemaPlayer.isAuthenticated !== ship.isAuthenticated) {
+        schemaPlayer.isAuthenticated = ship.isAuthenticated;
+      }
+      if (schemaPlayer.name !== ship.name) schemaPlayer.name = ship.name;
+      if (schemaPlayer.slotIndex !== ship.slotIndex) {
+        schemaPlayer.slotIndex = ship.slotIndex;
+      }
+      if (schemaPlayer.connected !== ship.connected) {
+        schemaPlayer.connected = ship.connected;
+      }
+
+      const qx = quantize1(ship.x);
+      const qy = quantize1(ship.y);
+      const qvx = quantizeHalf(ship.vx);
+      const qvy = quantizeHalf(ship.vy);
+      const qHull = quantizeAngle3(ship.hullRotation);
+      const qAim = quantizeAngle3(ship.aimAngle);
+      if (schemaPlayer.x !== qx) schemaPlayer.x = qx;
+      if (schemaPlayer.y !== qy) schemaPlayer.y = qy;
+      if (schemaPlayer.vx !== qvx) schemaPlayer.vx = qvx;
+      if (schemaPlayer.vy !== qvy) schemaPlayer.vy = qvy;
+      if (schemaPlayer.hullRotation !== qHull) schemaPlayer.hullRotation = qHull;
+      if (schemaPlayer.aimAngle !== qAim) schemaPlayer.aimAngle = qAim;
+
+      const hp = Math.max(0, Math.round(ship.hp));
+      const maxHp = Math.max(1, Math.round(ship.maxHp));
+      const shield = Math.max(0, Math.round(ship.shield));
+      const maxShield = Math.max(0, Math.round(ship.maxShield));
+      if (schemaPlayer.hp !== hp) schemaPlayer.hp = hp;
+      if (schemaPlayer.maxHp !== maxHp) schemaPlayer.maxHp = maxHp;
+      if (schemaPlayer.shield !== shield) schemaPlayer.shield = shield;
+      if (schemaPlayer.maxShield !== maxShield) schemaPlayer.maxShield = maxShield;
+      if (schemaPlayer.alive !== ship.alive) schemaPlayer.alive = ship.alive;
+      if (schemaPlayer.inSafeZone !== ship.inSafeZone) {
+        schemaPlayer.inSafeZone = ship.inSafeZone;
+      }
+
+      const respMs = Math.max(0, Math.ceil(ship.respawnRemainingMs));
+      const spawnShMs = Math.max(0, Math.ceil(ship.spawnShieldRemainingMs));
+      const dashCdMs = Math.max(0, Math.ceil(ship.dashCooldownRemainingMs));
+      const dashBurstMs = Math.max(0, Math.ceil(ship.dashBurstRemainingMs));
+      const laserCdMs = Math.max(0, Math.ceil(ship.laserCooldownRemainingMs));
+      const laserActMs = Math.max(0, Math.ceil(ship.laserActiveRemainingMs));
+      const parryMs = Math.max(0, Math.ceil(ship.parryWindowRemainingMs));
+      const qLaserAim = quantizeAngle3(ship.laserAimAngle);
+      const abActMs = Math.max(0, Math.ceil(ship.abilityActiveRemainingMs));
+      const abCdMs = Math.max(0, Math.ceil(ship.abilityCooldownRemainingMs));
+      const abShHp = Math.max(0, Math.round(ship.abilityShieldHp));
+      const abShMax = Math.max(0, Math.round(ship.abilityShieldMaxHp));
+
+      if (schemaPlayer.respawnRemainingMs !== respMs) {
+        schemaPlayer.respawnRemainingMs = respMs;
+      }
+      if (schemaPlayer.spawnShieldRemainingMs !== spawnShMs) {
+        schemaPlayer.spawnShieldRemainingMs = spawnShMs;
+      }
+      if (schemaPlayer.dashCooldownRemainingMs !== dashCdMs) {
+        schemaPlayer.dashCooldownRemainingMs = dashCdMs;
+      }
+      if (schemaPlayer.dashBurstRemainingMs !== dashBurstMs) {
+        schemaPlayer.dashBurstRemainingMs = dashBurstMs;
+      }
+      if (schemaPlayer.laserCooldownRemainingMs !== laserCdMs) {
+        schemaPlayer.laserCooldownRemainingMs = laserCdMs;
+      }
+      if (schemaPlayer.laserActiveRemainingMs !== laserActMs) {
+        schemaPlayer.laserActiveRemainingMs = laserActMs;
+      }
+      if (schemaPlayer.parryWindowRemainingMs !== parryMs) {
+        schemaPlayer.parryWindowRemainingMs = parryMs;
+      }
+      if (schemaPlayer.laserAimAngle !== qLaserAim) {
+        schemaPlayer.laserAimAngle = qLaserAim;
+      }
+      if (schemaPlayer.abilityKind !== ship.abilityKind) {
+        schemaPlayer.abilityKind = ship.abilityKind;
+      }
+      if (schemaPlayer.abilityActiveRemainingMs !== abActMs) {
+        schemaPlayer.abilityActiveRemainingMs = abActMs;
+      }
+      if (schemaPlayer.abilityCooldownRemainingMs !== abCdMs) {
+        schemaPlayer.abilityCooldownRemainingMs = abCdMs;
+      }
+      if (schemaPlayer.abilityShieldHp !== abShHp) {
+        schemaPlayer.abilityShieldHp = abShHp;
+      }
+      if (schemaPlayer.abilityShieldMaxHp !== abShMax) {
+        schemaPlayer.abilityShieldMaxHp = abShMax;
+      }
+      if (schemaPlayer.kills !== ship.kills) schemaPlayer.kills = ship.kills;
+      if (schemaPlayer.deaths !== ship.deaths) schemaPlayer.deaths = ship.deaths;
+      if (schemaPlayer.parriesCount !== ship.parriesCount) {
+        schemaPlayer.parriesCount = ship.parriesCount;
+      }
+      if (schemaPlayer.lastProcessedInputSeq !== ship.lastProcessedInputSeq) {
+        schemaPlayer.lastProcessedInputSeq = ship.lastProcessedInputSeq;
+      }
+      if (schemaPlayer.credits !== ship.credits) {
+        schemaPlayer.credits = ship.credits;
+      }
+      if (schemaPlayer.activeTankId !== ship.activeTankId) {
+        schemaPlayer.activeTankId = ship.activeTankId;
+      }
+      if (schemaPlayer.pendingTankId !== ship.pendingTankId) {
+        schemaPlayer.pendingTankId = ship.pendingTankId;
+      }
 
       const cachedCsv = this.ownedTanksCsvCache.get(sid);
       if (!cachedCsv || cachedCsv.size !== ship.ownedTanks.size) {
@@ -639,19 +816,45 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
         schemaPlayer.ownedTanksCsv = cachedCsv.csv;
       }
 
-      schemaPlayer.selectedAmmo = ship.selectedAmmo;
-      schemaPlayer.ammoRicochet = ship.ammoReserves.RICOCHET;
-      schemaPlayer.ammoArea = ship.ammoReserves.AREA;
-      schemaPlayer.ammoSticky = ship.ammoReserves.STICKY;
-      schemaPlayer.upgHull = ship.pendingUpgrades.hull;
-      schemaPlayer.upgMobility = ship.pendingUpgrades.mobility;
-      schemaPlayer.upgDamage = ship.pendingUpgrades.damage;
-      schemaPlayer.upgFireRate = ship.pendingUpgrades.fireRate;
-      schemaPlayer.upgShield = ship.pendingUpgrades.shield;
-      schemaPlayer.upgParry = ship.pendingUpgrades.parry;
-      schemaPlayer.upgLaser = ship.pendingUpgrades.laser;
-      schemaPlayer.upgCooldown = ship.pendingUpgrades.cooldown;
-      schemaPlayer.upgShieldEff = ship.pendingUpgrades.shieldEff;
+      if (schemaPlayer.selectedAmmo !== ship.selectedAmmo) {
+        schemaPlayer.selectedAmmo = ship.selectedAmmo;
+      }
+      if (schemaPlayer.ammoRicochet !== ship.ammoReserves.RICOCHET) {
+        schemaPlayer.ammoRicochet = ship.ammoReserves.RICOCHET;
+      }
+      if (schemaPlayer.ammoArea !== ship.ammoReserves.AREA) {
+        schemaPlayer.ammoArea = ship.ammoReserves.AREA;
+      }
+      if (schemaPlayer.ammoSticky !== ship.ammoReserves.STICKY) {
+        schemaPlayer.ammoSticky = ship.ammoReserves.STICKY;
+      }
+      if (schemaPlayer.upgHull !== ship.pendingUpgrades.hull) {
+        schemaPlayer.upgHull = ship.pendingUpgrades.hull;
+      }
+      if (schemaPlayer.upgMobility !== ship.pendingUpgrades.mobility) {
+        schemaPlayer.upgMobility = ship.pendingUpgrades.mobility;
+      }
+      if (schemaPlayer.upgDamage !== ship.pendingUpgrades.damage) {
+        schemaPlayer.upgDamage = ship.pendingUpgrades.damage;
+      }
+      if (schemaPlayer.upgFireRate !== ship.pendingUpgrades.fireRate) {
+        schemaPlayer.upgFireRate = ship.pendingUpgrades.fireRate;
+      }
+      if (schemaPlayer.upgShield !== ship.pendingUpgrades.shield) {
+        schemaPlayer.upgShield = ship.pendingUpgrades.shield;
+      }
+      if (schemaPlayer.upgParry !== ship.pendingUpgrades.parry) {
+        schemaPlayer.upgParry = ship.pendingUpgrades.parry;
+      }
+      if (schemaPlayer.upgLaser !== ship.pendingUpgrades.laser) {
+        schemaPlayer.upgLaser = ship.pendingUpgrades.laser;
+      }
+      if (schemaPlayer.upgCooldown !== ship.pendingUpgrades.cooldown) {
+        schemaPlayer.upgCooldown = ship.pendingUpgrades.cooldown;
+      }
+      if (schemaPlayer.upgShieldEff !== ship.pendingUpgrades.shieldEff) {
+        schemaPlayer.upgShieldEff = ship.pendingUpgrades.shieldEff;
+      }
     });
 
     st.players.forEach((_p, sid) => {
@@ -661,7 +864,7 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       }
     });
 
-    // Sincronizar proyectiles (incluidas balas de rebote, área, pegadizas y devastador)
+    // Sincronizar proyectiles con cuantización ligera (delta compactado)
     const seenProjectiles = this.seenProjectilesScratch;
     seenProjectiles.clear();
     this.engine.projectiles.forEach((proj, pid) => {
@@ -670,21 +873,38 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       if (!schemaProj) {
         schemaProj = new PvpProjectileSchema();
         schemaProj.id = pid;
+        schemaProj.ownerSessionId = proj.ownerSessionId;
+        schemaProj.ammoType = proj.ammoType;
+        schemaProj.radius = proj.radius;
+        schemaProj.slotIndex = proj.slotIndex;
+        schemaProj.isDevastator = proj.isDevastator;
         st.projectiles.set(pid, schemaProj);
       }
-      schemaProj.ownerSessionId = proj.ownerSessionId;
-      schemaProj.ammoType = proj.ammoType;
-      schemaProj.x = proj.x;
-      schemaProj.y = proj.y;
-      schemaProj.vx = proj.vx;
-      schemaProj.vy = proj.vy;
-      schemaProj.radius = proj.radius;
-      schemaProj.slotIndex = proj.slotIndex;
-      schemaProj.deflected = proj.deflected;
-      schemaProj.isDevastator = proj.isDevastator;
-      schemaProj.stuck = proj.stuck;
-      schemaProj.stuckToSessionId = proj.stuckToSessionId;
-      schemaProj.stickyTimerMs = Math.max(0, Math.ceil(proj.stickyTimerMs));
+      if (schemaProj.ownerSessionId !== proj.ownerSessionId) {
+        schemaProj.ownerSessionId = proj.ownerSessionId;
+      }
+      if (schemaProj.slotIndex !== proj.slotIndex) {
+        schemaProj.slotIndex = proj.slotIndex;
+      }
+      const px = quantize1(proj.x);
+      const py = quantize1(proj.y);
+      const pvx = quantizeHalf(proj.vx);
+      const pvy = quantizeHalf(proj.vy);
+      if (schemaProj.x !== px) schemaProj.x = px;
+      if (schemaProj.y !== py) schemaProj.y = py;
+      if (schemaProj.vx !== pvx) schemaProj.vx = pvx;
+      if (schemaProj.vy !== pvy) schemaProj.vy = pvy;
+      if (schemaProj.deflected !== proj.deflected) {
+        schemaProj.deflected = proj.deflected;
+      }
+      if (schemaProj.stuck !== proj.stuck) schemaProj.stuck = proj.stuck;
+      if (schemaProj.stuckToSessionId !== proj.stuckToSessionId) {
+        schemaProj.stuckToSessionId = proj.stuckToSessionId;
+      }
+      const stickyMs = Math.max(0, Math.ceil(proj.stickyTimerMs));
+      if (schemaProj.stickyTimerMs !== stickyMs) {
+        schemaProj.stickyTimerMs = stickyMs;
+      }
     });
 
     st.projectiles.forEach((_p, pid) => {
@@ -693,7 +913,7 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       }
     });
 
-    // Sincronizar meteoritos destructibles del espacio exterior
+    // Sincronizar meteoritos destructibles con cuantización para reducir tamaño del patch
     const seenMeteorites = this.seenMeteoritesScratch;
     seenMeteorites.clear();
     this.engine.meteorites.forEach((meteor, mid) => {
@@ -702,17 +922,21 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       if (!schemaMeteor) {
         schemaMeteor = new PvpMeteoriteSchema();
         schemaMeteor.id = mid;
+        schemaMeteor.variantKey = meteor.variantKey;
+        schemaMeteor.tier = meteor.tier;
+        schemaMeteor.color = meteor.color;
+        schemaMeteor.radius = meteor.radius;
+        schemaMeteor.maxHp = Math.max(1, Math.round(meteor.maxHp));
         st.meteorites.set(mid, schemaMeteor);
       }
-      schemaMeteor.variantKey = meteor.variantKey;
-      schemaMeteor.tier = meteor.tier;
-      schemaMeteor.color = meteor.color;
-      schemaMeteor.x = meteor.x;
-      schemaMeteor.y = meteor.y;
-      schemaMeteor.rotation = meteor.rotation;
-      schemaMeteor.radius = meteor.radius;
-      schemaMeteor.hp = Math.max(0, Math.round(meteor.hp));
-      schemaMeteor.maxHp = Math.max(1, Math.round(meteor.maxHp));
+      const mx = quantize1(meteor.x);
+      const my = quantize1(meteor.y);
+      const mRot = quantizeAngle2(meteor.rotation);
+      const mHp = Math.max(0, Math.round(meteor.hp));
+      if (schemaMeteor.x !== mx) schemaMeteor.x = mx;
+      if (schemaMeteor.y !== my) schemaMeteor.y = my;
+      if (schemaMeteor.rotation !== mRot) schemaMeteor.rotation = mRot;
+      if (schemaMeteor.hp !== mHp) schemaMeteor.hp = mHp;
     });
 
     st.meteorites.forEach((_m, mid) => {

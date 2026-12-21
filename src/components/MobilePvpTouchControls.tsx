@@ -108,11 +108,31 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
       }, [visible, resetAllSticks]);
 
       useEffect(() => {
+        if (typeof window === 'undefined' || typeof document === 'undefined') {
+          return () => {
+            onMoveChange(0, 0);
+            onAimChange(0, 0, false);
+          };
+        }
+        const handleSafeReset = () => {
+          resetAllSticks();
+        };
+        const handleVisibilityChange = () => {
+          if (document.hidden) {
+            resetAllSticks();
+          }
+        };
+        window.addEventListener('blur', handleSafeReset);
+        window.addEventListener('pagehide', handleSafeReset);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
+          window.removeEventListener('blur', handleSafeReset);
+          window.removeEventListener('pagehide', handleSafeReset);
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
           onMoveChange(0, 0);
           onAimChange(0, 0, false);
         };
-      }, [onAimChange, onMoveChange]);
+      }, [onAimChange, onMoveChange, resetAllSticks]);
 
       const computeStickVector = useCallback(
         (
@@ -283,6 +303,7 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
               onPointerMove={handleMovePointerMove}
               onPointerUp={handleMovePointerUp}
               onPointerCancel={handleMovePointerUp}
+              onLostPointerCapture={handleMovePointerUp}
               className={`relative ${stickSizeClass} rounded-full border-2 flex items-center justify-center touch-none backdrop-blur-sm transition-colors ${
                 moveActive
                   ? 'border-cyan-300/90 bg-cyan-950/55 shadow-[0_0_24px_rgba(34,211,238,0.35)]'
@@ -475,6 +496,7 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
                   onPointerMove={handleAimPointerMove}
                   onPointerUp={handleAimPointerUp}
                   onPointerCancel={handleAimPointerUp}
+                  onLostPointerCapture={handleAimPointerUp}
                   className={`relative ${stickSizeClass} rounded-full border-2 flex items-center justify-center touch-none backdrop-blur-sm transition-colors ${
                     aimActive
                       ? 'border-rose-300/95 bg-rose-950/55 shadow-[0_0_24px_rgba(244,63,94,0.4)]'
