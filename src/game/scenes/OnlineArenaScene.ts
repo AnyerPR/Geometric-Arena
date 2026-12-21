@@ -3986,8 +3986,14 @@ export class OnlineArenaScene extends Phaser.Scene {
               existing.entity.setAimAngle(player.aimAngle);
             }
           }
+          if (isLocal && player.isDefeated) {
+            this.inputController?.resetTouchControls();
+            this.mobileTargetLock.clear();
+            this.activeLockedTarget = null;
+          }
           if (isLocal && !player.isDefeated) {
-            // Reaparición cooperativa: resincronizar posición, actor y cámara de inmediato
+            // Reaparición cooperativa: resincronizar posición, actor, controles táctiles y cámara de inmediato
+            this.inputController?.resetTouchControls();
             this.localPredicted = {
               x: player.x,
               y: player.y,

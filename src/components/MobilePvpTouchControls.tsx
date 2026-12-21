@@ -97,8 +97,12 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
         onAimChange(0, 0, false);
       }, [onAimChange, onMoveChange]);
 
+      const wasVisibleRef = useRef<boolean>(visible);
+
       useEffect(() => {
-        if (!visible) {
+        const wasVisible = wasVisibleRef.current;
+        wasVisibleRef.current = visible;
+        if (wasVisible && !visible) {
           resetAllSticks();
         }
       }, [visible, resetAllSticks]);
@@ -151,7 +155,11 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           e.stopPropagation();
           if (movePointerIdRef.current !== null) return;
           movePointerIdRef.current = e.pointerId;
-          e.currentTarget.setPointerCapture(e.pointerId);
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignorar si el puntero táctil ya no está activo
+          }
           setMoveActive(true);
           const vec = computeStickVector(moveZoneRef.current, e.clientX, e.clientY);
           setMoveKnob({ x: vec.knobX, y: vec.knobY });
@@ -189,7 +197,11 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           e.stopPropagation();
           if (aimPointerIdRef.current !== null) return;
           aimPointerIdRef.current = e.pointerId;
-          e.currentTarget.setPointerCapture(e.pointerId);
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignorar si el puntero táctil ya no está activo
+          }
           setAimActive(true);
           const vec = computeStickVector(aimZoneRef.current, e.clientX, e.clientY);
           setAimKnob({ x: vec.knobX, y: vec.knobY });

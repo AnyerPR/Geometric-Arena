@@ -314,13 +314,19 @@ export class ArenaScene extends Phaser.Scene {
     this.inputController?.setGameplayInputBlocked(isOpen || Boolean(isStationOpen));
     if (isOpen) {
       this.inputController?.resetTouchControls();
-      if (this.player) {
-        const body = this.player.getPhysicsBody();
-        body?.setVelocity(0, 0);
-        body?.setAcceleration(0, 0);
+      if (!this.isSystemsCleanedUp && this.player) {
+        try {
+          const body = this.player.getPhysicsBody();
+          body?.setVelocity(0, 0);
+          body?.setAcceleration(0, 0);
+        } catch {
+          // Ignorar si el chasis se está reiniciando durante scene.restart()
+        }
       }
     }
-    this.emitTelemetry(this.currentFrameTimeMs);
+    if (!this.isSystemsCleanedUp) {
+      this.emitTelemetry(this.currentFrameTimeMs);
+    }
   }
 
   public setTouchMoveInput(x: number, y: number): void {
@@ -443,6 +449,10 @@ export class ArenaScene extends Phaser.Scene {
   public create(): void {
     this.isSystemsCleanedUp = false;
     this.isEvolutionTreeOpen = false;
+    this.lastTelemetryEmitTime = 0;
+    this.activeLockedTarget = null;
+    this.mobileTargetLock.clear();
+    this.lastTouchManualAimReleasedLock = false;
     this.lastKilledEnemyArchetype = null;
     this.sameArchetypeKillStreak = 0;
     this.hasPlayedGameOverAudio = false;
@@ -487,7 +497,12 @@ export class ArenaScene extends Phaser.Scene {
 
     // 4. Inicializar sistema de salud y escudo del jugador desacoplado de Phaser (100 HP iniciales)
     this.healthSystem = new HealthSystem(initialEvolution.maxHealth, () => {
+      this.inputController?.resetTouchControls();
+      this.mobileTargetLock.clear();
+      this.activeLockedTarget = null;
+      this.player?.setDefeatedVisualState(true);
       this.playGameOverAudio();
+      this.emitTelemetry(this.currentFrameTimeMs);
     });
 
     // 5. Inicializar controlador de entradas (WASD + Ratón + ESPACIO habilidad + E parry)
@@ -1319,7 +1334,7 @@ export class ArenaScene extends Phaser.Scene {
     // 10. Actualizar polígonos destructibles (rotación, deriva, destellos de daño y reposición)
     this.polygonSystem.update(time, delta, this.player.getPosition());
 
-    // 10a. Actualizar meteoritos del espacio exterior y colisiones con proyectiles del jugador
+    // 10a. Actualizar meteoritos del espacio exterior
     this.meteoriteFieldSystem?.update(
       time,
       delta,
@@ -1327,7 +1342,6 @@ export class ArenaScene extends Phaser.Scene {
       this.player.getHullRadius(),
       isPlayerDefeated
     );
-    this.resolveSoloProjectileMeteoriteCollisions(time);
 
     // 10b. Moderar generación de enemigos normales mientras hay un jefe activo y actualizar tanques IA
     this.enemySystem.setBossEncounterActive(
@@ -1341,9 +1355,13 @@ export class ArenaScene extends Phaser.Scene {
     // 10d. Actualizar temporizadores tácticos, proyectiles/minas aturdidoras, estados de aturdimiento y VFX
     this.stepSoloShipCombatAndTacticalEffects(time, delta);
 
+    // 10e. Colisiones continuas proyectil-meteorito (proyectiles aliados, enemigos y de jefes) antes de impactar al jugador
+    this.resolveSoloProjectileMeteoriteCollisions(time);
+
     // 11. Resolver colisiones proyectil-barrera/jefe/enemigo/polígono/jugador y contacto con Parry/Escudo/Zona Segura
     this.collisionSystem.update(this.player, time);
     this.resolveSoloPlayerMeteoriteCollisions(time, this.healthSystem.isDefeated());
+    this.projectileSystem.commitPreviousPositions();
 
     // 12. Actualizar seguimiento e interpolación de cámara
     this.cameraSystem.update(this.player, inputSnapshot);
@@ -3153,10 +3171,14 @@ export class ArenaScene extends Phaser.Scene {
     if (this.hasPlayedGameOverAudio) return;
     this.hasPlayedGameOverAudio = true;
 
-    if (this.cache.audio.exists(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key)) {
-      this.sound.play(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key, {
-        volume: 0.92,
-      });
+    try {
+      if (this.cache?.audio?.exists(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key)) {
+        this.sound?.play(TANK_AUDIO_ASSETS.GAME_OVER_VOICE.key, {
+          volume: 0.92,
+        });
+      }
+    } catch {
+      // Ignorar si el navegador móvil suspendió el contexto de audio
     }
   }
 
@@ -3558,42 +3580,79 @@ export class ArenaScene extends Phaser.Scene {
 
   private resolveSoloProjectileMeteoriteCollisions(timeMs: number): void {
     if (!this.meteoriteFieldSystem || !this.projectileSystem) return;
-    const meteorites = this.meteoriteFieldSystem.getActiveMeteorites();
-    if (meteorites.length === 0) return;
+    if (this.meteoriteFieldSystem.getActiveMeteorites().length === 0) return;
 
     const projectiles = this.projectileSystem.getActiveProjectiles();
     for (let i = projectiles.length - 1; i >= 0; i -= 1) {
       const proj = projectiles[i];
-      if (!proj || proj.isDestroyed() || proj.isEnemyProjectile()) continue;
-      const pPos = proj.getPosition();
+      if (!proj || proj.isDestroyed()) continue;
+
+      const prevPos = proj.getPreviousPosition();
+      const currPos = proj.getPosition();
       const pRadius = proj.getRadius();
-      for (let mIdx = meteorites.length - 1; mIdx >= 0; mIdx -= 1) {
-        const m = meteorites[mIdx];
-        if (!m) continue;
-        const dx = m.x - pPos.x;
-        const dy = m.y - pPos.y;
-        const hitDist = m.radius + pRadius;
-        if (dx * dx + dy * dy <= hitDist * hitDist) {
-          const hitAngle = Math.atan2(dy, dx);
-          this.soloVfxSystem?.spawnProjectileImpact(
-            pPos.x,
-            pPos.y,
-            Math.max(7, pRadius),
-            m.color === 'GREY' ? 0x38bdf8 : 0xf59e0b,
-            timeMs
-          );
-          this.meteoriteFieldSystem.applyDamageToMeteorite(
-            m.id,
-            proj.getDamage(),
-            hitAngle,
+      const hit = this.meteoriteFieldSystem.findFirstProjectileImpact(
+        prevPos.x,
+        prevPos.y,
+        currPos.x,
+        currPos.y,
+        pRadius
+      );
+      if (!hit) continue;
+
+      const isPlayerProjectile = !proj.isEnemyProjectile();
+      const projDamage = proj.getDamage();
+      const explosionRadius = proj.config.explosionRadius ?? 0;
+      const splashDamage = proj.config.splashDamage ?? 0;
+      const primaryColor = proj.config.primaryColor;
+      const strokeColor = proj.config.strokeColor;
+      const segDx = currPos.x - prevPos.x;
+      const segDy = currPos.y - prevPos.y;
+      const hitAngle =
+        segDx * segDx + segDy * segDy > 1e-6
+          ? Math.atan2(segDy, segDx)
+          : proj.getDirectionAngleRad();
+
+      // Consumir y destruir el proyectil inmediatamente para garantizar impacto único
+      this.projectileSystem.destroyProjectileOnCollision(proj.id, timeMs);
+
+      this.soloVfxSystem?.spawnProjectileImpact(
+        hit.hitX,
+        hit.hitY,
+        Math.max(7, pRadius),
+        isPlayerProjectile
+          ? hit.meteorite.color === 'GREY'
+            ? 0x38bdf8
+            : 0xf59e0b
+          : primaryColor,
+        timeMs
+      );
+
+      this.meteoriteFieldSystem.applyDamageToMeteorite(
+        hit.meteorite.id,
+        projDamage,
+        hitAngle,
+        timeMs,
+        this.soloVfxSystem,
+        { awardXpToPlayer: isPlayerProjectile }
+      );
+
+      if (isPlayerProjectile && explosionRadius > 0) {
+        const impactPos = { x: hit.hitX, y: hit.hitY };
+        this.projectileSystem.triggerGeometricExplosion(
+          impactPos,
+          explosionRadius,
+          primaryColor,
+          strokeColor,
+          timeMs
+        );
+        if (splashDamage > 0) {
+          this.meteoriteFieldSystem.applyAreaDamage(
+            impactPos,
+            explosionRadius,
+            splashDamage,
             timeMs,
             this.soloVfxSystem
           );
-          this.projectileSystem.destroyProjectileOnCollision(
-            proj.id,
-            timeMs
-          );
-          break;
         }
       }
     }

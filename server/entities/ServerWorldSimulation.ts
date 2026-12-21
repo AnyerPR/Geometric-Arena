@@ -1347,6 +1347,17 @@ export class ServerWorldSimulation {
       getWorldDimensions(state);
     const toRemoveProjectiles: string[] = [];
     const solidPolygonsForProj = this.buildSolidPolygonObstacles(state);
+    const knownSolidBlockIds = new Set<string>(
+      solidPolygonsForProj.map((b) => b.id)
+    );
+    const isSpaceBlockAlive = (blockId: string): boolean => {
+      const poly = state.polygons.get(blockId);
+      if (poly) return poly.hp > 0;
+      const meteor = state.meteorites.get(blockId);
+      return Boolean(meteor && meteor.hp > 0);
+    };
+    const ignoreDeadSpaceBlock = (blockId: string): boolean =>
+      !isSpaceBlockAlive(blockId);
 
     // Procesar ventanas activas de desvío por Corte Láser (si se taimea bien) antes del impacto
     if (this.shipLaserDeflectWindowBySession.size > 0) {
@@ -1451,56 +1462,120 @@ export class ServerWorldSimulation {
           return;
         }
 
-        // Colisión de proyectiles ENEMIGOS contra bloques sólidos del espacio (idéntico a Supervivencia:
-        // detienen el proyectil y dañan el bloque sin otorgar XP al jugador)
+        // Colisión continua de proyectiles ENEMIGOS contra bloques sólidos y meteoritos del espacio
+        // (detienen el proyectil y dañan el bloque/meteorito sin otorgar XP al jugador)
         const enemyBlockHit = checkProjectileAgainstSpaceBlocks(
           prevX,
           prevY,
           nextX,
           nextY,
           rt.radius,
-          solidPolygonsForProj
+          solidPolygonsForProj,
+          ignoreDeadSpaceBlock
         );
+        let resolvedEnemyBlock = false;
         if (enemyBlockHit) {
           const hitPoly = state.polygons.get(enemyBlockHit.blockId);
           const hitMeteor = hitPoly
             ? undefined
             : state.meteorites.get(enemyBlockHit.blockId);
-          rt.consumed = true;
-          if (hitPoly && hitPoly.hp > 0) {
-            this.damagePolygon(
-              state,
-              enemyBlockHit.blockId,
-              hitPoly,
-              rt.damage,
-              undefined,
-              progression
-            );
-          } else if (hitMeteor && hitMeteor.hp > 0) {
-            const hitAngle = Math.atan2(nextY - prevY, nextX - prevX);
-            this.damageMeteorite(
-              state,
-              enemyBlockHit.blockId,
-              hitMeteor,
-              rt.damage,
-              undefined,
-              progression,
-              hitAngle
-            );
+          if ((hitPoly && hitPoly.hp > 0) || (hitMeteor && hitMeteor.hp > 0)) {
+            resolvedEnemyBlock = true;
+            rt.consumed = true;
+            proj.x = Math.round(enemyBlockHit.hitX * 10) / 10;
+            proj.y = Math.round(enemyBlockHit.hitY * 10) / 10;
+            if (hitPoly && hitPoly.hp > 0) {
+              this.damagePolygon(
+                state,
+                enemyBlockHit.blockId,
+                hitPoly,
+                rt.damage,
+                undefined,
+                progression
+              );
+            } else if (hitMeteor && hitMeteor.hp > 0) {
+              const hitAngle = Math.atan2(nextY - prevY, nextX - prevX);
+              this.damageMeteorite(
+                state,
+                enemyBlockHit.blockId,
+                hitMeteor,
+                rt.damage,
+                undefined,
+                progression,
+                hitAngle
+              );
+            }
+            progression.emitCombatEvent({
+              kind: 'PROJECTILE_IMPACT',
+              sessionId: '',
+              enemyId: rt.ownerSessionId,
+              x: enemyBlockHit.hitX,
+              y: enemyBlockHit.hitY,
+              radiusPx: rt.radius,
+              amount: rt.damage,
+              colorHex: proj.colorHex,
+              targetKind: 'POLYGON',
+            });
+            toRemoveProjectiles.push(projId);
+            return;
           }
-          progression.emitCombatEvent({
-            kind: 'PROJECTILE_IMPACT',
-            sessionId: '',
-            enemyId: rt.ownerSessionId,
-            x: enemyBlockHit.hitX,
-            y: enemyBlockHit.hitY,
-            radiusPx: rt.radius,
-            amount: rt.damage,
-            colorHex: proj.colorHex,
-            targetKind: 'POLYGON',
+        }
+
+        // Comprobar meteoritos recién fragmentados en este mismo tick
+        if (!resolvedEnemyBlock && !rt.consumed) {
+          const freshMeteorites: SolidCircleObstacle[] = [];
+          state.meteorites.forEach((meteor, meteorId) => {
+            if (meteor.hp <= 0 || knownSolidBlockIds.has(meteorId)) return;
+            const motion = this.meteoriteMotion.get(meteorId);
+            freshMeteorites.push({
+              id: meteorId,
+              x: meteor.x,
+              y: meteor.y,
+              radius: motion?.radius ?? (meteor.radius || 22),
+            });
           });
-          toRemoveProjectiles.push(projId);
-          return;
+          if (freshMeteorites.length > 0) {
+            const freshHit = checkProjectileAgainstSpaceBlocks(
+              prevX,
+              prevY,
+              nextX,
+              nextY,
+              rt.radius,
+              freshMeteorites,
+              ignoreDeadSpaceBlock
+            );
+            if (freshHit) {
+              const hitMeteor = state.meteorites.get(freshHit.blockId);
+              if (hitMeteor && hitMeteor.hp > 0) {
+                rt.consumed = true;
+                proj.x = Math.round(freshHit.hitX * 10) / 10;
+                proj.y = Math.round(freshHit.hitY * 10) / 10;
+                const hitAngle = Math.atan2(nextY - prevY, nextX - prevX);
+                this.damageMeteorite(
+                  state,
+                  freshHit.blockId,
+                  hitMeteor,
+                  rt.damage,
+                  undefined,
+                  progression,
+                  hitAngle
+                );
+                progression.emitCombatEvent({
+                  kind: 'PROJECTILE_IMPACT',
+                  sessionId: '',
+                  enemyId: rt.ownerSessionId,
+                  x: freshHit.hitX,
+                  y: freshHit.hitY,
+                  radiusPx: rt.radius,
+                  amount: rt.damage,
+                  colorHex: proj.colorHex,
+                  targetKind: 'POLYGON',
+                });
+                toRemoveProjectiles.push(projId);
+                return;
+              }
+            }
+          }
         }
 
         let resolvedAgainstPlayer = false;
@@ -1601,14 +1676,15 @@ export class ServerWorldSimulation {
       let hit = false;
       let hitTargetKind: 'POLYGON' | 'ENEMY' = 'POLYGON';
 
-      // Colisión continua contra polígonos (impacta el primer bloque en la trayectoria sin tunelizar)
+      // Colisión continua contra polígonos y meteoritos (ignora objetivos ya destruidos en este tick)
       const playerBlockHit = checkProjectileAgainstSpaceBlocks(
         prevX,
         prevY,
         nextX,
         nextY,
         rt.radius,
-        solidPolygonsForProj
+        solidPolygonsForProj,
+        ignoreDeadSpaceBlock
       );
       if (playerBlockHit) {
         const hitPoly = state.polygons.get(playerBlockHit.blockId);

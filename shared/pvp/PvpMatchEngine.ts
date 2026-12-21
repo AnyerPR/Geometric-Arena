@@ -1896,13 +1896,13 @@ export class PvpMatchEngine {
         continue;
       }
 
-      // 2d. Impacto contra nave rival
+      // 2d. Evaluar impacto más cercano a lo largo del segmento entre nave rival y meteoritos destructibles
       let hitTarget: PvpEngineShip | null = null;
       let hitPointX = nextX;
       let hitPointY = nextY;
+      let hitTargetT = Infinity;
 
       this.ships.forEach((candidate) => {
-        if (hitTarget) return;
         if (candidate.sessionId === proj.ownerSessionId) return;
         if (!candidate.alive || candidate.inSafeZone) return;
 
@@ -1920,12 +1920,107 @@ export class PvpMatchEngine {
           proj.radius,
           this.singleTargetObstacle
         );
-        if (targetHit) {
+        if (targetHit && targetHit.t < hitTargetT) {
           hitTarget = candidate;
           hitPointX = targetHit.hitX;
           hitPointY = targetHit.hitY;
+          hitTargetT = targetHit.t;
         }
       });
+
+      // 2e. Impacto más cercano contra meteoritos destructibles del espacio exterior
+      let hitMeteor: PvpEngineMeteorite | null = null;
+      let hitMeteorX = nextX;
+      let hitMeteorY = nextY;
+      let hitMeteorT = Infinity;
+
+      this.meteorites.forEach((meteor) => {
+        if (meteor.hp <= 0) return;
+        const targetObj = this.singleTargetObstacle[0];
+        targetObj.id = meteor.id;
+        targetObj.x = meteor.x;
+        targetObj.y = meteor.y;
+        targetObj.radius = meteor.radius;
+
+        const mHit = checkProjectileAgainstSpaceBlocks(
+          prevX,
+          prevY,
+          nextX,
+          nextY,
+          proj.radius,
+          this.singleTargetObstacle
+        );
+        if (mHit && mHit.t < hitMeteorT) {
+          hitMeteor = meteor;
+          hitMeteorX = mHit.hitX;
+          hitMeteorY = mHit.hitY;
+          hitMeteorT = mHit.t;
+        }
+      });
+
+      // Si un meteorito se interpone ANTES que la nave rival en la trayectoria, bloquea el proyectil
+      if (hitMeteor && (!hitTarget || hitMeteorT <= hitTargetT)) {
+        const targetMeteor: PvpEngineMeteorite = hitMeteor;
+        const attacker = this.ships.get(proj.ownerSessionId);
+        const hitAngle = Math.atan2(proj.vy, proj.vx);
+
+        if (proj.ammoType === 'RICOCHET' && proj.bouncesRemaining > 0) {
+          this.damageMeteorite(targetMeteor.id, proj.damage, attacker, hitAngle);
+          const normal = normalizeVector(
+            hitMeteorX - targetMeteor.x,
+            hitMeteorY - targetMeteor.y
+          );
+          const nx = normal.length > 0.001 ? normal.x : -Math.sign(proj.vx || 1);
+          const ny = normal.length > 0.001 ? normal.y : -Math.sign(proj.vy || 0);
+          const dot = proj.vx * nx + proj.vy * ny;
+          if (dot < 0) {
+            proj.vx = proj.vx - 2 * dot * nx;
+            proj.vy = proj.vy - 2 * dot * ny;
+          }
+          const pushOut = targetMeteor.radius + proj.radius + 2.5;
+          proj.x = clamp(
+            targetMeteor.x + nx * pushOut,
+            proj.radius,
+            PVP_ARENA_WIDTH - proj.radius
+          );
+          proj.y = clamp(
+            targetMeteor.y + ny * pushOut,
+            proj.radius,
+            PVP_ARENA_HEIGHT - proj.radius
+          );
+          proj.bouncesRemaining -= 1;
+          this.bouncesCount += 1;
+          this.onCombatEvent({
+            kind: 'BOUNCE',
+            x: hitMeteorX,
+            y: hitMeteorY,
+            actorSessionId: proj.ownerSessionId,
+            ammoType: 'RICOCHET',
+          });
+          continue;
+        }
+
+        if (proj.ammoType === 'STICKY') {
+          this.attachStickyToSurface(proj, hitMeteorX, hitMeteorY);
+          continue;
+        }
+
+        toRemove.push(projId);
+        if (proj.ammoType === 'AREA') {
+          this.detonateAreaProjectile(proj, hitMeteorX, hitMeteorY);
+          continue;
+        }
+
+        this.onCombatEvent({
+          kind: 'BLOCK_HIT',
+          x: hitMeteorX,
+          y: hitMeteorY,
+          actorSessionId: proj.ownerSessionId,
+          ammoType: proj.ammoType,
+        });
+        this.damageMeteorite(targetMeteor.id, proj.damage, attacker, hitAngle);
+        continue;
+      }
 
       if (hitTarget) {
         const victim: PvpEngineShip = hitTarget;
@@ -1944,46 +2039,6 @@ export class PvpMatchEngine {
 
         const attacker = this.ships.get(proj.ownerSessionId);
         this.applyDamageToShip(attacker, victim, proj.damage, 'HIT', proj.ammoType);
-        continue;
-      }
-
-      // 2e. Impacto contra meteoritos destructibles del espacio exterior
-      let hitMeteor: PvpEngineMeteorite | null = null;
-      let hitMeteorX = nextX;
-      let hitMeteorY = nextY;
-      this.meteorites.forEach((meteor) => {
-        if (hitMeteor || meteor.hp <= 0) return;
-        const targetObj = this.singleTargetObstacle[0];
-        targetObj.id = meteor.id;
-        targetObj.x = meteor.x;
-        targetObj.y = meteor.y;
-        targetObj.radius = meteor.radius;
-
-        const mHit = checkProjectileAgainstSpaceBlocks(
-          prevX,
-          prevY,
-          nextX,
-          nextY,
-          proj.radius,
-          this.singleTargetObstacle
-        );
-        if (mHit) {
-          hitMeteor = meteor;
-          hitMeteorX = mHit.hitX;
-          hitMeteorY = mHit.hitY;
-        }
-      });
-
-      if (hitMeteor) {
-        const targetMeteor: PvpEngineMeteorite = hitMeteor;
-        toRemove.push(projId);
-        if (proj.ammoType === 'AREA') {
-          this.detonateAreaProjectile(proj, hitMeteorX, hitMeteorY);
-          continue;
-        }
-        const attacker = this.ships.get(proj.ownerSessionId);
-        const hitAngle = Math.atan2(proj.vy, proj.vx);
-        this.damageMeteorite(targetMeteor.id, proj.damage, attacker, hitAngle);
         continue;
       }
 

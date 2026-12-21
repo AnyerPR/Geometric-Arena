@@ -27,6 +27,7 @@ export class ProjectileEntity implements IReflectableEnemyProjectile {
   private velocity: Vector2D;
   private maxTravelDistancePx: number;
   private spawnOrigin: Vector2D;
+  private previousPosition: Vector2D;
 
   private elapsedMs: number = 0;
   private reflected: boolean = false;
@@ -54,6 +55,7 @@ export class ProjectileEntity implements IReflectableEnemyProjectile {
     this.spawnedAtMs = spawnedAtMs;
     this.directionAngleRad = directionAngleRad;
     this.spawnOrigin = { x: spawnPosition.x, y: spawnPosition.y };
+    this.previousPosition = { x: spawnPosition.x, y: spawnPosition.y };
     this.maxTravelDistancePx = config.speed * (config.lifetimeMs / 1000);
 
     this.velocity = {
@@ -97,6 +99,21 @@ export class ProjectileEntity implements IReflectableEnemyProjectile {
 
   public getPosition(): Vector2D {
     return {
+      x: this.container.x,
+      y: this.container.y,
+    };
+  }
+
+  public getPreviousPosition(): Vector2D {
+    return {
+      x: this.previousPosition.x,
+      y: this.previousPosition.y,
+    };
+  }
+
+  public commitPreviousPosition(): void {
+    if (this.destroyed) return;
+    this.previousPosition = {
       x: this.container.x,
       y: this.container.y,
     };
@@ -165,6 +182,7 @@ export class ProjectileEntity implements IReflectableEnemyProjectile {
     };
 
     this.spawnOrigin = this.getPosition();
+    this.previousPosition = { x: this.spawnOrigin.x, y: this.spawnOrigin.y };
     this.elapsedMs = 0;
     this.spawnedAtMs = this.scene.time.now;
     this.maxTravelDistancePx = boostedSpeed * (this.config.lifetimeMs / 1000);

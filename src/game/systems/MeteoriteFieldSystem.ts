@@ -14,6 +14,7 @@ import {
   type MeteoriteVariantKey,
 } from '../../../shared/config/MeteoriteConfig';
 import {
+  checkProjectileAgainstSpaceBlocks,
   resolveEntityAgainstSpaceBlocks,
   type SpaceBlockObstacle,
 } from '../../../shared/math/SolidBlockPhysics';
@@ -447,18 +448,71 @@ export class MeteoriteFieldSystem {
     };
   }
 
+  /**
+   * Detecta de forma continua (segmento-círculo, sin tunelización) el PRIMER meteorito
+   * vivo impactado por un proyectil a lo largo del segmento [prev -> next].
+   */
+  public findFirstProjectileImpact(
+    prevX: number,
+    prevY: number,
+    nextX: number,
+    nextY: number,
+    projectileRadius: number
+  ): {
+    readonly meteorite: ActiveSurvivalMeteorite;
+    readonly hitX: number;
+    readonly hitY: number;
+    readonly t: number;
+  } | null {
+    if (this.destroyed || this.meteorites.length === 0) return null;
+
+    const obstacles: SpaceBlockObstacle[] = [];
+    const byId = new Map<string, ActiveSurvivalMeteorite>();
+    for (let i = 0; i < this.meteorites.length; i += 1) {
+      const m = this.meteorites[i];
+      if (!m || m.hp <= 0) continue;
+      obstacles.push({ id: m.id, x: m.x, y: m.y, radius: m.radius });
+      byId.set(m.id, m);
+    }
+    if (obstacles.length === 0) return null;
+
+    const hit = checkProjectileAgainstSpaceBlocks(
+      prevX,
+      prevY,
+      nextX,
+      nextY,
+      projectileRadius,
+      obstacles
+    );
+    if (!hit) return null;
+
+    const meteorite = byId.get(hit.blockId);
+    if (!meteorite || meteorite.hp <= 0) return null;
+
+    return {
+      meteorite,
+      hitX: hit.hitX,
+      hitY: hit.hitY,
+      t: hit.t,
+    };
+  }
+
   public applyDamageToMeteorite(
     meteoriteId: string,
     damage: number,
     hitAngleRad: number,
     timeMs: number,
-    vfxSystem?: OnlineVfxSystem
+    vfxSystem?: OnlineVfxSystem,
+    options?: { readonly awardXpToPlayer?: boolean }
   ): { hit: boolean; destroyed: boolean; xpReward: number } {
     const idx = this.meteorites.findIndex((m) => m.id === meteoriteId);
     if (idx < 0 || damage <= 0) {
       return { hit: false, destroyed: false, xpReward: 0 };
     }
     const m = this.meteorites[idx];
+    if (m.hp <= 0) {
+      return { hit: false, destroyed: false, xpReward: 0 };
+    }
     m.hp = Math.max(0, m.hp - damage);
     m.hitFlashUntilMs = timeMs + 90;
     m.sprite.setTint(0xffffff).setTintMode(Phaser.TintModes.FILL);
@@ -530,16 +584,18 @@ export class MeteoriteFieldSystem {
       }
     }
 
+    const awardedXp = options?.awardXpToPlayer === false ? 0 : loot.xp;
+
     this.callbacks.onMeteoriteDestroyed({
       meteoriteId: m.id,
       displayName: m.displayName,
       x: m.x,
       y: m.y,
-      xpReward: loot.xp,
+      xpReward: awardedXp,
       color: m.color,
     });
 
-    return { hit: true, destroyed: true, xpReward: loot.xp };
+    return { hit: true, destroyed: true, xpReward: awardedXp };
   }
 
   public applyAreaDamage(

@@ -287,6 +287,18 @@ export class ProjectileSystem {
   }
 
   /**
+   * Sincroniza la posición previa de todos los proyectiles supervivientes al finalizar
+   * la resolución de colisiones del frame (garantiza barridos continuos sin tunelización).
+   */
+  public commitPreviousPositions(): void {
+    for (const projectile of this.activeProjectiles.values()) {
+      if (!projectile.isDestroyed()) {
+        projectile.commitPreviousPosition();
+      }
+    }
+  }
+
+  /**
    * Devuelve el grupo físico de Phaser para registrar overlaps/colliders con futuros enemigos u obstáculos.
    */
   public getPhysicsGroup(): Phaser.Physics.Arcade.Group {

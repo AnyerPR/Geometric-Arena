@@ -104,10 +104,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   });
 
   const [isHoldingBlock, setIsHoldingBlock] = useState(false);
+  const hudLayout = useHudLayout('MOBILE');
+  const wasVisibleRef = useRef<boolean>(visible);
 
-  // Limpiar sticks si se ocultan los controles (por ejemplo al abrir un modal o morir)
+  // Limpiar sticks al pasar de visible a oculto (por ejemplo al abrir un modal o morir)
   useEffect(() => {
-    if (!visible) {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (wasVisible && !visible) {
       movePointerIdRef.current = null;
       aimPointerIdRef.current = null;
       setMoveKnob({ x: 0, y: 0, active: false });
@@ -145,7 +149,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       y: rect.top + rect.height / 2,
     };
     movePointerIdRef.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignorar si el navegador móvil canceló el puntero antes de capturar
+    }
     updateMoveFromClient(e.clientX, e.clientY);
   };
 
@@ -194,7 +202,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       y: rect.top + rect.height / 2,
     };
     aimPointerIdRef.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignorar si el navegador móvil canceló el puntero antes de capturar
+    }
     updateAimFromClient(e.clientX, e.clientY);
   };
 
@@ -228,7 +240,6 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   const isSlot2Active = slot2State.status === 'ACTIVE';
   const isSlot2Empty = slot2State.status === 'EMPTY';
 
-  const hudLayout = useHudLayout('MOBILE');
   const moveStickLayout = hudLayout.elements.moveStick;
   const aimClusterLayout = hudLayout.elements.aimCluster;
   const targetLockLayout = hudLayout.elements.targetLockBtn;

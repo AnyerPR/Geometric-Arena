@@ -2067,6 +2067,10 @@ export default function App() {
 
   const handleRestartMatch = () => {
     setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowControlsGuide(false);
+    setShowHudEditor(false);
+    setMobileLockedTarget(null);
     setEvolutionTreeFeedback(null);
     setEconomySuiteResult(null);
     setPhase2SuiteResult(null);
@@ -2079,6 +2083,7 @@ export default function App() {
     setEnemyParryTestResult(null);
     setEnemyDefeatTestResult(null);
     setSafeZoneBlockTestResult(null);
+    sceneRef.current?.resetTouchInputs();
     sceneRef.current?.restartMatch();
     if (typeof document !== 'undefined') {
       const activeEl = document.activeElement as HTMLElement | null;
@@ -3996,11 +4001,12 @@ export default function App() {
       {telemetry.isDefeated && (
         <section
           aria-live="assertive"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/78 backdrop-blur-sm px-3 sm:px-4"
+          data-testid="player-defeated-overlay"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/78 backdrop-blur-sm p-2 sm:p-4"
         >
           <SciFiPanel
             variant="modal-header-line"
-            className="w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto touch-scroll-y p-6 sm:p-7"
+            className="w-full max-w-md max-h-[calc(100dvh-1.5rem)] overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6"
           >
             <div className="flex items-center gap-3 pb-4 mb-4 border-b border-teal-500/25">
               <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/50">
