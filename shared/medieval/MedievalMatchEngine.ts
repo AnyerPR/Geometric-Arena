@@ -1,19 +1,20 @@
 /**
  * ARENA MEDIEVAL — MOTOR DE COMBATE AUTORITATIVO COMPARTIDO
  *
- * Motor determinista ejecutado exclusivamente en el servidor (`MedievalArenaRoom`)
- * y en suites de pruebas automatizadas (sin dependencias de DOM ni Phaser).
+ * Motor determinista ejecutado en el servidor (`MedievalArenaRoom`), en el simulador local
+ * de Entrenamiento Medieval y en suites de pruebas automatizadas (sin dependencias de DOM ni Phaser).
  *
  * Garantías competitivas:
  *  - Validación 100% autoritativa de movimiento, límites elípticos del coliseo,
  *    colisiones con pilares y separación entre gladiadores.
- *  - Detección geométrica exacta de alcance (`reachPx`) y cono/estocada (`arcDeg`)
- *    por arma, con `attackId` único por golpe para impedir impactos duplicados.
- *  - Enfriamiento de ataque estricto respetando `MEDIEVAL_MIN_ATTACK_COOLDOWN_MS`.
- *  - Escudo activo direccional (`blocking`) con resistencia de guardia, mitigación
- *    del 55% y ruptura de guardia si se abusa del bloqueo.
- *  - Secuenciación de entradas (`lastProcessedInputSeq`) y watchdog de parada
- *    automática ante pérdida de paquetes para evitar movimiento involuntario.
+ *  - 3 tipos de ataque por arma (`NORMAL`, `HEAVY` Nv.5, `SPECIAL` Nv.12) con bloqueos estrictos
+ *    para impedir el uso online de habilidades no desbloqueadas.
+ *  - Pulsos de impacto independientes para combos/ráfagas (`pulseCount`) con `attackId` único
+ *    y deduplicación por pulso para evitar impactos duplicados o fantasma.
+ *  - Esquiva táctica (`DODGE`) con ventana de invulnerabilidad y coste de resistencia.
+ *  - Celebración entre rondas (`ROUND_CELEBRATION` ~1.65 s + cuenta regresiva `COUNTDOWN` previa
+ *    a la siguiente ronda): detiene el combate de inmediato, congela acciones y evita bajas duplicadas.
+ *  - Secuenciación de entradas (`lastProcessedInputSeq`) y watchdog anti-deriva.
  */
 
 import {
@@ -24,6 +25,12 @@ import {
   MEDIEVAL_COLISEUM_CENTER_Y,
   MEDIEVAL_COMBAT_RX,
   MEDIEVAL_COMBAT_RY,
+  MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS,
+  MEDIEVAL_COMBO_WINDOW_MS,
+  MEDIEVAL_DODGE_COOLDOWN_MS,
+  MEDIEVAL_DODGE_IMPULSE_SPEED,
+  MEDIEVAL_DODGE_INVULN_MS,
+  MEDIEVAL_DODGE_STAMINA_COST,
   MEDIEVAL_GLADIATOR_RADIUS,
   MEDIEVAL_GUARD_BLOCK_DAMAGE_REDUCTION,
   MEDIEVAL_GUARD_BLOCK_HALF_ANGLE_RAD,
@@ -33,12 +40,15 @@ import {
   MEDIEVAL_GUARD_MIN_STAMINA_TO_RAISE,
   MEDIEVAL_GUARD_REGEN_DELAY_MS,
   MEDIEVAL_GUARD_REGEN_PER_SEC,
+  MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_KNOCKBACK_DECAY_PER_SEC,
   MEDIEVAL_MATCH_DURATION_MS,
   MEDIEVAL_PREMATCH_COUNTDOWN_MS,
-  MEDIEVAL_RESPAWN_DELAY_MS,
+  MEDIEVAL_ROUND_CELEBRATION_MS,
+  MEDIEVAL_ROUND_COUNTDOWN_MS,
   MEDIEVAL_SPAWN_POINTS,
   MEDIEVAL_SPAWN_PROTECTION_MS,
+  MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_STAGGER_MOVE_MULTIPLIER,
   MEDIEVAL_TARGET_KILLS,
   computeGladiatorDerivedStats,
@@ -47,12 +57,14 @@ import {
   type GladiatorColorId,
   type GladiatorDerivedCombatStats,
   type MedievalAttackHintMessage,
+  type MedievalAttackKind,
   type MedievalAttackPhase,
   type MedievalClientInputMessage,
   type MedievalCombatEventPayload,
   type MedievalMatchOutcome,
   type MedievalPhase,
   type MedievalWeaponId,
+  type MedievalWeaponMoveSpec,
 } from '../config/MedievalArenaConfig';
 import { clamp } from '../math/GeometryMath';
 import { normalizeAngleRad } from '../math/PlayerPhysicsMath';
@@ -62,10 +74,14 @@ export interface MedievalGladiatorState {
   readonly accountId: string;
   readonly isAuthenticated: boolean;
   readonly slotIndex: 0 | 1;
+  readonly startingLevel: number;
   name: string;
   colorId: GladiatorColorId;
   level: number;
   weaponId: MedievalWeaponId;
+  weaponLevel: number;
+  unlockedHeavyAttack: boolean;
+  unlockedSpecialSkill: boolean;
   attributes: GladiatorAttributeAllocation;
   derived: GladiatorDerivedCombatStats;
   connected: boolean;
@@ -87,20 +103,37 @@ export interface MedievalGladiatorState {
   guardBrokenRemainingMs: number;
   staggerRemainingMs: number;
 
+  dodgeCooldownRemainingMs: number;
+  dodgeInvulnRemainingMs: number;
+
   alive: boolean;
+  knockedOut: boolean;
+  celebrating: boolean;
   respawnRemainingMs: number;
   spawnProtectionRemainingMs: number;
 
   attackPhase: MedievalAttackPhase;
+  attackKind: MedievalAttackKind;
   attackPhaseRemainingMs: number;
+  attackPhaseDurationMs: number;
   attackCooldownRemainingMs: number;
+  specialCooldownRemainingMs: number;
   attackAngle: number;
   currentAttackId: number;
-  hitTargetSessionIdsInCurrentAttack: Set<string>;
+  attackPulseIndex: number;
+  attackPulseCount: number;
+  hitTargetSessionIdsInCurrentPulse: Set<string>;
   hitFlashRemainingMs: number;
+
+  comboStep: number; // 0, 1, 2, 3
+  comboWindowRemainingMs: number;
 
   kills: number;
   deaths: number;
+  hitsLanded: number;
+  heavyHitsLanded: number;
+  specialHitsLanded: number;
+  combosCompleted: number;
   damageDealt: number;
   blocksLanded: number;
   lastProcessedInputSeq: number;
@@ -112,6 +145,7 @@ export interface MedievalInputTrackingState {
   aimAngle: number;
   blocking: boolean;
   attacking: boolean;
+  attackKind: MedievalAttackKind;
   lastSeq: number;
   lastInputAtElapsedMs: number;
   staleInputsDiscarded: number;
@@ -128,11 +162,16 @@ export interface AddMedievalParticipantOptions {
   readonly colorId: GladiatorColorId;
   readonly level: number;
   readonly weaponId: MedievalWeaponId;
+  readonly weaponLevel?: number;
+  readonly forceUnlockAllMoves?: boolean; // Solo para entrenamiento local
   readonly attributes: GladiatorAttributeAllocation;
 }
 
 export interface MedievalMatchEngineCallbacks {
   readonly inputTimeoutMs?: number;
+  readonly targetKills?: number;
+  readonly matchDurationMs?: number;
+  readonly freePracticeMode?: boolean;
   readonly onCombatEvent?: (event: MedievalCombatEventPayload) => void;
   readonly onMatchEnd?: (
     reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT'
@@ -148,7 +187,8 @@ export function resolveMedievalColiseumBounds(
   const usableRy = Math.max(80, MEDIEVAL_COMBAT_RY - radius);
   let dx = x - MEDIEVAL_COLISEUM_CENTER_X;
   let dy = y - MEDIEVAL_COLISEUM_CENTER_Y;
-  const normSq = (dx * dx) / (usableRx * usableRx) + (dy * dy) / (usableRy * usableRy);
+  const normSq =
+    (dx * dx) / (usableRx * usableRx) + (dy * dy) / (usableRy * usableRy);
   if (normSq > 1) {
     const inv = 1 / Math.sqrt(normSq);
     dx *= inv;
@@ -177,7 +217,8 @@ export function resolveMedievalColiseumBounds(
   // Rechequeo ligero de elipse exterior por si un obstáculo empujó hacia afuera
   dx = rx - MEDIEVAL_COLISEUM_CENTER_X;
   dy = ry - MEDIEVAL_COLISEUM_CENTER_Y;
-  const normSq2 = (dx * dx) / (usableRx * usableRx) + (dy * dy) / (usableRy * usableRy);
+  const normSq2 =
+    (dx * dx) / (usableRx * usableRx) + (dy * dy) / (usableRy * usableRy);
   if (normSq2 > 1) {
     const inv = 1 / Math.sqrt(normSq2);
     rx = MEDIEVAL_COLISEUM_CENTER_X + dx * inv;
@@ -239,10 +280,19 @@ export function resolveMedievalOutcomesForPair(
 
 export class MedievalMatchEngine {
   public readonly matchId: string;
+  public readonly targetKills: number;
+  public readonly matchDurationMs: number;
+  public readonly freePracticeMode: boolean;
+
   public phase: MedievalPhase = 'MATCHMAKING';
-  public remainingTimeMs: number = MEDIEVAL_MATCH_DURATION_MS;
+  public remainingTimeMs: number;
   public countdownRemainingMs: number = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
+  public roundCelebrationRemainingMs: number = 0;
+  public roundNumber: number = 1;
+  public roundWinnerSessionId: string = '';
+  public roundWinnerName: string = '';
   public elapsedMs: number = 0;
+  public activeCombatMs: number = 0;
 
   public readonly gladiators = new Map<string, MedievalGladiatorState>();
   public readonly inputs = new Map<string, MedievalInputTrackingState>();
@@ -254,27 +304,47 @@ export class MedievalMatchEngine {
   ) => void;
   private nextAttackId = 1;
   private endNotified = false;
+  private roundEndingLocked = false;
 
   constructor(matchId: string, callbacks?: MedievalMatchEngineCallbacks) {
     this.matchId = matchId;
     this.inputTimeoutMs = callbacks?.inputTimeoutMs ?? 420;
+    this.targetKills = callbacks?.targetKills ?? MEDIEVAL_TARGET_KILLS;
+    this.matchDurationMs = callbacks?.matchDurationMs ?? MEDIEVAL_MATCH_DURATION_MS;
+    this.remainingTimeMs = this.matchDurationMs;
+    this.freePracticeMode = callbacks?.freePracticeMode === true;
     this.onCombatEvent = callbacks?.onCombatEvent;
     this.onMatchEnd = callbacks?.onMatchEnd;
   }
 
   public addParticipant(opts: AddMedievalParticipantOptions): MedievalGladiatorState {
-    const derived = computeGladiatorDerivedStats(opts.attributes, opts.weaponId);
+    const weaponLevel = Math.max(1, Math.min(25, Math.floor(opts.weaponLevel ?? 1)));
+    const derived = computeGladiatorDerivedStats(
+      opts.attributes,
+      opts.weaponId,
+      weaponLevel
+    );
     const spawn = MEDIEVAL_SPAWN_POINTS[opts.slotIndex];
+    const unlockedHeavy =
+      opts.forceUnlockAllMoves === true ||
+      weaponLevel >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL;
+    const unlockedSpecial =
+      opts.forceUnlockAllMoves === true ||
+      weaponLevel >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL;
 
     const state: MedievalGladiatorState = {
       sessionId: opts.sessionId,
       accountId: opts.accountId,
       isAuthenticated: opts.isAuthenticated,
       slotIndex: opts.slotIndex,
+      startingLevel: Math.max(1, Math.floor(opts.level)),
       name: opts.name,
       colorId: opts.colorId,
-      level: opts.level,
+      level: Math.max(1, Math.floor(opts.level)),
       weaponId: opts.weaponId,
+      weaponLevel,
+      unlockedHeavyAttack: unlockedHeavy,
+      unlockedSpecialSkill: unlockedSpecial,
       attributes: { ...opts.attributes },
       derived,
       connected: true,
@@ -296,20 +366,37 @@ export class MedievalMatchEngine {
       guardBrokenRemainingMs: 0,
       staggerRemainingMs: 0,
 
+      dodgeCooldownRemainingMs: 0,
+      dodgeInvulnRemainingMs: 0,
+
       alive: true,
+      knockedOut: false,
+      celebrating: false,
       respawnRemainingMs: 0,
       spawnProtectionRemainingMs: 0,
 
       attackPhase: 'IDLE',
+      attackKind: 'NORMAL',
       attackPhaseRemainingMs: 0,
+      attackPhaseDurationMs: 0,
       attackCooldownRemainingMs: 0,
+      specialCooldownRemainingMs: 0,
       attackAngle: spawn.aimAngle,
       currentAttackId: 0,
-      hitTargetSessionIdsInCurrentAttack: new Set<string>(),
+      attackPulseIndex: 0,
+      attackPulseCount: 1,
+      hitTargetSessionIdsInCurrentPulse: new Set<string>(),
       hitFlashRemainingMs: 0,
+
+      comboStep: 0,
+      comboWindowRemainingMs: 0,
 
       kills: 0,
       deaths: 0,
+      hitsLanded: 0,
+      heavyHitsLanded: 0,
+      specialHitsLanded: 0,
+      combosCompleted: 0,
       damageDealt: 0,
       blocksLanded: 0,
       lastProcessedInputSeq: 0,
@@ -322,6 +409,7 @@ export class MedievalMatchEngine {
       aimAngle: spawn.aimAngle,
       blocking: false,
       attacking: false,
+      attackKind: 'NORMAL',
       lastSeq: 0,
       lastInputAtElapsedMs: this.elapsedMs,
       staleInputsDiscarded: 0,
@@ -332,15 +420,64 @@ export class MedievalMatchEngine {
     return state;
   }
 
+  /**
+   * Permite cambiar el arma en vivo exclusivamente en modo Entrenamiento Libre
+   * sin afectar ninguna cuenta real ni sala online.
+   */
+  public switchWeaponInTraining(
+    sessionId: string,
+    newWeaponId: MedievalWeaponId,
+    unlockAllMoves = true
+  ): boolean {
+    if (!this.freePracticeMode) return false;
+    const g = this.gladiators.get(sessionId);
+    if (!g) return false;
+    g.weaponId = newWeaponId;
+    g.weaponLevel = unlockAllMoves ? 12 : 1;
+    g.unlockedHeavyAttack = unlockAllMoves;
+    g.unlockedSpecialSkill = unlockAllMoves;
+    g.derived = computeGladiatorDerivedStats(
+      g.attributes,
+      newWeaponId,
+      g.weaponLevel
+    );
+    g.attackPhase = 'IDLE';
+    g.attackPhaseRemainingMs = 0;
+    g.attackCooldownRemainingMs = 0;
+    g.specialCooldownRemainingMs = 0;
+    g.comboStep = 0;
+    g.comboWindowRemainingMs = 0;
+    return true;
+  }
+
   public removeParticipant(sessionId: string): void {
     this.gladiators.delete(sessionId);
     this.inputs.delete(sessionId);
   }
 
-  public startCountdown(): void {
+  public startCountdown(countdownMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS): void {
     this.phase = 'COUNTDOWN';
-    this.countdownRemainingMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
-    this.remainingTimeMs = MEDIEVAL_MATCH_DURATION_MS;
+    this.countdownRemainingMs = countdownMs;
+    this.roundCelebrationRemainingMs = 0;
+    this.roundWinnerSessionId = '';
+    this.roundWinnerName = '';
+    this.roundEndingLocked = false;
+    if (this.roundNumber <= 1) {
+      this.remainingTimeMs = this.matchDurationMs;
+    }
+    this.resetGladiatorsForRound();
+  }
+
+  public startImmediateFreePractice(): void {
+    this.phase = 'IN_GAME';
+    this.countdownRemainingMs = 0;
+    this.roundCelebrationRemainingMs = 0;
+    this.roundNumber = 1;
+    this.remainingTimeMs = this.matchDurationMs;
+    this.resetGladiatorsForRound();
+  }
+
+  private resetGladiatorsForRound(): void {
     this.gladiators.forEach((g) => {
       const spawn = MEDIEVAL_SPAWN_POINTS[g.slotIndex];
       g.x = spawn.x;
@@ -354,12 +491,32 @@ export class MedievalMatchEngine {
       g.guardStamina = g.maxGuardStamina;
       g.blocking = false;
       g.alive = true;
-      g.attackPhase = 'IDLE';
-      g.attackPhaseRemainingMs = 0;
-      g.attackCooldownRemainingMs = 0;
+      g.knockedOut = false;
+      g.celebrating = false;
+      g.respawnRemainingMs = 0;
       g.spawnProtectionRemainingMs = 0;
+      g.attackPhase = 'IDLE';
+      g.attackKind = 'NORMAL';
+      g.attackPhaseRemainingMs = 0;
+      g.attackPhaseDurationMs = 0;
+      g.attackCooldownRemainingMs = 0;
+      g.specialCooldownRemainingMs = 0;
+      g.dodgeCooldownRemainingMs = 0;
+      g.dodgeInvulnRemainingMs = 0;
       g.guardBrokenRemainingMs = 0;
       g.staggerRemainingMs = 0;
+      g.hitFlashRemainingMs = 0;
+      g.comboStep = 0;
+      g.comboWindowRemainingMs = 0;
+      g.hitTargetSessionIdsInCurrentPulse.clear();
+      const track = this.inputs.get(g.sessionId);
+      if (track) {
+        track.moveX = 0;
+        track.moveY = 0;
+        track.blocking = false;
+        track.attacking = false;
+        track.aimAngle = spawn.aimAngle;
+      }
     });
   }
 
@@ -382,15 +539,34 @@ export class MedievalMatchEngine {
       g.lastProcessedInputSeq = seq;
     }
 
+    // Durante celebración entre rondas o cuenta regresiva, no se aceptan acciones ofensivas ni deriva
+    if (this.phase !== 'IN_GAME') {
+      track.moveX = 0;
+      track.moveY = 0;
+      track.blocking = false;
+      track.attacking = false;
+      track.aimAngle = normalizeAngleRad(input.aimAngle);
+      track.lastInputAtElapsedMs = this.elapsedMs;
+      return true;
+    }
+
     track.moveX = clamp(input.moveX, -1, 1);
     track.moveY = clamp(input.moveY, -1, 1);
     track.aimAngle = normalizeAngleRad(input.aimAngle);
     track.blocking = input.blocking === true;
     track.attacking = input.attacking === true;
+    track.attackKind =
+      input.attackKind === 'HEAVY' || input.attackKind === 'SPECIAL'
+        ? input.attackKind
+        : 'NORMAL';
     track.lastInputAtElapsedMs = this.elapsedMs;
 
-    if (this.phase === 'IN_GAME' && track.attacking) {
-      this.tryStartAttack(g, track.aimAngle);
+    if (input.dodge === true) {
+      this.tryStartDodge(g, track.moveX, track.moveY, track.aimAngle);
+    }
+
+    if (track.attacking) {
+      this.tryStartAttack(g, track.aimAngle, track.attackKind);
     }
 
     return true;
@@ -404,6 +580,7 @@ export class MedievalMatchEngine {
       track.moveY = 0;
       track.blocking = false;
       track.attacking = false;
+      track.attackKind = 'NORMAL';
       track.lastInputAtElapsedMs = this.elapsedMs;
     }
     if (g) {
@@ -434,7 +611,33 @@ export class MedievalMatchEngine {
     track.aimAngle = aimAngle;
     track.lastInputAtElapsedMs = this.elapsedMs;
 
-    return this.tryStartAttack(g, aimAngle);
+    const kind: MedievalAttackKind =
+      hint?.kind === 'HEAVY' || hint?.kind === 'SPECIAL' ? hint.kind : 'NORMAL';
+
+    return this.tryStartAttack(g, aimAngle, kind);
+  }
+
+  public requestDodge(
+    sessionId: string,
+    dirX?: number,
+    dirY?: number
+  ): boolean {
+    if (this.phase !== 'IN_GAME') return false;
+    const g = this.gladiators.get(sessionId);
+    const track = this.inputs.get(sessionId);
+    if (!g || !track) return false;
+
+    const mx =
+      typeof dirX === 'number' && Number.isFinite(dirX)
+        ? clamp(dirX, -1, 1)
+        : track.moveX;
+    const my =
+      typeof dirY === 'number' && Number.isFinite(dirY)
+        ? clamp(dirY, -1, 1)
+        : track.moveY;
+
+    track.lastInputAtElapsedMs = this.elapsedMs;
+    return this.tryStartDodge(g, mx, my, track.aimAngle);
   }
 
   public getInputDiagnostics(sessionId: string): {
@@ -478,12 +681,58 @@ export class MedievalMatchEngine {
       this.countdownRemainingMs = Math.max(0, this.countdownRemainingMs - dtMs);
       if (this.countdownRemainingMs <= 0) {
         this.phase = 'IN_GAME';
+        this.roundEndingLocked = false;
+      }
+      return;
+    }
+
+    // Celebración entre rondas: combate detenido, posiciones controladas por el servidor
+    if (this.phase === 'ROUND_CELEBRATION') {
+      this.gladiators.forEach((g) => {
+        g.vx = 0;
+        g.vy = 0;
+        g.knockbackVx = 0;
+        g.knockbackVy = 0;
+        g.blocking = false;
+        g.attackPhase = 'IDLE';
+        g.attackPhaseRemainingMs = 0;
+        if (g.hitFlashRemainingMs > 0) {
+          g.hitFlashRemainingMs = Math.max(0, g.hitFlashRemainingMs - dtMs);
+        }
+      });
+
+      this.roundCelebrationRemainingMs = Math.max(
+        0,
+        this.roundCelebrationRemainingMs - dtMs
+      );
+      if (this.roundCelebrationRemainingMs <= 0) {
+        // Verificar si alguien alcanzó las rondas objetivo o si se agotó el tiempo
+        let reachedKills = false;
+        this.gladiators.forEach((g) => {
+          if (g.kills >= this.targetKills) {
+            reachedKills = true;
+          }
+        });
+        if (reachedKills) {
+          this.finishMatch('TARGET_KILLS_REACHED');
+          return;
+        }
+        if (this.remainingTimeMs <= 0) {
+          this.finishMatch('TIME_EXPIRED');
+          return;
+        }
+        // Iniciar siguiente ronda con cuenta regresiva
+        this.roundNumber += 1;
+        this.startCountdown(MEDIEVAL_ROUND_COUNTDOWN_MS);
       }
       return;
     }
 
     // Fase IN_GAME
-    this.remainingTimeMs = Math.max(0, this.remainingTimeMs - dtMs);
+    this.activeCombatMs += dtMs;
+    if (!this.freePracticeMode) {
+      this.remainingTimeMs = Math.max(0, this.remainingTimeMs - dtMs);
+    }
     const dtSec = dtMs / 1000;
 
     // 1. Actualizar temporizadores, watchdog de entrada, defensa y movimiento
@@ -491,7 +740,7 @@ export class MedievalMatchEngine {
       const track = this.inputs.get(g.sessionId);
       if (!track) return;
 
-      // Watchdog anti-deriva: si no llegan paquetes válidos dentro del intervalo, detener movimiento
+      // Watchdog anti-deriva
       const sinceInputMs = this.elapsedMs - track.lastInputAtElapsedMs;
       if (
         sinceInputMs > this.inputTimeoutMs &&
@@ -521,6 +770,21 @@ export class MedievalMatchEngine {
           g.attackCooldownRemainingMs - dtMs
         );
       }
+      if (g.specialCooldownRemainingMs > 0) {
+        g.specialCooldownRemainingMs = Math.max(
+          0,
+          g.specialCooldownRemainingMs - dtMs
+        );
+      }
+      if (g.dodgeCooldownRemainingMs > 0) {
+        g.dodgeCooldownRemainingMs = Math.max(
+          0,
+          g.dodgeCooldownRemainingMs - dtMs
+        );
+      }
+      if (g.dodgeInvulnRemainingMs > 0) {
+        g.dodgeInvulnRemainingMs = Math.max(0, g.dodgeInvulnRemainingMs - dtMs);
+      }
       if (g.guardBrokenRemainingMs > 0) {
         g.guardBrokenRemainingMs = Math.max(0, g.guardBrokenRemainingMs - dtMs);
       }
@@ -530,34 +794,43 @@ export class MedievalMatchEngine {
       if (g.guardRegenDelayMs > 0) {
         g.guardRegenDelayMs = Math.max(0, g.guardRegenDelayMs - dtMs);
       }
+      if (g.comboWindowRemainingMs > 0) {
+        g.comboWindowRemainingMs = Math.max(0, g.comboWindowRemainingMs - dtMs);
+        if (g.comboWindowRemainingMs <= 0) {
+          g.comboStep = 0;
+        }
+      }
 
-      // Gestión de reaparición si fue eliminado
+      // En Entrenamiento Libre, si el muñeco de práctica llega a 0 HP se restaura de inmediato
+      if (this.freePracticeMode && g.slotIndex === 1 && g.hp < g.maxHp) {
+        if (g.hitFlashRemainingMs <= 0 && g.staggerRemainingMs <= 0) {
+          g.hp = Math.min(g.maxHp, g.hp + 18 * dtSec);
+        }
+      }
+
       if (!g.alive) {
         g.vx = 0;
         g.vy = 0;
         g.blocking = false;
         g.attackPhase = 'IDLE';
-        g.respawnRemainingMs = Math.max(0, g.respawnRemainingMs - dtMs);
-        if (g.respawnRemainingMs <= 0) {
-          this.respawnGladiator(g);
-        }
         return;
       }
 
-      // Apuntado (durante el ataque activo se bloquea en el ángulo del golpe para evitar giros 360 instantáneos)
+      // Apuntado (durante ataque activo se fija el ángulo del ataque)
       if (g.attackPhase === 'IDLE' || g.attackPhase === 'RECOVERY') {
         g.aimAngle = track.aimAngle;
       }
 
-      // Si el jugador mantiene pulsado atacar y terminó el cooldown, iniciar nuevo ataque
+      // Si mantiene pulsado atacar normal y terminó el cooldown, encadenar
       if (track.attacking && g.attackPhase === 'IDLE') {
-        this.tryStartAttack(g, track.aimAngle);
+        this.tryStartAttack(g, track.aimAngle, track.attackKind);
       }
 
       // Estado de bloqueo activo con escudo
       const wantsBlock =
         track.blocking &&
         g.attackPhase === 'IDLE' &&
+        g.dodgeInvulnRemainingMs <= 0 &&
         g.guardBrokenRemainingMs <= 0 &&
         (g.blocking
           ? g.guardStamina > 0.5
@@ -583,10 +856,17 @@ export class MedievalMatchEngine {
         }
       }
 
-      // Movimiento y empuje (knockback)
+      // Movimiento y empuje
       let speedMult = 1.0;
       if (g.blocking) speedMult *= MEDIEVAL_BLOCKING_MOVE_MULTIPLIER;
-      if (g.attackPhase !== 'IDLE') speedMult *= MEDIEVAL_ATTACKING_MOVE_MULTIPLIER;
+      if (g.attackPhase !== 'IDLE') {
+        speedMult *=
+          g.attackKind === 'SPECIAL'
+            ? 0.48
+            : g.attackKind === 'HEAVY'
+              ? 0.52
+              : MEDIEVAL_ATTACKING_MOVE_MULTIPLIER;
+      }
       if (g.staggerRemainingMs > 0 || g.guardBrokenRemainingMs > 0) {
         speedMult *= MEDIEVAL_STAGGER_MOVE_MULTIPLIER;
       }
@@ -630,48 +910,153 @@ export class MedievalMatchEngine {
 
     // 3. Avanzar máquina de estados de ataque y evaluar impactos en ventana ACTIVE
     this.gladiators.forEach((g) => {
+      if (this.phase !== 'IN_GAME') return;
       if (!g.alive || g.attackPhase === 'IDLE') return;
       this.stepGladiatorAttack(g, dtMs);
     });
 
-    // 4. Comprobar condiciones de victoria
-    if (this.phase === 'IN_GAME') {
-      let reachedKills = false;
-      this.gladiators.forEach((g) => {
-        if (g.kills >= MEDIEVAL_TARGET_KILLS) {
-          reachedKills = true;
-        }
-      });
-      if (reachedKills) {
-        this.finishMatch('TARGET_KILLS_REACHED');
-        return;
-      }
+    // 4. Comprobar fin de partida por tiempo agotado
+    if (this.phase === 'IN_GAME' && !this.freePracticeMode) {
       if (this.remainingTimeMs <= 0) {
         this.finishMatch('TIME_EXPIRED');
       }
     }
   }
 
-  private tryStartAttack(g: MedievalGladiatorState, aimAngle: number): boolean {
+  private tryStartDodge(
+    g: MedievalGladiatorState,
+    moveX: number,
+    moveY: number,
+    aimAngle: number
+  ): boolean {
+    if (this.phase !== 'IN_GAME') return false;
+    if (!g.alive) return false;
+    if (g.dodgeCooldownRemainingMs > 0) return false;
+    if (g.guardBrokenRemainingMs > 0) return false;
+    if (g.attackPhase === 'WINDUP' || g.attackPhase === 'ACTIVE') return false;
+    if (g.guardStamina < MEDIEVAL_DODGE_STAMINA_COST) return false;
+
+    const mag = Math.hypot(moveX, moveY);
+    const dashAngle =
+      mag > 0.15 ? Math.atan2(moveY, moveX) : normalizeAngleRad(aimAngle + Math.PI);
+
+    g.blocking = false;
+    g.attackPhase = 'IDLE';
+    g.attackPhaseRemainingMs = 0;
+    g.guardStamina = Math.max(0, g.guardStamina - MEDIEVAL_DODGE_STAMINA_COST);
+    g.guardRegenDelayMs = MEDIEVAL_GUARD_REGEN_DELAY_MS;
+    g.dodgeCooldownRemainingMs = MEDIEVAL_DODGE_COOLDOWN_MS;
+    g.dodgeInvulnRemainingMs = MEDIEVAL_DODGE_INVULN_MS;
+    g.knockbackVx = Math.cos(dashAngle) * MEDIEVAL_DODGE_IMPULSE_SPEED;
+    g.knockbackVy = Math.sin(dashAngle) * MEDIEVAL_DODGE_IMPULSE_SPEED;
+
+    this.onCombatEvent?.({
+      type: 'DODGE_DASH',
+      x: g.x,
+      y: g.y,
+      angle: dashAngle,
+      attackerSessionId: g.sessionId,
+      weaponId: g.weaponId,
+    });
+    return true;
+  }
+
+  private getMoveSpec(
+    g: MedievalGladiatorState,
+    kind: MedievalAttackKind
+  ): MedievalWeaponMoveSpec {
+    const weapon = getMedievalWeaponSpec(g.weaponId);
+    return weapon.moves[kind];
+  }
+
+  private getStaminaCostForKind(
+    g: MedievalGladiatorState,
+    kind: MedievalAttackKind
+  ): number {
+    if (kind === 'HEAVY') return g.derived.heavyStaminaCost;
+    if (kind === 'SPECIAL') return g.derived.specialStaminaCost;
+    return g.derived.normalStaminaCost;
+  }
+
+  private tryStartAttack(
+    g: MedievalGladiatorState,
+    aimAngle: number,
+    requestedKind: MedievalAttackKind = 'NORMAL'
+  ): boolean {
+    if (this.phase !== 'IN_GAME') return false;
     if (!g.alive) return false;
     if (g.attackPhase !== 'IDLE') return false;
     if (g.attackCooldownRemainingMs > 0) return false;
     if (g.guardBrokenRemainingMs > 0) return false;
 
-    const weapon = getMedievalWeaponSpec(g.weaponId);
+    // Validación autoritativa estricta de desbloqueo de ataques (Nv.5 Fuerte, Nv.12 Especial)
+    if (requestedKind === 'HEAVY' && !g.unlockedHeavyAttack) {
+      return false;
+    }
+    if (requestedKind === 'SPECIAL') {
+      if (!g.unlockedSpecialSkill) return false;
+      if (g.specialCooldownRemainingMs > 0) return false;
+    }
+
+    const move = this.getMoveSpec(g, requestedKind);
+    const staminaCost = this.getStaminaCostForKind(g, requestedKind);
+
+    // Ataque Fuerte y Especial exigen resistencia suficiente; Normal siempre puede ejecutarse
+    if (requestedKind !== 'NORMAL' && g.guardStamina < staminaCost) {
+      return false;
+    }
+
+    const hadLowStamina = requestedKind === 'NORMAL' && g.guardStamina < staminaCost;
+    g.guardStamina = Math.max(0, g.guardStamina - staminaCost);
+    g.guardRegenDelayMs = MEDIEVAL_GUARD_REGEN_DELAY_MS;
+
+    // Gestión de combos en Ataque Normal (1 -> 2 -> 3)
+    let comboStep = 1;
+    if (requestedKind === 'NORMAL') {
+      if (g.comboWindowRemainingMs > 0 && g.comboStep > 0 && g.comboStep < 3) {
+        comboStep = g.comboStep + 1;
+      } else {
+        comboStep = 1;
+      }
+      g.comboStep = comboStep;
+      g.comboWindowRemainingMs = MEDIEVAL_COMBO_WINDOW_MS;
+    } else {
+      g.comboStep = 0;
+      g.comboWindowRemainingMs = 0;
+    }
+
+    const recoveryScale =
+      g.derived.recoveryMs /
+      Math.max(1, getMedievalWeaponSpec(g.weaponId).recoveryMs);
+    const scaledCooldown =
+      requestedKind === 'NORMAL'
+        ? g.derived.attackCooldownMs
+        : requestedKind === 'HEAVY'
+          ? Math.max(520, Math.round(move.cooldownMs * recoveryScale))
+          : Math.max(
+              420,
+              Math.round(move.windupMs + move.activeMs + move.recoveryMs)
+            );
+
     g.blocking = false;
     g.aimAngle = aimAngle;
     g.attackAngle = aimAngle;
+    g.attackKind = requestedKind;
     g.attackPhase = 'WINDUP';
-    g.attackPhaseRemainingMs = weapon.windupMs;
-    g.attackCooldownRemainingMs = g.derived.attackCooldownMs;
+    g.attackPhaseRemainingMs = move.windupMs;
+    g.attackPhaseDurationMs = move.windupMs;
+    g.attackCooldownRemainingMs = scaledCooldown;
+    if (requestedKind === 'SPECIAL') {
+      g.specialCooldownRemainingMs = g.derived.specialCooldownMs;
+    }
     g.currentAttackId = this.nextAttackId++;
-    g.hitTargetSessionIdsInCurrentAttack.clear();
+    g.attackPulseIndex = 0;
+    g.attackPulseCount = Math.max(1, move.pulseCount);
+    g.hitTargetSessionIdsInCurrentPulse.clear();
 
-    // Pequeño paso hacia adelante al iniciar estocada/golpe (lunge táctico)
-    const lungeForce = weapon.attackStyle === 'THRUST' ? 115 : 65;
-    g.knockbackVx += Math.cos(aimAngle) * lungeForce;
-    g.knockbackVy += Math.sin(aimAngle) * lungeForce;
+    const lungeScale = hadLowStamina ? 0.55 : 1.0;
+    g.knockbackVx += Math.cos(aimAngle) * move.lungeForce * lungeScale;
+    g.knockbackVy += Math.sin(aimAngle) * move.lungeForce * lungeScale;
 
     this.onCombatEvent?.({
       type: 'ATTACK_SWING',
@@ -680,6 +1065,8 @@ export class MedievalMatchEngine {
       angle: aimAngle,
       attackerSessionId: g.sessionId,
       weaponId: g.weaponId,
+      attackKind: requestedKind,
+      comboStep: requestedKind === 'NORMAL' ? comboStep : 0,
       attackId: g.currentAttackId,
     });
 
@@ -687,12 +1074,50 @@ export class MedievalMatchEngine {
   }
 
   private stepGladiatorAttack(g: MedievalGladiatorState, dtMs: number): void {
+    const move = this.getMoveSpec(g, g.attackKind);
     const weapon = getMedievalWeaponSpec(g.weaponId);
+    const recoveryScale =
+      g.derived.recoveryMs / Math.max(1, weapon.recoveryMs);
+    const effectiveRecoveryMs = Math.max(
+      75,
+      Math.round(move.recoveryMs * recoveryScale)
+    );
+
     let remaining = dtMs;
 
-    while (remaining > 0 && g.attackPhase !== 'IDLE') {
+    while (remaining > 0 && g.attackPhase !== 'IDLE' && this.phase === 'IN_GAME') {
       if (g.attackPhase === 'ACTIVE') {
-        this.evaluateAttackHits(g);
+        const elapsedInActive = Math.max(
+          0,
+          move.activeMs - g.attackPhaseRemainingMs
+        );
+        const pulseWindow = move.activeMs / Math.max(1, g.attackPulseCount);
+        const expectedPulseIdx = Math.min(
+          g.attackPulseCount - 1,
+          Math.floor(elapsedInActive / Math.max(1, pulseWindow))
+        );
+        if (expectedPulseIdx > g.attackPulseIndex) {
+          g.attackPulseIndex = expectedPulseIdx;
+          g.hitTargetSessionIdsInCurrentPulse.clear();
+          // Pequeño avance adicional en secuencias multi-pulso (Espada/Daga/Lanza Especial)
+          if (g.attackPulseCount > 1) {
+            g.knockbackVx += Math.cos(g.attackAngle) * 75;
+            g.knockbackVy += Math.sin(g.attackAngle) * 75;
+            this.onCombatEvent?.({
+              type: 'ATTACK_SWING',
+              x: g.x,
+              y: g.y,
+              angle: g.attackAngle,
+              attackerSessionId: g.sessionId,
+              weaponId: g.weaponId,
+              attackKind: g.attackKind,
+              comboStep: g.attackPulseIndex + 1,
+              attackId: g.currentAttackId,
+            });
+          }
+        }
+        this.evaluateAttackHits(g, move);
+        if (this.phase !== 'IN_GAME') return;
       }
 
       if (remaining < g.attackPhaseRemainingMs) {
@@ -704,29 +1129,44 @@ export class MedievalMatchEngine {
       remaining -= g.attackPhaseRemainingMs;
       if (g.attackPhase === 'WINDUP') {
         g.attackPhase = 'ACTIVE';
-        g.attackPhaseRemainingMs = weapon.activeMs;
-        this.evaluateAttackHits(g);
+        g.attackPhaseRemainingMs = move.activeMs;
+        g.attackPhaseDurationMs = move.activeMs;
+        g.attackPulseIndex = 0;
+        g.hitTargetSessionIdsInCurrentPulse.clear();
+        this.evaluateAttackHits(g, move);
+        if (this.phase !== 'IN_GAME') return;
       } else if (g.attackPhase === 'ACTIVE') {
         g.attackPhase = 'RECOVERY';
-        g.attackPhaseRemainingMs = weapon.recoveryMs;
+        g.attackPhaseRemainingMs = effectiveRecoveryMs;
+        g.attackPhaseDurationMs = effectiveRecoveryMs;
       } else {
         g.attackPhase = 'IDLE';
         g.attackPhaseRemainingMs = 0;
+        g.attackPhaseDurationMs = 0;
       }
     }
   }
 
-  private evaluateAttackHits(attacker: MedievalGladiatorState): void {
+  private evaluateAttackHits(
+    attacker: MedievalGladiatorState,
+    move: MedievalWeaponMoveSpec
+  ): void {
+    if (this.phase !== 'IN_GAME' || this.roundEndingLocked) return;
+
     const weapon = getMedievalWeaponSpec(attacker.weaponId);
-    const maxHitDist = weapon.reachPx + MEDIEVAL_GLADIATOR_RADIUS;
-    const halfArcRad = ((weapon.arcDeg * Math.PI) / 180) * 0.5;
+    const effectiveReach = attacker.derived.reachPx + move.reachBonusPx;
+    const maxHitDist = effectiveReach + MEDIEVAL_GLADIATOR_RADIUS;
+    const arcDeg = move.arcDegOverride ?? attacker.derived.arcDeg;
+    const halfArcRad = ((arcDeg * Math.PI) / 180) * 0.5;
 
     this.gladiators.forEach((target) => {
+      if (this.phase !== 'IN_GAME' || this.roundEndingLocked) return;
       if (target.sessionId === attacker.sessionId) return;
       if (!target.alive) return;
       if (target.spawnProtectionRemainingMs > 0) return;
-      if (attacker.hitTargetSessionIdsInCurrentAttack.has(target.sessionId)) {
-        return; // Bloqueo estricto anti doble golpe en el mismo ataque
+      if (target.dodgeInvulnRemainingMs > 0) return; // Esquiva exitosa
+      if (attacker.hitTargetSessionIdsInCurrentPulse.has(target.sessionId)) {
+        return; // Bloqueo estricto anti doble golpe en el mismo pulso
       }
 
       const dx = target.x - attacker.x;
@@ -734,13 +1174,12 @@ export class MedievalMatchEngine {
       const dist = Math.hypot(dx, dy);
       if (dist > maxHitDist) return;
 
-      // Comprobar que el objetivo esté dentro del ángulo/cono real del arma
-      if (dist > 4) {
+      // Comprobar que el objetivo esté dentro del ángulo/cono real del movimiento
+      if (arcDeg < 355 && dist > 4) {
         const angleToTarget = Math.atan2(dy, dx);
         const angleDiff = Math.abs(
           shortestAngleDiffRad(angleToTarget, attacker.attackAngle)
         );
-        // En distancia cuerpo a cuerpo muy pegada, permitir leve margen angular
         const closeBonus = dist < MEDIEVAL_GLADIATOR_RADIUS * 1.9 ? 0.35 : 0;
         if (angleDiff > halfArcRad + closeBonus) {
           return;
@@ -748,9 +1187,9 @@ export class MedievalMatchEngine {
       }
 
       // Impacto confirmado por el servidor
-      attacker.hitTargetSessionIdsInCurrentAttack.add(target.sessionId);
+      attacker.hitTargetSessionIdsInCurrentPulse.add(target.sessionId);
 
-      // Comprobar si el objetivo está bloqueando de frente hacia el atacante
+      // Comprobar bloqueo frontal con escudo
       const angleFromTargetToAttacker = Math.atan2(
         attacker.y - target.y,
         attacker.x - target.x
@@ -763,9 +1202,28 @@ export class MedievalMatchEngine {
         target.guardStamina > 0 &&
         facingDiff <= MEDIEVAL_GUARD_BLOCK_HALF_ANGLE_RAD;
 
-      // Daño base con atributo ATAQUE del atacante y reducción pasiva DEFENSA del defensor
-      const rawDamage = attacker.derived.damagePerHit;
-      const afterPassiveDefense = rawDamage * (1 - target.derived.defenseReduction);
+      // Daño base con nivel de arma + atributo ATAQUE + multiplicador de ataque/combo/especial
+      const comboMult =
+        attacker.attackKind === 'NORMAL'
+          ? MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS[
+              Math.max(0, Math.min(2, attacker.comboStep - 1))
+            ]
+          : 1.0;
+      const specialMult =
+        attacker.attackKind === 'SPECIAL'
+          ? attacker.derived.specialPowerMultiplier
+          : 1.0;
+      const rawDamage =
+        attacker.derived.damagePerHit *
+        move.damageMultiplier *
+        comboMult *
+        specialMult;
+      const afterPassiveDefense =
+        rawDamage * (1 - target.derived.defenseReduction);
+
+      const effectiveGuardDamage = Math.round(
+        attacker.derived.guardDamage * move.guardDamageMultiplier
+      );
 
       let finalDamage: number;
       if (isFrontalBlock) {
@@ -777,7 +1235,7 @@ export class MedievalMatchEngine {
         );
         target.guardStamina = Math.max(
           0,
-          target.guardStamina - weapon.guardDamage
+          target.guardStamina - effectiveGuardDamage
         );
         target.guardRegenDelayMs = MEDIEVAL_GUARD_REGEN_DELAY_MS;
         target.blocksLanded += 1;
@@ -792,27 +1250,35 @@ export class MedievalMatchEngine {
             attackerSessionId: attacker.sessionId,
             targetSessionId: target.sessionId,
             weaponId: attacker.weaponId,
+            attackKind: attacker.attackKind,
             attackId: attacker.currentAttackId,
           });
         }
       } else {
         finalDamage = Math.max(1, Math.round(afterPassiveDefense));
-        if (weapon.staggerOnHitMs > 0) {
+        const staggerMs = Math.max(weapon.staggerOnHitMs, move.staggerMs);
+        if (staggerMs > 0) {
           target.staggerRemainingMs = Math.max(
             target.staggerRemainingMs,
-            weapon.staggerOnHitMs
+            staggerMs
           );
         }
       }
 
       target.hp = Math.max(0, target.hp - finalDamage);
-      target.hitFlashRemainingMs = 180;
+      target.hitFlashRemainingMs = 190;
       attacker.damageDealt += finalDamage;
+      attacker.hitsLanded += 1;
+      if (attacker.attackKind === 'HEAVY') attacker.heavyHitsLanded += 1;
+      if (attacker.attackKind === 'SPECIAL') attacker.specialHitsLanded += 1;
+      if (attacker.attackKind === 'NORMAL' && attacker.comboStep >= 2) {
+        attacker.combosCompleted += 1;
+      }
 
-      // Empuje (knockback) reducido si se bloqueó con escudo
+      // Empuje reducido si se bloqueó con escudo
       const pushDirX = dist > 0.001 ? dx / dist : Math.cos(attacker.attackAngle);
       const pushDirY = dist > 0.001 ? dy / dist : Math.sin(attacker.attackAngle);
-      const kbMult = isFrontalBlock ? 0.52 : 1.0;
+      const kbMult = (isFrontalBlock ? 0.5 : 1.0) * move.knockbackMultiplier;
       target.knockbackVx += pushDirX * weapon.knockbackSpeed * kbMult;
       target.knockbackVy += pushDirY * weapon.knockbackSpeed * kbMult;
 
@@ -827,29 +1293,74 @@ export class MedievalMatchEngine {
         attackerSessionId: attacker.sessionId,
         targetSessionId: target.sessionId,
         weaponId: attacker.weaponId,
+        attackKind: attacker.attackKind,
+        comboStep: attacker.comboStep,
         damage: finalDamage,
         blocked: isFrontalBlock,
         attackId: attacker.currentAttackId,
       });
 
       if (target.hp <= 0) {
-        this.eliminateGladiator(attacker, target);
+        if (this.freePracticeMode) {
+          // En Entrenamiento Libre el objetivo nunca detiene la práctica: se restaura al instante
+          target.hp = target.maxHp;
+          target.guardStamina = target.maxGuardStamina;
+          target.guardBrokenRemainingMs = 0;
+          attacker.kills += 1;
+        } else {
+          this.handleRoundElimination(attacker, target);
+        }
       }
     });
   }
 
-  private eliminateGladiator(
+  /**
+   * Detiene inmediatamente el combate al eliminar un rival e inicia la fase
+   * `ROUND_CELEBRATION` (~1.65 s) con animación de KO para el derrotado y celebración
+   * para el vencedor, garantizando cero bajas duplicadas y cero daño residual.
+   */
+  private handleRoundElimination(
     attacker: MedievalGladiatorState,
     target: MedievalGladiatorState
   ): void {
+    if (this.roundEndingLocked || this.phase !== 'IN_GAME' || !target.alive) {
+      return;
+    }
+    this.roundEndingLocked = true;
+
     target.alive = false;
+    target.knockedOut = true;
+    target.celebrating = false;
     target.hp = 0;
+    target.vx = 0;
+    target.vy = 0;
+    target.knockbackVx = 0;
+    target.knockbackVy = 0;
     target.blocking = false;
     target.attackPhase = 'IDLE';
     target.attackPhaseRemainingMs = 0;
-    target.respawnRemainingMs = MEDIEVAL_RESPAWN_DELAY_MS;
     target.deaths += 1;
+
     attacker.kills += 1;
+    attacker.celebrating = true;
+    attacker.knockedOut = false;
+    attacker.vx = 0;
+    attacker.vy = 0;
+    attacker.knockbackVx = 0;
+    attacker.knockbackVy = 0;
+    attacker.blocking = false;
+    attacker.attackPhase = 'IDLE';
+    attacker.attackPhaseRemainingMs = 0;
+
+    // Limpiar entradas activas de ambos jugadores para que no quede ataque/movimiento residual
+    this.gladiators.forEach((g) => {
+      this.clearParticipantInput(g.sessionId);
+    });
+
+    this.phase = 'ROUND_CELEBRATION';
+    this.roundCelebrationRemainingMs = MEDIEVAL_ROUND_CELEBRATION_MS;
+    this.roundWinnerSessionId = attacker.sessionId;
+    this.roundWinnerName = attacker.name;
 
     this.onCombatEvent?.({
       type: 'GLADIATOR_ELIMINATED',
@@ -858,55 +1369,19 @@ export class MedievalMatchEngine {
       attackerSessionId: attacker.sessionId,
       targetSessionId: target.sessionId,
       weaponId: attacker.weaponId,
+      roundNumber: this.roundNumber,
+      winnerName: attacker.name,
     });
-  }
-
-  private respawnGladiator(g: MedievalGladiatorState): void {
-    // Reaparecer en el punto más alejado del rival para evitar spawn-kills
-    let opponent: MedievalGladiatorState | null = null;
-    this.gladiators.forEach((other) => {
-      if (other.sessionId !== g.sessionId) {
-        opponent = other;
-      }
-    });
-
-    let chosenSpawn = MEDIEVAL_SPAWN_POINTS[g.slotIndex];
-    if (opponent) {
-      const opp = opponent as MedievalGladiatorState;
-      const d0 = Math.hypot(
-        MEDIEVAL_SPAWN_POINTS[0].x - opp.x,
-        MEDIEVAL_SPAWN_POINTS[0].y - opp.y
-      );
-      const d1 = Math.hypot(
-        MEDIEVAL_SPAWN_POINTS[1].x - opp.x,
-        MEDIEVAL_SPAWN_POINTS[1].y - opp.y
-      );
-      chosenSpawn = d0 >= d1 ? MEDIEVAL_SPAWN_POINTS[0] : MEDIEVAL_SPAWN_POINTS[1];
-    }
-
-    g.alive = true;
-    g.hp = g.maxHp;
-    g.guardStamina = g.maxGuardStamina;
-    g.x = chosenSpawn.x;
-    g.y = chosenSpawn.y;
-    g.vx = 0;
-    g.vy = 0;
-    g.knockbackVx = 0;
-    g.knockbackVy = 0;
-    g.aimAngle = chosenSpawn.aimAngle;
-    g.blocking = false;
-    g.attackPhase = 'IDLE';
-    g.attackPhaseRemainingMs = 0;
-    g.attackCooldownRemainingMs = 0;
-    g.guardBrokenRemainingMs = 0;
-    g.staggerRemainingMs = 0;
-    g.spawnProtectionRemainingMs = MEDIEVAL_SPAWN_PROTECTION_MS;
 
     this.onCombatEvent?.({
-      type: 'GLADIATOR_RESPAWNED',
-      x: g.x,
-      y: g.y,
-      targetSessionId: g.sessionId,
+      type: 'ROUND_WON',
+      x: attacker.x,
+      y: attacker.y,
+      attackerSessionId: attacker.sessionId,
+      targetSessionId: target.sessionId,
+      weaponId: attacker.weaponId,
+      roundNumber: this.roundNumber,
+      winnerName: attacker.name,
     });
   }
 
@@ -955,11 +1430,13 @@ export class MedievalMatchEngine {
     if (this.endNotified) return;
     this.endNotified = true;
     this.phase = 'FINISHED';
+    this.roundCelebrationRemainingMs = 0;
     this.gladiators.forEach((g) => {
       g.vx = 0;
       g.vy = 0;
       g.blocking = false;
       g.attackPhase = 'IDLE';
+      g.celebrating = false;
     });
     this.onMatchEnd?.(reason);
   }

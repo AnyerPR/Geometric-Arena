@@ -35,6 +35,7 @@ interface MainMenuScreenProps {
   readonly onSelectOnlinePvp: () => void;
   readonly onSelectPvpCpuTraining: () => void;
   readonly onSelectMedievalArena?: () => void;
+  readonly onSelectMedievalTraining?: () => void;
   readonly isAudioMuted: boolean;
   readonly onToggleAudioMute: () => void;
   readonly onOpenControlsGuide: () => void;
@@ -91,6 +92,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   onSelectOnlinePvp,
   onSelectPvpCpuTraining,
   onSelectMedievalArena,
+  onSelectMedievalTraining,
   isAudioMuted,
   onToggleAudioMute,
   onOpenControlsGuide,
@@ -832,6 +834,19 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                   >
                     <GreenBadgeIcon name="SHIELD" tone="amber" size={16} />
                     <span>ARENA MEDIEVAL</span>
+                  </SciFiButton>
+                )}
+                {onSelectMedievalTraining && (
+                  <SciFiButton
+                    size="sm"
+                    tone="amber"
+                    onClick={onSelectMedievalTraining}
+                    className="w-full"
+                    aria-label="Entrenamiento Medieval local (Libre, vs CPU y CPU vs CPU)"
+                    data-testid="main-menu-medieval-training-btn"
+                  >
+                    <GreenBadgeIcon name="ATTACK_COMBAT" tone="amber" size={15} />
+                    <span>ENTRENAMIENTO MEDIEVAL</span>
                   </SciFiButton>
                 )}
                 <SciFiButton

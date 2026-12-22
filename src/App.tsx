@@ -47,6 +47,7 @@ import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { HudLayoutEditorModal } from './components/HudLayoutEditorModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
 import { MedievalMatchOverlay } from './components/MedievalMatchOverlay';
+import { MedievalTrainingModal } from './components/MedievalTrainingModal';
 import {
   MenuShopModal,
   type MenuShopTabId,
@@ -172,6 +173,12 @@ import {
   medievalPvpClientService,
   type MedievalSessionSnapshot,
 } from './network/MedievalPvpClientService';
+import { medievalTrainingController } from './game/systems/MedievalTrainingController';
+import type {
+  MedievalAttackKind,
+  MedievalTrainingConfig,
+  MedievalWeaponId,
+} from '../shared/config/MedievalArenaConfig';
 import {
   localPvpTrainingService,
   type PvpTrainingSessionSnapshot,
@@ -849,6 +856,17 @@ export default function App() {
     useState<MedievalSessionSnapshot>(() =>
       medievalPvpClientService.getSnapshot()
     );
+  const [medievalTrainingSession, setMedievalTrainingSession] =
+    useState<MedievalSessionSnapshot>(() =>
+      medievalTrainingController.getSnapshot()
+    );
+  const [showMedievalTrainingModal, setShowMedievalTrainingModal] =
+    useState<boolean>(false);
+  const [isMedievalTrainingPaused, setIsMedievalTrainingPaused] =
+    useState<boolean>(false);
+  const [medievalTrainingDummyMode, setMedievalTrainingDummyMode] = useState<
+    'PASSIVE' | 'GUARD' | 'LIGHT_SPAR'
+  >('GUARD');
   const [pvpTrainingSession, setPvpTrainingSession] =
     useState<PvpTrainingSessionSnapshot>(() =>
       localPvpTrainingService.getSnapshot()
@@ -1170,8 +1188,13 @@ export default function App() {
       onCloseEvolutionTree: () => setShowEvolutionTree(false),
     };
 
-    if (sessionMode === 'ONLINE_MEDIEVAL_PVP') {
-      const medievalScene = new MedievalArenaScene();
+    if (
+      sessionMode === 'ONLINE_MEDIEVAL_PVP' ||
+      sessionMode === 'MEDIEVAL_TRAINING'
+    ) {
+      const medievalScene = new MedievalArenaScene(
+        sessionMode === 'MEDIEVAL_TRAINING' ? 'TRAINING' : 'ONLINE'
+      );
       medievalSceneRef.current = medievalScene;
       pvpSceneRef.current = null;
       onlineSceneRef.current = null;
@@ -1256,6 +1279,13 @@ export default function App() {
   useEffect(() => {
     return medievalPvpClientService.subscribe((next) => {
       setMedievalSession(next);
+    });
+  }, []);
+
+  // Suscripción al servicio 100% local de Entrenamiento Medieval
+  useEffect(() => {
+    return medievalTrainingController.subscribe((next) => {
+      setMedievalTrainingSession(next);
     });
   }, []);
 
@@ -1363,6 +1393,7 @@ export default function App() {
     const openCount =
       (showOnlineModal ? 1 : 0) +
       (showPvpModeModal ? 1 : 0) +
+      (showMedievalTrainingModal ? 1 : 0) +
       (showAccountModal ? 1 : 0) +
       (showMenuShopModal ? 1 : 0) +
       (showRankingModal ? 1 : 0) +
@@ -1382,6 +1413,7 @@ export default function App() {
   }, [
     showOnlineModal,
     showPvpModeModal,
+    showMedievalTrainingModal,
     showAccountModal,
     showMenuShopModal,
     showRankingModal,
@@ -1942,6 +1974,7 @@ export default function App() {
 
   const handleSelectMedievalArenaFromMainMenu = useCallback(async () => {
     localPvpTrainingService.stopTrainingMatch();
+    medievalTrainingController.stopSession();
     if (pvpClientService.getActiveRoom()) {
       await pvpClientService.leaveMatch();
     }
@@ -1951,6 +1984,7 @@ export default function App() {
       onlineRoomService.clearFeedback();
     }
     setShowPvpModeModal(false);
+    setShowMedievalTrainingModal(false);
     setShowOnlineModal(false);
     setShowReturnToMainMenuConfirm(false);
     setShowOnlineSquadPanel(false);
@@ -1992,6 +2026,101 @@ export default function App() {
     setIsInMainMenu(true);
     setProfileInitialTab('GLADIATOR');
     setShowProfileModal(true);
+  }, []);
+
+  const handleOpenMedievalShopFromMatch = useCallback(async () => {
+    await medievalPvpClientService.leaveMatch();
+    if (accountClient.getSnapshot().isAuthenticated) {
+      void accountClient.refreshProfile();
+    }
+    setShowReturnToMainMenuConfirm(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
+    setMenuShopInitialTab('MEDIEVAL');
+    setShowMenuShopModal(true);
+  }, []);
+
+  const handleOpenMedievalTrainingModal = useCallback(() => {
+    setShowPvpModeModal(false);
+    setShowMedievalTrainingModal(true);
+  }, []);
+
+  const handleStartMedievalTraining = useCallback(
+    async (config: MedievalTrainingConfig) => {
+      localPvpTrainingService.stopTrainingMatch();
+      if (medievalPvpClientService.getActiveRoom()) {
+        await medievalPvpClientService.leaveMatch();
+      }
+      if (pvpClientService.getActiveRoom()) {
+        await pvpClientService.leaveMatch();
+      }
+      if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
+        await onlineRoomService.leaveRoom();
+      } else {
+        onlineRoomService.clearFeedback();
+      }
+      setShowMedievalTrainingModal(false);
+      setShowPvpModeModal(false);
+      setShowOnlineModal(false);
+      setShowReturnToMainMenuConfirm(false);
+      setShowOnlineSquadPanel(false);
+      setShowEvolutionTree(false);
+      setShowMobileMenu(false);
+      setShowArchitecturePanel(false);
+      setIsMedievalTrainingPaused(false);
+      setMedievalTrainingDummyMode(config.freePracticeDummyBehavior);
+      setSessionMode('MEDIEVAL_TRAINING');
+      setIsInMainMenu(false);
+      if (typeof document !== 'undefined') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl && typeof activeEl.blur === 'function') {
+          activeEl.blur();
+        }
+      }
+      medievalTrainingController.startSession(config);
+    },
+    []
+  );
+
+  const handleRestartMedievalTraining = useCallback(() => {
+    setIsMedievalTrainingPaused(false);
+    medievalTrainingController.restartSession();
+  }, []);
+
+  const handleLeaveMedievalTrainingToMainMenu = useCallback(() => {
+    // Práctica local: detener simulación y volver al menú sin tocar cuentas ni recompensas
+    medievalTrainingController.stopSession();
+    setIsMedievalTrainingPaused(false);
+    setShowReturnToMainMenuConfirm(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
+  }, []);
+
+  const handleToggleMedievalTrainingPause = useCallback(() => {
+    setIsMedievalTrainingPaused((prev) => {
+      const next = !prev;
+      medievalTrainingController.setPaused(next);
+      return next;
+    });
+  }, []);
+
+  const handleSwitchMedievalTrainingWeapon = useCallback(
+    (weaponId: MedievalWeaponId) => {
+      medievalTrainingController.switchPlayerWeaponLive(weaponId);
+    },
+    []
+  );
+
+  const handleChangeMedievalTrainingDummy = useCallback(
+    (behavior: 'PASSIVE' | 'GUARD' | 'LIGHT_SPAR') => {
+      setMedievalTrainingDummyMode(behavior);
+      medievalTrainingController.setFreePracticeDummyBehavior(behavior);
+    },
+    []
+  );
+
+  const handleFinishMedievalFreePractice = useCallback(() => {
+    medievalTrainingController.finishFreePracticeWithSummary();
   }, []);
 
   const handleRequestReturnToMainMenu = useCallback(() => {
@@ -2169,8 +2298,15 @@ export default function App() {
     []
   );
 
-  const handleMedievalTouchAttack = useCallback(() => {
-    medievalSceneRef.current?.triggerTouchAttack();
+  const handleMedievalTouchAttack = useCallback(
+    (kind: MedievalAttackKind = 'NORMAL') => {
+      medievalSceneRef.current?.triggerTouchAttack(kind);
+    },
+    []
+  );
+
+  const handleMedievalTouchDodge = useCallback(() => {
+    medievalSceneRef.current?.triggerTouchDodge();
   }, []);
 
   const handleMedievalTouchBlock = useCallback((blocking: boolean) => {
@@ -2810,6 +2946,7 @@ export default function App() {
           onSelectOnlinePvp={() => void handleSelectOnlinePvpFromMainMenu()}
           onSelectPvpCpuTraining={handleOpenPvpCpuModalFromMainMenu}
           onSelectMedievalArena={() => void handleSelectMedievalArenaFromMainMenu()}
+          onSelectMedievalTraining={handleOpenMedievalTrainingModal}
           isAudioMuted={isAudioMuted}
           onToggleAudioMute={handleToggleAudioMute}
           onOpenControlsGuide={() => setShowControlsGuide(true)}
@@ -2844,6 +2981,7 @@ export default function App() {
             onOpenGladiatorProfile={() =>
               void handleOpenGladiatorProfileFromMedieval()
             }
+            onOpenMedievalShop={() => void handleOpenMedievalShopFromMatch()}
             onLeaveMatch={() => void handleLeaveMedievalToMainMenu()}
           />
           <MobileMedievalTouchControls
@@ -2860,6 +2998,58 @@ export default function App() {
             onMoveChange={handleMedievalTouchMove}
             onAimChange={handleMedievalTouchAimAndAttack}
             onQuickAttack={handleMedievalTouchAttack}
+            onDodge={handleMedievalTouchDodge}
+            onBlockChange={handleMedievalTouchBlock}
+          />
+        </>
+      )}
+
+      {/* Modo independiente ENTRENAMIENTO MEDIEVAL (Local: Libre, vs CPU y CPU vs CPU) */}
+      {!isInMainMenu && sessionMode === 'MEDIEVAL_TRAINING' && (
+        <>
+          <MedievalMatchOverlay
+            snapshot={medievalTrainingSession}
+            isTouchDevice={isTouchDevice}
+            isShortLandscape={deviceProfile.isShortLandscape}
+            isAudioMuted={isAudioMuted}
+            isTrainingPaused={isMedievalTrainingPaused}
+            freePracticeDummyBehavior={medievalTrainingDummyMode}
+            onToggleAudioMuted={handleToggleAudioMute}
+            onOpenHudEditor={() => setShowHudEditor(true)}
+            onPlayAgain={handleRestartMedievalTraining}
+            onOpenGladiatorProfile={() => {
+              handleLeaveMedievalTrainingToMainMenu();
+              setProfileInitialTab('GLADIATOR');
+              setShowProfileModal(true);
+            }}
+            onLeaveMatch={handleLeaveMedievalTrainingToMainMenu}
+            onOpenTrainingSetup={() => {
+              medievalTrainingController.setPaused(true);
+              setIsMedievalTrainingPaused(true);
+              setShowMedievalTrainingModal(true);
+            }}
+            onToggleTrainingPause={handleToggleMedievalTrainingPause}
+            onSwitchTrainingWeapon={handleSwitchMedievalTrainingWeapon}
+            onChangeDummyBehavior={handleChangeMedievalTrainingDummy}
+            onFinishFreePractice={handleFinishMedievalFreePractice}
+          />
+          <MobileMedievalTouchControls
+            visible={
+              isTouchControlsVisible &&
+              medievalTrainingSession.phase === 'IN_GAME' &&
+              medievalTrainingSession.trainingSubMode !== 'CPU_VS_CPU'
+            }
+            localGladiator={
+              medievalTrainingSession.gladiators.find(
+                (g) => g.sessionId === medievalTrainingSession.localSessionId
+              ) ?? null
+            }
+            isShortLandscape={deviceProfile.isShortLandscape}
+            isVeryNarrow={deviceProfile.isVeryNarrow}
+            onMoveChange={handleMedievalTouchMove}
+            onAimChange={handleMedievalTouchAimAndAttack}
+            onQuickAttack={handleMedievalTouchAttack}
+            onDodge={handleMedievalTouchDodge}
             onBlockChange={handleMedievalTouchBlock}
           />
         </>
@@ -2955,7 +3145,8 @@ export default function App() {
       {!isInMainMenu &&
         sessionMode !== 'ONLINE_PVP' &&
         sessionMode !== 'PVP_CPU_TRAINING' &&
-        sessionMode !== 'ONLINE_MEDIEVAL_PVP' && (
+        sessionMode !== 'ONLINE_MEDIEVAL_PVP' &&
+        sessionMode !== 'MEDIEVAL_TRAINING' && (
         <>
           {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
           <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-1.5 sm:gap-4 px-2 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
@@ -7613,6 +7804,31 @@ export default function App() {
         onStartOnlineCompetitive={() => void handleSelectOnlinePvpFromMainMenu()}
         onStartCpuTraining={(diff) => void handleStartPvpCpuTraining(diff)}
         onStartMedievalArena={() => void handleSelectMedievalArenaFromMainMenu()}
+        onStartMedievalTraining={handleOpenMedievalTrainingModal}
+      />
+
+      {/* Modal de configuración de ENTRENAMIENTO MEDIEVAL (Libre, vs CPU y CPU vs CPU) */}
+      <MedievalTrainingModal
+        isOpen={showMedievalTrainingModal}
+        defaultPlayerName={
+          accountSnapshot.progress?.gladiator?.name ??
+          accountSnapshot.account?.username ??
+          'Gladiador'
+        }
+        defaultPlayerColorId={
+          accountSnapshot.progress?.gladiator?.colorId ?? 'RED'
+        }
+        defaultPlayerWeaponId={
+          accountSnapshot.progress?.gladiator?.equippedWeaponId ?? 'SPEAR_BASIC'
+        }
+        onClose={() => {
+          setShowMedievalTrainingModal(false);
+          if (sessionMode === 'MEDIEVAL_TRAINING' && isMedievalTrainingPaused) {
+            medievalTrainingController.setPaused(false);
+            setIsMedievalTrainingPaused(false);
+          }
+        }}
+        onStartTraining={(cfg) => void handleStartMedievalTraining(cfg)}
       />
 
       {/* Modal de Cuenta Propia, Perfil y Guardado Permanente (Etapa 6) */}

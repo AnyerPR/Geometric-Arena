@@ -14,6 +14,7 @@ export type GameSessionMode =
   | 'ONLINE_COOP'
   | 'ONLINE_PVP'
   | 'ONLINE_MEDIEVAL_PVP'
+  | 'MEDIEVAL_TRAINING'
   | 'PVP_CPU_TRAINING';
 
 export const ONLINE_INITIAL_ENTRY_PROTECTION_MS = 3000;

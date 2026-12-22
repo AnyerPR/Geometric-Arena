@@ -446,4 +446,23 @@ export function registerAccountRoutes(
       handleRouteError(res, err);
     }
   });
+
+  app.post('/api/medieval/weapons/upgrade', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.upgradeMedievalWeapon(
+        ctx.account.accountId,
+        body.weaponId
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
 }

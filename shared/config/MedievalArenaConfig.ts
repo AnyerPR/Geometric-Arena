@@ -1,26 +1,21 @@
 /**
- * ARENA MEDIEVAL — CONFIGURACIÓN COMPARTIDA, PROGRESIÓN DE GLADIADOR Y CATÁLOGO DE ARMAS
+ * ARENA MEDIEVAL — CONFIGURACIÓN COMPARTIDA, DOMINIO DE ARMAS (NV. 1–25),
+ * MOVESET DE 3 ATAQUES POR ARMA, RECOMPENSAS Y PROTOCOLO DE RED
  *
- * Módulo 100% puro (sin dependencias de Phaser ni DOM) compartido entre cliente React/Phaser
- * y servidor autoritativo Colyseus/Express.
- *
- * Reglas de aislamiento y balance:
- *  - Completamente independiente de los tanques espaciales y armas de PVP Espacial.
- *  - Cada subida de nivel otorga exactamente +1 punto de atributo.
- *  - Límites máximos estrictos por atributo y tope mínimo absoluto de cadencia (340 ms)
- *    para impedir invulnerabilidad o spam absurdo.
- *  - Todas las armas se balancean por estilo de combate (42–49 DPS base con ventajas y
- *    desventajas reales) para que la Lanza Básica gratuita siga siendo competitiva.
+ * Módulo 100% puro (sin dependencias de Phaser ni DOM) compartido entre cliente React/Phaser,
+ * simulador de entrenamiento local y servidor autoritativo Colyseus/Express.
  */
 
 export const MEDIEVAL_ROOM_NAME = 'medieval_arena_pvp' as const;
 
 export const MEDIEVAL_MAX_PLAYERS = 2;
-export const MEDIEVAL_TARGET_KILLS = 7;
-export const MEDIEVAL_MATCH_DURATION_MS = 180_000; // 03:00 min
+export const MEDIEVAL_TARGET_KILLS = 5; // 5 rondas para victoria en duelos con celebración entre rondas
+export const MEDIEVAL_MATCH_DURATION_MS = 210_000; // 03:30 min
 export const MEDIEVAL_PREMATCH_COUNTDOWN_MS = 3_000;
+export const MEDIEVAL_ROUND_CELEBRATION_MS = 1_650; // ~1.65s de celebración/KO entre rondas
+export const MEDIEVAL_ROUND_COUNTDOWN_MS = 2_400; // Cuenta regresiva previa a cada nueva ronda
 export const MEDIEVAL_RESPAWN_DELAY_MS = 2_400;
-export const MEDIEVAL_SPAWN_PROTECTION_MS = 1_600;
+export const MEDIEVAL_SPAWN_PROTECTION_MS = 1_200;
 export const MEDIEVAL_FIXED_TICK_MS = 1000 / 30;
 export const MEDIEVAL_PATCH_RATE_MS = 33;
 
@@ -36,14 +31,28 @@ export const MEDIEVAL_GLADIATOR_RADIUS = 24;
 export const MEDIEVAL_BASE_MOVE_SPEED = 248; // px/s
 export const MEDIEVAL_BLOCKING_MOVE_MULTIPLIER = 0.56;
 export const MEDIEVAL_ATTACKING_MOVE_MULTIPLIER = 0.62;
-export const MEDIEVAL_STAGGER_MOVE_MULTIPLIER = 0.65;
+export const MEDIEVAL_STAGGER_MOVE_MULTIPLIER = 0.62;
 export const MEDIEVAL_KNOCKBACK_DECAY_PER_SEC = 9.5;
 
-// Defensa / Escudo activo
+// Esquiva / Dodge táctico
+export const MEDIEVAL_DODGE_STAMINA_COST = 20;
+export const MEDIEVAL_DODGE_COOLDOWN_MS = 850;
+export const MEDIEVAL_DODGE_INVULN_MS = 240;
+export const MEDIEVAL_DODGE_IMPULSE_SPEED = 460;
+
+// Combos encadenados en ataque normal
+export const MEDIEVAL_COMBO_WINDOW_MS = 950;
+export const MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS: readonly [number, number, number] = [
+  1.0,
+  1.08,
+  1.16,
+];
+
+// Defensa / Escudo y resistencia unificada
 export const MEDIEVAL_GUARD_MAX_STAMINA = 100;
 export const MEDIEVAL_GUARD_DRAIN_PER_SEC = 16;
-export const MEDIEVAL_GUARD_REGEN_PER_SEC = 24;
-export const MEDIEVAL_GUARD_REGEN_DELAY_MS = 650;
+export const MEDIEVAL_GUARD_REGEN_PER_SEC = 26;
+export const MEDIEVAL_GUARD_REGEN_DELAY_MS = 580;
 export const MEDIEVAL_GUARD_BLOCK_HALF_ANGLE_RAD = (78 * Math.PI) / 180;
 export const MEDIEVAL_GUARD_BLOCK_DAMAGE_REDUCTION = 0.55; // 55% menos daño al bloquear de frente
 export const MEDIEVAL_GUARD_BREAK_STUN_MS = 950;
@@ -211,7 +220,90 @@ export function isValidGladiatorColorId(raw: unknown): raw is GladiatorColorId {
 }
 
 // ============================================================================
-// CATÁLOGO DE ARMAS MEDIEVALES (EQUILIBRADO Y SIN PAY-TO-WIN)
+// SISTEMA DE DOMINIO INDIVIDUAL DE ARMAS (NIVELES 1 A 25) Y HITOS
+// ============================================================================
+
+export const MEDIEVAL_WEAPON_MAX_LEVEL = 25;
+export const MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL = 5;
+export const MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL = 12;
+export const MEDIEVAL_EFFICIENCY_MASTERY_LEVEL = 18;
+export const MEDIEVAL_SUPREME_MASTERY_LEVEL = 25;
+
+export const MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_ESTELAS = 10;
+
+export interface WeaponLevelMilestone {
+  readonly level: number;
+  readonly title: string;
+  readonly description: string;
+}
+
+export const MEDIEVAL_WEAPON_MILESTONES: readonly WeaponLevelMilestone[] = [
+  {
+    level: 1,
+    title: 'Ataque Normal',
+    description: 'Disponible desde el nivel 1 con combos de hasta 3 golpes.',
+  },
+  {
+    level: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+    title: 'Ataque Fuerte',
+    description: 'Desbloquea el ataque fuerte propio del arma (mayor impacto y presión de escudo).',
+  },
+  {
+    level: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+    title: 'Habilidad Especial',
+    description: 'Desbloquea la habilidad especial única con recarga y efecto distintivo.',
+  },
+  {
+    level: MEDIEVAL_EFFICIENCY_MASTERY_LEVEL,
+    title: 'Maestría de Eficiencia',
+    description: '-10% coste de resistencia en ataques y -10% recarga de la habilidad especial.',
+  },
+  {
+    level: MEDIEVAL_SUPREME_MASTERY_LEVEL,
+    title: 'Maestría Suprema',
+    description: '+12% potencia adicional en la habilidad especial y destello dorado de arma maestra.',
+  },
+];
+
+/**
+ * Fórmula centralizada del coste en Estelas para subir un arma del nivel `currentLevel`
+ * al nivel `currentLevel + 1`.
+ *
+ * Para el arma básica (`costMultiplier = 1.0`):
+ *  - Nv. 1 -> 2: 10 Estelas  (incremento base 10)
+ *  - Nv. 2 -> 3: 30 Estelas  (+20)
+ *  - Nv. 3 -> 4: 70 Estelas  (+40)
+ *  - Nv. 4 -> 5: 150 Estelas (+80)
+ *  - Nv. L -> L+1: 10 * (2^L - 1)
+ *
+ * Para otras armas se aplica un multiplicador individual suave (1.00–1.35)
+ * para evitar progresiones desproporcionadas.
+ */
+export function calculateWeaponUpgradeCostEstelas(
+  weaponId: MedievalWeaponId,
+  currentLevel: number
+): number {
+  const safeLevel = Math.max(1, Math.floor(currentLevel));
+  if (safeLevel >= MEDIEVAL_WEAPON_MAX_LEVEL) return 0;
+  const spec = getMedievalWeaponSpec(weaponId);
+  const baseSequenceCost =
+    MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_ESTELAS * (Math.pow(2, safeLevel) - 1);
+  return Math.round(baseSequenceCost * spec.upgradeCostMultiplier);
+}
+
+/**
+ * Experiencia de arma necesaria para habilitar la mejora de `currentLevel` -> `currentLevel + 1`.
+ * La mejora nunca es automática: la XP se acumula y se conserva hasta pagar Estelas.
+ */
+export function calculateWeaponXpForNextLevel(currentLevel: number): number {
+  const safeLevel = Math.max(1, Math.floor(currentLevel));
+  if (safeLevel >= MEDIEVAL_WEAPON_MAX_LEVEL) return 0;
+  const delta = safeLevel - 1;
+  return Math.round(60 + delta * 35 + Math.pow(delta, 1.35) * 10);
+}
+
+// ============================================================================
+// CATÁLOGO DE ARMAS MEDIEVALES (3 ATAQUES ÚNICOS + PROGRESIÓN DE IDENTIDAD)
 // ============================================================================
 
 export type MedievalWeaponId =
@@ -223,7 +315,48 @@ export type MedievalWeaponId =
   | 'GREATSWORD'
   | 'ROYAL_HALBERD';
 
-export type MedievalAttackStyle = 'THRUST' | 'SLASH' | 'JAB' | 'CLEAVE' | 'SMASH' | 'SWEEP';
+export type MedievalAttackStyle =
+  | 'THRUST'
+  | 'SLASH'
+  | 'JAB'
+  | 'CLEAVE'
+  | 'SMASH'
+  | 'SWEEP';
+
+export type MedievalAttackKind = 'NORMAL' | 'HEAVY' | 'SPECIAL';
+
+export interface MedievalWeaponMoveSpec {
+  readonly kind: MedievalAttackKind;
+  readonly name: string;
+  readonly description: string;
+  readonly unlockLevel: number;
+  readonly damageMultiplier: number;
+  readonly reachBonusPx: number;
+  readonly arcDegOverride?: number;
+  readonly windupMs: number;
+  readonly activeMs: number;
+  readonly recoveryMs: number;
+  readonly cooldownMs: number; // Para SPECIAL es recarga independiente; para NORMAL/HEAVY cooldown del ataque
+  readonly staminaCost: number;
+  readonly guardDamageMultiplier: number;
+  readonly knockbackMultiplier: number;
+  readonly lungeForce: number;
+  readonly pulseCount: number; // Número de pulsos de impacto independientes durante ACTIVE (combos/ráfagas)
+  readonly staggerMs: number;
+  readonly vfxColorHex: string;
+  readonly vfxColorNumber: number;
+}
+
+export interface MedievalWeaponLevelGrowthSpec {
+  readonly identitySummary: string;
+  readonly damageMaxBonusPct: number; // +14% .. +22% en Nv.25
+  readonly cooldownMaxReductionPct: number; // -6% .. -13% en Nv.25 (respetando tope 340 ms)
+  readonly reachMaxBonusPx: number; // +5 .. +14 px en Nv.25
+  readonly staminaCostMaxReductionPct: number; // -12% .. -24% en Nv.25
+  readonly guardDamageMaxBonusPct: number; // +10% .. +26% en Nv.25
+  readonly recoveryMaxReductionPct: number; // -9% .. -18% en Nv.25
+  readonly specialPowerMaxBonusPct: number; // +16% .. +24% en Nv.25
+}
 
 export interface MedievalWeaponSpec {
   readonly id: MedievalWeaponId;
@@ -232,6 +365,7 @@ export interface MedievalWeaponSpec {
   readonly description: string;
   readonly traitLabel: string;
   readonly priceEstelas: number;
+  readonly upgradeCostMultiplier: number;
   readonly isStarterFree: boolean;
   readonly rarity: 'INICIAL' | 'COMÚN' | 'RARO' | 'ÉPICO' | 'LEGENDARIO';
   readonly accentHex: string;
@@ -248,11 +382,18 @@ export interface MedievalWeaponSpec {
   readonly windupMs: number;
   readonly activeMs: number;
   readonly recoveryMs: number;
+  readonly normalStaminaCost: number;
   readonly knockbackSpeed: number;
   readonly guardDamage: number;
   readonly moveSpeedMultiplier: number;
   readonly staggerOnHitMs: number;
   readonly spriteScale: number;
+  readonly growth: MedievalWeaponLevelGrowthSpec;
+  readonly moves: {
+    readonly NORMAL: MedievalWeaponMoveSpec;
+    readonly HEAVY: MedievalWeaponMoveSpec;
+    readonly SPECIAL: MedievalWeaponMoveSpec;
+  };
 }
 
 export const DEFAULT_MEDIEVAL_WEAPON_ID: MedievalWeaponId = 'SPEAR_BASIC';
@@ -264,8 +405,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Arma Inicial de Gladiador',
     description:
       'Lanza equilibrada de alcance medio-largo y estocada precisa. Competitiva en manos expertas para mantener distancia.',
-    traitLabel: 'Estocada precisa · Alcance seguro',
+    traitLabel: 'Estocada precisa · Control de distancia',
     priceEstelas: 0,
+    upgradeCostMultiplier: 1.0,
     isStarterFree: true,
     rarity: 'INICIAL',
     accentHex: '#d6d3d1',
@@ -282,11 +424,86 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 110,
     activeMs: 120,
     recoveryMs: 145,
+    normalStaminaCost: 8,
     knockbackSpeed: 160,
     guardDamage: 22,
     moveSpeedMultiplier: 1.0,
     staggerOnHitMs: 0,
     spriteScale: 1.12,
+    growth: {
+      identitySummary: 'Alcance, control de distancia y eficiencia de resistencia',
+      damageMaxBonusPct: 0.15,
+      cooldownMaxReductionPct: 0.09,
+      reachMaxBonusPx: 14,
+      staminaCostMaxReductionPct: 0.18,
+      guardDamageMaxBonusPct: 0.12,
+      recoveryMaxReductionPct: 0.12,
+      specialPowerMaxBonusPct: 0.18,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Estocada de Guardia',
+        description: 'Estocada lineal precisa con paso táctico hacia adelante y combo de 3 tiempos.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 110,
+        activeMs: 120,
+        recoveryMs: 145,
+        cooldownMs: 580,
+        staminaCost: 8,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 115,
+        pulseCount: 1,
+        staggerMs: 0,
+        vfxColorHex: '#fef3c7',
+        vfxColorNumber: 0xfef3c7,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Estocada Perforante',
+        description: 'Preparación firme seguida de una estocada potente de largo alcance que presiona escudos.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.52,
+        reachBonusPx: 32,
+        arcDegOverride: 38,
+        windupMs: 220,
+        activeMs: 145,
+        recoveryMs: 255,
+        cooldownMs: 920,
+        staminaCost: 20,
+        guardDamageMultiplier: 1.65,
+        knockbackMultiplier: 1.45,
+        lungeForce: 265,
+        pulseCount: 1,
+        staggerMs: 180,
+        vfxColorHex: '#fbbf24',
+        vfxColorNumber: 0xfbbf24,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Embestida del Legado',
+        description: 'Carga veloz con doble impacto de lanza que perfora espacio y repele al rival.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 0.96, // x2 pulsos = 1.92x total si conecta ambos
+        reachBonusPx: 26,
+        arcDegOverride: 54,
+        windupMs: 180,
+        activeMs: 290,
+        recoveryMs: 270,
+        cooldownMs: 6500,
+        staminaCost: 30,
+        guardDamageMultiplier: 1.25,
+        knockbackMultiplier: 1.55,
+        lungeForce: 430,
+        pulseCount: 2,
+        staggerMs: 320,
+        vfxColorHex: '#38bdf8',
+        vfxColorNumber: 0x38bdf8,
+      },
+    },
   },
   {
     id: 'SWORD_IRON',
@@ -294,8 +511,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Hoja Versátil de Arena',
     description:
       'Tajo horizontal amplio con recuperación ágil. Menor alcance que la lanza, pero excelente para duelos cerrados.',
-    traitLabel: 'Tajo amplio 104° · Recuperación ágil',
+    traitLabel: 'Tajo amplio 104° · Equilibrio total',
     priceEstelas: 650,
+    upgradeCostMultiplier: 1.05,
     isStarterFree: false,
     rarity: 'COMÚN',
     accentHex: '#93c5fd',
@@ -312,11 +530,86 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 95,
     activeMs: 115,
     recoveryMs: 125,
+    normalStaminaCost: 7,
     knockbackSpeed: 135,
     guardDamage: 20,
     moveSpeedMultiplier: 1.03,
     staggerOnHitMs: 0,
     spriteScale: 1.0,
+    growth: {
+      identitySummary: 'Equilibrio entre velocidad, daño y recuperación',
+      damageMaxBonusPct: 0.18,
+      cooldownMaxReductionPct: 0.11,
+      reachMaxBonusPx: 8,
+      staminaCostMaxReductionPct: 0.16,
+      guardDamageMaxBonusPct: 0.15,
+      recoveryMaxReductionPct: 0.14,
+      specialPowerMaxBonusPct: 0.18,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Tajo de Arena',
+        description: 'Corte diagonal ágil con excelente arco para encadenar combos.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 95,
+        activeMs: 115,
+        recoveryMs: 125,
+        cooldownMs: 510,
+        staminaCost: 7,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 75,
+        pulseCount: 1,
+        staggerMs: 0,
+        vfxColorHex: '#dbeafe',
+        vfxColorNumber: 0xdbeafe,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Corte Pesado',
+        description: 'Tajo profundo en arco amplio (132°) que castiga aperturas con fuerte retroceso.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.56,
+        reachBonusPx: 14,
+        arcDegOverride: 132,
+        windupMs: 215,
+        activeMs: 145,
+        recoveryMs: 235,
+        cooldownMs: 880,
+        staminaCost: 20,
+        guardDamageMultiplier: 1.55,
+        knockbackMultiplier: 1.45,
+        lungeForce: 165,
+        pulseCount: 1,
+        staggerMs: 160,
+        vfxColorHex: '#60a5fa',
+        vfxColorNumber: 0x60a5fa,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Secuencia de Tres Filos',
+        description: 'Encadena tres cortes rápidos consecutivos mientras avanza sobre el objetivo.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 0.72, // x3 pulsos = 2.16x si conecta los 3
+        reachBonusPx: 12,
+        arcDegOverride: 128,
+        windupMs: 155,
+        activeMs: 345,
+        recoveryMs: 250,
+        cooldownMs: 6000,
+        staminaCost: 30,
+        guardDamageMultiplier: 0.95,
+        knockbackMultiplier: 0.95,
+        lungeForce: 260,
+        pulseCount: 3,
+        staggerMs: 220,
+        vfxColorHex: '#93c5fd',
+        vfxColorNumber: 0x93c5fd,
+      },
+    },
   },
   {
     id: 'DAGGER_GLADIATOR',
@@ -324,8 +617,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Hoja Ligera de Presión',
     description:
       'Cadencia veloz y movilidad superior para acosar de cerca. Exige entrar en corto alcance y sacrifica daño por golpe.',
-    traitLabel: '+7% movilidad · Estocadas rápidas',
+    traitLabel: '+7% movilidad · Velocidad y recuperación',
     priceEstelas: 850,
+    upgradeCostMultiplier: 1.1,
     isStarterFree: false,
     rarity: 'RARO',
     accentHex: '#6ee7b7',
@@ -342,11 +636,86 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 65,
     activeMs: 90,
     recoveryMs: 95,
+    normalStaminaCost: 5,
     knockbackSpeed: 90,
     guardDamage: 14,
     moveSpeedMultiplier: 1.07,
     staggerOnHitMs: 0,
     spriteScale: 0.88,
+    growth: {
+      identitySummary: 'Velocidad de ataque, recuperación ultrarrápida y bajo consumo',
+      damageMaxBonusPct: 0.15,
+      cooldownMaxReductionPct: 0.13,
+      reachMaxBonusPx: 5,
+      staminaCostMaxReductionPct: 0.24,
+      guardDamageMaxBonusPct: 0.1,
+      recoveryMaxReductionPct: 0.18,
+      specialPowerMaxBonusPct: 0.2,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Punzón Veloz',
+        description: 'Ataque rapidísimo con consumo mínimo de resistencia ideal para presionar.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 65,
+        activeMs: 90,
+        recoveryMs: 95,
+        cooldownMs: 395,
+        staminaCost: 5,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 85,
+        pulseCount: 1,
+        staggerMs: 0,
+        vfxColorHex: '#a7f3d0',
+        vfxColorNumber: 0xa7f3d0,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Ataque Doble Rápido',
+        description: 'Avance ágil con dos tajos cruzados en rápida sucesión.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 0.92, // x2 pulsos = 1.84x
+        reachBonusPx: 14,
+        arcDegOverride: 88,
+        windupMs: 145,
+        activeMs: 195,
+        recoveryMs: 185,
+        cooldownMs: 740,
+        staminaCost: 17,
+        guardDamageMultiplier: 1.15,
+        knockbackMultiplier: 1.1,
+        lungeForce: 225,
+        pulseCount: 2,
+        staggerMs: 120,
+        vfxColorHex: '#34d399',
+        vfxColorNumber: 0x34d399,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Ráfaga Carmesí',
+        description: 'Desata cuatro estocadas frenéticas en corto alcance con gran impulso ofensivo.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 0.64, // x4 pulsos = 2.56x si conecta toda la ráfaga
+        reachBonusPx: 16,
+        arcDegOverride: 96,
+        windupMs: 125,
+        activeMs: 360,
+        recoveryMs: 215,
+        cooldownMs: 5500,
+        staminaCost: 26,
+        guardDamageMultiplier: 0.85,
+        knockbackMultiplier: 0.75,
+        lungeForce: 300,
+        pulseCount: 4,
+        staggerMs: 160,
+        vfxColorHex: '#10b981',
+        vfxColorNumber: 0x10b981,
+      },
+    },
   },
   {
     id: 'BATTLE_AXE',
@@ -354,8 +723,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Doble Filo Rompe-Escudos',
     description:
       'Golpe contundente que castiga severamente la guardia enemiga. Su preparación y recuperación dejan ventanas de contraataque.',
-    traitLabel: 'Rompe-guardia pesado · Alto daño',
+    traitLabel: 'Alto daño · Rompe-defensas',
     priceEstelas: 1250,
+    upgradeCostMultiplier: 1.15,
     isStarterFree: false,
     rarity: 'RARO',
     accentHex: '#fca5a5',
@@ -372,11 +742,86 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 165,
     activeMs: 130,
     recoveryMs: 215,
+    normalStaminaCost: 10,
     knockbackSpeed: 210,
     guardDamage: 38,
     moveSpeedMultiplier: 0.96,
     staggerOnHitMs: 0,
     spriteScale: 1.08,
+    growth: {
+      identitySummary: 'Daño bruto y capacidad superior para quebrar escudos',
+      damageMaxBonusPct: 0.21,
+      cooldownMaxReductionPct: 0.07,
+      reachMaxBonusPx: 7,
+      staminaCostMaxReductionPct: 0.14,
+      guardDamageMaxBonusPct: 0.25,
+      recoveryMaxReductionPct: 0.1,
+      specialPowerMaxBonusPct: 0.2,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Hachazo de Doble Filo',
+        description: 'Corte pesado que desgasta rápidamente la guardia enemiga.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 165,
+        activeMs: 130,
+        recoveryMs: 215,
+        cooldownMs: 740,
+        staminaCost: 10,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 75,
+        pulseCount: 1,
+        staggerMs: 0,
+        vfxColorHex: '#fecaca',
+        vfxColorNumber: 0xfecaca,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Golpe Descendente',
+        description: 'Eleva el hacha y descarga un impacto vertical que aplasta escudos (2.1x daño a guardia).',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.62,
+        reachBonusPx: 14,
+        arcDegOverride: 78,
+        windupMs: 270,
+        activeMs: 150,
+        recoveryMs: 295,
+        cooldownMs: 1080,
+        staminaCost: 24,
+        guardDamageMultiplier: 2.1,
+        knockbackMultiplier: 1.4,
+        lungeForce: 155,
+        pulseCount: 1,
+        staggerMs: 280,
+        vfxColorHex: '#f87171',
+        vfxColorNumber: 0xf87171,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Golpe Demoledor',
+        description: 'Salto ofensivo con hendidura de 210° que destroza guardias y aturde al rival.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 1.92,
+        reachBonusPx: 22,
+        arcDegOverride: 210,
+        windupMs: 255,
+        activeMs: 175,
+        recoveryMs: 320,
+        cooldownMs: 7500,
+        staminaCost: 34,
+        guardDamageMultiplier: 2.55,
+        knockbackMultiplier: 1.65,
+        lungeForce: 250,
+        pulseCount: 1,
+        staggerMs: 520,
+        vfxColorHex: '#ef4444',
+        vfxColorNumber: 0xef4444,
+      },
+    },
   },
   {
     id: 'WAR_MACE',
@@ -384,8 +829,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Martillo de Impacto Sísmico',
     description:
       'Impacto demoledor con fuerte empuje, gran presión sobre escudos y breve aturdimiento de movimiento al conectar.',
-    traitLabel: 'Empuje máximo · Ralentiza 0.4s al golpear',
+    traitLabel: 'Empuje máximo · Presión sobre escudos',
     priceEstelas: 1650,
+    upgradeCostMultiplier: 1.2,
     isStarterFree: false,
     rarity: 'ÉPICO',
     accentHex: '#fcd34d',
@@ -402,11 +848,86 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 180,
     activeMs: 125,
     recoveryMs: 230,
+    normalStaminaCost: 11,
     knockbackSpeed: 265,
     guardDamage: 42,
     moveSpeedMultiplier: 0.95,
     staggerOnHitMs: 420,
     spriteScale: 1.08,
+    growth: {
+      identitySummary: 'Impacto contundente, presión máxima a escudos y desestabilización',
+      damageMaxBonusPct: 0.19,
+      cooldownMaxReductionPct: 0.07,
+      reachMaxBonusPx: 6,
+      staminaCostMaxReductionPct: 0.14,
+      guardDamageMaxBonusPct: 0.26,
+      recoveryMaxReductionPct: 0.1,
+      specialPowerMaxBonusPct: 0.24,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Impacto Férreo',
+        description: 'Golpe contundente que empuja y ralentiza brevemente al oponente.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 180,
+        activeMs: 125,
+        recoveryMs: 230,
+        cooldownMs: 790,
+        staminaCost: 11,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 70,
+        pulseCount: 1,
+        staggerMs: 420,
+        vfxColorHex: '#fde68a',
+        vfxColorNumber: 0xfde68a,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Rompe-Escudos',
+        description: 'Descarga directa de maza con presión extrema sobre escudos (2.4x guardia) y fuerte empuje.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.54,
+        reachBonusPx: 14,
+        arcDegOverride: 92,
+        windupMs: 280,
+        activeMs: 145,
+        recoveryMs: 300,
+        cooldownMs: 1120,
+        staminaCost: 24,
+        guardDamageMultiplier: 2.4,
+        knockbackMultiplier: 1.42,
+        lungeForce: 150,
+        pulseCount: 1,
+        staggerMs: 620,
+        vfxColorHex: '#f59e0b',
+        vfxColorNumber: 0xf59e0b,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Impacto Sísmico',
+        description: 'Golpea el suelo del coliseo liberando una onda de 360° que desestabiliza gravemente al rival.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 1.75,
+        reachBonusPx: 40,
+        arcDegOverride: 360,
+        windupMs: 265,
+        activeMs: 185,
+        recoveryMs: 325,
+        cooldownMs: 7500,
+        staminaCost: 35,
+        guardDamageMultiplier: 2.3,
+        knockbackMultiplier: 1.55,
+        lungeForce: 95,
+        pulseCount: 1,
+        staggerMs: 850,
+        vfxColorHex: '#fbbf24',
+        vfxColorNumber: 0xfbbf24,
+      },
+    },
   },
   {
     id: 'GREATSWORD',
@@ -414,8 +935,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Mandoble de Barrido Amplio',
     description:
       'Hoja monumental de enorme arco y daño por golpe. Su peso reduce la velocidad de desplazamiento y exige precisión en el tiempo.',
-    traitLabel: 'Barrido 122° · Máximo daño por impacto',
+    traitLabel: 'Barrido 122° · Potencia máxima',
     priceEstelas: 2200,
+    upgradeCostMultiplier: 1.28,
     isStarterFree: false,
     rarity: 'ÉPICO',
     accentHex: '#c4b5fd',
@@ -432,11 +954,86 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 210,
     activeMs: 145,
     recoveryMs: 265,
+    normalStaminaCost: 11,
     knockbackSpeed: 235,
     guardDamage: 36,
     moveSpeedMultiplier: 0.92,
     staggerOnHitMs: 180,
     spriteScale: 1.18,
+    growth: {
+      identitySummary: 'Daño máximo por golpe y potencia devastadora en barridos',
+      damageMaxBonusPct: 0.22,
+      cooldownMaxReductionPct: 0.06,
+      reachMaxBonusPx: 10,
+      staminaCostMaxReductionPct: 0.12,
+      guardDamageMaxBonusPct: 0.2,
+      recoveryMaxReductionPct: 0.09,
+      specialPowerMaxBonusPct: 0.22,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Barrido de Mandoble',
+        description: 'Tajo monumental de gran arco que castiga cualquier mala posición.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 210,
+        activeMs: 145,
+        recoveryMs: 265,
+        cooldownMs: 880,
+        staminaCost: 11,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 80,
+        pulseCount: 1,
+        staggerMs: 180,
+        vfxColorHex: '#ddd6fe',
+        vfxColorNumber: 0xddd6fe,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Corte Amplio',
+        description: 'Barrido colosal de 165° con mayor alcance y enorme daño concentrado.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.64,
+        reachBonusPx: 18,
+        arcDegOverride: 165,
+        windupMs: 295,
+        activeMs: 165,
+        recoveryMs: 325,
+        cooldownMs: 1200,
+        staminaCost: 26,
+        guardDamageMultiplier: 1.8,
+        knockbackMultiplier: 1.4,
+        lungeForce: 155,
+        pulseCount: 1,
+        staggerMs: 320,
+        vfxColorHex: '#a78bfa',
+        vfxColorNumber: 0xa78bfa,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Juicio del Coliseo',
+        description: 'Carga imponente seguida de un corte soberano de 220° con potencia máxima.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 2.02,
+        reachBonusPx: 24,
+        arcDegOverride: 220,
+        windupMs: 285,
+        activeMs: 190,
+        recoveryMs: 350,
+        cooldownMs: 8000,
+        staminaCost: 36,
+        guardDamageMultiplier: 2.2,
+        knockbackMultiplier: 1.65,
+        lungeForce: 270,
+        pulseCount: 1,
+        staggerMs: 540,
+        vfxColorHex: '#c084fc',
+        vfxColorNumber: 0xc084fc,
+      },
+    },
   },
   {
     id: 'ROYAL_HALBERD',
@@ -444,8 +1041,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     subtitle: 'Asta Imperial del Coliseo',
     description:
       'El mayor alcance cuerpo a cuerpo de la arena. Controla el espacio desde lejos, pero sufre recuperación pesada si el rival acorta distancia.',
-    traitLabel: 'Alcance máximo 122 px · Control de zona',
+    traitLabel: 'Alcance máximo 122 px · Control del espacio',
     priceEstelas: 2600,
+    upgradeCostMultiplier: 1.35,
     isStarterFree: false,
     rarity: 'LEGENDARIO',
     accentHex: '#f59e0b',
@@ -462,13 +1060,91 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     windupMs: 175,
     activeMs: 135,
     recoveryMs: 225,
+    normalStaminaCost: 10,
     knockbackSpeed: 195,
     guardDamage: 28,
     moveSpeedMultiplier: 0.94,
     staggerOnHitMs: 0,
     spriteScale: 1.24,
+    growth: {
+      identitySummary: 'Alcance supremo y control de zona con barridos imperiales',
+      damageMaxBonusPct: 0.17,
+      cooldownMaxReductionPct: 0.08,
+      reachMaxBonusPx: 14,
+      staminaCostMaxReductionPct: 0.16,
+      guardDamageMaxBonusPct: 0.18,
+      recoveryMaxReductionPct: 0.11,
+      specialPowerMaxBonusPct: 0.2,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Pica Imperial',
+        description: 'Estocada de asta larga que mantiene a raya al oponente desde gran distancia.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 175,
+        activeMs: 135,
+        recoveryMs: 225,
+        cooldownMs: 760,
+        staminaCost: 10,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: 110,
+        pulseCount: 1,
+        staggerMs: 0,
+        vfxColorHex: '#fde68a',
+        vfxColorNumber: 0xfde68a,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Barrido de Gran Alcance',
+        description: 'Gira el asta en un barrido horizontal de 140° a distancia extendida para barrer la zona.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.5,
+        reachBonusPx: 14,
+        arcDegOverride: 140,
+        windupMs: 255,
+        activeMs: 160,
+        recoveryMs: 285,
+        cooldownMs: 1060,
+        staminaCost: 23,
+        guardDamageMultiplier: 1.7,
+        knockbackMultiplier: 1.48,
+        lungeForce: 140,
+        pulseCount: 1,
+        staggerMs: 240,
+        vfxColorHex: '#fbbf24',
+        vfxColorNumber: 0xfbbf24,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Torbellino Real',
+        description: 'Barrido imperial de 360° en dos giros continuos que domina todo el entorno cercano.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 0.96, // x2 pulsos = 1.92x en 360°
+        reachBonusPx: 16,
+        arcDegOverride: 360,
+        windupMs: 225,
+        activeMs: 320,
+        recoveryMs: 300,
+        cooldownMs: 7500,
+        staminaCost: 34,
+        guardDamageMultiplier: 1.35,
+        knockbackMultiplier: 1.5,
+        lungeForce: 130,
+        pulseCount: 2,
+        staggerMs: 320,
+        vfxColorHex: '#f59e0b',
+        vfxColorNumber: 0xf59e0b,
+      },
+    },
   },
 ];
+
+export const MEDIEVAL_WEAPON_IDS: readonly MedievalWeaponId[] =
+  MEDIEVAL_WEAPONS_CATALOG.map((w) => w.id);
 
 export const MEDIEVAL_WEAPONS_BY_ID: Readonly<
   Record<MedievalWeaponId, MedievalWeaponSpec>
@@ -490,8 +1166,126 @@ export function getMedievalWeaponSpec(
 }
 
 // ============================================================================
-// PERFIL PERSISTENTE DEL GLADIADOR POR CUENTA
+// PERFIL PERSISTENTE DE DOMINIO POR ARMA + GLADIADOR POR CUENTA
 // ============================================================================
+
+export interface MedievalWeaponMasteryEntry {
+  readonly level: number; // 1 .. 25
+  readonly xp: number; // XP acumulada hacia la siguiente mejora (se conserva aunque exceda el umbral)
+  readonly totalXp: number;
+  readonly upgradesPurchased: number;
+  readonly unlockedHeavyAttack: boolean; // true a partir de nivel 5
+  readonly unlockedSpecialSkill: boolean; // true a partir de nivel 12
+  readonly killsWithWeapon: number;
+  readonly matchesWithWeapon: number;
+}
+
+export type MedievalWeaponMasteryMap = Readonly<
+  Record<MedievalWeaponId, MedievalWeaponMasteryEntry>
+>;
+
+export function createInitialWeaponMasteryEntry(): MedievalWeaponMasteryEntry {
+  return {
+    level: 1,
+    xp: 0,
+    totalXp: 0,
+    upgradesPurchased: 0,
+    unlockedHeavyAttack: false,
+    unlockedSpecialSkill: false,
+    killsWithWeapon: 0,
+    matchesWithWeapon: 0,
+  };
+}
+
+export function createInitialWeaponMasteryMap(): MedievalWeaponMasteryMap {
+  const map: Record<string, MedievalWeaponMasteryEntry> = {};
+  for (const id of MEDIEVAL_WEAPON_IDS) {
+    map[id] = createInitialWeaponMasteryEntry();
+  }
+  return map as MedievalWeaponMasteryMap;
+}
+
+export function normalizeWeaponMasteryEntry(
+  raw: Partial<MedievalWeaponMasteryEntry> | null | undefined
+): MedievalWeaponMasteryEntry {
+  if (!raw || typeof raw !== 'object') {
+    return createInitialWeaponMasteryEntry();
+  }
+  const level = toSafeInt(raw.level, 1, MEDIEVAL_WEAPON_MAX_LEVEL, 1);
+  // Conserva experiencia acumulada incluso si supera el requisito mientras espera pago en Estelas
+  const xp =
+    level >= MEDIEVAL_WEAPON_MAX_LEVEL
+      ? 0
+      : toSafeInt(raw.xp, 0, 5_000_000, 0);
+  const totalXp = toSafeInt(raw.totalXp, xp, 20_000_000, xp);
+  const upgradesPurchased = Math.max(
+    level - 1,
+    toSafeInt(raw.upgradesPurchased, 0, MEDIEVAL_WEAPON_MAX_LEVEL - 1, level - 1)
+  );
+  return {
+    level,
+    xp,
+    totalXp,
+    upgradesPurchased,
+    unlockedHeavyAttack: level >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+    unlockedSpecialSkill: level >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+    killsWithWeapon: toSafeInt(raw.killsWithWeapon, 0, 10_000_000, 0),
+    matchesWithWeapon: toSafeInt(raw.matchesWithWeapon, 0, 10_000_000, 0),
+  };
+}
+
+export function normalizeWeaponMasteryMap(
+  raw: Partial<Record<string, Partial<MedievalWeaponMasteryEntry>>> | null | undefined
+): MedievalWeaponMasteryMap {
+  const map: Record<string, MedievalWeaponMasteryEntry> = {};
+  for (const id of MEDIEVAL_WEAPON_IDS) {
+    map[id] = normalizeWeaponMasteryEntry(raw?.[id]);
+  }
+  return map as MedievalWeaponMasteryMap;
+}
+
+export function getWeaponMasteryEntry(
+  profile: AccountGladiatorProfile | null | undefined,
+  weaponId: MedievalWeaponId
+): MedievalWeaponMasteryEntry {
+  return profile?.weaponMastery?.[weaponId] ?? createInitialWeaponMasteryEntry();
+}
+
+export function canWeaponUpgradeNow(
+  entry: MedievalWeaponMasteryEntry
+): boolean {
+  if (entry.level >= MEDIEVAL_WEAPON_MAX_LEVEL) return false;
+  const req = calculateWeaponXpForNextLevel(entry.level);
+  return req > 0 && entry.xp >= req;
+}
+
+/**
+ * Añade XP a un arma específica SIN subir nunca de nivel automáticamente.
+ */
+export function addWeaponMasteryXp(
+  entry: MedievalWeaponMasteryEntry,
+  xpGainRaw: number,
+  killsDelta = 0,
+  matchesDelta = 0
+): MedievalWeaponMasteryEntry {
+  const safeXp = Math.max(
+    0,
+    Math.floor(Number.isFinite(xpGainRaw) ? xpGainRaw : 0)
+  );
+  const safeKills = Math.max(0, Math.floor(killsDelta));
+  const safeMatches = Math.max(0, Math.floor(matchesDelta));
+
+  const nextXp =
+    entry.level >= MEDIEVAL_WEAPON_MAX_LEVEL ? 0 : entry.xp + safeXp;
+
+  return {
+    ...entry,
+    xp: nextXp,
+    totalXp: entry.totalXp + safeXp,
+    killsWithWeapon: entry.killsWithWeapon + safeKills,
+    matchesWithWeapon: entry.matchesWithWeapon + safeMatches,
+  };
+}
 
 export interface AccountGladiatorProfile {
   readonly name: string;
@@ -503,6 +1297,7 @@ export interface AccountGladiatorProfile {
   readonly attributes: GladiatorAttributeAllocation;
   readonly ownedWeaponIds: readonly MedievalWeaponId[];
   readonly equippedWeaponId: MedievalWeaponId;
+  readonly weaponMastery: MedievalWeaponMasteryMap;
   readonly wins: number;
   readonly losses: number;
   readonly draws: number;
@@ -512,11 +1307,17 @@ export interface AccountGladiatorProfile {
 }
 
 export function calculateGladiatorXpForNextLevel(level: number): number {
-  const safeLevel = Math.max(1, Math.min(MEDIEVAL_GLADIATOR_MAX_LEVEL, Math.floor(level)));
+  const safeLevel = Math.max(
+    1,
+    Math.min(MEDIEVAL_GLADIATOR_MAX_LEVEL, Math.floor(level))
+  );
   return 100 + (safeLevel - 1) * 45;
 }
 
-export function sanitizeGladiatorName(raw: unknown, fallback = 'Gladiador'): string {
+export function sanitizeGladiatorName(
+  raw: unknown,
+  fallback = 'Gladiador'
+): string {
   if (typeof raw !== 'string') return fallback;
   const cleaned = raw
     .replace(/[^\p{L}\p{N}\s_-]/gu, '')
@@ -544,6 +1345,7 @@ export function createInitialGladiatorProfile(
     },
     ownedWeaponIds: [DEFAULT_MEDIEVAL_WEAPON_ID],
     equippedWeaponId: DEFAULT_MEDIEVAL_WEAPON_ID,
+    weaponMastery: createInitialWeaponMasteryMap(),
     wins: 0,
     losses: 0,
     draws: 0,
@@ -553,16 +1355,19 @@ export function createInitialGladiatorProfile(
   };
 }
 
-function toSafeInt(val: unknown, min: number, max: number, fallback: number): number {
+function toSafeInt(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(val)));
 }
 
 /**
- * Normaliza y valida estrictamente el perfil del gladiador al leer/escribir
- * desde Firestore o memoria: garantiza que la Lanza Básica siempre exista,
- * que los puntos gastados + disponibles nunca superen el máximo permitido por nivel,
- * y que ningún atributo supere `MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE`.
+ * Normaliza y valida estrictamente el perfil del gladiador y la maestría de las 7 armas
+ * al leer/escribir desde Firestore o memoria.
  */
 export function normalizeGladiatorProfile(
   raw: Partial<AccountGladiatorProfile> | null | undefined,
@@ -575,14 +1380,22 @@ export function normalizeGladiatorProfile(
 
   const level = toSafeInt(raw.level, 1, MEDIEVAL_GLADIATOR_MAX_LEVEL, 1);
   const xpReq = calculateGladiatorXpForNextLevel(level);
-  const xp = level >= MEDIEVAL_GLADIATOR_MAX_LEVEL ? 0 : toSafeInt(raw.xp, 0, xpReq - 1, 0);
+  const xp =
+    level >= MEDIEVAL_GLADIATOR_MAX_LEVEL
+      ? 0
+      : toSafeInt(raw.xp, 0, xpReq - 1, 0);
   const totalXp = toSafeInt(raw.totalXp, xp, 10_000_000, xp);
 
   const rawAttr = (raw.attributes ?? {}) as Partial<GladiatorAttributeAllocation>;
   let vitality = toSafeInt(rawAttr.vitality, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
   let attack = toSafeInt(rawAttr.attack, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
   let defense = toSafeInt(rawAttr.defense, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
-  let attackSpeed = toSafeInt(rawAttr.attackSpeed, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
+  let attackSpeed = toSafeInt(
+    rawAttr.attackSpeed,
+    0,
+    MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE,
+    0
+  );
 
   // Garantizar consistencia matemática: puntos gastados <= puntos totales ganados por nivel
   const totalEarnedPoints = (level - 1) * MEDIEVAL_ATTRIBUTE_POINTS_PER_LEVEL;
@@ -639,6 +1452,7 @@ export function normalizeGladiatorProfile(
     },
     ownedWeaponIds,
     equippedWeaponId,
+    weaponMastery: normalizeWeaponMasteryMap(raw.weaponMastery),
     wins: toSafeInt(raw.wins, 0, 1_000_000, 0),
     losses: toSafeInt(raw.losses, 0, 1_000_000, 0),
     draws: toSafeInt(raw.draws, 0, 1_000_000, 0),
@@ -661,7 +1475,10 @@ export function applyGladiatorXpGain(
   readonly levelsGained: number;
   readonly pointsGained: number;
 } {
-  const safeXp = Math.max(0, Math.floor(Number.isFinite(xpGainRaw) ? xpGainRaw : 0));
+  const safeXp = Math.max(
+    0,
+    Math.floor(Number.isFinite(xpGainRaw) ? xpGainRaw : 0)
+  );
   if (safeXp === 0) {
     return { profile, xpGranted: 0, levelsGained: 0, pointsGained: 0 };
   }
@@ -700,8 +1517,117 @@ export function applyGladiatorXpGain(
 }
 
 // ============================================================================
-// CÁLCULO DETERMINISTA DE ESTADÍSTICAS DE COMBATE
+// ESTADÍSTICAS ESCALADAS POR NIVEL DE ARMA (1..25) + ATRIBUTOS DE GLADIADOR
 // ============================================================================
+
+export interface WeaponScaledStats {
+  readonly weaponId: MedievalWeaponId;
+  readonly level: number;
+  readonly damage: number;
+  readonly reachPx: number;
+  readonly arcDeg: number;
+  readonly cooldownMs: number;
+  readonly attacksPerSecond: number;
+  readonly normalStaminaCost: number;
+  readonly heavyStaminaCost: number;
+  readonly specialStaminaCost: number;
+  readonly guardDamage: number;
+  readonly recoveryMs: number;
+  readonly specialPowerMultiplier: number;
+  readonly specialCooldownMs: number;
+  readonly unlockedHeavyAttack: boolean;
+  readonly unlockedSpecialSkill: boolean;
+  readonly hasEfficiencyMastery: boolean;
+  readonly hasSupremeMastery: boolean;
+}
+
+export function computeWeaponStatsAtLevel(
+  weaponId: MedievalWeaponId,
+  weaponLevel: number
+): WeaponScaledStats {
+  const spec = getMedievalWeaponSpec(weaponId);
+  const lvl = toSafeInt(weaponLevel, 1, MEDIEVAL_WEAPON_MAX_LEVEL, 1);
+  const t = (lvl - 1) / (MEDIEVAL_WEAPON_MAX_LEVEL - 1); // 0 en Nv.1 -> 1 en Nv.25
+
+  const hasEfficiencyMastery = lvl >= MEDIEVAL_EFFICIENCY_MASTERY_LEVEL;
+  const hasSupremeMastery = lvl >= MEDIEVAL_SUPREME_MASTERY_LEVEL;
+
+  const damage = Math.max(
+    1,
+    Math.round(spec.baseDamage * (1 + spec.growth.damageMaxBonusPct * t))
+  );
+  const reachPx = Math.round(spec.reachPx + spec.growth.reachMaxBonusPx * t);
+  const rawCooldown = Math.round(
+    spec.baseCooldownMs * (1 - spec.growth.cooldownMaxReductionPct * t)
+  );
+  const cooldownFloor = Math.max(
+    MEDIEVAL_MIN_ATTACK_COOLDOWN_MS,
+    spec.minCooldownMs
+  );
+  const cooldownMs = Math.max(cooldownFloor, rawCooldown);
+  const attacksPerSecond = Math.round((1000 / cooldownMs) * 100) / 100;
+
+  const staminaReduction =
+    spec.growth.staminaCostMaxReductionPct * t +
+    (hasEfficiencyMastery ? 0.1 : 0);
+  const staminaScale = Math.max(0.55, 1 - staminaReduction);
+
+  const normalStaminaCost = Math.max(
+    3,
+    Math.round(spec.moves.NORMAL.staminaCost * staminaScale)
+  );
+  const heavyStaminaCost = Math.max(
+    10,
+    Math.round(spec.moves.HEAVY.staminaCost * staminaScale)
+  );
+  const specialStaminaCost = Math.max(
+    16,
+    Math.round(spec.moves.SPECIAL.staminaCost * staminaScale)
+  );
+
+  const guardDamage = Math.max(
+    6,
+    Math.round(spec.guardDamage * (1 + spec.growth.guardDamageMaxBonusPct * t))
+  );
+  const recoveryMs = Math.max(
+    75,
+    Math.round(spec.recoveryMs * (1 - spec.growth.recoveryMaxReductionPct * t))
+  );
+  const specialPowerMultiplier =
+    Math.round(
+      (1 +
+        spec.growth.specialPowerMaxBonusPct * t +
+        (hasSupremeMastery ? 0.12 : 0)) *
+        100
+    ) / 100;
+  const specialCooldownMs = Math.max(
+    3800,
+    Math.round(
+      spec.moves.SPECIAL.cooldownMs * (hasEfficiencyMastery ? 0.9 : 1.0)
+    )
+  );
+
+  return {
+    weaponId: spec.id,
+    level: lvl,
+    damage,
+    reachPx,
+    arcDeg: spec.arcDeg,
+    cooldownMs,
+    attacksPerSecond,
+    normalStaminaCost,
+    heavyStaminaCost,
+    specialStaminaCost,
+    guardDamage,
+    recoveryMs,
+    specialPowerMultiplier,
+    specialCooldownMs,
+    unlockedHeavyAttack: lvl >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+    unlockedSpecialSkill: lvl >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+    hasEfficiencyMastery,
+    hasSupremeMastery,
+  };
+}
 
 export interface GladiatorDerivedCombatStats {
   readonly maxHp: number;
@@ -716,30 +1642,51 @@ export interface GladiatorDerivedCombatStats {
   readonly recoveryMs: number;
   readonly windupMs: number;
   readonly activeMs: number;
+  readonly guardDamage: number;
+  readonly weaponLevel: number;
+  readonly normalStaminaCost: number;
+  readonly heavyStaminaCost: number;
+  readonly specialStaminaCost: number;
+  readonly specialPowerMultiplier: number;
+  readonly specialCooldownMs: number;
 }
 
 export function computeGladiatorDerivedStats(
   attributes: GladiatorAttributeAllocation,
-  weaponId: MedievalWeaponId
+  weaponId: MedievalWeaponId,
+  weaponLevel = 1
 ): GladiatorDerivedCombatStats {
   const weapon = getMedievalWeaponSpec(weaponId);
+  const scaledWeapon = computeWeaponStatsAtLevel(weaponId, weaponLevel);
+
   const vit = toSafeInt(attributes.vitality, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
   const atk = toSafeInt(attributes.attack, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
   const def = toSafeInt(attributes.defense, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
-  const spd = toSafeInt(attributes.attackSpeed, 0, MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE, 0);
+  const spd = toSafeInt(
+    attributes.attackSpeed,
+    0,
+    MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE,
+    0
+  );
 
   const maxHp = MEDIEVAL_BASE_HP + vit * MEDIEVAL_HP_PER_VITALITY_POINT;
   const attackMultiplier = 1 + atk * MEDIEVAL_ATTACK_PCT_PER_POINT;
-  const damagePerHit = Math.max(1, Math.round(weapon.baseDamage * attackMultiplier));
+  const damagePerHit = Math.max(
+    1,
+    Math.round(scaledWeapon.damage * attackMultiplier)
+  );
   const defenseReduction = Math.min(
     MEDIEVAL_MAX_PASSIVE_DEFENSE_REDUCTION,
     def * MEDIEVAL_DEFENSE_PCT_PER_POINT
   );
 
   const rawCooldown = Math.round(
-    weapon.baseCooldownMs * (1 - spd * MEDIEVAL_ATTACK_SPEED_PCT_PER_POINT)
+    scaledWeapon.cooldownMs * (1 - spd * MEDIEVAL_ATTACK_SPEED_PCT_PER_POINT)
   );
-  const hardFloor = Math.max(MEDIEVAL_MIN_ATTACK_COOLDOWN_MS, weapon.minCooldownMs);
+  const hardFloor = Math.max(
+    MEDIEVAL_MIN_ATTACK_COOLDOWN_MS,
+    weapon.minCooldownMs
+  );
   const attackCooldownMs = Math.max(hardFloor, rawCooldown);
 
   const attacksPerSecond = Math.round((1000 / attackCooldownMs) * 100) / 100;
@@ -754,12 +1701,19 @@ export function computeGladiatorDerivedStats(
     defenseReduction,
     attackCooldownMs,
     attacksPerSecond,
-    reachPx: weapon.reachPx,
-    arcDeg: weapon.arcDeg,
+    reachPx: scaledWeapon.reachPx,
+    arcDeg: scaledWeapon.arcDeg,
     moveSpeedPxPerSec,
-    recoveryMs: weapon.recoveryMs,
+    recoveryMs: scaledWeapon.recoveryMs,
     windupMs: weapon.windupMs,
     activeMs: weapon.activeMs,
+    guardDamage: scaledWeapon.guardDamage,
+    weaponLevel: scaledWeapon.level,
+    normalStaminaCost: scaledWeapon.normalStaminaCost,
+    heavyStaminaCost: scaledWeapon.heavyStaminaCost,
+    specialStaminaCost: scaledWeapon.specialStaminaCost,
+    specialPowerMultiplier: scaledWeapon.specialPowerMultiplier,
+    specialCooldownMs: scaledWeapon.specialCooldownMs,
   };
 }
 
@@ -775,10 +1729,6 @@ export interface MedievalArenaObstacleSpec {
   readonly radius: number;
 }
 
-/**
- * Obstáculos físicos simétricos dentro del coliseo (4 pilares/brazos tácticos
- * cerca de los cuadrantes exteriores, dejando el centro libre para duelos directos).
- */
 export const MEDIEVAL_ARENA_OBSTACLES: readonly MedievalArenaObstacleSpec[] = [
   { id: 'pillar-nw', kind: 'PILLAR', x: 545, y: 390, radius: 34 },
   { id: 'pillar-ne', kind: 'PILLAR', x: 1055, y: 390, radius: 34 },
@@ -795,20 +1745,55 @@ export const MEDIEVAL_SPAWN_POINTS: readonly [
 ];
 
 // ============================================================================
-// RECOMPENSAS DE PARTIDA (XP DE GLADIADOR + ESTELAS)
+// NUEVO SISTEMA DE RECOMPENSAS DE ARENA MEDIEVAL (VICTORIA + XP GLADIADOR + XP ARMA)
 // ============================================================================
 
 export type MedievalMatchOutcome = 'WIN' | 'LOSS' | 'DRAW';
 
+export const MEDIEVAL_VICTORY_BASE_ESTELAS = 20;
+
+/**
+ * Fórmula oficial de Estelas por victoria en Arena Medieval:
+ *  `20 + floor((nivelDelGladiadorAlInicio - 1) / 3)`
+ *  - Niveles 1, 2, 3 -> 20 Estelas
+ *  - Niveles 4, 5, 6 -> 21 Estelas
+ *  - Niveles 7, 8, 9 -> 22 Estelas
+ *  - Niveles 10, 11, 12 -> 23 Estelas ...
+ *
+ * Jugadores derrotados o empates NO reciben recompensa de victoria en Estelas (0).
+ */
+export function calculateMedievalVictoryEstelas(
+  gladiatorLevelAtMatchStart: number
+): number {
+  const safeLevel = Math.max(
+    1,
+    Math.min(MEDIEVAL_GLADIATOR_MAX_LEVEL, Math.floor(gladiatorLevelAtMatchStart))
+  );
+  return MEDIEVAL_VICTORY_BASE_ESTELAS + Math.floor((safeLevel - 1) / 3);
+}
+
+export function calculateMedievalMatchEstelasReward(
+  outcome: MedievalMatchOutcome,
+  gladiatorLevelAtMatchStart: number
+): number {
+  if (outcome !== 'WIN') return 0;
+  return calculateMedievalVictoryEstelas(gladiatorLevelAtMatchStart);
+}
+
 export const MEDIEVAL_MATCH_REWARDS: Readonly<
   Record<
     MedievalMatchOutcome,
-    { readonly estelas: number; readonly baseXp: number; readonly xpPerKill: number }
+    {
+      readonly estelas: number;
+      readonly baseXp: number;
+      readonly xpPerKill: number;
+      readonly weaponBaseXp: number;
+    }
   >
 > = {
-  WIN: { estelas: 110, baseXp: 95, xpPerKill: 14 },
-  LOSS: { estelas: 45, baseXp: 55, xpPerKill: 12 },
-  DRAW: { estelas: 35, baseXp: 65, xpPerKill: 12 },
+  WIN: { estelas: MEDIEVAL_VICTORY_BASE_ESTELAS, baseXp: 95, xpPerKill: 14, weaponBaseXp: 42 },
+  LOSS: { estelas: 0, baseXp: 55, xpPerKill: 12, weaponBaseXp: 18 },
+  DRAW: { estelas: 0, baseXp: 65, xpPerKill: 12, weaponBaseXp: 26 },
 };
 
 export function computeMedievalMatchXpReward(
@@ -820,16 +1805,164 @@ export function computeMedievalMatchXpReward(
   return spec.baseXp + safeKills * spec.xpPerKill;
 }
 
+export interface MedievalWeaponXpParticipationInput {
+  readonly outcome: MedievalMatchOutcome;
+  readonly kills: number;
+  readonly hitsLanded: number;
+  readonly blocksLanded: number;
+  readonly damageDealt: number;
+  readonly matchDurationMs: number;
+  readonly reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT';
+  readonly repeatOpponentFactor?: number; // 1.0 normal, 0.5 / 0.15 en rematches repetidos
+}
+
+/**
+ * Calcula la experiencia ganada por el arma usada en el combate medieval.
+ * Exige participación real y penaliza desconexiones prematuras o farmeo entre cuentas.
+ */
+export function computeMedievalWeaponXpReward(
+  input: MedievalWeaponXpParticipationInput
+): number {
+  const hits = Math.max(0, Math.floor(input.hitsLanded));
+  const kills = Math.max(0, Math.min(30, Math.floor(input.kills)));
+  const blocks = Math.max(0, Math.floor(input.blocksLanded));
+  const dmg = Math.max(0, Math.floor(input.damageDealt));
+  const durationMs = Math.max(0, Math.floor(input.matchDurationMs));
+
+  const hasRealCombat = dmg >= 20 || hits >= 2 || kills >= 1;
+  if (!hasRealCombat) return 0;
+
+  // Bloqueo anti-farmeo por abandono inmediato sin combate real
+  if (
+    input.reason === 'OPPONENT_LEFT' &&
+    durationMs < 10_000 &&
+    hits < 3 &&
+    kills < 1
+  ) {
+    return 0;
+  }
+
+  const base = MEDIEVAL_MATCH_REWARDS[input.outcome].weaponBaseXp;
+  const participationBonus = Math.min(34, hits * 2 + kills * 6 + blocks * 2);
+  const repeatFactor =
+    typeof input.repeatOpponentFactor === 'number' &&
+    Number.isFinite(input.repeatOpponentFactor)
+      ? Math.max(0, Math.min(1, input.repeatOpponentFactor))
+      : 1;
+
+  return Math.max(0, Math.round((base + participationBonus) * repeatFactor));
+}
+
+// ============================================================================
+// ENTRENAMIENTO MEDIEVAL (MODOS LOCALES Y DIFICULTADES DE IA)
+// ============================================================================
+
+export type MedievalTrainingSubMode =
+  | 'FREE_PRACTICE'
+  | 'VS_CPU'
+  | 'CPU_VS_CPU';
+
+export type MedievalCpuDifficulty = 'EASY' | 'NORMAL' | 'HARD';
+
+export interface MedievalCpuDifficultySpec {
+  readonly id: MedievalCpuDifficulty;
+  readonly label: string;
+  readonly description: string;
+  readonly reactionIntervalMs: number;
+  readonly blockReactionChance: number;
+  readonly dodgeReactionChance: number;
+  readonly heavyUseChance: number;
+  readonly specialUseChance: number;
+  readonly comboContinueChance: number;
+  readonly punishRecoveryChance: number;
+  readonly staminaReserveFloor: number;
+  readonly aimJitterRad: number;
+  readonly strafeWeight: number;
+}
+
+export const MEDIEVAL_CPU_DIFFICULTIES: Readonly<
+  Record<MedievalCpuDifficulty, MedievalCpuDifficultySpec>
+> = {
+  EASY: {
+    id: 'EASY',
+    label: 'Fácil',
+    description:
+      'Reacciones más lentas, ataques menos frecuentes y comportamiento predecible para aprender distancias.',
+    reactionIntervalMs: 380,
+    blockReactionChance: 0.18,
+    dodgeReactionChance: 0.08,
+    heavyUseChance: 0.14,
+    specialUseChance: 0.12,
+    comboContinueChance: 0.22,
+    punishRecoveryChance: 0.15,
+    staminaReserveFloor: 10,
+    aimJitterRad: 0.22,
+    strafeWeight: 0.2,
+  },
+  NORMAL: {
+    id: 'NORMAL',
+    label: 'Normal',
+    description:
+      'Combina ataques y bloqueos, reacciona a tus movimientos y aprovecha aperturas claras.',
+    reactionIntervalMs: 190,
+    blockReactionChance: 0.52,
+    dodgeReactionChance: 0.26,
+    heavyUseChance: 0.34,
+    specialUseChance: 0.42,
+    comboContinueChance: 0.55,
+    punishRecoveryChance: 0.48,
+    staminaReserveFloor: 24,
+    aimJitterRad: 0.09,
+    strafeWeight: 0.55,
+  },
+  HARD: {
+    id: 'HARD',
+    label: 'Difícil',
+    description:
+      'Lectura precisa de distancia, combos efectivos, defensa reactiva, contraataques y gestión inteligente de resistencia.',
+    reactionIntervalMs: 85,
+    blockReactionChance: 0.78,
+    dodgeReactionChance: 0.46,
+    heavyUseChance: 0.46,
+    specialUseChance: 0.68,
+    comboContinueChance: 0.82,
+    punishRecoveryChance: 0.85,
+    staminaReserveFloor: 34,
+    aimJitterRad: 0.025,
+    strafeWeight: 0.82,
+  },
+};
+
+export interface MedievalTrainingConfig {
+  readonly subMode: MedievalTrainingSubMode;
+  readonly playerWeaponId: MedievalWeaponId;
+  readonly playerColorId: GladiatorColorId;
+  readonly playerName: string;
+  readonly cpu1WeaponId: MedievalWeaponId;
+  readonly cpu1Difficulty: MedievalCpuDifficulty;
+  readonly cpu2WeaponId: MedievalWeaponId;
+  readonly cpu2Difficulty: MedievalCpuDifficulty;
+  readonly allowSpecialSkills: boolean;
+  readonly freePracticeDummyBehavior: 'PASSIVE' | 'GUARD' | 'LIGHT_SPAR';
+}
+
 // ============================================================================
 // PROTOCOLO DE MENSAJES CLIENTE <-> SERVIDOR (ARENA MEDIEVAL)
 // ============================================================================
 
-export type MedievalPhase = 'MATCHMAKING' | 'COUNTDOWN' | 'IN_GAME' | 'FINISHED';
+export type MedievalPhase =
+  | 'MATCHMAKING'
+  | 'COUNTDOWN'
+  | 'IN_GAME'
+  | 'ROUND_CELEBRATION'
+  | 'FINISHED';
+
 export type MedievalAttackPhase = 'IDLE' | 'WINDUP' | 'ACTIVE' | 'RECOVERY';
 
 export const MEDIEVAL_CLIENT_MESSAGES = {
   INPUT: 'med_input',
   ATTACK: 'med_attack',
+  DODGE: 'med_dodge',
   PING: 'med_ping',
 } as const;
 
@@ -846,11 +1979,14 @@ export interface MedievalClientInputMessage {
   readonly aimAngle: number;
   readonly blocking: boolean;
   readonly attacking: boolean;
+  readonly attackKind?: MedievalAttackKind;
+  readonly dodge?: boolean;
 }
 
 export interface MedievalAttackHintMessage {
   readonly seq?: number;
   readonly aimAngle?: number;
+  readonly kind?: MedievalAttackKind;
 }
 
 export type MedievalCombatEventType =
@@ -858,6 +1994,8 @@ export type MedievalCombatEventType =
   | 'HIT_LANDED'
   | 'HIT_BLOCKED'
   | 'GUARD_BROKEN'
+  | 'DODGE_DASH'
+  | 'ROUND_WON'
   | 'GLADIATOR_ELIMINATED'
   | 'GLADIATOR_RESPAWNED';
 
@@ -869,9 +2007,13 @@ export interface MedievalCombatEventPayload {
   readonly attackerSessionId?: string;
   readonly targetSessionId?: string;
   readonly weaponId?: MedievalWeaponId;
+  readonly attackKind?: MedievalAttackKind;
+  readonly comboStep?: number;
   readonly damage?: number;
   readonly blocked?: boolean;
   readonly attackId?: number;
+  readonly roundNumber?: number;
+  readonly winnerName?: string;
 }
 
 export interface MedievalPlayerMatchResult {
@@ -881,12 +2023,20 @@ export interface MedievalPlayerMatchResult {
   readonly gladiatorName: string;
   readonly colorId: GladiatorColorId;
   readonly weaponId: MedievalWeaponId;
+  readonly weaponLevel: number;
   readonly slotIndex: number;
   readonly kills: number;
   readonly deaths: number;
+  readonly hitsLanded: number;
+  readonly blocksLanded: number;
+  readonly combosCompleted: number;
+  readonly damageDealt: number;
   readonly outcome: MedievalMatchOutcome;
+  readonly gladiatorLevelAtStart: number;
   readonly estelasEarned: number;
   readonly xpEarned: number;
+  readonly weaponXpEarned: number;
+  readonly weaponCanUpgradeNow: boolean;
   readonly levelsGained: number;
   readonly newLevel: number;
   readonly availableAttributePoints: number;
@@ -900,6 +2050,7 @@ export interface MedievalMatchResultPayload {
   readonly reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT';
   readonly durationMs: number;
   readonly finishedAtMs: number;
+  readonly isTraining?: boolean;
   readonly players: readonly MedievalPlayerMatchResult[];
 }
 

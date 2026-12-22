@@ -7,20 +7,23 @@ import {
   MEDIEVAL_CLIENT_MESSAGES,
   MEDIEVAL_FIXED_TICK_MS,
   MEDIEVAL_MATCH_DURATION_MS,
-  MEDIEVAL_MATCH_REWARDS,
   MEDIEVAL_MAX_PLAYERS,
   MEDIEVAL_NETWORK_CONFIG,
   MEDIEVAL_PATCH_RATE_MS,
   MEDIEVAL_PREMATCH_COUNTDOWN_MS,
   MEDIEVAL_SERVER_MESSAGES,
   MEDIEVAL_TARGET_KILLS,
+  calculateMedievalMatchEstelasReward,
   computeMedievalMatchXpReward,
+  computeMedievalWeaponXpReward,
   createInitialGladiatorProfile,
+  getWeaponMasteryEntry,
   isValidGladiatorColorId,
   normalizeGladiatorProfile,
   sanitizeGladiatorName,
   type GladiatorColorId,
   type MedievalAttackHintMessage,
+  type MedievalAttackKind,
   type MedievalClientInputMessage,
   type MedievalCombatEventPayload,
   type MedievalMatchResultPayload,
@@ -49,6 +52,10 @@ function generateMedievalMatchId(): string {
   return `med_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
 }
 
+function isMedievalAttackKind(value: unknown): value is MedievalAttackKind {
+  return value === 'NORMAL' || value === 'HEAVY' || value === 'SPECIAL';
+}
+
 function parseMedievalInput(raw: unknown): MedievalClientInputMessage | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -70,7 +77,11 @@ function parseMedievalInput(raw: unknown): MedievalClientInputMessage | null {
       : 0;
   const blocking = obj.blocking === true;
   const attacking = obj.attacking === true;
-  return { seq, moveX, moveY, aimAngle, blocking, attacking };
+  const attackKind: MedievalAttackKind = isMedievalAttackKind(obj.attackKind)
+    ? obj.attackKind
+    : 'NORMAL';
+  const dodge = obj.dodge === true;
+  return { seq, moveX, moveY, aimAngle, blocking, attacking, attackKind, dodge };
 }
 
 function parseAttackHint(raw: unknown): MedievalAttackHintMessage | undefined {
@@ -84,8 +95,13 @@ function parseAttackHint(raw: unknown): MedievalAttackHintMessage | undefined {
     typeof obj.aimAngle === 'number' && Number.isFinite(obj.aimAngle)
       ? normalizeAngleRad(obj.aimAngle)
       : undefined;
-  if (seq === undefined && aimAngle === undefined) return undefined;
-  return { seq, aimAngle };
+  const kind: MedievalAttackKind | undefined = isMedievalAttackKind(obj.kind)
+    ? obj.kind
+    : undefined;
+  if (seq === undefined && aimAngle === undefined && kind === undefined) {
+    return undefined;
+  }
+  return { seq, aimAngle, kind };
 }
 
 function quantize1(v: number): number {
@@ -186,7 +202,8 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
         Math.abs(parsed.moveX) < 0.05 &&
         Math.abs(parsed.moveY) < 0.05 &&
         !parsed.attacking &&
-        !parsed.blocking;
+        !parsed.blocking &&
+        !parsed.dodge;
       if (!isStopPacket && !this.inputRateLimiter.allow(client.sessionId)) {
         return;
       }
@@ -196,6 +213,24 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     this.onMessage(MEDIEVAL_CLIENT_MESSAGES.ATTACK, (client, rawMessage) => {
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
       this.engine.requestAttack(client.sessionId, parseAttackHint(rawMessage));
+      this.syncEngineToSchema();
+    });
+
+    this.onMessage(MEDIEVAL_CLIENT_MESSAGES.DODGE, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      const obj =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as Record<string, unknown>)
+          : undefined;
+      const dirX =
+        obj && typeof obj.dirX === 'number' && Number.isFinite(obj.dirX)
+          ? clamp(obj.dirX, -1, 1)
+          : undefined;
+      const dirY =
+        obj && typeof obj.dirY === 'number' && Number.isFinite(obj.dirY)
+          ? clamp(obj.dirY, -1, 1)
+          : undefined;
+      this.engine.requestDodge(client.sessionId, dirX, dirY);
       this.syncEngineToSchema();
     });
 
@@ -355,6 +390,11 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       };
     }
 
+    const authoritativeWeaponLevel = verifiedAuth
+      ? getWeaponMasteryEntry(gladiatorProfile, gladiatorProfile.equippedWeaponId)
+          .level
+      : 1;
+
     this.engine.addParticipant({
       sessionId: client.sessionId,
       accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
@@ -364,6 +404,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       colorId: gladiatorProfile.colorId,
       level: gladiatorProfile.level,
       weaponId: gladiatorProfile.equippedWeaponId,
+      weaponLevel: authoritativeWeaponLevel,
       attributes: gladiatorProfile.attributes,
     });
 
@@ -383,7 +424,11 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     g.connected = false;
     this.syncEngineToSchema();
 
-    if (this.engine.phase === 'IN_GAME' && this.reconnectionGraceSeconds > 0) {
+    if (
+      (this.engine.phase === 'IN_GAME' ||
+        this.engine.phase === 'ROUND_CELEBRATION') &&
+      this.reconnectionGraceSeconds > 0
+    ) {
       void this.allowReconnection(client, this.reconnectionGraceSeconds).catch(
         () => {
           // Expiración gestionada por onLeave
@@ -414,7 +459,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       return;
     }
 
-    if (this.engine.phase === 'COUNTDOWN') {
+    if (this.engine.phase === 'COUNTDOWN' && this.engine.roundNumber <= 1) {
       this.engine.removeParticipant(client.sessionId);
       this.state.gladiators.delete(client.sessionId);
       this.engine.phase = 'MATCHMAKING';
@@ -425,7 +470,11 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       return;
     }
 
-    if (this.engine.phase === 'IN_GAME') {
+    if (
+      this.engine.phase === 'IN_GAME' ||
+      this.engine.phase === 'ROUND_CELEBRATION' ||
+      (this.engine.phase === 'COUNTDOWN' && this.engine.roundNumber > 1)
+    ) {
       this.engine.markForfeitAndFinish(client.sessionId);
       this.syncEngineToSchema();
       await this.settleMatchRewardsOnce('OPPONENT_LEFT');
@@ -532,13 +581,30 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
 
     const results: MedievalPlayerMatchResult[] = [];
     for (const p of participants) {
+      const opponent = participants.find((o) => o.sessionId !== p.sessionId);
       const outcome = resolved.bySessionId[p.sessionId] ?? 'DRAW';
-      const defaultEstelas = MEDIEVAL_MATCH_REWARDS[outcome].estelas;
+      const defaultEstelas = calculateMedievalMatchEstelasReward(
+        outcome,
+        p.startingLevel
+      );
       const defaultXp = computeMedievalMatchXpReward(outcome, p.kills);
+      const defaultWeaponXp = p.isAuthenticated
+        ? computeMedievalWeaponXpReward({
+            outcome,
+            kills: p.kills,
+            hitsLanded: p.hitsLanded,
+            blocksLanded: p.blocksLanded,
+            damageDealt: p.damageDealt,
+            matchDurationMs: this.engine.activeCombatMs,
+            reason,
+          })
+        : 0;
 
       let persistedToAccount = false;
       let estelasEarned = defaultEstelas;
       let xpEarned = defaultXp;
+      let weaponXpEarned = defaultWeaponXp;
+      let weaponCanUpgradeNow = false;
       let levelsGained = 0;
       let newLevel = p.level;
       let availableAttributePoints = 0;
@@ -552,11 +618,21 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
               outcome,
               kills: p.kills,
               deaths: p.deaths,
+              gladiatorLevelAtStart: p.startingLevel,
+              weaponId: p.weaponId,
+              hitsLanded: p.hitsLanded,
+              blocksLanded: p.blocksLanded,
+              damageDealt: p.damageDealt,
+              matchDurationMs: this.engine.activeCombatMs,
+              reason,
+              opponentAccountId: opponent?.accountId || undefined,
             }
           );
           persistedToAccount = true;
           estelasEarned = settled.estelasGranted;
           xpEarned = settled.xpGranted;
+          weaponXpEarned = settled.weaponXpGranted;
+          weaponCanUpgradeNow = settled.weaponCanUpgradeNow;
           levelsGained = settled.levelsGained;
           newLevel = settled.newLevel;
           availableAttributePoints = settled.availableAttributePoints;
@@ -575,12 +651,20 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
         gladiatorName: p.name,
         colorId: p.colorId,
         weaponId: p.weaponId,
+        weaponLevel: p.weaponLevel,
         slotIndex: p.slotIndex,
         kills: p.kills,
         deaths: p.deaths,
+        hitsLanded: p.hitsLanded,
+        blocksLanded: p.blocksLanded,
+        combosCompleted: p.combosCompleted,
+        damageDealt: Math.round(p.damageDealt),
         outcome,
+        gladiatorLevelAtStart: p.startingLevel,
         estelasEarned,
         xpEarned,
+        weaponXpEarned,
+        weaponCanUpgradeNow,
         levelsGained,
         newLevel,
         availableAttributePoints,
@@ -595,8 +679,9 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       outcomeType: resolved.outcomeType,
       winnerSessionId: resolved.winnerSessionId,
       reason,
-      durationMs: MEDIEVAL_MATCH_DURATION_MS,
+      durationMs: Math.max(0, Math.round(this.engine.activeCombatMs)),
       finishedAtMs: Date.now(),
+      isTraining: false,
       players: results,
     };
 
@@ -616,6 +701,24 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     const rawCd = Math.max(0, Math.ceil(this.engine.countdownRemainingMs));
     const quantCd = rawCd > 0 ? Math.ceil(rawCd / 50) * 50 : 0;
     if (st.countdownRemainingMs !== quantCd) st.countdownRemainingMs = quantCd;
+
+    if (st.roundNumber !== this.engine.roundNumber) {
+      st.roundNumber = this.engine.roundNumber;
+    }
+    const rawCel = Math.max(
+      0,
+      Math.ceil(this.engine.roundCelebrationRemainingMs)
+    );
+    const quantCel = rawCel > 0 ? Math.ceil(rawCel / 50) * 50 : 0;
+    if (st.roundCelebrationRemainingMs !== quantCel) {
+      st.roundCelebrationRemainingMs = quantCel;
+    }
+    if (st.roundWinnerSessionId !== this.engine.roundWinnerSessionId) {
+      st.roundWinnerSessionId = this.engine.roundWinnerSessionId;
+    }
+    if (st.roundWinnerName !== this.engine.roundWinnerName) {
+      st.roundWinnerName = this.engine.roundWinnerName;
+    }
 
     const seen = this.seenPlayersScratch;
     seen.clear();
@@ -639,6 +742,13 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       if (sp.colorId !== g.colorId) sp.colorId = g.colorId;
       if (sp.level !== g.level) sp.level = g.level;
       if (sp.weaponId !== g.weaponId) sp.weaponId = g.weaponId;
+      if (sp.weaponLevel !== g.weaponLevel) sp.weaponLevel = g.weaponLevel;
+      if (sp.unlockedHeavyAttack !== g.unlockedHeavyAttack) {
+        sp.unlockedHeavyAttack = g.unlockedHeavyAttack;
+      }
+      if (sp.unlockedSpecialSkill !== g.unlockedSpecialSkill) {
+        sp.unlockedSpecialSkill = g.unlockedSpecialSkill;
+      }
 
       const qx = quantize1(g.x);
       const qy = quantize1(g.y);
@@ -665,25 +775,44 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
 
       const gbMs = Math.max(0, Math.ceil(g.guardBrokenRemainingMs));
       const stgMs = Math.max(0, Math.ceil(g.staggerRemainingMs));
+      const dodgeCdMs = Math.max(0, Math.ceil(g.dodgeCooldownRemainingMs));
+      const dodgeInvMs = Math.max(0, Math.ceil(g.dodgeInvulnRemainingMs));
       const respMs = Math.max(0, Math.ceil(g.respawnRemainingMs));
       const spawnProtMs = Math.max(0, Math.ceil(g.spawnProtectionRemainingMs));
       const atkPhaseMs = Math.max(0, Math.ceil(g.attackPhaseRemainingMs));
       const atkCdMs = Math.max(0, Math.ceil(g.attackCooldownRemainingMs));
+      const specCdMs = Math.max(0, Math.ceil(g.specialCooldownRemainingMs));
+      const specMaxMs = Math.max(1, Math.round(g.derived.specialCooldownMs));
       const hitFlashMs = Math.max(0, Math.ceil(g.hitFlashRemainingMs));
 
       if (sp.guardBrokenRemainingMs !== gbMs) sp.guardBrokenRemainingMs = gbMs;
       if (sp.staggerRemainingMs !== stgMs) sp.staggerRemainingMs = stgMs;
+      if (sp.dodgeCooldownRemainingMs !== dodgeCdMs) {
+        sp.dodgeCooldownRemainingMs = dodgeCdMs;
+      }
+      if (sp.dodgeInvulnRemainingMs !== dodgeInvMs) {
+        sp.dodgeInvulnRemainingMs = dodgeInvMs;
+      }
       if (sp.alive !== g.alive) sp.alive = g.alive;
+      if (sp.knockedOut !== g.knockedOut) sp.knockedOut = g.knockedOut;
+      if (sp.celebrating !== g.celebrating) sp.celebrating = g.celebrating;
       if (sp.respawnRemainingMs !== respMs) sp.respawnRemainingMs = respMs;
       if (sp.spawnProtectionRemainingMs !== spawnProtMs) {
         sp.spawnProtectionRemainingMs = spawnProtMs;
       }
       if (sp.attackPhase !== g.attackPhase) sp.attackPhase = g.attackPhase;
+      if (sp.attackKind !== g.attackKind) sp.attackKind = g.attackKind;
       if (sp.attackPhaseRemainingMs !== atkPhaseMs) {
         sp.attackPhaseRemainingMs = atkPhaseMs;
       }
       if (sp.attackCooldownRemainingMs !== atkCdMs) {
         sp.attackCooldownRemainingMs = atkCdMs;
+      }
+      if (sp.specialCooldownRemainingMs !== specCdMs) {
+        sp.specialCooldownRemainingMs = specCdMs;
+      }
+      if (sp.specialCooldownMaxMs !== specMaxMs) {
+        sp.specialCooldownMaxMs = specMaxMs;
       }
       if (sp.currentAttackId !== g.currentAttackId) {
         sp.currentAttackId = g.currentAttackId;
@@ -691,8 +820,16 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       if (sp.hitFlashRemainingMs !== hitFlashMs) {
         sp.hitFlashRemainingMs = hitFlashMs;
       }
+      if (sp.comboStep !== g.comboStep) sp.comboStep = g.comboStep;
       if (sp.kills !== g.kills) sp.kills = g.kills;
       if (sp.deaths !== g.deaths) sp.deaths = g.deaths;
+      if (sp.hitsLanded !== g.hitsLanded) sp.hitsLanded = g.hitsLanded;
+      if (sp.blocksLanded !== g.blocksLanded) sp.blocksLanded = g.blocksLanded;
+      if (sp.combosCompleted !== g.combosCompleted) {
+        sp.combosCompleted = g.combosCompleted;
+      }
+      const dmgInt = Math.max(0, Math.round(g.damageDealt));
+      if (sp.damageDealt !== dmgInt) sp.damageDealt = dmgInt;
       if (sp.lastProcessedInputSeq !== g.lastProcessedInputSeq) {
         sp.lastProcessedInputSeq = g.lastProcessedInputSeq;
       }

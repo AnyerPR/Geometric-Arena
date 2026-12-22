@@ -10,16 +10,19 @@ import {
   MEDIEVAL_ROOM_NAME,
   MEDIEVAL_SERVER_MESSAGES,
   MEDIEVAL_TARGET_KILLS,
+  getMedievalWeaponSpec,
   isValidGladiatorColorId,
   isValidMedievalWeaponId,
   type GladiatorColorId,
   type MedievalAttackHintMessage,
+  type MedievalAttackKind,
   type MedievalAttackPhase,
   type MedievalClientInputMessage,
   type MedievalCombatEventPayload,
   type MedievalMatchResultPayload,
   type MedievalPhase,
   type MedievalPongMessage,
+  type MedievalTrainingSubMode,
   type MedievalWeaponId,
 } from '../../shared/config/MedievalArenaConfig';
 import { accountClient } from './AccountClient';
@@ -42,6 +45,15 @@ export interface MedievalGladiatorSnapshot {
   readonly colorId: GladiatorColorId;
   readonly level: number;
   readonly weaponId: MedievalWeaponId;
+  readonly weaponLevel: number;
+  readonly unlockedHeavyAttack: boolean;
+  readonly unlockedSpecialSkill: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly aimAngle: number;
+  readonly attackAngle: number;
   readonly hp: number;
   readonly maxHp: number;
   readonly guardStamina: number;
@@ -49,13 +61,29 @@ export interface MedievalGladiatorSnapshot {
   readonly blocking: boolean;
   readonly guardBrokenRemainingMs: number;
   readonly staggerRemainingMs: number;
+  readonly dodgeCooldownRemainingMs: number;
+  readonly dodgeInvulnRemainingMs: number;
   readonly alive: boolean;
+  readonly knockedOut: boolean;
+  readonly celebrating: boolean;
   readonly respawnRemainingMs: number;
   readonly spawnProtectionRemainingMs: number;
   readonly attackPhase: MedievalAttackPhase;
+  readonly attackKind: MedievalAttackKind;
+  readonly attackPhaseRemainingMs: number;
   readonly attackCooldownRemainingMs: number;
+  readonly specialCooldownRemainingMs: number;
+  readonly specialCooldownMaxMs: number;
+  readonly currentAttackId: number;
+  readonly hitFlashRemainingMs: number;
+  readonly comboStep: number;
   readonly kills: number;
   readonly deaths: number;
+  readonly hitsLanded: number;
+  readonly blocksLanded: number;
+  readonly combosCompleted: number;
+  readonly damageDealt: number;
+  readonly lastProcessedInputSeq: number;
 }
 
 export interface MedievalSessionSnapshot {
@@ -68,6 +96,10 @@ export interface MedievalSessionSnapshot {
   readonly matchDurationMs: number;
   readonly remainingTimeMs: number;
   readonly countdownRemainingMs: number;
+  readonly roundNumber: number;
+  readonly roundCelebrationRemainingMs: number;
+  readonly roundWinnerSessionId: string;
+  readonly roundWinnerName: string;
   readonly outcomeType: 'NONE' | 'WIN' | 'DRAW';
   readonly winnerSessionId: string;
   readonly rewardsSettled: boolean;
@@ -75,11 +107,13 @@ export interface MedievalSessionSnapshot {
   readonly matchResult: MedievalMatchResultPayload | null;
   readonly pingMs: number;
   readonly errorMessage: string | null;
+  readonly isTraining: boolean;
+  readonly trainingSubMode?: MedievalTrainingSubMode;
 }
 
-type MedievalSnapshotListener = (snapshot: MedievalSessionSnapshot) => void;
-type MedievalCombatEventListener = (event: MedievalCombatEventPayload) => void;
-type MedievalReconnectListener = () => void;
+export type MedievalSnapshotListener = (snapshot: MedievalSessionSnapshot) => void;
+export type MedievalCombatEventListener = (event: MedievalCombatEventPayload) => void;
+export type MedievalReconnectListener = () => void;
 
 interface RawMedievalGladiator {
   sessionId?: string;
@@ -91,6 +125,15 @@ interface RawMedievalGladiator {
   colorId?: string;
   level?: number;
   weaponId?: string;
+  weaponLevel?: number;
+  unlockedHeavyAttack?: boolean;
+  unlockedSpecialSkill?: boolean;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  aimAngle?: number;
+  attackAngle?: number;
   hp?: number;
   maxHp?: number;
   guardStamina?: number;
@@ -98,13 +141,29 @@ interface RawMedievalGladiator {
   blocking?: boolean;
   guardBrokenRemainingMs?: number;
   staggerRemainingMs?: number;
+  dodgeCooldownRemainingMs?: number;
+  dodgeInvulnRemainingMs?: number;
   alive?: boolean;
+  knockedOut?: boolean;
+  celebrating?: boolean;
   respawnRemainingMs?: number;
   spawnProtectionRemainingMs?: number;
   attackPhase?: string;
+  attackKind?: string;
+  attackPhaseRemainingMs?: number;
   attackCooldownRemainingMs?: number;
+  specialCooldownRemainingMs?: number;
+  specialCooldownMaxMs?: number;
+  currentAttackId?: number;
+  hitFlashRemainingMs?: number;
+  comboStep?: number;
   kills?: number;
   deaths?: number;
+  hitsLanded?: number;
+  blocksLanded?: number;
+  combosCompleted?: number;
+  damageDealt?: number;
+  lastProcessedInputSeq?: number;
 }
 
 interface RawMedievalRoomState {
@@ -114,6 +173,10 @@ interface RawMedievalRoomState {
   matchDurationMs?: number;
   remainingTimeMs?: number;
   countdownRemainingMs?: number;
+  roundNumber?: number;
+  roundCelebrationRemainingMs?: number;
+  roundWinnerSessionId?: string;
+  roundWinnerName?: string;
   outcomeType?: string;
   winnerSessionId?: string;
   rewardsSettled?: boolean;
@@ -122,7 +185,7 @@ interface RawMedievalRoomState {
   };
 }
 
-function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
+export function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
   return {
     connectionState: 'IDLE',
     phase: 'MATCHMAKING',
@@ -133,6 +196,10 @@ function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
     matchDurationMs: MEDIEVAL_MATCH_DURATION_MS,
     remainingTimeMs: MEDIEVAL_MATCH_DURATION_MS,
     countdownRemainingMs: MEDIEVAL_PREMATCH_COUNTDOWN_MS,
+    roundNumber: 1,
+    roundCelebrationRemainingMs: 0,
+    roundWinnerSessionId: '',
+    roundWinnerName: '',
     outcomeType: 'NONE',
     winnerSessionId: '',
     rewardsSettled: false,
@@ -140,6 +207,7 @@ function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
     matchResult: null,
     pingMs: 0,
     errorMessage: null,
+    isTraining: false,
   };
 }
 
@@ -148,6 +216,7 @@ function parsePhase(raw: unknown): MedievalPhase {
     raw === 'MATCHMAKING' ||
     raw === 'COUNTDOWN' ||
     raw === 'IN_GAME' ||
+    raw === 'ROUND_CELEBRATION' ||
     raw === 'FINISHED'
   ) {
     return raw;
@@ -165,6 +234,11 @@ function parseAttackPhase(raw: unknown): MedievalAttackPhase {
     return raw;
   }
   return 'IDLE';
+}
+
+function parseAttackKind(raw: unknown): MedievalAttackKind {
+  if (raw === 'HEAVY' || raw === 'SPECIAL') return raw;
+  return 'NORMAL';
 }
 
 function parseOutcomeType(raw: unknown): 'NONE' | 'WIN' | 'DRAW' {
@@ -193,7 +267,7 @@ function mapMedievalErrorToSpanish(err: unknown): string {
   return msg || 'No se pudo unir a Arena Medieval.';
 }
 
-const HUD_EMIT_INTERVAL_MS = 90;
+const HUD_EMIT_INTERVAL_MS = 80;
 const RECONNECT_BACKOFF_MS = [400, 900, 1600] as const;
 
 export class MedievalPvpClientService {
@@ -325,16 +399,20 @@ export class MedievalPvpClientService {
       const countdownRemainingMs = Number(
         st.countdownRemainingMs ?? MEDIEVAL_PREMATCH_COUNTDOWN_MS
       );
+      const roundNumber = Math.max(1, Number(st.roundNumber ?? 1));
+      const roundCelebrationRemainingMs = Number(st.roundCelebrationRemainingMs ?? 0);
+      const roundWinnerSessionId = st.roundWinnerSessionId || '';
+      const roundWinnerName = st.roundWinnerName || '';
       const outcomeType = parseOutcomeType(st.outcomeType);
       const winnerSessionId = st.winnerSessionId || '';
       const rewardsSettled = Boolean(st.rewardsSettled);
 
-      let urgentSig = `${phase}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
-      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 1000)}`;
+      let urgentSig = `${phase}|${roundNumber}|${roundWinnerSessionId}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
+      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 250)}|${Math.ceil(roundCelebrationRemainingMs / 250)}`;
 
       st.gladiators?.forEach?.((g, sid) => {
-        urgentSig += `;${g.sessionId || sid}:${Number(g.kills ?? 0)}:${Number(g.deaths ?? 0)}:${Math.round(Number(g.hp ?? 0))}/${Math.round(Number(g.maxHp ?? MEDIEVAL_BASE_HP))}:${g.alive !== false ? 1 : 0}:${g.blocking ? 1 : 0}:${Number(g.guardBrokenRemainingMs ?? 0) > 0 ? 1 : 0}:${g.weaponId ?? DEFAULT_MEDIEVAL_WEAPON_ID}`;
-        periodicExtra += `;${Math.round(Number(g.guardStamina ?? 0))}:${Math.ceil(Number(g.respawnRemainingMs ?? 0) / 200)}`;
+        urgentSig += `;${g.sessionId || sid}:${Number(g.kills ?? 0)}:${Number(g.deaths ?? 0)}:${Math.round(Number(g.hp ?? 0))}/${Math.round(Number(g.maxHp ?? MEDIEVAL_BASE_HP))}:${g.alive !== false ? 1 : 0}:${g.knockedOut ? 1 : 0}:${g.celebrating ? 1 : 0}:${g.blocking ? 1 : 0}:${Number(g.guardBrokenRemainingMs ?? 0) > 0 ? 1 : 0}:${g.weaponId ?? DEFAULT_MEDIEVAL_WEAPON_ID}:${Number(g.weaponLevel ?? 1)}`;
+        periodicExtra += `;${Math.round(Number(g.guardStamina ?? 0))}:${Math.ceil(Number(g.specialCooldownRemainingMs ?? 0) / 200)}:${Math.ceil(Number(g.dodgeCooldownRemainingMs ?? 0) / 200)}:${Number(g.comboStep ?? 0)}`;
       });
 
       const hudSig = urgentSig + periodicExtra;
@@ -362,6 +440,7 @@ export class MedievalPvpClientService {
         const weaponId: MedievalWeaponId = isValidMedievalWeaponId(g.weaponId)
           ? g.weaponId
           : DEFAULT_MEDIEVAL_WEAPON_ID;
+        const spec = getMedievalWeaponSpec(weaponId);
 
         gladiators.push({
           sessionId: g.sessionId || sid,
@@ -373,6 +452,15 @@ export class MedievalPvpClientService {
           colorId,
           level: Math.max(1, Number(g.level ?? 1)),
           weaponId,
+          weaponLevel: Math.max(1, Number(g.weaponLevel ?? 1)),
+          unlockedHeavyAttack: Boolean(g.unlockedHeavyAttack),
+          unlockedSpecialSkill: Boolean(g.unlockedSpecialSkill),
+          x: Number(g.x ?? 800),
+          y: Number(g.y ?? 560),
+          vx: Number(g.vx ?? 0),
+          vy: Number(g.vy ?? 0),
+          aimAngle: Number(g.aimAngle ?? 0),
+          attackAngle: Number(g.attackAngle ?? g.aimAngle ?? 0),
           hp: Math.max(0, Math.round(Number(g.hp ?? 0))),
           maxHp: Math.max(1, Math.round(Number(g.maxHp ?? MEDIEVAL_BASE_HP))),
           guardStamina: Math.max(0, Math.round(Number(g.guardStamina ?? 0))),
@@ -383,13 +471,31 @@ export class MedievalPvpClientService {
           blocking: Boolean(g.blocking),
           guardBrokenRemainingMs: Number(g.guardBrokenRemainingMs ?? 0),
           staggerRemainingMs: Number(g.staggerRemainingMs ?? 0),
+          dodgeCooldownRemainingMs: Number(g.dodgeCooldownRemainingMs ?? 0),
+          dodgeInvulnRemainingMs: Number(g.dodgeInvulnRemainingMs ?? 0),
           alive: g.alive !== false,
+          knockedOut: Boolean(g.knockedOut),
+          celebrating: Boolean(g.celebrating),
           respawnRemainingMs: Number(g.respawnRemainingMs ?? 0),
           spawnProtectionRemainingMs: Number(g.spawnProtectionRemainingMs ?? 0),
           attackPhase: parseAttackPhase(g.attackPhase),
+          attackKind: parseAttackKind(g.attackKind),
+          attackPhaseRemainingMs: Number(g.attackPhaseRemainingMs ?? 0),
           attackCooldownRemainingMs: Number(g.attackCooldownRemainingMs ?? 0),
+          specialCooldownRemainingMs: Number(g.specialCooldownRemainingMs ?? 0),
+          specialCooldownMaxMs: Number(
+            g.specialCooldownMaxMs ?? spec.moves.SPECIAL.cooldownMs
+          ),
+          currentAttackId: Number(g.currentAttackId ?? 0),
+          hitFlashRemainingMs: Number(g.hitFlashRemainingMs ?? 0),
+          comboStep: Number(g.comboStep ?? 0),
           kills: Number(g.kills ?? 0),
           deaths: Number(g.deaths ?? 0),
+          hitsLanded: Number(g.hitsLanded ?? 0),
+          blocksLanded: Number(g.blocksLanded ?? 0),
+          combosCompleted: Number(g.combosCompleted ?? 0),
+          damageDealt: Number(g.damageDealt ?? 0),
+          lastProcessedInputSeq: Number(g.lastProcessedInputSeq ?? 0),
         });
       });
       gladiators.sort((a, b) => a.slotIndex - b.slotIndex);
@@ -401,10 +507,15 @@ export class MedievalPvpClientService {
         matchDurationMs: Number(st.matchDurationMs ?? MEDIEVAL_MATCH_DURATION_MS),
         remainingTimeMs,
         countdownRemainingMs,
+        roundNumber,
+        roundCelebrationRemainingMs,
+        roundWinnerSessionId,
+        roundWinnerName,
         outcomeType,
         winnerSessionId,
         rewardsSettled,
         gladiators,
+        isTraining: false,
       });
 
       if (phase === 'FINISHED' && rewardsSettled && matchId) {
@@ -496,7 +607,9 @@ export class MedievalPvpClientService {
         this.snapshot.connectionState !== 'RECONNECTING' &&
         Boolean(this.lastReconnectionToken) &&
         Boolean(this.activeClient) &&
-        (this.snapshot.phase === 'IN_GAME' || this.snapshot.phase === 'COUNTDOWN');
+        (this.snapshot.phase === 'IN_GAME' ||
+          this.snapshot.phase === 'COUNTDOWN' ||
+          this.snapshot.phase === 'ROUND_CELEBRATION');
 
       if (canFallbackReconnect && !this.reconnectingInFlight) {
         void this.attemptAutomaticReconnect();
@@ -644,6 +757,18 @@ export class MedievalPvpClientService {
     if (!this.activeRoom) return;
     try {
       this.activeRoom.send(MEDIEVAL_CLIENT_MESSAGES.ATTACK, hint ?? {});
+    } catch {
+      // Ignorar si cerró
+    }
+  }
+
+  public sendDodge(dirX?: number, dirY?: number): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(MEDIEVAL_CLIENT_MESSAGES.DODGE, {
+        dirX,
+        dirY,
+      });
     } catch {
       // Ignorar si cerró
     }

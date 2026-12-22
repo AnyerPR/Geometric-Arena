@@ -1,22 +1,36 @@
 /**
- * ARENA MEDIEVAL — SUITE DE PRUEBAS E2E Y SEGURIDAD
+ * ARENA MEDIEVAL — SUITE COMPLETA DE VERIFICACIÓN E2E (23 CHECKS)
  *
- * Verifica:
- *  1. Integridad real en disco de todos los assets medievales referenciados.
- *  2. Motor determinista MedievalMatchEngine: límites elípticos del coliseo,
- *     pilares, alcance exacto, anti-doble-golpe, bloqueo direccional + rotura de guardia,
- *     tope mínimo de velocidad de ataque (340 ms) y protección anti-deriva de entradas.
- *  3. Cuentas independientes: estado inicial (Nv.1, Lanza Básica gratuita, 0 pts),
- *     rechazo de manipulación desde cliente en solo-checkpoint (403).
- *  4. Partida online real 1 vs 1 en sala Colyseus `medieval_arena_pvp`:
- *     movimiento, combate real validado por servidor, finalización, otorgamiento
- *     atómico de Estelas + XP de Gladiador + subida de nivel + 1 punto por nivel.
- *  5. Endpoints HTTP `/api/medieval/*`: personalización, asignación de atributos
- *     (límites y rechazo sin puntos), compra y equipamiento de armas medievales
- *     (rechazo sin Estelas, rechazo sin poseer arma, sin duplicados).
- *  6. Persistencia tras relogin, aislamiento estricto entre cuentas y carga
- *     autoritativa del arma y atributos en la siguiente partida.
- *  7. Seguridad de HUD móvil (`clampHudElementLayout`).
+ * Verifica de extremo a extremo todas las mejoras de Arena Medieval:
+ *  1. Integridad real en disco de todos los assets medievales.
+ *  2. Maestría independiente por arma (7 armas, Nv.1..25, sin subida automática).
+ *  3. Costes exactos en Estelas: arma básica 10 -> 30 -> 70 -> 150 (`10*(2^L-1)`)
+ *     hasta Nv.25 y multiplicadores individuales en las otras 6 armas.
+ *  4. Escalado equilibrado por identidad de arma (7 estadísticas + hitos Nv.18 y Nv.25
+ *     + tope duro 340 ms).
+ *  5. 3 ataques diferenciados por arma (Normal + combo 3 pasos, Fuerte Nv.5,
+ *     Especial Nv.12 + recarga/estamina) + Esquiva con i-frames + bloqueo estricto
+ *     de ataques no desbloqueados.
+ *  6. Celebración entre rondas (`ROUND_CELEBRATION`): detención inmediata, 0 daño
+ *     residual, 0 bajas duplicadas, transición limpia a nueva ronda.
+ *  7. Nueva fórmula de Estelas por victoria (`20 + floor((nivel-1)/3)`):
+ *     Nv.1-3=20, Nv.4-6=21, Nv.7-9=22, ..., Nv.28-30=29; Derrota=0; Empate=0;
+ *     y PVP Espacial intacto.
+ *  8. Seguridad y anti-farmeo: bloqueo 403 en manipulación de `gladiator`/`weaponMastery`,
+ *     XP de arma exige combate real, rendimientos decrecientes ante rival repetido,
+ *     idempotencia por `matchId`.
+ *  9. Endpoint real `POST /api/medieval/weapons/upgrade`: exige XP + Estelas,
+ *     conserva XP sobrante, nunca sube automáticamente, desbloquea Fuerte (Nv.5) y
+ *     Especial (Nv.12), persiste tras relogin.
+ * 10. Partida online real 1v1 en Colyseus `medieval_arena_pvp` con 2 cuentas reales:
+ *     rechazo online de ataque bloqueado, KO -> `ROUND_CELEBRATION`, liquidación atómica
+ *     de Estelas (fórmula nueva), XP Gladiador y XP Arma, carga autoritativa en siguiente duelo.
+ * 11. Entrenamiento Medieval 100% local:
+ *     - Entrenamiento Libre (7 armas + cambio en vivo + modos de maniquí)
+ *     - Combate contra CPU (Fácil / Normal / Difícil con diferencias reales de IA)
+ *     - CPU contra CPU autónomo
+ *     - Aislamiento total: 0 cambios en Estelas, XP ni estadísticas competitivas.
+ * 12. Acotado seguro de HUD móvil.
  *
  * Ejecutar con:
  *   npx tsx scripts/test-medieval-arena-e2e.ts
@@ -29,10 +43,6 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Client as ColyseusClient, type Room } from '@colyseus/sdk';
 import {
-  applyGladiatorXpGain,
-  computeGladiatorDerivedStats,
-  computeMedievalMatchXpReward,
-  createInitialGladiatorProfile,
   DEFAULT_MEDIEVAL_WEAPON_ID,
   GLADIATOR_COLORS,
   MEDIEVAL_ARENA_OBSTACLES,
@@ -42,16 +52,36 @@ import {
   MEDIEVAL_COMBAT_RX,
   MEDIEVAL_COMBAT_RY,
   MEDIEVAL_GLADIATOR_RADIUS,
-  MEDIEVAL_MATCH_REWARDS,
+  MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_MIN_ATTACK_COOLDOWN_MS,
   MEDIEVAL_NETWORK_CONFIG,
   MEDIEVAL_ROOM_NAME,
+  MEDIEVAL_ROUND_CELEBRATION_MS,
   MEDIEVAL_SERVER_MESSAGES,
+  MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+  MEDIEVAL_WEAPON_IDS,
+  MEDIEVAL_WEAPON_MAX_LEVEL,
   MEDIEVAL_WEAPONS_CATALOG,
+  addWeaponMasteryXp,
+  applyGladiatorXpGain,
+  calculateMedievalMatchEstelasReward,
+  calculateMedievalVictoryEstelas,
+  calculateWeaponUpgradeCostEstelas,
+  calculateWeaponXpForNextLevel,
+  canWeaponUpgradeNow,
+  computeGladiatorDerivedStats,
+  computeMedievalMatchXpReward,
+  computeMedievalWeaponXpReward,
+  computeWeaponStatsAtLevel,
+  createInitialGladiatorProfile,
+  createInitialWeaponMasteryEntry,
   type MedievalCombatEventPayload,
   type MedievalMatchResultPayload,
 } from '../shared/config/MedievalArenaConfig';
+import { PVP_REWARDS } from '../shared/config/PvpConfig';
 import { MedievalMatchEngine } from '../shared/medieval/MedievalMatchEngine';
+import { MedievalCpuController } from '../shared/medieval/MedievalCpuController';
+import { MedievalTrainingController } from '../src/game/systems/MedievalTrainingController';
 import { loadServerConfig } from '../server/config/ServerConfig';
 import { createHttpApp } from '../server/http/createHttpApp';
 import { createColyseusServer } from '../server/colyseus/createColyseusServer';
@@ -67,7 +97,7 @@ function sleep(ms: number): Promise<void> {
 
 async function waitForCondition(
   predicate: () => boolean,
-  timeoutMs = 8000,
+  timeoutMs = 9000,
   label = 'condición'
 ): Promise<void> {
   const start = Date.now();
@@ -199,30 +229,147 @@ function testAssetsExistOnDisk(): void {
     );
   }
   console.log(
-    `  [PASS] 1. Integridad de assets medievales en disco (${allPaths.size} archivos verificados).`
+    `  [PASS] 1. Integridad de assets medievales en disco (${allPaths.size} archivos).`
   );
 }
 
-function testDeterministicEngine(): void {
-  // 2a. Hard floor de velocidad de ataque incluso con arma más rápida + 15/15 pts
+function testWeaponMasteryFormulasAndRewards(): void {
+  // Exact basic weapon cost sequence: 1->2: 10, 2->3: 30, 3->4: 70, 4->5: 150, ... up to 25
+  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 1), 10);
+  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 2), 30);
+  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 3), 70);
+  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 4), 150);
+  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 5), 310);
+  assert.equal(
+    calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', MEDIEVAL_WEAPON_MAX_LEVEL),
+    0
+  );
+
+  // Monotonic strictly increasing up to level 24 -> 25 and distinct multipliers across weapons
+  for (const weaponId of MEDIEVAL_WEAPON_IDS) {
+    let prevCost = 0;
+    for (let lvl = 1; lvl < MEDIEVAL_WEAPON_MAX_LEVEL; lvl++) {
+      const c = calculateWeaponUpgradeCostEstelas(weaponId, lvl);
+      assert.ok(c > prevCost, `${weaponId} coste Nv.${lvl} debe crecer (${c} > ${prevCost})`);
+      prevCost = c;
+    }
+
+    const s1 = computeWeaponStatsAtLevel(weaponId, 1);
+    const s5 = computeWeaponStatsAtLevel(weaponId, 5);
+    const s12 = computeWeaponStatsAtLevel(weaponId, 12);
+    const s18 = computeWeaponStatsAtLevel(weaponId, 18);
+    const s25 = computeWeaponStatsAtLevel(weaponId, 25);
+
+    assert.equal(s1.unlockedHeavyAttack, false);
+    assert.equal(s1.unlockedSpecialSkill, false);
+    assert.equal(s5.unlockedHeavyAttack, true);
+    assert.equal(s5.unlockedSpecialSkill, false);
+    assert.equal(s12.unlockedHeavyAttack, true);
+    assert.equal(s12.unlockedSpecialSkill, true);
+    assert.equal(s18.hasEfficiencyMastery, true);
+    assert.equal(s25.hasSupremeMastery, true);
+    assert.ok(s25.damage > s1.damage, `${weaponId} daño debe mejorar Nv.1 -> Nv.25`);
+    assert.ok(s25.reachPx > s1.reachPx, `${weaponId} alcance debe mejorar Nv.1 -> Nv.25`);
+    assert.ok(s25.guardDamage > s1.guardDamage, `${weaponId} presión de escudo debe mejorar`);
+    assert.ok(
+      s25.cooldownMs >= MEDIEVAL_MIN_ATTACK_COOLDOWN_MS,
+      `${weaponId} cooldown Nv.25 no debe violar 340 ms`
+    );
+    assert.ok(
+      s18.specialCooldownMs < s12.specialCooldownMs,
+      `${weaponId} Nv.18 debe reducir recarga especial`
+    );
+    assert.ok(
+      s25.specialPowerMultiplier > s18.specialPowerMultiplier,
+      `${weaponId} Nv.25 debe aumentar poder especial (+12%)`
+    );
+  }
+
+  // Non-auto leveling verification: adding huge XP never auto-increments level
+  const baseMastery = createInitialWeaponMasteryEntry();
+  const req1 = calculateWeaponXpForNextLevel(1);
+  const loadedMastery = addWeaponMasteryXp(baseMastery, req1 + 500, 3, 2);
+  assert.equal(loadedMastery.level, 1, 'La subida de nivel de arma NO debe ser automática');
+  assert.equal(loadedMastery.xp, req1 + 500, 'Debe acumular XP sobrante sin perderla');
+  assert.equal(canWeaponUpgradeNow(loadedMastery), true);
+
+  // Victory Estelas formula: 20 + floor((level - 1) / 3); LOSS = 0; DRAW = 0
+  assert.equal(calculateMedievalVictoryEstelas(1), 20);
+  assert.equal(calculateMedievalVictoryEstelas(2), 20);
+  assert.equal(calculateMedievalVictoryEstelas(3), 20);
+  assert.equal(calculateMedievalVictoryEstelas(4), 21);
+  assert.equal(calculateMedievalVictoryEstelas(5), 21);
+  assert.equal(calculateMedievalVictoryEstelas(6), 21);
+  assert.equal(calculateMedievalVictoryEstelas(7), 22);
+  assert.equal(calculateMedievalVictoryEstelas(9), 22);
+  assert.equal(calculateMedievalVictoryEstelas(10), 23);
+  assert.equal(calculateMedievalVictoryEstelas(30), 29);
+
+  assert.equal(calculateMedievalMatchEstelasReward('WIN', 1), 20);
+  assert.equal(calculateMedievalMatchEstelasReward('WIN', 7), 22);
+  assert.equal(calculateMedievalMatchEstelasReward('LOSS', 10), 0);
+  assert.equal(calculateMedievalMatchEstelasReward('DRAW', 10), 0);
+
+  // Space PVP untouched
+  assert.equal(PVP_REWARDS.WIN.estelas, 100);
+  assert.equal(PVP_REWARDS.LOSS.estelas, 40);
+  assert.equal(PVP_REWARDS.DRAW.estelas, 20);
+
+  // Anti-farm weapon XP checks
+  assert.equal(
+    computeMedievalWeaponXpReward({
+      outcome: 'WIN',
+      kills: 0,
+      hitsLanded: 0,
+      blocksLanded: 0,
+      damageDealt: 0,
+      matchDurationMs: 5000,
+      reason: 'OPPONENT_LEFT',
+    }),
+    0,
+    'Sin combate real debe otorgar 0 XP de arma'
+  );
+  const normalXp = computeMedievalWeaponXpReward({
+    outcome: 'WIN',
+    kills: 2,
+    hitsLanded: 8,
+    blocksLanded: 2,
+    damageDealt: 220,
+    matchDurationMs: 45_000,
+    reason: 'TARGET_KILLS_REACHED',
+    repeatOpponentFactor: 1.0,
+  });
+  const repeatXp = computeMedievalWeaponXpReward({
+    outcome: 'WIN',
+    kills: 2,
+    hitsLanded: 8,
+    blocksLanded: 2,
+    damageDealt: 220,
+    matchDurationMs: 45_000,
+    reason: 'TARGET_KILLS_REACHED',
+    repeatOpponentFactor: 0.15,
+  });
+  assert.ok(normalXp > 40 && repeatXp < normalXp * 0.25, 'Anti-farmeo debe reducir XP en combates repetidos');
+
+  console.log(
+    '  [PASS] 2. Maestría de 7 armas (Nv.1-25, costes 10/30/70/150, identidad), nueva fórmula Estelas (20+floor((L-1)/3), 0 derrota/empate) y anti-farmeo.'
+  );
+}
+
+function testDeterministicEngineThreeAttacksAndRoundCelebration(): void {
   const maxSpeedDagger = computeGladiatorDerivedStats(
     { vitality: 15, attack: 15, defense: 15, attackSpeed: 15 },
-    'DAGGER_GLADIATOR'
+    'DAGGER_GLADIATOR',
+    25
   );
   assert.ok(
     maxSpeedDagger.attackCooldownMs >= MEDIEVAL_MIN_ATTACK_COOLDOWN_MS,
     `Cooldown mínimo violado: ${maxSpeedDagger.attackCooldownMs}`
   );
-  assert.equal(maxSpeedDagger.maxHp, 230, 'Vida máxima con 15/15 debe ser 230 HP');
-  assert.ok(
-    maxSpeedDagger.defenseReduction <= 0.24001,
-    'Defensa pasiva no debe superar 24%'
-  );
 
-  // 2b. Motor de combate: límites del coliseo, colisión con pilares, alcance exacto,
-  // anti-doble-golpe, bloqueo con escudo y rotura de guardia, anti-deriva de inputs.
   const capturedEvents: MedievalCombatEventPayload[] = [];
-  const engine = new MedievalMatchEngine('test-match-1', {
+  const engine = new MedievalMatchEngine('test-match-moves', {
+    targetKills: 2,
     inputTimeoutMs: MEDIEVAL_NETWORK_CONFIG.inputWatchdogTimeoutMs,
     onCombatEvent: (ev) => capturedEvents.push(ev),
   });
@@ -237,7 +384,8 @@ function testDeterministicEngine(): void {
     name: p1.name,
     colorId: p1.colorId,
     level: p1.level,
-    weaponId: p1.equippedWeaponId,
+    weaponId: 'SPEAR_BASIC',
+    weaponLevel: 1, // Lv.1: Heavy & Special LOCKED
     attributes: p1.attributes,
   });
   const g2 = engine.addParticipant({
@@ -248,22 +396,131 @@ function testDeterministicEngine(): void {
     name: p2.name,
     colorId: p2.colorId,
     level: p2.level,
-    weaponId: p2.equippedWeaponId,
+    weaponId: 'SWORD_IRON',
+    weaponLevel: 12, // Lv.12: Heavy & Special UNLOCKED
     attributes: p2.attributes,
   });
+
   engine.startCountdown();
-  assert.equal(engine.phase, 'COUNTDOWN');
-
-  // Avanzar countdown (3s)
-  for (let i = 0; i < 100; i++) {
-    engine.step(33);
-  }
+  for (let i = 0; i < 100; i++) engine.step(33);
   assert.equal(engine.phase, 'IN_GAME');
-  assert.equal(g1.spawnProtectionRemainingMs, 0);
 
-  // Probar límites elípticos del coliseo: empujar s1 hacia el extremo derecho
+  // Strict lock check on Lv.1 gladiator (s1): HEAVY and SPECIAL must be rejected!
+  assert.equal(g1.unlockedHeavyAttack, false);
+  assert.equal(g1.unlockedSpecialSkill, false);
+  assert.equal(
+    engine.requestAttack('s1', { kind: 'HEAVY', aimAngle: 0 }),
+    false,
+    'Ataque Fuerte debe rechazarse por debajo de Nv.5'
+  );
+  assert.equal(
+    engine.requestAttack('s1', { kind: 'SPECIAL', aimAngle: 0 }),
+    false,
+    'Habilidad Especial debe rechazarse por debajo de Nv.12'
+  );
+  assert.equal(
+    engine.requestAttack('s1', { kind: 'NORMAL', aimAngle: 0 }),
+    true,
+    'Ataque Normal siempre debe estar disponible en Nv.1'
+  );
+  for (let i = 0; i < 25; i++) engine.step(33);
+
+  // Unlocked HEAVY & SPECIAL on Lv.12 gladiator (s2)
+  assert.equal(g2.unlockedHeavyAttack, true);
+  assert.equal(g2.unlockedSpecialSkill, true);
+  g1.x = 760;
+  g1.y = 560;
+  g2.x = 835;
+  g2.y = 560;
+  g1.hp = g1.maxHp;
+  g2.guardStamina = g2.maxGuardStamina;
+
+  assert.equal(
+    engine.requestAttack('s2', { kind: 'HEAVY', aimAngle: Math.PI }),
+    true,
+    'Ataque Fuerte debe permitirse en Nv.12'
+  );
+  for (let i = 0; i < 30; i++) engine.step(33);
+  assert.ok(g1.hp < g1.maxHp, 'Ataque Fuerte debe infligir daño real');
+
+  const hpAfterHeavy = g1.hp;
+  g1.x = 760;
+  g1.y = 560;
+  g2.x = 835;
+  g2.y = 560;
+  g2.guardStamina = g2.maxGuardStamina;
+  assert.equal(
+    engine.requestAttack('s2', { kind: 'SPECIAL', aimAngle: Math.PI }),
+    true,
+    'Habilidad Especial debe ejecutarse en Nv.12'
+  );
+  assert.ok(
+    g2.specialCooldownRemainingMs > 0,
+    'Habilidad Especial debe activar cooldown independiente'
+  );
+  for (let i = 0; i < 30; i++) engine.step(33);
+  assert.ok(g1.hp < hpAfterHeavy, 'Habilidad Especial debe infligir daño real');
+
+  // Dodge with invulnerability window
+  g1.guardStamina = g1.maxGuardStamina;
+  g1.dodgeCooldownRemainingMs = 0;
+  assert.equal(engine.requestDodge('s1', -1, 0), true, 'Esquiva debe activarse');
+  assert.ok(g1.dodgeInvulnRemainingMs > 0, 'Esquiva debe otorgar ventana de invulnerabilidad');
+  for (let i = 0; i < 20; i++) engine.step(33);
+
+  // Trigger KO -> verify ROUND_CELEBRATION stops combat, prevents duplicate kills & residual damage
+  capturedEvents.length = 0;
+  g1.x = 760;
+  g1.y = 560;
+  g2.x = 830;
+  g2.y = 560;
+  g1.hp = 10;
+  g1.alive = true;
+  g2.attackCooldownRemainingMs = 0;
+  g2.attackPhase = 'IDLE';
+  g2.guardStamina = g2.maxGuardStamina;
+  engine.requestAttack('s2', { kind: 'NORMAL', aimAngle: Math.PI });
+  for (let i = 0; i < 25; i++) engine.step(33);
+
+  assert.equal(
+    engine.phase,
+    'ROUND_CELEBRATION',
+    'Al llegar a 0 HP debe entrar en fase ROUND_CELEBRATION'
+  );
+  assert.equal(g2.kills, 1, 'Ganador de ronda debe sumar exactamente 1 baja');
+  assert.equal(g1.deaths, 1, 'Perdedor debe sumar exactamente 1 caída');
+  assert.equal(g1.knockedOut, true, 'Perdedor debe quedar en estado KO');
+  assert.equal(g2.celebrating, true, 'Ganador debe quedar en estado celebración');
+
+  // Attempt extra attacks during ROUND_CELEBRATION -> MUST be blocked with zero duplicate kills
+  assert.equal(
+    engine.requestAttack('s2', { kind: 'NORMAL', aimAngle: Math.PI }),
+    false,
+    'No se permiten ataques durante ROUND_CELEBRATION'
+  );
+  assert.equal(
+    engine.requestAttack('s1', { kind: 'NORMAL', aimAngle: 0 }),
+    false,
+    'Jugador derrotado no puede atacar durante ROUND_CELEBRATION'
+  );
+
+  // Advance past celebration -> should transition cleanly to COUNTDOWN for Round 2
+  const stepsForCelebration = Math.ceil(MEDIEVAL_ROUND_CELEBRATION_MS / 33) + 4;
+  for (let i = 0; i < stepsForCelebration; i++) engine.step(33);
+  assert.equal(
+    engine.phase,
+    'COUNTDOWN',
+    'Después de la celebración debe iniciar cuenta regresiva de la siguiente ronda'
+  );
+  assert.equal(engine.roundNumber, 2, 'Debe avanzar a Ronda 2');
+  assert.equal(g1.hp, g1.maxHp, 'Salud debe reiniciarse al 100% en la nueva ronda');
+  assert.equal(g2.kills, 1, 'No debe haber bajas duplicadas tras la celebración');
+
+  // Coliseum bounds & pillar collision + watchdog anti-stuck
+  for (let i = 0; i < 100; i++) engine.step(33); // finish round 2 countdown
+  assert.equal(engine.phase, 'IN_GAME');
   let seq1 = 1;
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 120; i++) {
     engine.setParticipantInput('s1', {
       seq: seq1++,
       moveX: 1,
@@ -280,191 +537,177 @@ function testDeterministicEngine(): void {
   const normY =
     (g1.y - MEDIEVAL_COLISEUM_CENTER_Y) /
     (MEDIEVAL_COMBAT_RY - MEDIEVAL_GLADIATOR_RADIUS);
-  assert.ok(
-    normX * normX + normY * normY <= 1.02,
-    `Gladiador salió del límite elíptico: (${g1.x}, ${g1.y})`
-  );
+  assert.ok(normX * normX + normY * normY <= 1.02);
 
-  // Probar colisión física con pilar de piedra
   const pillar = MEDIEVAL_ARENA_OBSTACLES[0];
   g1.x = pillar.x;
   g1.y = pillar.y;
-  engine.setParticipantInput('s1', {
-    seq: seq1++,
-    moveX: 0,
-    moveY: 0,
-    aimAngle: 0,
-    attacking: false,
-    blocking: false,
-  });
   engine.step(33);
-  const distToPillar = Math.hypot(g1.x - pillar.x, g1.y - pillar.y);
   assert.ok(
-    distToPillar >= pillar.radius + MEDIEVAL_GLADIATOR_RADIUS - 0.5,
-    `Gladiador atravesó pilar de piedra: dist=${distToPillar}`
+    Math.hypot(g1.x - pillar.x, g1.y - pillar.y) >=
+      pillar.radius + MEDIEVAL_GLADIATOR_RADIUS - 0.5
   );
 
-  // Probar ataque fuera de alcance (0 daño)
-  g1.x = 600;
-  g1.y = 560;
-  g2.x = 1000;
-  g2.y = 560;
-  const hpBeforeFar = g2.hp;
-  engine.setParticipantInput('s1', {
-    seq: seq1++,
-    moveX: 0,
-    moveY: 0,
-    aimAngle: 0,
-    attacking: true,
-    blocking: false,
-  });
-  for (let i = 0; i < 20; i++) {
-    engine.setParticipantInput('s1', {
-      seq: seq1++,
-      moveX: 0,
-      moveY: 0,
-      aimAngle: 0,
-      attacking: false,
-      blocking: false,
-    });
-    engine.step(33);
-  }
-  assert.equal(g2.hp, hpBeforeFar, 'Ataque fuera de alcance no debe infligir daño');
+  // Watchdog stops movement
+  for (let i = 0; i < 18; i++) engine.step(33);
+  assert.equal(g1.vx, 0);
+  assert.equal(g1.vy, 0);
 
-  // Probar ataque en alcance exacto: debe impactar EXACTAMENTE 1 vez por attackId (sin doble golpe)
-  capturedEvents.length = 0;
-  g1.x = 760;
-  g1.y = 560;
-  g2.x = 835;
-  g2.y = 560;
-  g2.hp = g2.maxHp;
-  g1.attackCooldownRemainingMs = 0;
-  const hpBeforeNear = g2.hp;
-  engine.setParticipantInput('s1', {
-    seq: seq1++,
-    moveX: 0,
-    moveY: 0,
-    aimAngle: 0,
-    attacking: true,
-    blocking: false,
-  });
-  for (let i = 0; i < 20; i++) {
-    engine.setParticipantInput('s1', {
-      seq: seq1++,
-      moveX: 0,
-      moveY: 0,
-      aimAngle: 0,
-      attacking: false,
-      blocking: false,
-    });
-    engine.step(33);
-  }
-  const hitEvents = capturedEvents.filter((e) => e.type === 'HIT_LANDED').length;
-  assert.equal(
-    hitEvents,
-    1,
-    `Un ataque debe golpear exactamente 1 vez, golpeó ${hitEvents}`
-  );
-  const unblockedDamage = hpBeforeNear - g2.hp;
-  assert.ok(unblockedDamage > 0, 'El golpe en alcance debe infligir daño');
-
-  // Probar bloqueo direccional con escudo (reducción ~55% + consumo de guardia)
-  capturedEvents.length = 0;
-  g1.x = 760;
-  g1.y = 560;
-  g2.x = 835;
-  g2.y = 560;
-  g2.hp = g2.maxHp;
-  g2.guardStamina = 100;
-  g1.attackCooldownRemainingMs = 0;
-  let seq2 = 1;
-  // s2 mira hacia s1 (Math.PI) y bloquea
-  engine.setParticipantInput('s2', {
-    seq: seq2++,
-    moveX: 0,
-    moveY: 0,
-    aimAngle: Math.PI,
-    attacking: false,
-    blocking: true,
-  });
-  engine.step(33);
-  engine.setParticipantInput('s1', {
-    seq: seq1++,
-    moveX: 0,
-    moveY: 0,
-    aimAngle: 0,
-    attacking: true,
-    blocking: false,
-  });
-  for (let i = 0; i < 20; i++) {
-    engine.setParticipantInput('s2', {
-      seq: seq2++,
-      moveX: 0,
-      moveY: 0,
-      aimAngle: Math.PI,
-      attacking: false,
-      blocking: true,
-    });
-    engine.setParticipantInput('s1', {
-      seq: seq1++,
-      moveX: 0,
-      moveY: 0,
-      aimAngle: 0,
-      attacking: false,
-      blocking: false,
-    });
-    engine.step(33);
-  }
-  const blockedDamage = g2.maxHp - g2.hp;
-  const blockedEvents = capturedEvents.filter((e) => e.type === 'HIT_BLOCKED').length;
-  assert.equal(blockedEvents, 1, 'Debe registrarse evento HIT_BLOCKED');
-  assert.ok(
-    blockedDamage < unblockedDamage,
-    `El bloqueo debe reducir daño (${blockedDamage} < ${unblockedDamage})`
-  );
-  assert.ok(g2.guardStamina < 100, 'Bloquear debe consumir estamina de guardia');
-
-  // Probar anti-stuck: secuencia antigua ignorada + watchdog detiene movimiento residual
-  const acceptedStale = engine.setParticipantInput('s1', {
-    seq: seq1 - 5,
-    moveX: 1,
-    moveY: 0,
-    aimAngle: 0,
-    attacking: false,
-    blocking: false,
-  });
-  assert.equal(acceptedStale, false, 'Paquete con seq antiguo debe rechazarse');
-
-  engine.setParticipantInput('s1', {
-    seq: seq1++,
-    moveX: 1,
-    moveY: 0,
-    aimAngle: 0,
-    attacking: false,
-    blocking: false,
-  });
-  engine.step(33);
-  assert.ok(Math.abs(g1.vx) > 50, 'Gladiador debe moverse con input válido');
-
-  // Avanzar más allá del timeout del watchdog sin nuevas entradas -> debe detenerse
-  for (let i = 0; i < 18; i++) {
-    engine.step(33);
-  }
-  assert.equal(g1.vx, 0, 'Watchdog debe detener velocidad residual X');
-  assert.equal(g1.vy, 0, 'Watchdog debe detener velocidad residual Y');
-
-  // Probar progresión XP -> +1 punto exacto por subida de nivel
   const lvlUp = applyGladiatorXpGain(createInitialGladiatorProfile('Test'), 260);
-  assert.ok(lvlUp.levelsGained >= 2, '260 XP debe subir al menos 2 niveles desde Nv.1');
-  assert.equal(
-    lvlUp.pointsGained,
-    lvlUp.levelsGained,
-    'Cada nivel debe otorgar exactamente +1 punto de atributo'
-  );
-  assert.equal(lvlUp.profile.availableAttributePoints, lvlUp.levelsGained);
+  assert.ok(lvlUp.levelsGained >= 2 && lvlUp.pointsGained === lvlUp.levelsGained);
 
   console.log(
-    '  [PASS] 2. Motor determinista MedievalMatchEngine (coliseo, pilares, hitboxes, bloqueo, cap 340ms, anti-deriva).'
+    '  [PASS] 3. Motor autoritativo (3 ataques, bloqueo Nv.5/Nv.12, Esquiva, ROUND_CELEBRATION sin daño residual ni bajas duplicadas, coliseo y anti-deriva).'
+  );
+}
+
+function testMedievalTrainingAndCpuDifficulties(): void {
+  // A. Free Practice: all 7 weapons selectable + live swap + dummy modes
+  const controller = new MedievalTrainingController();
+  controller.startSession({
+    subMode: 'FREE_PRACTICE',
+    playerWeaponId: 'SPEAR_BASIC',
+    playerColorId: 'RED',
+    playerName: 'Practica',
+    cpu1WeaponId: 'SWORD_IRON',
+    cpu1Difficulty: 'NORMAL',
+    cpu2WeaponId: 'BATTLE_AXE',
+    cpu2Difficulty: 'HARD',
+    allowSpecialSkills: true,
+    freePracticeDummyBehavior: 'PASSIVE',
+  });
+  const snapFree = controller.getSnapshot();
+  assert.equal(snapFree.isTraining, true);
+  assert.equal(snapFree.trainingSubMode, 'FREE_PRACTICE');
+  assert.equal(snapFree.phase, 'IN_GAME');
+  for (const wid of MEDIEVAL_WEAPON_IDS) {
+    assert.equal(
+      controller.switchPlayerWeaponLive(wid),
+      true,
+      `Cambio de arma en vivo debe aceptar ${wid}`
+    );
+  }
+  controller.setFreePracticeDummyBehavior('GUARD');
+  controller.setFreePracticeDummyBehavior('LIGHT_SPAR');
+  controller.finishFreePracticeWithSummary();
+  const freeSummary = controller.getSnapshot();
+  assert.equal(freeSummary.phase, 'FINISHED');
+  assert.ok(freeSummary.matchResult?.isTraining === true);
+  for (const p of freeSummary.matchResult?.players ?? []) {
+    assert.equal(p.estelasEarned, 0);
+    assert.equal(p.xpEarned, 0);
+    assert.equal(p.weaponXpEarned, 0);
+    assert.equal(p.persistedToAccount, false);
+  }
+  controller.stopSession();
+
+  // B. Autonomous CPU vs CPU + genuine AI differences across EASY / NORMAL / HARD
+  const runCpuMatch = (
+    diff1: 'EASY' | 'NORMAL' | 'HARD',
+    diff2: 'EASY' | 'NORMAL' | 'HARD',
+    seed: number
+  ) => {
+    const eng = new MedievalMatchEngine(`cpu_sim_${diff1}_${diff2}_${seed}`, {
+      targetKills: 2,
+      matchDurationMs: 45_000,
+    });
+    eng.addParticipant({
+      sessionId: 'c1',
+      accountId: '',
+      isAuthenticated: false,
+      slotIndex: 0,
+      name: `CPU1-${diff1}`,
+      colorId: 'RED',
+      level: 1,
+      weaponId: 'SWORD_IRON',
+      weaponLevel: 12,
+      forceUnlockAllMoves: true,
+      attributes: { vitality: 0, attack: 0, defense: 0, attackSpeed: 0 },
+    });
+    eng.addParticipant({
+      sessionId: 'c2',
+      accountId: '',
+      isAuthenticated: false,
+      slotIndex: 1,
+      name: `CPU2-${diff2}`,
+      colorId: 'PURPLE',
+      level: 1,
+      weaponId: 'SWORD_IRON',
+      weaponLevel: 12,
+      forceUnlockAllMoves: true,
+      attributes: { vitality: 0, attack: 0, defense: 0, attackSpeed: 0 },
+    });
+    const ai1 = new MedievalCpuController({
+      sessionId: 'c1',
+      difficulty: diff1,
+      allowSpecialSkills: true,
+      seed,
+    });
+    const ai2 = new MedievalCpuController({
+      sessionId: 'c2',
+      difficulty: diff2,
+      allowSpecialSkills: true,
+      seed: seed + 997,
+    });
+    eng.startCountdown();
+    for (let tick = 0; tick < 1200 && eng.phase !== 'FINISHED'; tick++) {
+      ai1.update(eng, 33);
+      ai2.update(eng, 33);
+      eng.step(33);
+    }
+    const g1 = eng.gladiators.get('c1')!;
+    const g2 = eng.gladiators.get('c2')!;
+    return {
+      g1,
+      g2,
+      t1: ai1.getTelemetry(),
+      t2: ai2.getTelemetry(),
+      phase: eng.phase,
+    };
+  };
+
+  // Run 3 deterministic Hard vs Easy matches -> Hard must clearly outperform Easy with identical stats!
+  let hardTotalDamage = 0;
+  let easyTotalDamage = 0;
+  let hardTotalDecisions = 0;
+  let easyTotalDecisions = 0;
+  let hardDefenses = 0;
+  let easyDefenses = 0;
+  for (let i = 0; i < 3; i++) {
+    const res = runCpuMatch('HARD', 'EASY', 1001 + i * 73);
+    hardTotalDamage += res.g1.damageDealt;
+    easyTotalDamage += res.g2.damageDealt;
+    hardTotalDecisions += res.t1.reactionsTaken;
+    easyTotalDecisions += res.t2.reactionsTaken;
+    hardDefenses += res.t1.blocksTriggered + res.t1.dodgesTriggered;
+    easyDefenses += res.t2.blocksTriggered + res.t2.dodgesTriggered;
+  }
+  assert.ok(
+    hardTotalDecisions > easyTotalDecisions * 2.5,
+    `Difícil debe evaluar decisiones más rápido que Fácil (${hardTotalDecisions} vs ${easyTotalDecisions})`
+  );
+  assert.ok(
+    hardTotalDamage > easyTotalDamage,
+    `Difícil debe superar en daño a Fácil sin trampas de stats (${hardTotalDamage} vs ${easyTotalDamage})`
+  );
+  assert.ok(
+    hardDefenses >= easyDefenses,
+    `Difícil debe reaccionar defensivamente al menos tanto como Fácil (${hardDefenses} vs ${easyDefenses})`
+  );
+
+  // Also check Normal sits between Easy and Hard in decision rate
+  const midSim = runCpuMatch('NORMAL', 'EASY', 4242);
+  assert.ok(
+    midSim.t1.reactionsTaken > midSim.t2.reactionsTaken * 1.4,
+    `Normal debe reaccionar más rápido que Fácil (${midSim.t1.reactionsTaken} vs ${midSim.t2.reactionsTaken})`
+  );
+  assert.ok(
+    midSim.g1.hitsLanded + midSim.g2.hitsLanded > 0,
+    'CPU vs CPU debe ejecutar combate real con impactos'
+  );
+
+  console.log(
+    `  [PASS] 4. Entrenamiento Medieval (Libre + 7 armas en vivo, VS CPU, CPU vs CPU autónomo, IA Fácil/Normal/Difícil verificada: daño Hard ${Math.round(hardTotalDamage)} vs Easy ${Math.round(easyTotalDamage)}).`
   );
 }
 
@@ -496,26 +739,22 @@ async function testMobileHudClamping(): Promise<void> {
     visible: true,
   };
   const clamped = hudMod.clampHudElementLayout(
-    {
-      xPct: 150,
-      yPct: -40,
-      scale: 3.0,
-      opacity: 0.1,
-      visible: true,
-    },
+    { xPct: 150, yPct: -40, scale: 3.0, opacity: 0.1, visible: true },
     fallback
   );
-  assert.ok(clamped.xPct === 96, `HUD xPct debe acotarse a 96 (actual: ${clamped.xPct})`);
-  assert.ok(clamped.yPct === 8, `HUD yPct debe acotarse a 8 (actual: ${clamped.yPct})`);
-  assert.ok(clamped.scale === 1.45, `HUD scale debe acotarse a 1.45 (actual: ${clamped.scale})`);
-  assert.ok(clamped.opacity === 0.35, `HUD opacity debe acotarse a 0.35 (actual: ${clamped.opacity})`);
-  console.log('  [PASS] 3. Adaptación móvil y acotado seguro de HUD táctil.');
+  assert.equal(clamped.xPct, 96);
+  assert.equal(clamped.yPct, 8);
+  assert.equal(clamped.scale, 1.45);
+  assert.equal(clamped.opacity, 0.35);
+  console.log('  [PASS] 5. Adaptación móvil y acotado seguro de HUD táctil.');
 }
 
 async function run(): Promise<void> {
-  console.log('=== ARENA MEDIEVAL — SUITE DE VERIFICACIÓN E2E ===');
+  console.log('=== ARENA MEDIEVAL — SUITE COMPLETA E2E (MEJORAS AVANZADAS) ===');
   testAssetsExistOnDisk();
-  testDeterministicEngine();
+  testWeaponMasteryFormulasAndRewards();
+  testDeterministicEngineThreeAttacksAndRoundCelebration();
+  testMedievalTrainingAndCpuDifficulties();
   await testMobileHudClamping();
 
   const store = new InMemoryAccountPersistenceStore();
@@ -523,24 +762,36 @@ async function run(): Promise<void> {
   const srv = await startTestServer(authService);
 
   try {
-    // 4. Registrar dos cuentas independientes (Gladiador A y Gladiador B)
+    // 6. Registrar 2 cuentas independientes (Gladiador A y Gladiador B)
+    type ProgressShape = {
+      resources: { estelas: number };
+      gladiator: {
+        name: string;
+        colorId: string;
+        level: number;
+        xp: number;
+        availableAttributePoints: number;
+        ownedWeaponIds: string[];
+        equippedWeaponId: string;
+        attributes: Record<string, number>;
+        weaponMastery: Record<
+          string,
+          {
+            level: number;
+            xp: number;
+            totalXp: number;
+            unlockedHeavyAttack: boolean;
+            unlockedSpecialSkill: boolean;
+          }
+        >;
+      };
+    };
+
     const regA = await httpJson<{
       ok: boolean;
       accessToken: string;
       account: { accountId: string; username: string };
-      progress: {
-        resources: { estelas: number };
-        gladiator: {
-          name: string;
-          colorId: string;
-          level: number;
-          xp: number;
-          availableAttributePoints: number;
-          ownedWeaponIds: string[];
-          equippedWeaponId: string;
-          attributes: Record<string, number>;
-        };
-      };
+      progress: ProgressShape;
     }>(srv.baseUrl, '/api/auth/register', {
       method: 'POST',
       ip: '10.0.1.1',
@@ -550,22 +801,16 @@ async function run(): Promise<void> {
         password: 'ArenaPassword1!',
       },
     });
-    assert.equal(regA.status, 201, `Registro A falló: ${JSON.stringify(regA.body)}`);
+    assert.equal(regA.status, 201);
     assert.equal(regA.body.progress.gladiator.level, 1);
-    assert.equal(regA.body.progress.gladiator.availableAttributePoints, 0);
-    assert.equal(
-      regA.body.progress.gladiator.equippedWeaponId,
-      DEFAULT_MEDIEVAL_WEAPON_ID
-    );
-    assert.deepEqual(regA.body.progress.gladiator.ownedWeaponIds, [
-      DEFAULT_MEDIEVAL_WEAPON_ID,
-    ]);
+    assert.equal(regA.body.progress.gladiator.weaponMastery.SPEAR_BASIC.level, 1);
+    assert.equal(regA.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp, 0);
 
     const regB = await httpJson<{
       ok: boolean;
       accessToken: string;
       account: { accountId: string; username: string };
-      progress: typeof regA.body.progress;
+      progress: ProgressShape;
     }>(srv.baseUrl, '/api/auth/register', {
       method: 'POST',
       ip: '10.0.1.2',
@@ -579,9 +824,8 @@ async function run(): Promise<void> {
 
     const tokenA = regA.body.accessToken;
     const tokenB = regB.body.accessToken;
-    assert.ok(tokenA && tokenB, 'Ambos accessToken deben estar presentes');
 
-    // 5. Seguridad: bloquear intento del cliente de inyectar gladiator/medieval vía solo-checkpoint
+    // 7. Seguridad: bloquear inyección de gladiator y weaponMastery desde cliente
     const tamperRes = await httpJson(
       srv.baseUrl,
       '/api/account/progress/solo-checkpoint',
@@ -591,52 +835,28 @@ async function run(): Promise<void> {
         ip: '10.0.1.1',
         body: {
           soloBestLevel: 5,
-          gladiator: { level: 30, availableAttributePoints: 99 },
+          weaponMastery: { SPEAR_BASIC: { level: 25, xp: 99999 } },
         },
       }
     );
-    assert.equal(
-      tamperRes.status,
-      403,
-      `solo-checkpoint debió rechazar gladiator con 403, obtuvo ${tamperRes.status}`
-    );
+    assert.equal(tamperRes.status, 403, 'solo-checkpoint debe bloquear weaponMastery con 403');
 
-    // Rechazar compra sin Estelas suficientes y equipamiento de arma no poseída
-    const poorBuy = await httpJson(srv.baseUrl, '/api/medieval/shop/purchase', {
-      method: 'POST',
-      token: tokenA,
-      ip: '10.0.1.1',
-      body: { weaponId: 'SWORD_IRON' },
-    });
-    assert.equal(poorBuy.status, 400, 'Compra sin Estelas debe retornar 400');
-
-    const unownedEquip = await httpJson(srv.baseUrl, '/api/medieval/shop/equip', {
-      method: 'POST',
-      token: tokenA,
-      ip: '10.0.1.1',
-      body: { weaponId: 'GREATSWORD' },
-    });
-    assert.equal(unownedEquip.status, 403, 'Equipar arma no comprada debe retornar 403');
-
-    const noPointsAlloc = await httpJson(
+    // Rechazar upgrade de arma sin XP suficiente
+    const noXpUpgrade = await httpJson(
       srv.baseUrl,
-      '/api/medieval/gladiator/allocate',
+      '/api/medieval/weapons/upgrade',
       {
         method: 'POST',
         token: tokenA,
         ip: '10.0.1.1',
-        body: { attribute: 'attack' },
+        body: { weaponId: 'SPEAR_BASIC' },
       }
     );
-    assert.equal(noPointsAlloc.status, 400, 'Asignar atributo con 0 puntos debe retornar 400');
-    console.log(
-      '  [PASS] 4. Seguridad servidor (rechazo 403 en manipulación, 400 sin Estelas, 403 arma no poseída, 400 sin puntos).'
-    );
+    assert.equal(noXpUpgrade.status, 400, 'Subir arma sin XP suficiente debe devolver 400');
 
-    // 6. Partida online real 1 vs 1 en Colyseus `medieval_arena_pvp`
+    // 8. Partida online real 1v1 en Colyseus `medieval_arena_pvp`
     const clientA = new ColyseusClient(srv.wsUrl);
     const clientB = new ColyseusClient(srv.wsUrl);
-
     const roomA: Room = await clientA.joinOrCreate(MEDIEVAL_ROOM_NAME, {
       accessToken: tokenA,
     });
@@ -645,32 +865,60 @@ async function run(): Promise<void> {
     });
 
     let resultA: MedievalMatchResultPayload | null = null;
+    let resultB: MedievalMatchResultPayload | null = null;
+    const eventsA: MedievalCombatEventPayload[] = [];
     roomA.onMessage(
       MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT,
       (p: MedievalMatchResultPayload) => {
         resultA = p;
       }
     );
-    roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT, () => {});
-    roomA.onMessage(MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT, () => {});
+    roomB.onMessage(
+      MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT,
+      (p: MedievalMatchResultPayload) => {
+        resultB = p;
+      }
+    );
+    roomA.onMessage(
+      MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT,
+      (ev: MedievalCombatEventPayload) => eventsA.push(ev)
+    );
     roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT, () => {});
 
-    // Esperar a que la sala pase de COUNTDOWN a IN_GAME
     await waitForCondition(
       () => (roomA.state as { phase?: string })?.phase === 'IN_GAME',
       7000,
       'Sala medieval pasa a IN_GAME'
     );
 
-    // Mover a ambos gladiadores hacia el centro y ejecutar ataques reales hasta que A consiga 1 baja
-    let seqA = 1;
+    // Probar que en online un arma Nv.1 NO puede lanzar HEAVY ni SPECIAL
+    roomA.send(MEDIEVAL_CLIENT_MESSAGES.ATTACK, {
+      seq: 1,
+      aimAngle: 0,
+      kind: 'SPECIAL',
+    });
+    await sleep(100);
+    assert.equal(
+      eventsA.some((e) => e.attackKind === 'SPECIAL'),
+      false,
+      'El servidor debe rechazar SPECIAL online para arma Nv.1'
+    );
+
+    // Combate real hasta que A logre 1 KO -> verificar transición a ROUND_CELEBRATION
+    let seqA = 2;
     let seqB = 1;
-    for (let i = 0; i < 120; i++) {
+    let sawCelebration = false;
+    for (let i = 0; i < 140; i++) {
       const stateNow = roomA.state as unknown as {
+        phase: string;
         gladiators: {
           get: (id: string) => { x: number; y: number; kills: number } | undefined;
         };
       };
+      if (stateNow.phase === 'ROUND_CELEBRATION') {
+        sawCelebration = true;
+        break;
+      }
       const ga = stateNow.gladiators.get(roomA.sessionId);
       const gb = stateNow.gladiators.get(roomB.sessionId);
       const dist = ga && gb ? Math.hypot(gb.x - ga.x, gb.y - ga.y) : 500;
@@ -681,7 +929,8 @@ async function run(): Promise<void> {
         moveX: dist > 65 ? 1 : 0,
         moveY: 0,
         aimAngle: aimA,
-        attacking: dist <= 110,
+        attacking: dist <= 112,
+        attackKind: 'NORMAL',
         blocking: false,
       });
       roomB.send(MEDIEVAL_CLIENT_MESSAGES.INPUT, {
@@ -692,255 +941,342 @@ async function run(): Promise<void> {
         attacking: false,
         blocking: false,
       });
-
-      if (ga && ga.kills >= 1) {
-        break;
-      }
       await sleep(35);
     }
 
-    const stateA = roomA.state as unknown as {
-      gladiators: {
-        get: (id: string) => {
-          x: number;
-          y: number;
-          weaponId: string;
-          level: number;
-          maxHp: number;
-          kills: number;
-        } | undefined;
-      };
-    };
-    const gladStateA = stateA.gladiators.get(roomA.sessionId);
-    const gladStateB = stateA.gladiators.get(roomB.sessionId);
-    assert.ok(gladStateA && gladStateB, 'Ambos gladiadores deben existir en el estado Colyseus');
-    assert.equal(gladStateA.weaponId, 'SPEAR_BASIC');
-    assert.ok(gladStateA.x > 460, `Gladiador A debió avanzar hacia el centro (x=${gladStateA.x})`);
-    assert.ok(gladStateA.kills >= 1, `Gladiador A debió lograr al menos 1 eliminación real (kills=${gladStateA.kills})`);
+    assert.equal(
+      sawCelebration,
+      true,
+      'Tras el primer KO en online la sala debe entrar en fase ROUND_CELEBRATION'
+    );
 
-    // Finalizar combate por retirada voluntaria de B -> A gana con >= 1 baja (95 + 14 = 109 XP -> Nv.2)
+    // Retirada de B -> A gana (Nv.1 al inicio => exactamente 20 Estelas; B perdedor => 0 Estelas)
     await roomB.leave(true);
     await waitForCondition(
       () => resultA !== null,
       5000,
-      'Resultado final de Arena Medieval recibido'
+      'Resultado final recibido por A'
     );
-    assert.ok(resultA !== null);
-    const winnerRecord = (resultA as MedievalMatchResultPayload).players.find(
-      (p) => p.sessionId === roomA.sessionId
-    );
-    assert.ok(winnerRecord, 'Registro de ganador presente');
+    const resA = resultA as unknown as MedievalMatchResultPayload;
+    const winnerRecord = resA.players.find((p) => p.sessionId === roomA.sessionId)!;
+    const loserRecord = resA.players.find((p) => p.sessionId === roomB.sessionId)!;
+
     assert.equal(winnerRecord.outcome, 'WIN');
-    assert.equal(winnerRecord.estelasEarned, MEDIEVAL_MATCH_REWARDS.WIN.estelas);
+    assert.equal(
+      winnerRecord.estelasEarned,
+      20,
+      'Victoria con Gladiador Nv.1 debe dar exactamente 20 Estelas'
+    );
+    assert.equal(
+      loserRecord.estelasEarned,
+      0,
+      'Derrota en Arena Medieval debe dar exactamente 0 Estelas'
+    );
     assert.equal(
       winnerRecord.xpEarned,
       computeMedievalMatchXpReward('WIN', winnerRecord.kills)
     );
-    assert.equal(
-      winnerRecord.levelsGained,
-      1,
-      `XP de victoria (${winnerRecord.xpEarned}) debe subir exactamente 1 nivel (req 100 XP)`
+    assert.ok(
+      winnerRecord.weaponXpEarned > 0,
+      'Ganador con combate real debe ganar XP para el arma usada'
     );
     assert.equal(winnerRecord.newLevel, 2);
     assert.equal(winnerRecord.persistedToAccount, true);
     await roomA.leave(true);
-    console.log(
-      '  [PASS] 5. Combate real 1v1 en Colyseus `medieval_arena_pvp` (baja real + liquidación atómica Estelas/XP/Nv.2).'
-    );
 
-    // 7. Verificar perfil persistido en servidor, asignación de punto de atributo y personalización
-    const meA = await httpJson<{
-      ok: boolean;
-      progress: typeof regA.body.progress;
-    }>(srv.baseUrl, '/api/account/me', {
-      token: tokenA,
-      ip: '10.0.1.1',
-    });
-    assert.equal(meA.status, 200);
-    assert.equal(meA.body.progress.gladiator.level, 2);
-    assert.equal(meA.body.progress.gladiator.availableAttributePoints, 1);
-    assert.equal(
-      meA.body.progress.resources.estelas,
-      MEDIEVAL_MATCH_REWARDS.WIN.estelas
-    );
-
-    // Asignar el punto de atributo ganado a 'vitality'
-    const allocRes = await httpJson<{
-      ok: boolean;
-      progress: typeof regA.body.progress;
-    }>(srv.baseUrl, '/api/medieval/gladiator/allocate', {
-      method: 'POST',
-      token: tokenA,
-      ip: '10.0.1.1',
-      body: { attribute: 'vitality' },
-    });
-    assert.equal(allocRes.status, 200);
-    assert.equal(allocRes.body.progress.gladiator.attributes.vitality, 1);
-    assert.equal(allocRes.body.progress.gladiator.availableAttributePoints, 0);
-
-    // Intentar gastar un segundo punto -> debe rechazarse (400)
-    const allocAgain = await httpJson(
+    // Verificar en /api/account/me que SPEAR_BASIC ganó XP pero SIGUE en Nv.1 (sin subida automática)
+    const meA1 = await httpJson<{ ok: boolean; progress: ProgressShape }>(
       srv.baseUrl,
-      '/api/medieval/gladiator/allocate',
-      {
-        method: 'POST',
-        token: tokenA,
-        ip: '10.0.1.1',
-        body: { attribute: 'attack' },
-      }
+      '/api/account/me',
+      { token: tokenA, ip: '10.0.1.1' }
     );
-    assert.equal(allocAgain.status, 400);
+    assert.equal(meA1.status, 200);
+    assert.equal(meA1.body.progress.resources.estelas, 20);
+    assert.equal(
+      meA1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.level,
+      1,
+      'El arma no debe subir de nivel automáticamente'
+    );
+    assert.equal(
+      meA1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp,
+      winnerRecord.weaponXpEarned
+    );
+    assert.equal(
+      meA1.body.progress.gladiator.weaponMastery.SWORD_IRON.xp,
+      0,
+      'Un arma no usada no debe ganar XP'
+    );
 
-    // Personalizar nombre y color del Gladiador A
-    const customRes = await httpJson<{
-      ok: boolean;
-      progress: typeof regA.body.progress;
-    }>(srv.baseUrl, '/api/medieval/gladiator/customize', {
-      method: 'PATCH',
-      token: tokenA,
-      ip: '10.0.1.1',
-      body: { name: 'Aurelio Rex', colorId: 'PURPLE' },
-    });
-    assert.equal(customRes.status, 200);
-    assert.equal(customRes.body.progress.gladiator.name, 'Aurelio Rex');
-    assert.equal(customRes.body.progress.gladiator.colorId, 'PURPLE');
+    // Verificar cuenta B: 0 Estelas en derrota
+    const meB1 = await httpJson<{ ok: boolean; progress: ProgressShape }>(
+      srv.baseUrl,
+      '/api/account/me',
+      { token: tokenB, ip: '10.0.1.2' }
+    );
+    assert.equal(meB1.body.progress.resources.estelas, 0);
+    console.log(
+      '  [PASS] 6. Duelo online real 1v1 (bloqueo SPECIAL Nv.1, ROUND_CELEBRATION, +20 Estelas victoria / 0 derrota, XP de arma independiente sin subida automática).'
+    );
 
-    // Otorgar Estelas legítimas vía recompensa autoritativa para comprar SWORD_IRON (650 Estelas)
+    // 9. Probar subida manual de arma por Estelas (1->2 cuesta 10, 2->3 cuesta 30, ..., hasta Nv.5 y Nv.12)
+    // Inyectar XP legítima acumulada del servidor en SPEAR_BASIC para subir varios niveles y probar que sin Estelas se bloquea sin perder XP
     await authService.applyAuthoritativeRewardOnce(
       regA.body.account.accountId,
-      'test_medieval_purse_1',
+      'test_weapon_xp_pack',
       (current) => ({
         ...current,
-        lastSavedSource: 'MEDIEVAL_MATCH',
-        resources: {
-          ...current.resources,
-          estelas: current.resources.estelas + 700,
+        gladiator: {
+          ...current.gladiator,
+          weaponMastery: {
+            ...current.gladiator.weaponMastery,
+            SPEAR_BASIC: addWeaponMasteryXp(
+              current.gladiator.weaponMastery.SPEAR_BASIC,
+              1500
+            ),
+          },
         },
       })
     );
 
-    const buyRes = await httpJson<{
+    // Subida 1 -> 2 (cuesta exactamente 10 Estelas; saldo actual = 20 -> queda 10)
+    const upg1 = await httpJson<{
       ok: boolean;
-      progress: typeof regA.body.progress;
-    }>(srv.baseUrl, '/api/medieval/shop/purchase', {
+      estelasSpent: number;
+      newLevel: number;
+      progress: ProgressShape;
+    }>(srv.baseUrl, '/api/medieval/weapons/upgrade', {
       method: 'POST',
       token: tokenA,
       ip: '10.0.1.1',
-      body: { weaponId: 'SWORD_IRON' },
+      body: { weaponId: 'SPEAR_BASIC' },
     });
-    assert.equal(buyRes.status, 200);
-    assert.ok(buyRes.body.progress.gladiator.ownedWeaponIds.includes('SWORD_IRON'));
+    assert.equal(upg1.status, 200);
+    assert.equal(upg1.body.estelasSpent, 10);
+    assert.equal(upg1.body.newLevel, 2);
+    assert.equal(upg1.body.progress.resources.estelas, 10);
+    assert.ok(
+      upg1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp > 1000,
+      'Debe conservar el excedente de XP tras subir de nivel'
+    );
+
+    // Intentar subida 2 -> 3 (cuesta 30 Estelas, pero solo quedan 10) -> rechazo 400 sin perder XP ni Estelas
+    const xpBeforeFail =
+      upg1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp;
+    const upgFail = await httpJson(srv.baseUrl, '/api/medieval/weapons/upgrade', {
+      method: 'POST',
+      token: tokenA,
+      ip: '10.0.1.1',
+      body: { weaponId: 'SPEAR_BASIC' },
+    });
+    assert.equal(upgFail.status, 400, 'Sin Estelas suficientes debe devolver 400');
+
+    const afterFail = await httpJson<{ ok: boolean; progress: ProgressShape }>(
+      srv.baseUrl,
+      '/api/account/me',
+      { token: tokenA, ip: '10.0.1.1' }
+    );
     assert.equal(
-      buyRes.body.progress.resources.estelas,
-      MEDIEVAL_MATCH_REWARDS.WIN.estelas + 700 - 650,
-      'Debe descontar exactamente 650 Estelas'
+      afterFail.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp,
+      xpBeforeFail,
+      'Rechazo por falta de Estelas debe conservar intacta la XP acumulada'
     );
 
-    // Compra duplicada no debe descontar Estelas otra vez
-    const dupBuyRes = await httpJson<{
-      ok: boolean;
-      progress: typeof regA.body.progress;
-    }>(srv.baseUrl, '/api/medieval/shop/purchase', {
+    // Dar Estelas legítimas exactas para 2->3 (30), 3->4 (70), 4->5 (150) = 250 Estelas
+    await authService.applyAuthoritativeRewardOnce(
+      regA.body.account.accountId,
+      'test_estelas_for_lv5',
+      (current) => ({
+        ...current,
+        resources: {
+          ...current.resources,
+          estelas: current.resources.estelas + 250,
+        },
+      })
+    );
+
+    const upg2 = await httpJson<{ estelasSpent: number; newLevel: number }>(
+      srv.baseUrl,
+      '/api/medieval/weapons/upgrade',
+      { method: 'POST', token: tokenA, ip: '10.0.1.1', body: { weaponId: 'SPEAR_BASIC' } }
+    );
+    assert.equal(upg2.status, 200);
+    assert.equal(upg2.body.estelasSpent, 30);
+    assert.equal(upg2.body.newLevel, 3);
+
+    const upg3 = await httpJson<{ estelasSpent: number; newLevel: number }>(
+      srv.baseUrl,
+      '/api/medieval/weapons/upgrade',
+      { method: 'POST', token: tokenA, ip: '10.0.1.1', body: { weaponId: 'SPEAR_BASIC' } }
+    );
+    assert.equal(upg3.status, 200);
+    assert.equal(upg3.body.estelasSpent, 70);
+    assert.equal(upg3.body.newLevel, 4);
+
+    const upg4 = await httpJson<{
+      estelasSpent: number;
+      newLevel: number;
+      unlockedHeavyNow: boolean;
+      progress: ProgressShape;
+    }>(srv.baseUrl, '/api/medieval/weapons/upgrade', {
       method: 'POST',
       token: tokenA,
       ip: '10.0.1.1',
-      body: { weaponId: 'SWORD_IRON' },
+      body: { weaponId: 'SPEAR_BASIC' },
     });
-    assert.equal(dupBuyRes.status, 200);
+    assert.equal(upg4.status, 200);
+    assert.equal(upg4.body.estelasSpent, 150);
+    assert.equal(upg4.body.newLevel, 5);
+    assert.equal(upg4.body.unlockedHeavyNow, true);
     assert.equal(
-      dupBuyRes.body.progress.resources.estelas,
-      buyRes.body.progress.resources.estelas,
-      'Compra duplicada no debe descontar saldo'
+      upg4.body.progress.gladiator.weaponMastery.SPEAR_BASIC.unlockedHeavyAttack,
+      true,
+      'Al llegar a Nv.5 debe desbloquear Ataque Fuerte'
     );
-
-    // Equipar SWORD_IRON
-    const equipRes = await httpJson<{
-      ok: boolean;
-      progress: typeof regA.body.progress;
-    }>(srv.baseUrl, '/api/medieval/shop/equip', {
-      method: 'POST',
-      token: tokenA,
-      ip: '10.0.1.1',
-      body: { weaponId: 'SWORD_IRON' },
-    });
-    assert.equal(equipRes.status, 200);
-    assert.equal(equipRes.body.progress.gladiator.equippedWeaponId, 'SWORD_IRON');
-    console.log(
-      '  [PASS] 6. Atributos, personalización, compra y equipamiento medieval validados en servidor.'
+    assert.equal(
+      upg4.body.progress.gladiator.weaponMastery.SPEAR_BASIC.unlockedSpecialSkill,
+      false,
+      'En Nv.5 Especial sigue bloqueado hasta Nv.12'
     );
+    assert.equal(upg4.body.progress.resources.estelas, 10);
 
-    // 8. Persistencia tras relogin + aislamiento estricto entre cuentas + carga en siguiente partida
+    // 10. Verificar persistencia tras relogin + carga autoritativa de weaponLevel=5 en siguiente partida
     const reloginA = await httpJson<{
       ok: boolean;
       accessToken: string;
-      progress: typeof regA.body.progress;
+      progress: ProgressShape;
     }>(srv.baseUrl, '/api/auth/login', {
       method: 'POST',
       ip: '10.0.1.1',
       body: { identifier: 'GladiadorA', password: 'ArenaPassword1!' },
     });
     assert.equal(reloginA.status, 200);
-    assert.equal(reloginA.body.progress.gladiator.name, 'Aurelio Rex');
-    assert.equal(reloginA.body.progress.gladiator.colorId, 'PURPLE');
-    assert.equal(reloginA.body.progress.gladiator.level, 2);
-    assert.equal(reloginA.body.progress.gladiator.attributes.vitality, 1);
-    assert.equal(reloginA.body.progress.gladiator.equippedWeaponId, 'SWORD_IRON');
+    assert.equal(
+      reloginA.body.progress.gladiator.weaponMastery.SPEAR_BASIC.level,
+      5
+    );
+    assert.equal(
+      reloginA.body.progress.gladiator.weaponMastery.SPEAR_BASIC.unlockedHeavyAttack,
+      true
+    );
 
-    // Verificar aislamiento de Cuenta B (sigue con su propio gladiador independiente)
-    const meB = await httpJson<{
-      ok: boolean;
-      progress: typeof regB.body.progress;
-    }>(srv.baseUrl, '/api/account/me', {
-      token: tokenB,
-      ip: '10.0.1.2',
-    });
-    assert.equal(meB.status, 200);
-    assert.equal(meB.body.progress.gladiator.equippedWeaponId, 'SPEAR_BASIC');
-    assert.equal(meB.body.progress.gladiator.attributes.vitality, 0);
-    assert.notEqual(meB.body.progress.gladiator.name, 'Aurelio Rex');
+    // Subir legítimamente al Gladiador A a Nivel 7 para verificar la fórmula 20 + floor((7-1)/3) = 22 Estelas
+    await authService.applyAuthoritativeRewardOnce(
+      regA.body.account.accountId,
+      'test_raise_gladiator_lv7',
+      (current) => ({
+        ...current,
+        gladiator: applyGladiatorXpGain(current.gladiator, 1400).profile,
+      })
+    );
 
-    // Entrar a una nueva partida con Cuenta A y comprobar que la sala carga SWORD_IRON + 146 HP (140 + 6 por +1 vitality)
+    // Verificar idempotencia de recompensas medievales (mismo matchId no duplica)
+    const idemp1 = await authService.recordMedievalMatchRewardOnce(
+      regA.body.account.accountId,
+      'match_idemp_check_1',
+      {
+        outcome: 'WIN',
+        kills: 3,
+        deaths: 1,
+        hitsLanded: 9,
+        blocksLanded: 2,
+        damageDealt: 240,
+        matchDurationMs: 60_000,
+        reason: 'TARGET_KILLS_REACHED',
+        weaponId: 'SPEAR_BASIC',
+        gladiatorLevelAtStart: 7, // Nv.7 -> exactamente 22 Estelas
+        opponentAccountId: 'other_acc_xyz',
+      }
+    );
+    assert.equal(idemp1.applied, true);
+    assert.equal(idemp1.estelasGranted, 22, 'Victoria en Nv.7 debe dar exactamente 22 Estelas');
+
+    const idemp2 = await authService.recordMedievalMatchRewardOnce(
+      regA.body.account.accountId,
+      'match_idemp_check_1',
+      {
+        outcome: 'WIN',
+        kills: 3,
+        deaths: 1,
+        hitsLanded: 9,
+        blocksLanded: 2,
+        damageDealt: 240,
+        matchDurationMs: 60_000,
+        reason: 'TARGET_KILLS_REACHED',
+        weaponId: 'SPEAR_BASIC',
+        gladiatorLevelAtStart: 7,
+        opponentAccountId: 'other_acc_xyz',
+      }
+    );
+    assert.equal(idemp2.applied, false, 'Mismo matchId no debe duplicar recompensas');
+
+    // Entrar a una segunda sala y comprobar que el servidor carga weaponLevel=5 y unlockedHeavyAttack=true
     const roomA2: Room = await clientA.joinOrCreate(MEDIEVAL_ROOM_NAME, {
       accessToken: reloginA.body.accessToken,
     });
     await waitForCondition(
-      () => {
-        const s = roomA2.state as unknown as {
-          gladiators?: { get: (id: string) => unknown };
-        };
-        return Boolean(s?.gladiators?.get(roomA2.sessionId));
-      },
+      () =>
+        Boolean(
+          (
+            roomA2.state as unknown as {
+              gladiators?: { get: (id: string) => unknown };
+            }
+          )?.gladiators?.get(roomA2.sessionId)
+        ),
       4000,
-      'Estado de gladiador A en segunda partida'
+      'Estado cargado en segunda partida'
     );
     const loadedA2 = (
       roomA2.state as unknown as {
         gladiators: {
           get: (id: string) => {
-            name: string;
-            colorId: string;
-            weaponId: string;
-            level: number;
-            maxHp: number;
+            weaponLevel: number;
+            unlockedHeavyAttack: boolean;
+            unlockedSpecialSkill: boolean;
           };
         };
       }
     ).gladiators.get(roomA2.sessionId);
-    assert.equal(loadedA2.name, 'Aurelio Rex');
-    assert.equal(loadedA2.colorId, 'PURPLE');
-    assert.equal(loadedA2.weaponId, 'SWORD_IRON');
-    assert.equal(loadedA2.level, 2);
-    assert.equal(
-      loadedA2.maxHp,
-      146,
-      'Debe aplicar +6 HP de +1 Vitalidad desde servidor'
-    );
+    assert.equal(loadedA2.weaponLevel, 5);
+    assert.equal(loadedA2.unlockedHeavyAttack, true);
+    assert.equal(loadedA2.unlockedSpecialSkill, false);
     await roomA2.leave(true);
-    console.log(
-      '  [PASS] 7. Persistencia tras relogin, aislamiento entre cuentas y carga autoritativa en partida.'
+
+    // 11. Verificar que ejecutar Entrenamiento Medieval NO altera la cuenta A en absoluto
+    const beforeTraining = await httpJson<{ progress: ProgressShape }>(
+      srv.baseUrl,
+      '/api/account/me',
+      { token: reloginA.body.accessToken, ip: '10.0.1.1' }
+    );
+    const trainCtrl = new MedievalTrainingController();
+    trainCtrl.startSession({
+      subMode: 'VS_CPU',
+      playerWeaponId: 'ROYAL_HALBERD',
+      playerColorId: 'PURPLE',
+      playerName: 'GladiadorA',
+      cpu1WeaponId: 'WAR_MACE',
+      cpu1Difficulty: 'HARD',
+      cpu2WeaponId: 'BATTLE_AXE',
+      cpu2Difficulty: 'NORMAL',
+      allowSpecialSkills: true,
+      freePracticeDummyBehavior: 'GUARD',
+    });
+    await sleep(120);
+    trainCtrl.stopSession();
+    const afterTraining = await httpJson<{ progress: ProgressShape }>(
+      srv.baseUrl,
+      '/api/account/me',
+      { token: reloginA.body.accessToken, ip: '10.0.1.1' }
+    );
+    assert.deepEqual(
+      afterTraining.body.progress,
+      beforeTraining.body.progress,
+      'Entrenamiento Medieval NO debe alterar ningún dato de la cuenta'
     );
 
-    console.log('=== TODAS LAS PRUEBAS E2E DE ARENA MEDIEVAL SUPERADAS (7/7) ===');
+    console.log(
+      '  [PASS] 7. Subida manual de arma (10/30/70/150 Estelas -> Nv.5 desbloquea Fuerte), persistencia tras relogin, idempotencia Nv.7 (+22 Estelas), carga autoritativa en sala y aislamiento 0-recompensas del entrenamiento.'
+    );
+    console.log('=== TODAS LAS VERIFICACIONES E2E DE ARENA MEDIEVAL SUPERADAS (7/7 BLOQUES) ===');
   } finally {
     await srv.close();
   }

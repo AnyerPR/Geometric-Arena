@@ -1404,6 +1404,65 @@ export class AccountClientService {
     });
     return { ok: true, message: res.data.message };
   }
+
+  public async upgradeMedievalWeapon(
+    weaponId: MedievalWeaponId
+  ): Promise<
+    AccountActionResult & {
+      readonly newLevel?: number;
+      readonly estelasSpent?: number;
+      readonly unlockedHeavyNow?: boolean;
+      readonly unlockedSpecialNow?: boolean;
+    }
+  > {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para subir de nivel tus armas medievales.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      weaponId: MedievalWeaponId;
+      previousLevel: number;
+      newLevel: number;
+      estelasSpent: number;
+      unlockedHeavyNow: boolean;
+      unlockedSpecialNow: boolean;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/medieval/weapons/upgrade', {
+      method: 'POST',
+      body: { weaponId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      newLevel: res.data.newLevel,
+      estelasSpent: res.data.estelasSpent,
+      unlockedHeavyNow: res.data.unlockedHeavyNow,
+      unlockedSpecialNow: res.data.unlockedSpecialNow,
+      message: res.data.message,
+    };
+  }
 }
 
 export const accountClient = new AccountClientService();

@@ -29,6 +29,7 @@ interface PvpModeSelectorModalProps {
   readonly onStartOnlineCompetitive: () => void;
   readonly onStartCpuTraining: (difficulty: PvpCpuDifficulty) => void;
   readonly onStartMedievalArena?: () => void;
+  readonly onStartMedievalTraining?: () => void;
 }
 
 export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
@@ -39,6 +40,7 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
   onStartOnlineCompetitive,
   onStartCpuTraining,
   onStartMedievalArena,
+  onStartMedievalTraining,
 }) => {
   const [selectedDifficulty, setSelectedDifficulty] =
     useState<PvpCpuDifficulty>(initialDifficulty);
@@ -325,18 +327,15 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
 
                 <div className="flex flex-wrap gap-2 text-[11px] font-mono-tabular">
                   <span className="px-2.5 py-1 rounded-md border border-amber-500/35 bg-black/40 text-amber-200">
-                    Victoria: +{MEDIEVAL_MATCH_REWARDS.WIN.estelas} Estelas · +{MEDIEVAL_MATCH_REWARDS.WIN.baseXp}+ XP
+                    Victoria: +20 a +29 Estelas (según nivel) · +{MEDIEVAL_MATCH_REWARDS.WIN.baseXp}+ XP Gladiador y Arma
                   </span>
                   <span className="px-2.5 py-1 rounded-md border border-stone-600/50 bg-black/35 text-stone-200">
-                    Empate: +{MEDIEVAL_MATCH_REWARDS.DRAW.estelas} Estelas · +{MEDIEVAL_MATCH_REWARDS.DRAW.baseXp}+ XP
-                  </span>
-                  <span className="px-2.5 py-1 rounded-md border border-stone-700/60 bg-black/35 text-stone-300">
-                    Derrota: +{MEDIEVAL_MATCH_REWARDS.LOSS.estelas} Estelas · +{MEDIEVAL_MATCH_REWARDS.LOSS.baseXp}+ XP
+                    Empate / Derrota: 0 Estelas · +XP Gladiador y Arma
                   </span>
                 </div>
               </div>
 
-              <div className="md:w-64 shrink-0">
+              <div className="md:w-64 shrink-0 space-y-2">
                 <SciFiButton
                   size="md"
                   tone="amber"
@@ -347,6 +346,18 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
                   <Swords className="w-4 h-4" />
                   <span>ENTRAR A ARENA MEDIEVAL</span>
                 </SciFiButton>
+                {onStartMedievalTraining && (
+                  <SciFiButton
+                    size="sm"
+                    tone="mint"
+                    onClick={onStartMedievalTraining}
+                    className="w-full"
+                    data-testid="pvp-mode-select-medieval-training-btn"
+                  >
+                    <Bot className="w-4 h-4" />
+                    <span>ENTRENAMIENTO MEDIEVAL</span>
+                  </SciFiButton>
+                )}
               </div>
             </div>
           )}

@@ -12,14 +12,18 @@ import {
 } from 'lucide-react';
 import {
   calculateGladiatorXpForNextLevel,
+  calculateWeaponXpForNextLevel,
+  canWeaponUpgradeNow,
   computeGladiatorDerivedStats,
   createInitialGladiatorProfile,
   GLADIATOR_COLORS,
   getMedievalWeaponSpec,
+  getWeaponMasteryEntry,
   MEDIEVAL_ATTRIBUTE_ORDER,
   MEDIEVAL_ATTRIBUTE_SPECS,
   MEDIEVAL_GLADIATOR_MAX_LEVEL,
   MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE,
+  MEDIEVAL_WEAPON_MAX_LEVEL,
   type GladiatorColorId,
   type MedievalAttributeKey,
 } from '../../shared/config/MedievalArenaConfig';
@@ -74,13 +78,28 @@ export const GladiatorProfilePanel: React.FC<GladiatorProfilePanelProps> = ({
   }, [gladiator.name, gladiator.colorId]);
 
   const weapon = getMedievalWeaponSpec(gladiator.equippedWeaponId);
+  const weaponMastery = getWeaponMasteryEntry(
+    gladiator,
+    gladiator.equippedWeaponId
+  );
+  const weaponXpReq = calculateWeaponXpForNextLevel(weaponMastery.level);
+  const weaponReadyUpgrade = canWeaponUpgradeNow(weaponMastery);
+  const weaponXpPct =
+    weaponMastery.level >= MEDIEVAL_WEAPON_MAX_LEVEL
+      ? 100
+      : Math.min(
+          100,
+          Math.round((weaponMastery.xp / Math.max(1, weaponXpReq)) * 100)
+        );
+
   const derived = useMemo(
     () =>
       computeGladiatorDerivedStats(
         gladiator.attributes,
-        gladiator.equippedWeaponId
+        gladiator.equippedWeaponId,
+        weaponMastery.level
       ),
-    [gladiator.attributes, gladiator.equippedWeaponId]
+    [gladiator.attributes, gladiator.equippedWeaponId, weaponMastery.level]
   );
 
   const xpRequired = calculateGladiatorXpForNextLevel(gladiator.level);
@@ -282,7 +301,8 @@ export const GladiatorProfilePanel: React.FC<GladiatorProfilePanelProps> = ({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-mono-tabular uppercase tracking-wider text-amber-300/85 font-bold">
-                Arma Equipada
+                Arma Equipada · Maestría Nv.{weaponMastery.level}/
+                {MEDIEVAL_WEAPON_MAX_LEVEL}
               </span>
               <span
                 className="px-2 py-0.5 rounded border text-[10px] font-mono-tabular font-bold"
@@ -304,16 +324,37 @@ export const GladiatorProfilePanel: React.FC<GladiatorProfilePanelProps> = ({
                   className="w-11 h-11 object-contain"
                 />
               </div>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <h4 className="text-sm sm:text-base font-extrabold text-amber-100 truncate">
                   {weapon.name}
                 </h4>
                 <p className="text-[11px] font-mono-tabular text-amber-300/80">
                   {weapon.traitLabel}
                 </p>
-                <p className="text-[11px] text-stone-300/80 line-clamp-2 mt-0.5">
-                  {weapon.subtitle}
-                </p>
+                <div className="mt-1 space-y-0.5">
+                  <div className="flex justify-between text-[10px] font-mono-tabular">
+                    <span className="text-sky-200 font-bold">
+                      {weaponMastery.level >= MEDIEVAL_WEAPON_MAX_LEVEL
+                        ? 'Maestría Máxima'
+                        : `XP Arma: ${weaponMastery.xp}/${weaponXpReq}`}
+                    </span>
+                    {weaponReadyUpgrade && (
+                      <span className="text-emerald-300 font-extrabold">
+                        ¡Mejora lista!
+                      </span>
+                    )}
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-stone-950 border border-stone-700 overflow-hidden">
+                    <div
+                      className={`h-full ${
+                        weaponReadyUpgrade
+                          ? 'bg-gradient-to-r from-sky-400 to-amber-300'
+                          : 'bg-sky-500'
+                      }`}
+                      style={{ width: `${Math.max(4, weaponXpPct)}%` }}
+                    />
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -349,7 +390,9 @@ export const GladiatorProfilePanel: React.FC<GladiatorProfilePanelProps> = ({
             >
               <ShoppingBag className="w-3.5 h-3.5" />
               <span>
-                Ir a Tienda Medieval ({gladiator.ownedWeaponIds.length}/7 armas)
+                {weaponReadyUpgrade
+                  ? 'Mejorar Arma en Forja Medieval'
+                  : `Forja y Tienda Medieval (${gladiator.ownedWeaponIds.length}/7 armas)`}
               </span>
             </SciFiButton>
           )}

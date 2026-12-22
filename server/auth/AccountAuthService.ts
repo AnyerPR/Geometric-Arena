@@ -36,13 +36,23 @@ import {
   type PvpPlayerOutcome,
 } from '../../shared/config/PvpConfig';
 import {
+  DEFAULT_MEDIEVAL_WEAPON_ID,
   MEDIEVAL_ATTRIBUTE_ORDER,
   MEDIEVAL_ATTRIBUTE_SPECS,
-  MEDIEVAL_MATCH_REWARDS,
+  MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE,
+  MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_WEAPONS_BY_ID,
+  MEDIEVAL_WEAPON_MAX_LEVEL,
+  addWeaponMasteryXp,
   applyGladiatorXpGain,
+  calculateMedievalMatchEstelasReward,
+  calculateWeaponUpgradeCostEstelas,
+  calculateWeaponXpForNextLevel,
+  canWeaponUpgradeNow,
   computeMedievalMatchXpReward,
+  computeMedievalWeaponXpReward,
+  getWeaponMasteryEntry,
   isValidGladiatorColorId,
   isValidMedievalWeaponId,
   normalizeGladiatorProfile,
@@ -173,6 +183,8 @@ export class AccountAuthService {
   private readonly soloSaveLimiter = new SlidingWindowRateLimiter(12, 60_000);
   private readonly shopActionLimiter = new SlidingWindowRateLimiter(30, 60_000);
   private readonly rankingReadLimiter = new SlidingWindowRateLimiter(40, 60_000);
+  // Anti-farmeo de XP de armas en combates repetidos entre la misma pareja de cuentas (ventana 30 min)
+  private readonly medievalPairHistory = new Map<string, number[]>();
 
   constructor(options?: {
     readonly store?: IAccountPersistenceStore;
@@ -933,7 +945,8 @@ export class AccountAuthService {
       'victoryPoints' in body ||
       'pvp' in body ||
       'gladiator' in body ||
-      'medieval' in body
+      'medieval' in body ||
+      'weaponMastery' in body
     ) {
       throw new AuthServiceError(
         403,
@@ -1052,7 +1065,8 @@ export class AccountAuthService {
       'victoryPoints' in body ||
       'pvp' in body ||
       'gladiator' in body ||
-      'medieval' in body
+      'medieval' in body ||
+      'weaponMastery' in body
     ) {
       throw new AuthServiceError(
         403,
@@ -2101,10 +2115,205 @@ export class AccountAuthService {
   }
 
   /**
+   * Mejora autoritativa de nivel de un arma medieval (Nv. 1 -> Nv. 25):
+   *  - La subida de nivel NUNCA es automática.
+   *  - Exige arma poseída, nivel < 25, XP suficiente acumulada en ESA arma y saldo suficiente de Estelas.
+   *  - Descuenta exactamente `calculateWeaponUpgradeCostEstelas(weaponId, level)` Estelas y
+   *    conserva el excedente de XP acumulada tras restar `calculateWeaponXpForNextLevel(level)`.
+   *  - Desbloquea Ataque Fuerte al alcanzar Nv. 5 y Habilidad Especial al alcanzar Nv. 12.
+   */
+  public async upgradeMedievalWeapon(
+    accountId: string,
+    rawWeaponId: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly weaponId: MedievalWeaponId;
+    readonly previousLevel: number;
+    readonly newLevel: number;
+    readonly estelasSpent: number;
+    readonly unlockedHeavyNow: boolean;
+    readonly unlockedSpecialNow: boolean;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas solicitudes de mejora de armas. Espera unos segundos.'
+      );
+    }
+
+    if (!isValidMedievalWeaponId(rawWeaponId)) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Arma medieval no válida para mejora.'
+      );
+    }
+
+    const weapon = MEDIEVAL_WEAPONS_BY_ID[rawWeaponId];
+    const nowMs = Date.now();
+    let previousLevel = 1;
+    let newLevel = 1;
+    let estelasSpent = 0;
+    let unlockedHeavyNow = false;
+    let unlockedSpecialNow = false;
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const glad = normalizeGladiatorProfile(current.gladiator);
+          const owned =
+            weapon.isStarterFree || glad.ownedWeaponIds.includes(weapon.id);
+          if (!owned) {
+            throw new AuthServiceError(
+              403,
+              'FORBIDDEN',
+              'Debes poseer esta arma antes de subirla de nivel.'
+            );
+          }
+
+          const mastery = getWeaponMasteryEntry(glad, weapon.id);
+          if (mastery.level >= MEDIEVAL_WEAPON_MAX_LEVEL) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `${weapon.name} ya alcanzó el nivel máximo (${MEDIEVAL_WEAPON_MAX_LEVEL}/${MEDIEVAL_WEAPON_MAX_LEVEL}).`
+            );
+          }
+
+          const requiredXp = calculateWeaponXpForNextLevel(mastery.level);
+          if (mastery.xp < requiredXp) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `Experiencia insuficiente con ${weapon.name} (${mastery.xp}/${requiredXp} XP). Combate con esta arma para desbloquear la mejora.`
+            );
+          }
+
+          const costEstelas = calculateWeaponUpgradeCostEstelas(
+            weapon.id,
+            mastery.level
+          );
+          if (current.resources.estelas < costEstelas) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `Estelas insuficientes (${current.resources.estelas}/${costEstelas}). Tu experiencia de arma se conservará hasta que puedas mejorarla.`
+            );
+          }
+
+          previousLevel = mastery.level;
+          newLevel = mastery.level + 1;
+          estelasSpent = costEstelas;
+          unlockedHeavyNow =
+            previousLevel < MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL &&
+            newLevel >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL;
+          unlockedSpecialNow =
+            previousLevel < MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL &&
+            newLevel >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL;
+
+          const remainingXp =
+            newLevel >= MEDIEVAL_WEAPON_MAX_LEVEL
+              ? 0
+              : Math.max(0, mastery.xp - requiredXp);
+
+          const updatedMastery = {
+            ...mastery,
+            level: newLevel,
+            xp: remainingXp,
+            upgradesPurchased: mastery.upgradesPurchased + 1,
+            unlockedHeavyAttack: newLevel >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+            unlockedSpecialSkill: newLevel >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+          };
+
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            resources: {
+              ...current.resources,
+              estelas: current.resources.estelas - costEstelas,
+            },
+            gladiator: {
+              ...glad,
+              weaponMastery: {
+                ...glad.weaponMastery,
+                [weapon.id]: updatedMastery,
+              },
+            },
+          };
+        }
+      );
+
+      let unlockNote = '';
+      if (unlockedHeavyNow) {
+        unlockNote = ` ¡Ataque Fuerte (${weapon.moves.HEAVY.name}) desbloqueado!`;
+      } else if (unlockedSpecialNow) {
+        unlockNote = ` ¡Habilidad Especial (${weapon.moves.SPECIAL.name}) desbloqueada!`;
+      }
+
+      return {
+        ok: true,
+        weaponId: weapon.id,
+        previousLevel,
+        newLevel,
+        estelasSpent,
+        unlockedHeavyNow,
+        unlockedSpecialNow,
+        progress,
+        message: `${weapon.name} mejorada a Nivel ${newLevel} por ${estelasSpent} Estelas.${unlockNote}`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Factor anti-farmeo de XP de armas cuando dos cuentas se enfrentan repetidamente
+   * dentro de una ventana deslizante de 30 minutos.
+   */
+  private resolveAndRecordMedievalPairFactor(
+    accountIdA: string,
+    accountIdB: string | undefined,
+    nowMs: number
+  ): number {
+    if (!accountIdA || !accountIdB || accountIdA === accountIdB) {
+      return 1;
+    }
+    const pairKey =
+      accountIdA < accountIdB
+        ? `${accountIdA}::${accountIdB}`
+        : `${accountIdB}::${accountIdA}`;
+    const windowMs = 30 * 60 * 1000;
+    const prev = this.medievalPairHistory.get(pairKey) ?? [];
+    const recent = prev.filter((ts) => nowMs - ts <= windowMs);
+    // Cada partida liquida para ambos jugadores (2 llamadas con timestamps cercanos);
+    // contamos encuentros agrupados (> 1500 ms de diferencia entre partidas).
+    let recentMatchCount = 0;
+    let lastCountedTs = 0;
+    for (const ts of recent) {
+      if (ts - lastCountedTs > 1500) {
+        recentMatchCount += 1;
+        lastCountedTs = ts;
+      }
+    }
+    recent.push(nowMs);
+    this.medievalPairHistory.set(pairKey, recent.slice(-24));
+
+    if (recentMatchCount < 3) return 1.0;
+    if (recentMatchCount === 3) return 0.5;
+    return 0.15;
+  }
+
+  /**
    * Liquida de forma autoritativa, atómica e idempotente una partida de ARENA MEDIEVAL:
-   *  - Otorga Estelas en `resources.estelas`.
+   *  - Otorga Estelas EXCLUSIVAMENTE en victoria con la fórmula oficial
+   *    `20 + floor((nivelDelGladiadorAlInicio - 1) / 3)` (0 en derrota o empate).
    *  - Otorga XP exclusiva del gladiador, sube niveles y suma +1 punto de atributo por nivel.
-   *  - Actualiza estadísticas exclusivas del gladiador sin alterar PVP espacial ni tanques.
+   *  - Otorga XP individual al arma usada (validando participación real y anti-farmeo),
+   *    SIN subir nunca de nivel el arma automáticamente.
    *  - Deduplica mediante `medieval:<matchId>` en `appliedRewardIds`.
    */
   public async recordMedievalMatchRewardOnce(
@@ -2114,11 +2323,24 @@ export class AccountAuthService {
       readonly outcome: MedievalMatchOutcome;
       readonly kills: number;
       readonly deaths: number;
+      readonly gladiatorLevelAtStart?: number;
+      readonly weaponId?: MedievalWeaponId;
+      readonly hitsLanded?: number;
+      readonly blocksLanded?: number;
+      readonly damageDealt?: number;
+      readonly matchDurationMs?: number;
+      readonly reason?: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT';
+      readonly opponentAccountId?: string;
     }
   ): Promise<{
     readonly applied: boolean;
     readonly estelasGranted: number;
     readonly xpGranted: number;
+    readonly weaponId: MedievalWeaponId;
+    readonly weaponLevel: number;
+    readonly weaponXpGranted: number;
+    readonly weaponCanUpgradeNow: boolean;
+    readonly gladiatorLevelAtStart: number;
     readonly levelsGained: number;
     readonly pointsGained: number;
     readonly newLevel: number;
@@ -2135,33 +2357,100 @@ export class AccountAuthService {
       );
     }
 
-    const rewardSpec = MEDIEVAL_MATCH_REWARDS[stats.outcome];
     const safeKills = clampNonNegativeInt(stats.kills, 500);
     const safeDeaths = clampNonNegativeInt(stats.deaths, 500);
+    const safeHits = clampNonNegativeInt(
+      stats.hitsLanded ?? (safeKills > 0 ? safeKills * 3 : 0),
+      5000
+    );
+    const safeBlocks = clampNonNegativeInt(stats.blocksLanded ?? 0, 5000);
+    const safeDamage = clampNonNegativeInt(
+      stats.damageDealt ?? (safeKills > 0 ? safeKills * 100 : safeHits * 25),
+      100_000
+    );
+    const safeDurationMs = clampNonNegativeInt(
+      stats.matchDurationMs ?? 30_000,
+      3_600_000
+    );
+    const safeReason = stats.reason ?? 'TARGET_KILLS_REACHED';
     const xpReward = computeMedievalMatchXpReward(stats.outcome, safeKills);
     const rewardId = `medieval:${cleanMatchId}`;
+    const repeatFactor = this.resolveAndRecordMedievalPairFactor(
+      accountId,
+      stats.opponentAccountId,
+      Date.now()
+    );
+
+    const weaponXpReward = computeMedievalWeaponXpReward({
+      outcome: stats.outcome,
+      kills: safeKills,
+      hitsLanded: safeHits,
+      blocksLanded: safeBlocks,
+      damageDealt: safeDamage,
+      matchDurationMs: safeDurationMs,
+      reason: safeReason,
+      repeatOpponentFactor: repeatFactor,
+    });
 
     let levelsGained = 0;
     let pointsGained = 0;
+    let resolvedEstelasGranted = 0;
+    let resolvedStartLevel = 1;
+    let resolvedWeaponId: MedievalWeaponId = DEFAULT_MEDIEVAL_WEAPON_ID;
+    let resolvedWeaponXpGranted = 0;
 
     const res = await this.applyAuthoritativeRewardOnce(
       accountId,
       rewardId,
       (current) => {
         const glad = normalizeGladiatorProfile(current.gladiator);
+        // Usar el nivel real del gladiador al inicio de la partida (nunca mayor que el nivel actual guardado)
+        resolvedStartLevel =
+          typeof stats.gladiatorLevelAtStart === 'number' &&
+          Number.isFinite(stats.gladiatorLevelAtStart)
+            ? Math.max(1, Math.min(glad.level, Math.floor(stats.gladiatorLevelAtStart)))
+            : glad.level;
+
+        resolvedEstelasGranted = calculateMedievalMatchEstelasReward(
+          stats.outcome,
+          resolvedStartLevel
+        );
+
+        const chosenWeapon: MedievalWeaponId =
+          stats.weaponId &&
+          isValidMedievalWeaponId(stats.weaponId) &&
+          (MEDIEVAL_WEAPONS_BY_ID[stats.weaponId].isStarterFree ||
+            glad.ownedWeaponIds.includes(stats.weaponId))
+            ? stats.weaponId
+            : glad.equippedWeaponId;
+        resolvedWeaponId = chosenWeapon;
+        resolvedWeaponXpGranted = weaponXpReward;
+
         const leveled = applyGladiatorXpGain(glad, xpReward);
         levelsGained = leveled.levelsGained;
         pointsGained = leveled.pointsGained;
+
+        const prevMastery = getWeaponMasteryEntry(leveled.profile, chosenWeapon);
+        const nextMastery = addWeaponMasteryXp(
+          prevMastery,
+          weaponXpReward,
+          safeKills,
+          1
+        );
 
         return {
           ...current,
           lastSavedSource: 'MEDIEVAL_MATCH',
           resources: {
             ...current.resources,
-            estelas: current.resources.estelas + rewardSpec.estelas,
+            estelas: current.resources.estelas + resolvedEstelasGranted,
           },
           gladiator: {
             ...leveled.profile,
+            weaponMastery: {
+              ...leveled.profile.weaponMastery,
+              [chosenWeapon]: nextMastery,
+            },
             wins: leveled.profile.wins + (stats.outcome === 'WIN' ? 1 : 0),
             losses: leveled.profile.losses + (stats.outcome === 'LOSS' ? 1 : 0),
             draws: leveled.profile.draws + (stats.outcome === 'DRAW' ? 1 : 0),
@@ -2174,12 +2463,30 @@ export class AccountAuthService {
     );
 
     const finalGlad = normalizeGladiatorProfile(res.progress.gladiator);
+    if (!res.applied) {
+      resolvedStartLevel =
+        typeof stats.gladiatorLevelAtStart === 'number' &&
+        Number.isFinite(stats.gladiatorLevelAtStart)
+          ? Math.max(1, Math.min(finalGlad.level, Math.floor(stats.gladiatorLevelAtStart)))
+          : finalGlad.level;
+      resolvedWeaponId =
+        stats.weaponId && isValidMedievalWeaponId(stats.weaponId)
+          ? stats.weaponId
+          : finalGlad.equippedWeaponId;
+    }
+
+    const finalWeaponMastery = getWeaponMasteryEntry(finalGlad, resolvedWeaponId);
     return {
       applied: res.applied,
-      estelasGranted: rewardSpec.estelas,
-      xpGranted: xpReward,
-      levelsGained,
-      pointsGained,
+      estelasGranted: res.applied ? resolvedEstelasGranted : 0,
+      xpGranted: res.applied ? xpReward : 0,
+      weaponId: resolvedWeaponId,
+      weaponLevel: finalWeaponMastery.level,
+      weaponXpGranted: res.applied ? resolvedWeaponXpGranted : 0,
+      weaponCanUpgradeNow: canWeaponUpgradeNow(finalWeaponMastery),
+      gladiatorLevelAtStart: resolvedStartLevel,
+      levelsGained: res.applied ? levelsGained : 0,
+      pointsGained: res.applied ? pointsGained : 0,
       newLevel: finalGlad.level,
       availableAttributePoints: finalGlad.availableAttributePoints,
       totalEstelas: res.progress.resources.estelas,
