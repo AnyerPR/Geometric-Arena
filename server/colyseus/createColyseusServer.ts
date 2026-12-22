@@ -3,8 +3,10 @@ import { Server } from 'colyseus';
 import { WebSocketTransport } from '@colyseus/ws-transport';
 import { ARENA_ROOM_NAME } from '../../shared/protocol/GameProtocol';
 import { PVP_ROOM_NAME } from '../../shared/config/PvpConfig';
+import { MEDIEVAL_ROOM_NAME } from '../../shared/config/MedievalArenaConfig';
 import { ArenaRoom } from '../rooms/ArenaRoom';
 import { PvpArenaRoom } from '../rooms/PvpArenaRoom';
+import { MedievalArenaRoom } from '../rooms/MedievalArenaRoom';
 
 export interface CreateColyseusServerOptions {
   readonly httpServer: http.Server;
@@ -19,8 +21,8 @@ export interface ColyseusServerBundle {
 
 /**
  * Inicializa el servidor Colyseus con transporte WebSocket compartido sobre el
- * servidor HTTP y registra la sala cooperativa privada `arena_coop`
- * y la sala competitiva 1 vs 1 `pvp_1v1`.
+ * servidor HTTP y registra la sala cooperativa privada `arena_coop`,
+ * la sala competitiva 1 vs 1 `pvp_1v1` y la sala `medieval_arena_pvp`.
  */
 export function createColyseusServer(
   options: CreateColyseusServerOptions
@@ -45,6 +47,7 @@ export function createColyseusServer(
 
   gameServer.define(ARENA_ROOM_NAME, ArenaRoom);
   gameServer.define(PVP_ROOM_NAME, PvpArenaRoom);
+  gameServer.define(MEDIEVAL_ROOM_NAME, MedievalArenaRoom);
 
   return {
     gameServer,

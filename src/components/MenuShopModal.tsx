@@ -23,23 +23,28 @@ import {
   SciFiHeaderStrip,
   SciFiPanel,
 } from './SciFiUiKit';
+import { MedievalWeaponShopPanel } from './MedievalWeaponShopPanel';
 import { TankPreviewSvg } from './TankPreviewSvg';
+
+export type MenuShopTabId = CosmeticShopCategory | 'MEDIEVAL';
 
 interface MenuShopModalProps {
   readonly isOpen: boolean;
+  readonly initialTab?: MenuShopTabId;
   readonly onClose: () => void;
   readonly accountSnapshot: AccountClientSnapshot;
   readonly onOpenProfile?: () => void;
 }
 
 const SHOP_TABS: readonly {
-  readonly id: CosmeticShopCategory;
+  readonly id: MenuShopTabId;
   readonly label: string;
 }[] = [
   { id: 'SKIN', label: 'Skins de Nave' },
   { id: 'TRAIL', label: 'Estelas Láser' },
   { id: 'TITLE', label: 'Títulos' },
   { id: 'BADGE', label: 'Emblemas' },
+  { id: 'MEDIEVAL', label: 'Tienda Medieval' },
 ];
 
 const PREVIEW_HULL_IDS = [
@@ -58,12 +63,13 @@ const RARITY_STYLES: Readonly<Record<CosmeticShopItemSpec['rarity'], string>> = 
 
 export const MenuShopModal: React.FC<MenuShopModalProps> = ({
   isOpen,
+  initialTab = 'SKIN',
   onClose,
   accountSnapshot,
   onOpenProfile,
 }) => {
   const [activeCategory, setActiveCategory] =
-    useState<CosmeticShopCategory>('SKIN');
+    useState<MenuShopTabId>(initialTab);
   const [cosmetics, setCosmetics] = useState<EquippedCosmeticsSnapshot>(() =>
     playerCosmeticStore.getEquippedSnapshot()
   );
@@ -84,6 +90,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    setActiveCategory(initialTab);
     setFeedback(null);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -93,10 +100,15 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, initialTab, onClose]);
 
   const itemsInCategory = useMemo(
-    () => COSMETIC_SHOP_CATALOG.filter((item) => item.category === activeCategory),
+    () =>
+      activeCategory === 'MEDIEVAL'
+        ? []
+        : COSMETIC_SHOP_CATALOG.filter(
+            (item) => item.category === activeCategory
+          ),
     [activeCategory]
   );
 
@@ -243,12 +255,15 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                     tone={active ? 'amber' : 'mint'}
                     active={active}
                     className="shrink-0"
+                    data-testid={`shop-tab-${tab.id}`}
                     onClick={() => {
                       setActiveCategory(tab.id);
-                      const first = COSMETIC_SHOP_CATALOG.find(
-                        (i) => i.category === tab.id
-                      );
-                      if (first) setSelectedItemId(first.id);
+                      if (tab.id !== 'MEDIEVAL') {
+                        const first = COSMETIC_SHOP_CATALOG.find(
+                          (i) => i.category === tab.id
+                        );
+                        if (first) setSelectedItemId(first.id);
+                      }
                     }}
                   >
                     <span>{tab.label}</span>
@@ -274,6 +289,12 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
             </span>
           </div>
 
+          {activeCategory === 'MEDIEVAL' ? (
+            <MedievalWeaponShopPanel
+              accountSnapshot={accountSnapshot}
+              estelasBalance={cosmetics.estelas}
+            />
+          ) : (
           <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-12">
             {/* Panel de vista previa en vivo */}
             <aside className="lg:col-span-4 p-3 sm:p-5 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031115]/90 flex flex-col justify-between gap-2.5 sm:gap-4 shrink-0 lg:overflow-y-auto scifi-scroll">
@@ -549,6 +570,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
             </div>
           </div>
           </div>
+          )}
         </div>
       </SciFiPanel>
     </div>

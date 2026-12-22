@@ -366,4 +366,84 @@ export function registerAccountRoutes(
       handleRouteError(res, err);
     }
   });
+
+  // ============================================================================
+  // RUTAS DE ARENA MEDIEVAL (GLADIADOR PERSONAL, ATRIBUTOS Y TIENDA MEDIEVAL)
+  // ============================================================================
+
+  app.patch('/api/medieval/gladiator/customize', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.customizeGladiator(ctx.account.accountId, {
+        name: body.name,
+        colorId: body.colorId,
+      });
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/medieval/gladiator/allocate', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.allocateGladiatorAttribute(
+        ctx.account.accountId,
+        body.attribute
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/medieval/shop/purchase', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.purchaseMedievalWeapon(
+        ctx.account.accountId,
+        body.weaponId
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/medieval/shop/equip', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.equipMedievalWeapon(
+        ctx.account.accountId,
+        body.weaponId
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
 }

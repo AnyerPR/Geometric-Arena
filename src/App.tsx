@@ -46,7 +46,12 @@ import { AegisStationTerminalsModal } from './components/AegisStationTerminalsMo
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { HudLayoutEditorModal } from './components/HudLayoutEditorModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
-import { MenuShopModal } from './components/MenuShopModal';
+import { MedievalMatchOverlay } from './components/MedievalMatchOverlay';
+import {
+  MenuShopModal,
+  type MenuShopTabId,
+} from './components/MenuShopModal';
+import { MobileMedievalTouchControls } from './components/MobileMedievalTouchControls';
 import {
   MobilePvpTouchControls,
 } from './components/MobilePvpTouchControls';
@@ -56,7 +61,10 @@ import {
 } from './components/MobileTouchControls';
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
-import { ProfileModal } from './components/ProfileModal';
+import {
+  ProfileModal,
+  type ProfileModalTab,
+} from './components/ProfileModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PvpCameraSettingsControl } from './components/PvpCameraSettingsControl';
 import { PvpMatchOverlay } from './components/PvpMatchOverlay';
@@ -149,6 +157,7 @@ import {
   type OnlineArenaExtraState,
 } from './game/scenes/OnlineArenaScene';
 import { PvpArenaScene } from './game/scenes/PvpArenaScene';
+import { MedievalArenaScene } from './game/scenes/MedievalArenaScene';
 import { computeStationMinimapRectPercents } from './game/world/SpaceStationRenderer';
 import {
   createInitialStationSystemsSnapshot,
@@ -159,6 +168,10 @@ import {
   pvpClientService,
   type PvpSessionSnapshot,
 } from './network/PvpClientService';
+import {
+  medievalPvpClientService,
+  type MedievalSessionSnapshot,
+} from './network/MedievalPvpClientService';
 import {
   localPvpTrainingService,
   type PvpTrainingSessionSnapshot,
@@ -783,6 +796,7 @@ export default function App() {
   const sceneRef = useRef<ArenaScene | null>(null);
   const onlineSceneRef = useRef<OnlineArenaScene | null>(null);
   const pvpSceneRef = useRef<PvpArenaScene | null>(null);
+  const medievalSceneRef = useRef<MedievalArenaScene | null>(null);
   const wasInOnlineGameRef = useRef<boolean>(false);
   const [isInMainMenu, setIsInMainMenu] = useState<boolean>(true);
   const [showReturnToMainMenuConfirm, setShowReturnToMainMenuConfirm] =
@@ -791,8 +805,12 @@ export default function App() {
   const [showOnlineModal, setShowOnlineModal] = useState<boolean>(false);
   const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
   const [showMenuShopModal, setShowMenuShopModal] = useState<boolean>(false);
+  const [menuShopInitialTab, setMenuShopInitialTab] =
+    useState<MenuShopTabId>('SKIN');
   const [showRankingModal, setShowRankingModal] = useState<boolean>(false);
   const [showProfileModal, setShowProfileModal] = useState<boolean>(false);
+  const [profileInitialTab, setProfileInitialTab] =
+    useState<ProfileModalTab>('PILOT');
   const [accountSnapshot, setAccountSnapshot] =
     useState<AccountClientSnapshot>(() => accountClient.getSnapshot());
   const localProfileStatsTrackerRef = useRef<{
@@ -827,13 +845,17 @@ export default function App() {
   const [pvpSession, setPvpSession] = useState<PvpSessionSnapshot>(() =>
     pvpClientService.getSnapshot()
   );
+  const [medievalSession, setMedievalSession] =
+    useState<MedievalSessionSnapshot>(() =>
+      medievalPvpClientService.getSnapshot()
+    );
   const [pvpTrainingSession, setPvpTrainingSession] =
     useState<PvpTrainingSessionSnapshot>(() =>
       localPvpTrainingService.getSnapshot()
     );
   const [showPvpModeModal, setShowPvpModeModal] = useState<boolean>(false);
   const [pvpModalInitialTab, setPvpModalInitialTab] = useState<
-    'ONLINE' | 'CPU_TRAINING'
+    'ONLINE' | 'CPU_TRAINING' | 'MEDIEVAL'
   >('CPU_TRAINING');
   const [selectedCpuDifficulty, setSelectedCpuDifficulty] =
     useState<PvpCpuDifficulty>('BEGINNER');
@@ -1123,6 +1145,8 @@ export default function App() {
     if (isInMainMenu) {
       sceneRef.current = null;
       onlineSceneRef.current = null;
+      pvpSceneRef.current = null;
+      medievalSceneRef.current = null;
       return;
     }
 
@@ -1146,11 +1170,28 @@ export default function App() {
       onCloseEvolutionTree: () => setShowEvolutionTree(false),
     };
 
+    if (sessionMode === 'ONLINE_MEDIEVAL_PVP') {
+      const medievalScene = new MedievalArenaScene();
+      medievalSceneRef.current = medievalScene;
+      pvpSceneRef.current = null;
+      onlineSceneRef.current = null;
+      sceneRef.current = null;
+
+      const config = createPhaserGameConfig(container, [medievalScene]);
+      const game = new Phaser.Game(config);
+
+      return () => {
+        medievalSceneRef.current = null;
+        game.destroy(true);
+      };
+    }
+
     if (sessionMode === 'ONLINE_PVP' || sessionMode === 'PVP_CPU_TRAINING') {
       const pvpScene = new PvpArenaScene(
         sessionMode === 'PVP_CPU_TRAINING' ? 'CPU_TRAINING' : 'ONLINE'
       );
       pvpSceneRef.current = pvpScene;
+      medievalSceneRef.current = null;
       onlineSceneRef.current = null;
       sceneRef.current = null;
 
@@ -1174,6 +1215,7 @@ export default function App() {
       onlineSceneRef.current = onlineScene;
       sceneRef.current = null;
       pvpSceneRef.current = null;
+      medievalSceneRef.current = null;
 
       const config = createPhaserGameConfig(container, [onlineScene]);
       const game = new Phaser.Game(config);
@@ -1192,6 +1234,7 @@ export default function App() {
     sceneRef.current = arenaScene;
     onlineSceneRef.current = null;
     pvpSceneRef.current = null;
+    medievalSceneRef.current = null;
 
     const config = createPhaserGameConfig(container, [arenaScene]);
     const game = new Phaser.Game(config);
@@ -1209,6 +1252,13 @@ export default function App() {
     });
   }, []);
 
+  // Suscripción al servicio independiente de Arena Medieval 1 vs 1
+  useEffect(() => {
+    return medievalPvpClientService.subscribe((next) => {
+      setMedievalSession(next);
+    });
+  }, []);
+
   // Suscripción al servicio 100% local de Entrenamiento CPU 1 vs 1
   useEffect(() => {
     return localPvpTrainingService.subscribe((next) => {
@@ -1216,11 +1266,12 @@ export default function App() {
     });
   }, []);
 
-  // Sincronizar estado de silencio de audio tanto en modo OFFLINE, ONLINE_COOP, ONLINE_PVP, PVP_CPU_TRAINING como en la UI global
+  // Sincronizar estado de silencio de audio en todos los modos y en la UI global
   useEffect(() => {
     sceneRef.current?.setAudioMuted(isAudioMuted);
     onlineSceneRef.current?.setAudioMuted(isAudioMuted);
     pvpSceneRef.current?.setAudioMuted(isAudioMuted);
+    medievalSceneRef.current?.setAudioMuted(isAudioMuted);
     uiAudioController.setMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode, isInMainMenu]);
 
@@ -1234,9 +1285,17 @@ export default function App() {
     const shouldPlayMenuMusic =
       isInMainMenu ||
       (sessionMode === 'ONLINE_COOP' && onlineSession.phase === 'WAITING') ||
-      (sessionMode === 'ONLINE_PVP' && pvpSession.phase === 'MATCHMAKING');
+      (sessionMode === 'ONLINE_PVP' && pvpSession.phase === 'MATCHMAKING') ||
+      (sessionMode === 'ONLINE_MEDIEVAL_PVP' &&
+        medievalSession.phase === 'MATCHMAKING');
     uiAudioController.setMenuMusicActive(shouldPlayMenuMusic);
-  }, [isInMainMenu, sessionMode, onlineSession.phase, pvpSession.phase]);
+  }, [
+    isInMainMenu,
+    sessionMode,
+    onlineSession.phase,
+    pvpSession.phase,
+    medievalSession.phase,
+  ]);
 
   // Sincronizar cosméticos y saldo de Estelas con la cuenta autenticada (o modo local)
   useEffect(() => {
@@ -1756,6 +1815,9 @@ export default function App() {
 
   const handleSelectOnlinePvpFromMainMenu = useCallback(async () => {
     localPvpTrainingService.stopTrainingMatch();
+    if (medievalPvpClientService.getActiveRoom()) {
+      await medievalPvpClientService.leaveMatch();
+    }
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
       await onlineRoomService.leaveRoom();
     } else {
@@ -1790,6 +1852,9 @@ export default function App() {
       // Garantizar desconexión de cualquier sala online previa (cero conexión en práctica CPU)
       if (pvpClientService.getActiveRoom()) {
         await pvpClientService.leaveMatch();
+      }
+      if (medievalPvpClientService.getActiveRoom()) {
+        await medievalPvpClientService.leaveMatch();
       }
       if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
         await onlineRoomService.leaveRoom();
@@ -1873,6 +1938,60 @@ export default function App() {
     setShowReturnToMainMenuConfirm(false);
     setSessionMode('OFFLINE');
     setIsInMainMenu(true);
+  }, []);
+
+  const handleSelectMedievalArenaFromMainMenu = useCallback(async () => {
+    localPvpTrainingService.stopTrainingMatch();
+    if (pvpClientService.getActiveRoom()) {
+      await pvpClientService.leaveMatch();
+    }
+    if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
+      await onlineRoomService.leaveRoom();
+    } else {
+      onlineRoomService.clearFeedback();
+    }
+    setShowPvpModeModal(false);
+    setShowOnlineModal(false);
+    setShowReturnToMainMenuConfirm(false);
+    setShowOnlineSquadPanel(false);
+    setShowEvolutionTree(false);
+    setShowMobileMenu(false);
+    setShowArchitecturePanel(false);
+    setSessionMode('ONLINE_MEDIEVAL_PVP');
+    setIsInMainMenu(false);
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && typeof activeEl.blur === 'function') {
+        activeEl.blur();
+      }
+    }
+    void medievalPvpClientService.findMatch();
+  }, []);
+
+  const handleFindAnotherMedievalMatch = useCallback(() => {
+    void medievalPvpClientService.findMatch();
+  }, []);
+
+  const handleLeaveMedievalToMainMenu = useCallback(async () => {
+    await medievalPvpClientService.leaveMatch();
+    if (accountClient.getSnapshot().isAuthenticated) {
+      void accountClient.refreshProfile();
+    }
+    setShowReturnToMainMenuConfirm(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
+  }, []);
+
+  const handleOpenGladiatorProfileFromMedieval = useCallback(async () => {
+    await medievalPvpClientService.leaveMatch();
+    if (accountClient.getSnapshot().isAuthenticated) {
+      void accountClient.refreshProfile();
+    }
+    setShowReturnToMainMenuConfirm(false);
+    setSessionMode('OFFLINE');
+    setIsInMainMenu(true);
+    setProfileInitialTab('GLADIATOR');
+    setShowProfileModal(true);
   }, []);
 
   const handleRequestReturnToMainMenu = useCallback(() => {
@@ -2038,6 +2157,25 @@ export default function App() {
     },
     [sessionMode]
   );
+
+  const handleMedievalTouchMove = useCallback((x: number, y: number) => {
+    medievalSceneRef.current?.setTouchMove(x, y);
+  }, []);
+
+  const handleMedievalTouchAimAndAttack = useCallback(
+    (x: number, y: number, attacking: boolean) => {
+      medievalSceneRef.current?.setTouchAimAndAttack(x, y, attacking);
+    },
+    []
+  );
+
+  const handleMedievalTouchAttack = useCallback(() => {
+    medievalSceneRef.current?.triggerTouchAttack();
+  }, []);
+
+  const handleMedievalTouchBlock = useCallback((blocking: boolean) => {
+    medievalSceneRef.current?.setTouchBlock(blocking);
+  }, []);
 
   const handlePilotCombatAction = useCallback(
     (action: PilotCombatActionKind, targetSlot?: PilotWeaponSlotId) => {
@@ -2671,6 +2809,7 @@ export default function App() {
           onSelectOnlineCoop={handleSelectOnlineCoopFromMainMenu}
           onSelectOnlinePvp={() => void handleSelectOnlinePvpFromMainMenu()}
           onSelectPvpCpuTraining={handleOpenPvpCpuModalFromMainMenu}
+          onSelectMedievalArena={() => void handleSelectMedievalArenaFromMainMenu()}
           isAudioMuted={isAudioMuted}
           onToggleAudioMute={handleToggleAudioMute}
           onOpenControlsGuide={() => setShowControlsGuide(true)}
@@ -2679,10 +2818,51 @@ export default function App() {
           isGamepadConnected={inputDevice.connected}
           accountSnapshot={accountSnapshot}
           onOpenAccountModal={() => setShowAccountModal(true)}
-          onOpenMenuShop={() => setShowMenuShopModal(true)}
+          onOpenMenuShop={() => {
+            setMenuShopInitialTab('SKIN');
+            setShowMenuShopModal(true);
+          }}
           onOpenRanking={() => setShowRankingModal(true)}
-          onOpenProfile={() => setShowProfileModal(true)}
+          onOpenProfile={() => {
+            setProfileInitialTab('PILOT');
+            setShowProfileModal(true);
+          }}
         />
+      )}
+
+      {/* Modo independiente ARENA MEDIEVAL 1 vs 1 (Gladiadores Online) */}
+      {!isInMainMenu && sessionMode === 'ONLINE_MEDIEVAL_PVP' && (
+        <>
+          <MedievalMatchOverlay
+            snapshot={medievalSession}
+            isTouchDevice={isTouchDevice}
+            isShortLandscape={deviceProfile.isShortLandscape}
+            isAudioMuted={isAudioMuted}
+            onToggleAudioMuted={handleToggleAudioMute}
+            onOpenHudEditor={() => setShowHudEditor(true)}
+            onPlayAgain={handleFindAnotherMedievalMatch}
+            onOpenGladiatorProfile={() =>
+              void handleOpenGladiatorProfileFromMedieval()
+            }
+            onLeaveMatch={() => void handleLeaveMedievalToMainMenu()}
+          />
+          <MobileMedievalTouchControls
+            visible={
+              isTouchControlsVisible && medievalSession.phase === 'IN_GAME'
+            }
+            localGladiator={
+              medievalSession.gladiators.find(
+                (g) => g.sessionId === medievalSession.localSessionId
+              ) ?? null
+            }
+            isShortLandscape={deviceProfile.isShortLandscape}
+            isVeryNarrow={deviceProfile.isVeryNarrow}
+            onMoveChange={handleMedievalTouchMove}
+            onAimChange={handleMedievalTouchAimAndAttack}
+            onQuickAttack={handleMedievalTouchAttack}
+            onBlockChange={handleMedievalTouchBlock}
+          />
+        </>
       )}
 
       {/* Modo independiente ONLINE PVP 1 vs 1 (Competitivo) */}
@@ -2774,7 +2954,8 @@ export default function App() {
 
       {!isInMainMenu &&
         sessionMode !== 'ONLINE_PVP' &&
-        sessionMode !== 'PVP_CPU_TRAINING' && (
+        sessionMode !== 'PVP_CPU_TRAINING' &&
+        sessionMode !== 'ONLINE_MEDIEVAL_PVP' && (
         <>
           {/* Barra Superior sci-fi unificada para OFFLINE y ONLINE_COOP */}
           <header className="pointer-events-auto fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-1.5 sm:gap-4 px-2 sm:px-4 py-1.5 sm:py-2 bg-[#041114]/92 backdrop-blur-md border-b border-teal-500/35 shadow-[0_6px_22px_rgba(0,0,0,0.45)]">
@@ -7423,7 +7604,7 @@ export default function App() {
         onOpenAccountModal={() => setShowAccountModal(true)}
       />
 
-      {/* Modal de selección de modalidad ONLINE PVP (Competitivo vs Entrenamiento CPU) */}
+      {/* Modal de selección de modalidad ONLINE PVP (Competitivo vs Entrenamiento CPU vs Arena Medieval) */}
       <PvpModeSelectorModal
         isOpen={showPvpModeModal}
         initialTab={pvpModalInitialTab}
@@ -7431,6 +7612,7 @@ export default function App() {
         onClose={() => setShowPvpModeModal(false)}
         onStartOnlineCompetitive={() => void handleSelectOnlinePvpFromMainMenu()}
         onStartCpuTraining={(diff) => void handleStartPvpCpuTraining(diff)}
+        onStartMedievalArena={() => void handleSelectMedievalArenaFromMainMenu()}
       />
 
       {/* Modal de Cuenta Propia, Perfil y Guardado Permanente (Etapa 6) */}
@@ -7440,13 +7622,17 @@ export default function App() {
         onClose={() => setShowAccountModal(false)}
       />
 
-      {/* Tienda del Menú: Skins, Estelas Láser, Títulos y Emblemas (Online y Offline) */}
+      {/* Tienda del Menú: Skins, Estelas Láser, Títulos, Emblemas y Tienda Medieval */}
       <MenuShopModal
         isOpen={showMenuShopModal}
+        initialTab={menuShopInitialTab}
         onClose={() => setShowMenuShopModal(false)}
         accountSnapshot={accountSnapshot}
         onOpenProfile={() => {
           setShowMenuShopModal(false);
+          setProfileInitialTab(
+            menuShopInitialTab === 'MEDIEVAL' ? 'GLADIATOR' : 'PILOT'
+          );
           setShowProfileModal(true);
         }}
       />
@@ -7462,17 +7648,25 @@ export default function App() {
         }}
         onOpenProfile={() => {
           setShowRankingModal(false);
+          setProfileInitialTab('PILOT');
           setShowProfileModal(true);
         }}
       />
 
-      {/* Perfil del Piloto: Logros, Nivel y Posición de Ranking */}
+      {/* Perfil del Piloto y Gladiador Medieval: Logros, Nivel, Atributos y Ranking */}
       <ProfileModal
         isOpen={showProfileModal}
+        initialTab={profileInitialTab}
         onClose={() => setShowProfileModal(false)}
         accountSnapshot={accountSnapshot}
         onOpenShop={() => {
           setShowProfileModal(false);
+          setMenuShopInitialTab('SKIN');
+          setShowMenuShopModal(true);
+        }}
+        onOpenMedievalShop={() => {
+          setShowProfileModal(false);
+          setMenuShopInitialTab('MEDIEVAL');
           setShowMenuShopModal(true);
         }}
         onOpenRanking={() => {

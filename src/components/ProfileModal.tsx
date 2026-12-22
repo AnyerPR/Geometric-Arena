@@ -21,13 +21,18 @@ import {
   SciFiHeaderStrip,
   SciFiPanel,
 } from './SciFiUiKit';
+import { GladiatorProfilePanel } from './GladiatorProfilePanel';
 import { TankPreviewSvg } from './TankPreviewSvg';
+
+export type ProfileModalTab = 'PILOT' | 'GLADIATOR';
 
 interface ProfileModalProps {
   readonly isOpen: boolean;
+  readonly initialTab?: ProfileModalTab;
   readonly onClose: () => void;
   readonly accountSnapshot: AccountClientSnapshot;
   readonly onOpenShop: () => void;
+  readonly onOpenMedievalShop?: () => void;
   readonly onOpenRanking: () => void;
   readonly onOpenAccountModal?: () => void;
 }
@@ -36,12 +41,15 @@ type AchievementFilter = 'ALL' | 'UNLOCKED' | 'PENDING';
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
   isOpen,
+  initialTab = 'PILOT',
   onClose,
   accountSnapshot,
   onOpenShop,
+  onOpenMedievalShop,
   onOpenRanking,
   onOpenAccountModal,
 }) => {
+  const [activeTab, setActiveTab] = useState<ProfileModalTab>(initialTab);
   const [cosmetics, setCosmetics] = useState<EquippedCosmeticsSnapshot>(() =>
     playerCosmeticStore.getEquippedSnapshot()
   );
@@ -61,6 +69,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    setActiveTab(initialTab);
     setFeedback(null);
     let cancelled = false;
     if (accountSnapshot.isAuthenticated) {
@@ -88,7 +97,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       cancelled = true;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen, accountSnapshot.isAuthenticated, accountSnapshot.progress, onClose]);
+  }, [isOpen, initialTab, accountSnapshot.isAuthenticated, accountSnapshot.progress, onClose]);
 
   const metrics = useMemo(
     () => playerCosmeticStore.getActiveMetrics(),
@@ -231,13 +240,55 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           </div>
         </SciFiHeaderStrip>
 
+        {/* Selector de pestañas: Piloto Espacial vs Gladiador Medieval */}
+        <div
+          className="shrink-0 flex items-center gap-1.5 px-3 sm:px-6 py-2 border-b border-teal-500/20 bg-[#031014]/85"
+          role="tablist"
+        >
+          <SciFiButton
+            role="tab"
+            aria-selected={activeTab === 'PILOT'}
+            size="sm"
+            tone={activeTab === 'PILOT' ? 'mint' : 'mint'}
+            active={activeTab === 'PILOT'}
+            onClick={() => setActiveTab('PILOT')}
+            data-testid="profile-tab-pilot"
+          >
+            <span>Piloto Espacial</span>
+          </SciFiButton>
+          <SciFiButton
+            role="tab"
+            aria-selected={activeTab === 'GLADIATOR'}
+            size="sm"
+            tone="amber"
+            active={activeTab === 'GLADIATOR'}
+            onClick={() => setActiveTab('GLADIATOR')}
+            data-testid="profile-tab-gladiator"
+          >
+            <span>Gladiador Medieval</span>
+            {(accountSnapshot.progress?.gladiator?.availableAttributePoints ?? 0) > 0 && (
+              <span className="ml-1 px-1.5 py-0.5 rounded-full bg-amber-300 text-stone-950 text-[10px] font-mono-tabular font-black leading-none">
+                +{accountSnapshot.progress?.gladiator?.availableAttributePoints}
+              </span>
+            )}
+          </SciFiButton>
+        </div>
+
         {/* Contenido desplazable con scroll temático Bar_1 + Slider_1 */}
         <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll p-3 sm:p-6 space-y-4 sm:space-y-5">
           {/* Accesos rápidos en móvil dentro del scroll para no robar altura fija */}
           <div className="flex md:hidden items-center gap-1.5 flex-wrap">
-            <SciFiButton size="sm" tone="amber" onClick={onOpenShop}>
+            <SciFiButton
+              size="sm"
+              tone="amber"
+              onClick={
+                activeTab === 'GLADIATOR' && onOpenMedievalShop
+                  ? onOpenMedievalShop
+                  : onOpenShop
+              }
+            >
               <GreenBadgeIcon name="SHOP" tone="amber" size={15} />
-              <span>Tienda</span>
+              <span>{activeTab === 'GLADIATOR' ? 'Tienda Medieval' : 'Tienda'}</span>
             </SciFiButton>
             <SciFiButton size="sm" tone="mint" onClick={onOpenRanking}>
               <GreenBadgeIcon name="STAR" tone="cyan" size={15} />
@@ -252,6 +303,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             )}
           </div>
 
+          {activeTab === 'GLADIATOR' ? (
+            <GladiatorProfilePanel
+              accountSnapshot={accountSnapshot}
+              onOpenMedievalShop={onOpenMedievalShop ?? onOpenShop}
+              onOpenAccountModal={onOpenAccountModal}
+            />
+          ) : (
+            <>
           {/* Resumen principal: Nave equipada + Nivel + Ranking */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-4">
             {/* Identidad y nave */}
@@ -576,6 +635,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               ))}
             </div>
           </section>
+            </>
+          )}
         </div>
       </SciFiPanel>
     </div>

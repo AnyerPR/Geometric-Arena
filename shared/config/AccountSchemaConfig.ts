@@ -10,6 +10,11 @@
  */
 
 import { INITIAL_EVOLUTION_ID } from './EvolutionConfig';
+import {
+  createInitialGladiatorProfile,
+  normalizeGladiatorProfile,
+  type AccountGladiatorProfile,
+} from './MedievalArenaConfig';
 import type {
   AegisPlayerProgressionFirestoreDoc,
   AegisRankId,
@@ -289,13 +294,15 @@ export interface AccountProgressDocument {
     | 'ONLINE_ROOM'
     | 'SOLO_CHECKPOINT'
     | 'GUEST_MIGRATION'
-    | 'PVP_MATCH';
+    | 'PVP_MATCH'
+    | 'MEDIEVAL_MATCH';
   readonly ship: AccountShipProgression;
   readonly resources: AccountResourcesInventory;
   readonly equipment: AccountEquipmentSkills;
   readonly station: AccountStationProgression;
   readonly stats: AccountCombatStats;
   readonly pvp: AccountPvpStats;
+  readonly gladiator: AccountGladiatorProfile;
   readonly appliedRewardIds: readonly string[];
   readonly appliedMigrationIds: readonly string[];
 }
@@ -447,6 +454,7 @@ export function createInitialAccountProgress(
       totalPlayTimeSec: 0,
     },
     pvp: createInitialAccountPvpStats(),
+    gladiator: createInitialGladiatorProfile(),
     appliedRewardIds: [],
     appliedMigrationIds: [],
   };
@@ -521,6 +529,7 @@ export function normalizeAccountProgressDocument(
       matchesPlayed: toSafeNonNegInt(rawPvp.matchesPlayed, 0),
       totalEstelasEarned: toSafeNonNegInt(rawPvp.totalEstelasEarned, 0),
     },
+    gladiator: normalizeGladiatorProfile(raw.gladiator),
     appliedRewardIds: Array.isArray(raw.appliedRewardIds)
       ? raw.appliedRewardIds
       : [],

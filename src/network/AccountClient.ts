@@ -28,6 +28,11 @@ import {
   type SoloProgressCheckpointPayload,
 } from '../../shared/config/AccountSchemaConfig';
 import type {
+  GladiatorColorId,
+  MedievalAttributeKey,
+  MedievalWeaponId,
+} from '../../shared/config/MedievalArenaConfig';
+import type {
   RankingCategory,
   RankingResponseDto,
 } from '../../shared/config/CosmeticsAndRankingConfig';
@@ -1231,6 +1236,173 @@ export class AccountClientService {
       estelasAwarded: res.data.estelasAwarded,
       message: res.data.message,
     };
+  }
+
+  public async customizeGladiator(input: {
+    readonly name?: string;
+    readonly colorId?: GladiatorColorId;
+  }): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para personalizar y guardar tu Gladiador.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/medieval/gladiator/customize', {
+      method: 'PATCH',
+      body: input,
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return { ok: true, message: res.data.message };
+  }
+
+  public async allocateGladiatorAttribute(
+    attribute: MedievalAttributeKey
+  ): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para asignar puntos de atributo a tu Gladiador.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      attribute: MedievalAttributeKey;
+      newValue: number;
+      remainingPoints: number;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/medieval/gladiator/allocate', {
+      method: 'POST',
+      body: { attribute },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return { ok: true, message: res.data.message };
+  }
+
+  public async purchaseMedievalWeapon(
+    weaponId: MedievalWeaponId
+  ): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para comprar armas medievales con Estelas.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      weaponId: MedievalWeaponId;
+      alreadyOwned: boolean;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/medieval/shop/purchase', {
+      method: 'POST',
+      body: { weaponId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      alreadyApplied: res.data.alreadyOwned,
+      message: res.data.message,
+    };
+  }
+
+  public async equipMedievalWeapon(
+    weaponId: MedievalWeaponId
+  ): Promise<AccountActionResult> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para equipar armas de tu Gladiador.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      weaponId: MedievalWeaponId;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/medieval/shop/equip', {
+      method: 'POST',
+      body: { weaponId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return { ok: true, message: res.data.message };
   }
 }
 

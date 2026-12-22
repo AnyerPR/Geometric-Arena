@@ -34,6 +34,7 @@ interface MainMenuScreenProps {
   readonly onSelectOnlineCoop: () => void;
   readonly onSelectOnlinePvp: () => void;
   readonly onSelectPvpCpuTraining: () => void;
+  readonly onSelectMedievalArena?: () => void;
   readonly isAudioMuted: boolean;
   readonly onToggleAudioMute: () => void;
   readonly onOpenControlsGuide: () => void;
@@ -89,6 +90,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   onSelectOnlineCoop,
   onSelectOnlinePvp,
   onSelectPvpCpuTraining,
+  onSelectMedievalArena,
   isAudioMuted,
   onToggleAudioMute,
   onOpenControlsGuide,
@@ -787,14 +789,18 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                 </div>
 
                 <p className="text-xs text-teal-100/85 leading-snug">
-                  Dos modalidades independientes: duelo competitivo en línea o
-                  entrenamiento local 1 vs 1 contra CPU.
+                  Tres modalidades competitivas: duelo espacial 1v1, Arena Medieval
+                  de gladiadores y entrenamiento local contra CPU.
                 </p>
 
                 <ul className="space-y-1.5 text-[11px] text-teal-200/80 font-mono-tabular pt-2 border-t border-rose-500/25">
                   <li className="flex items-center gap-2">
                     <GreenBadgeIcon name="ATTACK_COMBAT" tone="amber" size={15} />
-                    <span>PVP Online: +1 PV · +100 / +40 / +20 Estelas</span>
+                    <span>PVP Espacial: +1 PV · +100 / +40 / +20 Estelas</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <GreenBadgeIcon name="SHIELD" tone="amber" size={15} />
+                    <span>Arena Medieval: Gladiadores 1v1 · XP y Armas</span>
                   </li>
                   <li className="flex items-center gap-2">
                     <GreenBadgeIcon name="ENERGY" tone="cyan" size={15} />
@@ -815,6 +821,19 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                   <GreenBadgeIcon name="ATTACK_COMBAT" tone="rose" size={16} />
                   <span>PVP ONLINE 1V1</span>
                 </SciFiButton>
+                {onSelectMedievalArena && (
+                  <SciFiButton
+                    size="md"
+                    tone="amber"
+                    onClick={onSelectMedievalArena}
+                    className="w-full"
+                    aria-label="Jugar Arena Medieval PVP Online 1 contra 1"
+                    data-testid="main-menu-medieval-pvp-btn"
+                  >
+                    <GreenBadgeIcon name="SHIELD" tone="amber" size={16} />
+                    <span>ARENA MEDIEVAL</span>
+                  </SciFiButton>
+                )}
                 <SciFiButton
                   size="sm"
                   tone="mint"

@@ -36,6 +36,23 @@ import {
   type PvpPlayerOutcome,
 } from '../../shared/config/PvpConfig';
 import {
+  MEDIEVAL_ATTRIBUTE_ORDER,
+  MEDIEVAL_ATTRIBUTE_SPECS,
+  MEDIEVAL_MATCH_REWARDS,
+  MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE,
+  MEDIEVAL_WEAPONS_BY_ID,
+  applyGladiatorXpGain,
+  computeMedievalMatchXpReward,
+  isValidGladiatorColorId,
+  isValidMedievalWeaponId,
+  normalizeGladiatorProfile,
+  sanitizeGladiatorName,
+  type GladiatorColorId,
+  type MedievalAttributeKey,
+  type MedievalMatchOutcome,
+  type MedievalWeaponId,
+} from '../../shared/config/MedievalArenaConfig';
+import {
   ACHIEVEMENTS_BY_ID,
   COSMETIC_SHOP_ITEMS_BY_ID,
   DEFAULT_BADGE_ID,
@@ -914,7 +931,9 @@ export class AccountAuthService {
       'emailVerified' in body ||
       'estelas' in body ||
       'victoryPoints' in body ||
-      'pvp' in body
+      'pvp' in body ||
+      'gladiator' in body ||
+      'medieval' in body
     ) {
       throw new AuthServiceError(
         403,
@@ -1031,7 +1050,9 @@ export class AccountAuthService {
       'saveRevision' in body ||
       'estelas' in body ||
       'victoryPoints' in body ||
-      'pvp' in body
+      'pvp' in body ||
+      'gladiator' in body ||
+      'medieval' in body
     ) {
       throw new AuthServiceError(
         403,
@@ -1233,8 +1254,9 @@ export class AccountAuthService {
             accountId,
             updatedAtMs: nowMs,
             lastSavedSource:
-              updated.lastSavedSource === 'PVP_MATCH'
-                ? 'PVP_MATCH'
+              updated.lastSavedSource === 'PVP_MATCH' ||
+              updated.lastSavedSource === 'MEDIEVAL_MATCH'
+                ? updated.lastSavedSource
                 : 'ONLINE_ROOM',
             appliedRewardIds: boundedRewards,
           };
@@ -1732,6 +1754,437 @@ export class AccountAuthService {
     } catch (err) {
       this.mapStoreError(err);
     }
+  }
+
+  // ============================================================================
+  // ARENA MEDIEVAL — GLADIADOR PERSONAL, PROGRESIÓN Y TIENDA DE ARMAS (SERVIDOR)
+  // ============================================================================
+
+  /**
+   * Actualiza nombre y/o color visual del gladiador personal del jugador autenticado.
+   * Nunca permite modificar nivel, XP, atributos ni armas desde este endpoint.
+   */
+  public async customizeGladiator(
+    accountId: string,
+    rawInput: { readonly name?: unknown; readonly colorId?: unknown }
+  ): Promise<{
+    readonly ok: true;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiados cambios en el gladiador. Espera unos segundos.'
+      );
+    }
+
+    const hasName = rawInput.name !== undefined;
+    const hasColor = rawInput.colorId !== undefined;
+    if (!hasName && !hasColor) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Debes indicar al menos un nombre o color válido para el gladiador.'
+      );
+    }
+
+    let nextColor: GladiatorColorId | undefined;
+    if (hasColor) {
+      if (!isValidGladiatorColorId(rawInput.colorId)) {
+        throw new AuthServiceError(
+          400,
+          'INVALID_INPUT',
+          'Color de gladiador no válido.'
+        );
+      }
+      nextColor = rawInput.colorId;
+    }
+
+    let nextName: string | undefined;
+    if (hasName) {
+      if (typeof rawInput.name !== 'string') {
+        throw new AuthServiceError(
+          400,
+          'INVALID_INPUT',
+          'Nombre de gladiador inválido.'
+        );
+      }
+      const trimmed = rawInput.name.trim();
+      if (trimmed.length < 2 || trimmed.length > 18) {
+        throw new AuthServiceError(
+          400,
+          'INVALID_INPUT',
+          'El nombre del gladiador debe tener entre 2 y 18 caracteres.'
+        );
+      }
+      nextName = sanitizeGladiatorName(trimmed, 'Gladiador');
+    }
+
+    const nowMs = Date.now();
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const glad = normalizeGladiatorProfile(current.gladiator);
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            gladiator: {
+              ...glad,
+              name: nextName ?? glad.name,
+              colorId: nextColor ?? glad.colorId,
+            },
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        progress,
+        message: 'Aspecto del gladiador actualizado y guardado en tu cuenta.',
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Asigna exactamente +1 punto disponible de atributo al gladiador en servidor.
+   * Valida saldo de puntos reales y tope estricto `MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE` (15).
+   */
+  public async allocateGladiatorAttribute(
+    accountId: string,
+    rawAttributeKey: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly attribute: MedievalAttributeKey;
+    readonly newValue: number;
+    readonly remainingPoints: number;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas asignaciones de atributos. Espera unos segundos.'
+      );
+    }
+
+    if (
+      typeof rawAttributeKey !== 'string' ||
+      !(MEDIEVAL_ATTRIBUTE_ORDER as readonly string[]).includes(rawAttributeKey)
+    ) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Atributo de gladiador no válido.'
+      );
+    }
+    const attrKey = rawAttributeKey as MedievalAttributeKey;
+    const spec = MEDIEVAL_ATTRIBUTE_SPECS[attrKey];
+    const nowMs = Date.now();
+    let newValue = 0;
+    let remainingPoints = 0;
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const glad = normalizeGladiatorProfile(current.gladiator);
+          if (glad.availableAttributePoints < 1) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              'No tienes puntos de atributo disponibles. Sube de nivel combatiendo en Arena Medieval.'
+            );
+          }
+          const currentVal = glad.attributes[attrKey];
+          if (currentVal >= MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `${spec.label} ya alcanzó el límite máximo (${MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE}/${MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE}).`
+            );
+          }
+
+          newValue = currentVal + 1;
+          remainingPoints = glad.availableAttributePoints - 1;
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            gladiator: {
+              ...glad,
+              availableAttributePoints: remainingPoints,
+              attributes: {
+                ...glad.attributes,
+                [attrKey]: newValue,
+              },
+            },
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        attribute: attrKey,
+        newValue,
+        remainingPoints,
+        progress,
+        message: `+1 en ${spec.label} (${newValue}/${MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE}).`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Compra autoritativa de un arma medieval usando Estelas existentes de la cuenta.
+   * Valida existencia, no duplicación, saldo suficiente y equipa automáticamente el arma.
+   */
+  public async purchaseMedievalWeapon(
+    accountId: string,
+    rawWeaponId: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly weaponId: MedievalWeaponId;
+    readonly alreadyOwned: boolean;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiadas operaciones en la Tienda Medieval. Espera unos segundos.'
+      );
+    }
+
+    if (!isValidMedievalWeaponId(rawWeaponId)) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Arma medieval no válida.'
+      );
+    }
+
+    const weapon = MEDIEVAL_WEAPONS_BY_ID[rawWeaponId];
+    const nowMs = Date.now();
+    let alreadyOwned = false;
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const glad = normalizeGladiatorProfile(current.gladiator);
+          if (glad.ownedWeaponIds.includes(weapon.id) || weapon.isStarterFree) {
+            alreadyOwned = true;
+            return {
+              ...current,
+              updatedAtMs: nowMs,
+              gladiator: {
+                ...glad,
+                ownedWeaponIds: glad.ownedWeaponIds.includes(weapon.id)
+                  ? glad.ownedWeaponIds
+                  : [...glad.ownedWeaponIds, weapon.id],
+                equippedWeaponId: weapon.id,
+              },
+            };
+          }
+
+          if (current.resources.estelas < weapon.priceEstelas) {
+            throw new AuthServiceError(
+              400,
+              'CONFLICT',
+              `Estelas insuficientes (${current.resources.estelas}/${weapon.priceEstelas}). Combate en Arena Medieval o PVP Online para conseguir más Estelas.`
+            );
+          }
+
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            resources: {
+              ...current.resources,
+              estelas: current.resources.estelas - weapon.priceEstelas,
+            },
+            gladiator: {
+              ...glad,
+              ownedWeaponIds: [...glad.ownedWeaponIds, weapon.id],
+              equippedWeaponId: weapon.id,
+            },
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        weaponId: weapon.id,
+        alreadyOwned,
+        progress,
+        message: alreadyOwned
+          ? `${weapon.name} ya era de tu propiedad y quedó equipada.`
+          : `¡${weapon.name} adquirida por ${weapon.priceEstelas} Estelas y equipada en tu Gladiador!`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Equipa un arma medieval previamente comprada (o la Lanza Básica inicial gratuita).
+   */
+  public async equipMedievalWeapon(
+    accountId: string,
+    rawWeaponId: unknown
+  ): Promise<{
+    readonly ok: true;
+    readonly weaponId: MedievalWeaponId;
+    readonly progress: AccountProgressDocument;
+    readonly message: string;
+  }> {
+    if (!this.shopActionLimiter.allow(accountId)) {
+      throw new AuthServiceError(
+        429,
+        'RATE_LIMITED',
+        'Demasiados cambios de arma. Espera unos segundos.'
+      );
+    }
+
+    if (!isValidMedievalWeaponId(rawWeaponId)) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Arma medieval no válida.'
+      );
+    }
+
+    const weapon = MEDIEVAL_WEAPONS_BY_ID[rawWeaponId];
+    const nowMs = Date.now();
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const glad = normalizeGladiatorProfile(current.gladiator);
+          const owned =
+            weapon.isStarterFree || glad.ownedWeaponIds.includes(weapon.id);
+          if (!owned) {
+            throw new AuthServiceError(
+              403,
+              'FORBIDDEN',
+              'Debes comprar esta arma en la Tienda Medieval antes de equiparla.'
+            );
+          }
+
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            gladiator: {
+              ...glad,
+              equippedWeaponId: weapon.id,
+            },
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        weaponId: weapon.id,
+        progress,
+        message: `${weapon.name} equipada para Arena Medieval.`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Liquida de forma autoritativa, atómica e idempotente una partida de ARENA MEDIEVAL:
+   *  - Otorga Estelas en `resources.estelas`.
+   *  - Otorga XP exclusiva del gladiador, sube niveles y suma +1 punto de atributo por nivel.
+   *  - Actualiza estadísticas exclusivas del gladiador sin alterar PVP espacial ni tanques.
+   *  - Deduplica mediante `medieval:<matchId>` en `appliedRewardIds`.
+   */
+  public async recordMedievalMatchRewardOnce(
+    accountId: string,
+    matchId: string,
+    stats: {
+      readonly outcome: MedievalMatchOutcome;
+      readonly kills: number;
+      readonly deaths: number;
+    }
+  ): Promise<{
+    readonly applied: boolean;
+    readonly estelasGranted: number;
+    readonly xpGranted: number;
+    readonly levelsGained: number;
+    readonly pointsGained: number;
+    readonly newLevel: number;
+    readonly availableAttributePoints: number;
+    readonly totalEstelas: number;
+    readonly progress: AccountProgressDocument;
+  }> {
+    const cleanMatchId = matchId.trim().slice(0, 96);
+    if (!cleanMatchId) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'Identificador de partida medieval inválido.'
+      );
+    }
+
+    const rewardSpec = MEDIEVAL_MATCH_REWARDS[stats.outcome];
+    const safeKills = clampNonNegativeInt(stats.kills, 500);
+    const safeDeaths = clampNonNegativeInt(stats.deaths, 500);
+    const xpReward = computeMedievalMatchXpReward(stats.outcome, safeKills);
+    const rewardId = `medieval:${cleanMatchId}`;
+
+    let levelsGained = 0;
+    let pointsGained = 0;
+
+    const res = await this.applyAuthoritativeRewardOnce(
+      accountId,
+      rewardId,
+      (current) => {
+        const glad = normalizeGladiatorProfile(current.gladiator);
+        const leveled = applyGladiatorXpGain(glad, xpReward);
+        levelsGained = leveled.levelsGained;
+        pointsGained = leveled.pointsGained;
+
+        return {
+          ...current,
+          lastSavedSource: 'MEDIEVAL_MATCH',
+          resources: {
+            ...current.resources,
+            estelas: current.resources.estelas + rewardSpec.estelas,
+          },
+          gladiator: {
+            ...leveled.profile,
+            wins: leveled.profile.wins + (stats.outcome === 'WIN' ? 1 : 0),
+            losses: leveled.profile.losses + (stats.outcome === 'LOSS' ? 1 : 0),
+            draws: leveled.profile.draws + (stats.outcome === 'DRAW' ? 1 : 0),
+            kills: leveled.profile.kills + safeKills,
+            deaths: leveled.profile.deaths + safeDeaths,
+            matchesPlayed: leveled.profile.matchesPlayed + 1,
+          },
+        };
+      }
+    );
+
+    const finalGlad = normalizeGladiatorProfile(res.progress.gladiator);
+    return {
+      applied: res.applied,
+      estelasGranted: rewardSpec.estelas,
+      xpGranted: xpReward,
+      levelsGained,
+      pointsGained,
+      newLevel: finalGlad.level,
+      availableAttributePoints: finalGlad.availableAttributePoints,
+      totalEstelas: res.progress.resources.estelas,
+      progress: res.progress,
+    };
   }
 
   private async issueSessionTokens(

@@ -1,0 +1,711 @@
+import { randomBytes } from 'node:crypto';
+import { Room, type Client } from 'colyseus';
+import {
+  DEFAULT_MEDIEVAL_WEAPON_ID,
+  MEDIEVAL_ARENA_HEIGHT,
+  MEDIEVAL_ARENA_WIDTH,
+  MEDIEVAL_CLIENT_MESSAGES,
+  MEDIEVAL_FIXED_TICK_MS,
+  MEDIEVAL_MATCH_DURATION_MS,
+  MEDIEVAL_MATCH_REWARDS,
+  MEDIEVAL_MAX_PLAYERS,
+  MEDIEVAL_NETWORK_CONFIG,
+  MEDIEVAL_PATCH_RATE_MS,
+  MEDIEVAL_PREMATCH_COUNTDOWN_MS,
+  MEDIEVAL_SERVER_MESSAGES,
+  MEDIEVAL_TARGET_KILLS,
+  computeMedievalMatchXpReward,
+  createInitialGladiatorProfile,
+  isValidGladiatorColorId,
+  normalizeGladiatorProfile,
+  sanitizeGladiatorName,
+  type GladiatorColorId,
+  type MedievalAttackHintMessage,
+  type MedievalClientInputMessage,
+  type MedievalCombatEventPayload,
+  type MedievalMatchResultPayload,
+  type MedievalPlayerMatchResult,
+  type MedievalPongMessage,
+} from '../../shared/config/MedievalArenaConfig';
+import { clamp } from '../../shared/math/GeometryMath';
+import { normalizeAngleRad } from '../../shared/math/PlayerPhysicsMath';
+import {
+  MedievalMatchEngine,
+  resolveMedievalOutcomesForPair,
+} from '../../shared/medieval/MedievalMatchEngine';
+import {
+  AuthServiceError,
+  getSharedAccountAuthService,
+  type AccountAuthService,
+  type VerifiedSessionContext,
+} from '../auth/AccountAuthService';
+import { SlidingWindowRateLimiter } from '../validation/MessageValidator';
+import {
+  MedievalGladiatorSchema,
+  MedievalRoomState,
+} from '../schema/MedievalRoomState';
+
+function generateMedievalMatchId(): string {
+  return `med_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
+}
+
+function parseMedievalInput(raw: unknown): MedievalClientInputMessage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const seq =
+    typeof obj.seq === 'number' && Number.isFinite(obj.seq)
+      ? Math.max(0, Math.floor(obj.seq))
+      : 0;
+  const moveX =
+    typeof obj.moveX === 'number' && Number.isFinite(obj.moveX)
+      ? clamp(obj.moveX, -1, 1)
+      : 0;
+  const moveY =
+    typeof obj.moveY === 'number' && Number.isFinite(obj.moveY)
+      ? clamp(obj.moveY, -1, 1)
+      : 0;
+  const aimAngle =
+    typeof obj.aimAngle === 'number' && Number.isFinite(obj.aimAngle)
+      ? normalizeAngleRad(obj.aimAngle)
+      : 0;
+  const blocking = obj.blocking === true;
+  const attacking = obj.attacking === true;
+  return { seq, moveX, moveY, aimAngle, blocking, attacking };
+}
+
+function parseAttackHint(raw: unknown): MedievalAttackHintMessage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const seq =
+    typeof obj.seq === 'number' && Number.isFinite(obj.seq)
+      ? Math.max(0, Math.floor(obj.seq))
+      : undefined;
+  const aimAngle =
+    typeof obj.aimAngle === 'number' && Number.isFinite(obj.aimAngle)
+      ? normalizeAngleRad(obj.aimAngle)
+      : undefined;
+  if (seq === undefined && aimAngle === undefined) return undefined;
+  return { seq, aimAngle };
+}
+
+function quantize1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+function quantizeHalf(v: number): number {
+  return Math.round(v * 2) / 2;
+}
+
+function quantizeAngle3(v: number): number {
+  return Math.round(v * 500) / 500;
+}
+
+/**
+ * Sala autoritativa ONLINE PVP: ARENA MEDIEVAL (`medieval_arena_pvp`).
+ *
+ * Totalmente aislada de `PvpArenaRoom` (tanques espaciales):
+ *  - Carga el perfil de Gladiador exclusivamente desde el servidor (`AccountAuthService`).
+ *    Nunca confía en armas, nivel ni atributos enviados por el cliente.
+ *  - Valida movimiento, alcance de arma, bloqueo con escudo, enfriamiento mínimo y
+ *    detección de impacto único por `attackId` en el motor `MedievalMatchEngine`.
+ *  - Liquida recompensas idempotentes (Estelas + XP de Gladiador + subida de nivel + +1 punto).
+ */
+export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
+  private static readonly activeRoomsById = new Map<string, MedievalArenaRoom>();
+
+  public static getActiveRoomById(roomId: string): MedievalArenaRoom | undefined {
+    return MedievalArenaRoom.activeRoomsById.get(roomId);
+  }
+
+  private readonly authService: AccountAuthService = getSharedAccountAuthService();
+  private readonly inputRateLimiter = new SlidingWindowRateLimiter(95, 1000);
+  private readonly actionRateLimiter = new SlidingWindowRateLimiter(30, 1000);
+  private readonly pingRateLimiter = new SlidingWindowRateLimiter(6, 1000);
+
+  private engine!: MedievalMatchEngine;
+  private settlementPromise: Promise<MedievalMatchResultPayload> | null = null;
+  private finalResultPayload: MedievalMatchResultPayload | null = null;
+  private simulationAccumulatorMs = 0;
+  private reconnectionGraceSeconds: number =
+    MEDIEVAL_NETWORK_CONFIG.reconnectionGraceSeconds;
+  private tickWindowStartMs = Date.now();
+  private tickWindowCount = 0;
+  private measuredServerTickHz = 30;
+  private readonly seenPlayersScratch = new Set<string>();
+
+  public async onCreate(rawOptions?: unknown): Promise<void> {
+    this.maxClients = MEDIEVAL_MAX_PLAYERS;
+    this.autoDispose = true;
+    this.patchRate = MEDIEVAL_PATCH_RATE_MS;
+
+    const createOpts =
+      rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+    if (
+      typeof createOpts.reconnectionGraceSeconds === 'number' &&
+      Number.isFinite(createOpts.reconnectionGraceSeconds) &&
+      createOpts.reconnectionGraceSeconds >= 0 &&
+      createOpts.reconnectionGraceSeconds <= 30
+    ) {
+      this.reconnectionGraceSeconds = createOpts.reconnectionGraceSeconds;
+    }
+
+    await this.setPrivate(false);
+
+    const matchId = generateMedievalMatchId();
+    this.engine = new MedievalMatchEngine(matchId, {
+      inputTimeoutMs: MEDIEVAL_NETWORK_CONFIG.inputWatchdogTimeoutMs,
+      onCombatEvent: (evt) => this.broadcastCombatEvent(evt),
+      onMatchEnd: (reason) => {
+        void this.settleMatchRewardsOnce(reason);
+      },
+    });
+
+    const state = new MedievalRoomState();
+    state.matchId = matchId;
+    state.phase = 'MATCHMAKING';
+    state.maxPlayers = MEDIEVAL_MAX_PLAYERS;
+    state.targetKills = MEDIEVAL_TARGET_KILLS;
+    state.worldWidth = MEDIEVAL_ARENA_WIDTH;
+    state.worldHeight = MEDIEVAL_ARENA_HEIGHT;
+    state.matchDurationMs = MEDIEVAL_MATCH_DURATION_MS;
+    state.remainingTimeMs = MEDIEVAL_MATCH_DURATION_MS;
+    state.countdownRemainingMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
+    state.outcomeType = 'NONE';
+    state.winnerSessionId = '';
+    state.rewardsSettled = false;
+
+    this.setState(state);
+    MedievalArenaRoom.activeRoomsById.set(this.roomId, this);
+
+    this.onMessage(MEDIEVAL_CLIENT_MESSAGES.INPUT, (client, rawMessage) => {
+      const parsed = parseMedievalInput(rawMessage);
+      if (!parsed) return;
+      const isStopPacket =
+        Math.abs(parsed.moveX) < 0.05 &&
+        Math.abs(parsed.moveY) < 0.05 &&
+        !parsed.attacking &&
+        !parsed.blocking;
+      if (!isStopPacket && !this.inputRateLimiter.allow(client.sessionId)) {
+        return;
+      }
+      this.engine.setParticipantInput(client.sessionId, parsed);
+    });
+
+    this.onMessage(MEDIEVAL_CLIENT_MESSAGES.ATTACK, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      this.engine.requestAttack(client.sessionId, parseAttackHint(rawMessage));
+      this.syncEngineToSchema();
+    });
+
+    this.onMessage(MEDIEVAL_CLIENT_MESSAGES.PING, (client, rawMessage) => {
+      if (!this.pingRateLimiter.allow(client.sessionId)) return;
+      const obj =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as Record<string, unknown>)
+          : {};
+      const clientTimeMs =
+        typeof obj.clientTimeMs === 'number' && Number.isFinite(obj.clientTimeMs)
+          ? obj.clientTimeMs
+          : Date.now();
+      const diag = this.engine.getInputDiagnostics(client.sessionId);
+      const pong: MedievalPongMessage = {
+        clientTimeMs,
+        serverTimeMs: Date.now(),
+        serverTickHz: this.measuredServerTickHz,
+        staleInputsDiscarded: diag.staleInputsDiscarded,
+        inputTimeoutStops: diag.inputTimeoutStops,
+      };
+      client.send(MEDIEVAL_SERVER_MESSAGES.PONG, pong);
+    });
+
+    this.setSimulationInterval((deltaMs) => {
+      this.simulationAccumulatorMs += Math.min(deltaMs, 100);
+      while (this.simulationAccumulatorMs >= MEDIEVAL_FIXED_TICK_MS) {
+        this.stepSimulation(MEDIEVAL_FIXED_TICK_MS);
+        this.simulationAccumulatorMs -= MEDIEVAL_FIXED_TICK_MS;
+      }
+    }, MEDIEVAL_FIXED_TICK_MS);
+  }
+
+  public async onAuth(
+    _client: Client,
+    rawOptions?: unknown
+  ): Promise<VerifiedSessionContext | boolean> {
+    if (
+      this.engine.gladiators.size >= MEDIEVAL_MAX_PLAYERS ||
+      this.engine.phase === 'FINISHED'
+    ) {
+      throw new Error('MEDIEVAL_ROOM_FULL');
+    }
+
+    const opts =
+      rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+
+    const rawToken =
+      typeof opts.accessToken === 'string' ? opts.accessToken.trim() : '';
+
+    if (!rawToken && ('accountId' in opts || 'playerId' in opts)) {
+      throw new Error('AUTH_IMPERSONATION_BLOCKED');
+    }
+
+    if (rawToken) {
+      try {
+        const verified =
+          await this.authService.verifyAccessTokenAndLoadAccount(rawToken);
+        let duplicateAccount = false;
+        this.engine.gladiators.forEach((existing) => {
+          if (
+            existing.accountId &&
+            existing.accountId === verified.account.accountId
+          ) {
+            duplicateAccount = true;
+          }
+        });
+        if (duplicateAccount) {
+          throw new Error('PVP_SAME_ACCOUNT_DUPLICATE');
+        }
+        return verified;
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.message === 'PVP_SAME_ACCOUNT_DUPLICATE'
+        ) {
+          throw err;
+        }
+        if (err instanceof AuthServiceError) {
+          throw new Error(err.code);
+        }
+        throw new Error('AUTH_INVALID');
+      }
+    }
+
+    return true;
+  }
+
+  public async onJoin(
+    client: Client,
+    rawOptions?: unknown,
+    auth?: VerifiedSessionContext | boolean
+  ): Promise<void> {
+    if (this.engine.gladiators.size >= MEDIEVAL_MAX_PLAYERS) {
+      throw new Error('MEDIEVAL_ROOM_FULL');
+    }
+
+    const verifiedAuth =
+      auth && typeof auth === 'object' && 'account' in auth
+        ? (auth as VerifiedSessionContext)
+        : null;
+
+    const opts =
+      rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+
+    let slotIndex: 0 | 1 = 0;
+    this.engine.gladiators.forEach((existing) => {
+      if (existing.slotIndex === 0) {
+        slotIndex = 1;
+      }
+    });
+
+    // Cargar perfil de gladiador exclusivamente desde el servidor para cuentas autenticadas.
+    // Los invitados siempre inician con Gladiador Nivel 1 + Lanza Básica (cero manipulación).
+    let gladiatorProfile = createInitialGladiatorProfile(
+      sanitizeGladiatorName(opts.name, `Gladiador ${slotIndex + 1}`)
+    );
+
+    if (verifiedAuth) {
+      try {
+        const progress = await this.authService.getAccountProgress(
+          verifiedAuth.account.accountId
+        );
+        gladiatorProfile = normalizeGladiatorProfile(
+          progress.gladiator,
+          verifiedAuth.account.username
+        );
+        // Si el jugador nunca renombró su gladiador, usar su username en el coliseo para claridad
+        if (gladiatorProfile.name === 'Gladiador') {
+          gladiatorProfile = {
+            ...gladiatorProfile,
+            name: sanitizeGladiatorName(
+              verifiedAuth.account.username,
+              'Gladiador'
+            ),
+          };
+        }
+      } catch {
+        gladiatorProfile = createInitialGladiatorProfile(
+          verifiedAuth.account.username
+        );
+      }
+    } else {
+      const guestColor: GladiatorColorId = isValidGladiatorColorId(opts.colorId)
+        ? opts.colorId
+        : slotIndex === 0
+          ? 'RED'
+          : 'PURPLE';
+      gladiatorProfile = {
+        ...gladiatorProfile,
+        colorId: guestColor,
+        equippedWeaponId: DEFAULT_MEDIEVAL_WEAPON_ID,
+      };
+    }
+
+    this.engine.addParticipant({
+      sessionId: client.sessionId,
+      accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
+      isAuthenticated: Boolean(verifiedAuth),
+      slotIndex,
+      name: gladiatorProfile.name,
+      colorId: gladiatorProfile.colorId,
+      level: gladiatorProfile.level,
+      weaponId: gladiatorProfile.equippedWeaponId,
+      attributes: gladiatorProfile.attributes,
+    });
+
+    if (this.engine.gladiators.size === MEDIEVAL_MAX_PLAYERS) {
+      await this.lock();
+      this.engine.startCountdown();
+    }
+
+    this.syncEngineToSchema();
+  }
+
+  public onDrop(client: Client, _code?: number): void {
+    const g = this.engine.gladiators.get(client.sessionId);
+    if (!g) return;
+
+    this.engine.clearParticipantInput(client.sessionId);
+    g.connected = false;
+    this.syncEngineToSchema();
+
+    if (this.engine.phase === 'IN_GAME' && this.reconnectionGraceSeconds > 0) {
+      void this.allowReconnection(client, this.reconnectionGraceSeconds).catch(
+        () => {
+          // Expiración gestionada por onLeave
+        }
+      );
+    }
+  }
+
+  public onReconnect(client: Client): void {
+    const g = this.engine.gladiators.get(client.sessionId);
+    if (!g || this.engine.phase === 'FINISHED') return;
+
+    g.connected = true;
+    this.engine.clearParticipantInput(client.sessionId);
+    this.syncEngineToSchema();
+  }
+
+  public async onLeave(client: Client, _code?: number): Promise<void> {
+    const g = this.engine.gladiators.get(client.sessionId);
+    if (!g) return;
+
+    this.engine.clearParticipantInput(client.sessionId);
+    g.connected = false;
+
+    if (this.engine.phase === 'MATCHMAKING') {
+      this.engine.removeParticipant(client.sessionId);
+      this.state.gladiators.delete(client.sessionId);
+      return;
+    }
+
+    if (this.engine.phase === 'COUNTDOWN') {
+      this.engine.removeParticipant(client.sessionId);
+      this.state.gladiators.delete(client.sessionId);
+      this.engine.phase = 'MATCHMAKING';
+      this.engine.countdownRemainingMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
+      this.engine.remainingTimeMs = MEDIEVAL_MATCH_DURATION_MS;
+      this.syncEngineToSchema();
+      await this.unlock();
+      return;
+    }
+
+    if (this.engine.phase === 'IN_GAME') {
+      this.engine.markForfeitAndFinish(client.sessionId);
+      this.syncEngineToSchema();
+      await this.settleMatchRewardsOnce('OPPONENT_LEFT');
+    }
+  }
+
+  public onDispose(): void {
+    MedievalArenaRoom.activeRoomsById.delete(this.roomId);
+  }
+
+  public stepSimulation(deltaMs: number): void {
+    this.tickWindowCount += 1;
+    const now = Date.now();
+    const elapsed = now - this.tickWindowStartMs;
+    if (elapsed >= 1000) {
+      this.measuredServerTickHz = Math.round(
+        (this.tickWindowCount * 1000) / Math.max(1, elapsed)
+      );
+      this.tickWindowStartMs = now;
+      this.tickWindowCount = 0;
+    }
+    this.engine.step(deltaMs);
+    this.syncEngineToSchema();
+  }
+
+  public getEngineForServerTest(): MedievalMatchEngine {
+    return this.engine;
+  }
+
+  public fastForwardClockForServerTest(
+    advanceMs: number
+  ): Promise<MedievalMatchResultPayload | null> {
+    if (this.engine.phase === 'COUNTDOWN') {
+      const countdownStep = Math.min(
+        advanceMs,
+        this.engine.countdownRemainingMs + 50
+      );
+      this.stepSimulation(countdownStep);
+      advanceMs = Math.max(0, advanceMs - countdownStep);
+    }
+    if (this.engine.phase === 'IN_GAME' && advanceMs > 0) {
+      const nextRemaining = Math.max(0, this.engine.remainingTimeMs - advanceMs);
+      this.engine.remainingTimeMs = Math.ceil(nextRemaining);
+      if (nextRemaining <= 0) {
+        this.engine.forceExpireTimerForTest();
+        this.syncEngineToSchema();
+        return this.settleMatchRewardsOnce('TIME_EXPIRED');
+      }
+      this.syncEngineToSchema();
+    }
+    return Promise.resolve(this.finalResultPayload);
+  }
+
+  public getFinalResultPayload(): MedievalMatchResultPayload | null {
+    return this.finalResultPayload;
+  }
+
+  public settleMatchRewardsOnce(
+    reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT'
+  ): Promise<MedievalMatchResultPayload> {
+    if (this.settlementPromise) {
+      return this.settlementPromise;
+    }
+
+    this.engine.phase = 'FINISHED';
+    this.syncEngineToSchema();
+
+    this.settlementPromise = this.executeSettlement(reason);
+    return this.settlementPromise;
+  }
+
+  private async executeSettlement(
+    reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT'
+  ): Promise<MedievalMatchResultPayload> {
+    const participants = Array.from(this.engine.gladiators.values()).sort(
+      (a, b) => a.slotIndex - b.slotIndex
+    );
+
+    const pA = participants[0];
+    const pB = participants[1];
+
+    const resolved =
+      pA && pB
+        ? resolveMedievalOutcomesForPair(
+            {
+              sessionId: pA.sessionId,
+              kills: pA.kills,
+              forfeited: this.engine.inputs.get(pA.sessionId)?.forfeited === true,
+            },
+            {
+              sessionId: pB.sessionId,
+              kills: pB.kills,
+              forfeited: this.engine.inputs.get(pB.sessionId)?.forfeited === true,
+            }
+          )
+        : {
+            outcomeType: 'DRAW' as const,
+            winnerSessionId: '',
+            bySessionId: {},
+          };
+
+    this.state.outcomeType = resolved.outcomeType;
+    this.state.winnerSessionId = resolved.winnerSessionId;
+
+    const results: MedievalPlayerMatchResult[] = [];
+    for (const p of participants) {
+      const outcome = resolved.bySessionId[p.sessionId] ?? 'DRAW';
+      const defaultEstelas = MEDIEVAL_MATCH_REWARDS[outcome].estelas;
+      const defaultXp = computeMedievalMatchXpReward(outcome, p.kills);
+
+      let persistedToAccount = false;
+      let estelasEarned = defaultEstelas;
+      let xpEarned = defaultXp;
+      let levelsGained = 0;
+      let newLevel = p.level;
+      let availableAttributePoints = 0;
+
+      if (p.isAuthenticated && p.accountId) {
+        try {
+          const settled = await this.authService.recordMedievalMatchRewardOnce(
+            p.accountId,
+            this.state.matchId,
+            {
+              outcome,
+              kills: p.kills,
+              deaths: p.deaths,
+            }
+          );
+          persistedToAccount = true;
+          estelasEarned = settled.estelasGranted;
+          xpEarned = settled.xpGranted;
+          levelsGained = settled.levelsGained;
+          newLevel = settled.newLevel;
+          availableAttributePoints = settled.availableAttributePoints;
+        } catch (err) {
+          console.error(
+            `[Arena Medieval] Error persistiendo recompensa de cuenta ${p.accountId} en ${this.state.matchId}:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
+
+      results.push({
+        sessionId: p.sessionId,
+        accountId: p.accountId,
+        isAuthenticated: p.isAuthenticated,
+        gladiatorName: p.name,
+        colorId: p.colorId,
+        weaponId: p.weaponId,
+        slotIndex: p.slotIndex,
+        kills: p.kills,
+        deaths: p.deaths,
+        outcome,
+        estelasEarned,
+        xpEarned,
+        levelsGained,
+        newLevel,
+        availableAttributePoints,
+        persistedToAccount,
+      });
+    }
+
+    this.state.rewardsSettled = true;
+
+    const payload: MedievalMatchResultPayload = {
+      matchId: this.state.matchId,
+      outcomeType: resolved.outcomeType,
+      winnerSessionId: resolved.winnerSessionId,
+      reason,
+      durationMs: MEDIEVAL_MATCH_DURATION_MS,
+      finishedAtMs: Date.now(),
+      players: results,
+    };
+
+    this.finalResultPayload = payload;
+    this.broadcast(MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT, payload);
+    return payload;
+  }
+
+  private syncEngineToSchema(): void {
+    const st = this.state;
+    if (st.phase !== this.engine.phase) st.phase = this.engine.phase;
+
+    const rawRem = Math.max(0, Math.ceil(this.engine.remainingTimeMs));
+    const quantRem = rawRem > 10_000 ? Math.ceil(rawRem / 100) * 100 : rawRem;
+    if (st.remainingTimeMs !== quantRem) st.remainingTimeMs = quantRem;
+
+    const rawCd = Math.max(0, Math.ceil(this.engine.countdownRemainingMs));
+    const quantCd = rawCd > 0 ? Math.ceil(rawCd / 50) * 50 : 0;
+    if (st.countdownRemainingMs !== quantCd) st.countdownRemainingMs = quantCd;
+
+    const seen = this.seenPlayersScratch;
+    seen.clear();
+
+    this.engine.gladiators.forEach((g, sid) => {
+      seen.add(sid);
+      let sp = st.gladiators.get(sid);
+      if (!sp) {
+        sp = new MedievalGladiatorSchema();
+        sp.sessionId = sid;
+        st.gladiators.set(sid, sp);
+      }
+
+      if (sp.accountId !== g.accountId) sp.accountId = g.accountId;
+      if (sp.isAuthenticated !== g.isAuthenticated) {
+        sp.isAuthenticated = g.isAuthenticated;
+      }
+      if (sp.slotIndex !== g.slotIndex) sp.slotIndex = g.slotIndex;
+      if (sp.connected !== g.connected) sp.connected = g.connected;
+      if (sp.name !== g.name) sp.name = g.name;
+      if (sp.colorId !== g.colorId) sp.colorId = g.colorId;
+      if (sp.level !== g.level) sp.level = g.level;
+      if (sp.weaponId !== g.weaponId) sp.weaponId = g.weaponId;
+
+      const qx = quantize1(g.x);
+      const qy = quantize1(g.y);
+      const qvx = quantizeHalf(g.vx);
+      const qvy = quantizeHalf(g.vy);
+      const qAim = quantizeAngle3(g.aimAngle);
+      const qAtkAngle = quantizeAngle3(g.attackAngle);
+      if (sp.x !== qx) sp.x = qx;
+      if (sp.y !== qy) sp.y = qy;
+      if (sp.vx !== qvx) sp.vx = qvx;
+      if (sp.vy !== qvy) sp.vy = qvy;
+      if (sp.aimAngle !== qAim) sp.aimAngle = qAim;
+      if (sp.attackAngle !== qAtkAngle) sp.attackAngle = qAtkAngle;
+
+      const hp = Math.max(0, Math.round(g.hp));
+      const maxHp = Math.max(1, Math.round(g.maxHp));
+      const guard = Math.max(0, Math.round(g.guardStamina));
+      const maxGuard = Math.max(1, Math.round(g.maxGuardStamina));
+      if (sp.hp !== hp) sp.hp = hp;
+      if (sp.maxHp !== maxHp) sp.maxHp = maxHp;
+      if (sp.guardStamina !== guard) sp.guardStamina = guard;
+      if (sp.maxGuardStamina !== maxGuard) sp.maxGuardStamina = maxGuard;
+      if (sp.blocking !== g.blocking) sp.blocking = g.blocking;
+
+      const gbMs = Math.max(0, Math.ceil(g.guardBrokenRemainingMs));
+      const stgMs = Math.max(0, Math.ceil(g.staggerRemainingMs));
+      const respMs = Math.max(0, Math.ceil(g.respawnRemainingMs));
+      const spawnProtMs = Math.max(0, Math.ceil(g.spawnProtectionRemainingMs));
+      const atkPhaseMs = Math.max(0, Math.ceil(g.attackPhaseRemainingMs));
+      const atkCdMs = Math.max(0, Math.ceil(g.attackCooldownRemainingMs));
+      const hitFlashMs = Math.max(0, Math.ceil(g.hitFlashRemainingMs));
+
+      if (sp.guardBrokenRemainingMs !== gbMs) sp.guardBrokenRemainingMs = gbMs;
+      if (sp.staggerRemainingMs !== stgMs) sp.staggerRemainingMs = stgMs;
+      if (sp.alive !== g.alive) sp.alive = g.alive;
+      if (sp.respawnRemainingMs !== respMs) sp.respawnRemainingMs = respMs;
+      if (sp.spawnProtectionRemainingMs !== spawnProtMs) {
+        sp.spawnProtectionRemainingMs = spawnProtMs;
+      }
+      if (sp.attackPhase !== g.attackPhase) sp.attackPhase = g.attackPhase;
+      if (sp.attackPhaseRemainingMs !== atkPhaseMs) {
+        sp.attackPhaseRemainingMs = atkPhaseMs;
+      }
+      if (sp.attackCooldownRemainingMs !== atkCdMs) {
+        sp.attackCooldownRemainingMs = atkCdMs;
+      }
+      if (sp.currentAttackId !== g.currentAttackId) {
+        sp.currentAttackId = g.currentAttackId;
+      }
+      if (sp.hitFlashRemainingMs !== hitFlashMs) {
+        sp.hitFlashRemainingMs = hitFlashMs;
+      }
+      if (sp.kills !== g.kills) sp.kills = g.kills;
+      if (sp.deaths !== g.deaths) sp.deaths = g.deaths;
+      if (sp.lastProcessedInputSeq !== g.lastProcessedInputSeq) {
+        sp.lastProcessedInputSeq = g.lastProcessedInputSeq;
+      }
+    });
+
+    st.gladiators.forEach((_g, sid) => {
+      if (!seen.has(sid)) {
+        st.gladiators.delete(sid);
+      }
+    });
+  }
+
+  private broadcastCombatEvent(event: MedievalCombatEventPayload): void {
+    this.broadcast(MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT, event);
+  }
+}

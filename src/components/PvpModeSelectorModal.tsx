@@ -15,15 +15,20 @@ import {
   PVP_CPU_DIFFICULTY_PROFILES,
   type PvpCpuDifficulty,
 } from '../../shared/config/PvpCpuConfig';
+import {
+  MEDIEVAL_MATCH_REWARDS,
+  MEDIEVAL_TARGET_KILLS,
+} from '../../shared/config/MedievalArenaConfig';
 import { SciFiButton, SciFiPanel } from './SciFiUiKit';
 
 interface PvpModeSelectorModalProps {
   readonly isOpen: boolean;
-  readonly initialTab?: 'ONLINE' | 'CPU_TRAINING';
+  readonly initialTab?: 'ONLINE' | 'CPU_TRAINING' | 'MEDIEVAL';
   readonly initialDifficulty?: PvpCpuDifficulty;
   readonly onClose: () => void;
   readonly onStartOnlineCompetitive: () => void;
   readonly onStartCpuTraining: (difficulty: PvpCpuDifficulty) => void;
+  readonly onStartMedievalArena?: () => void;
 }
 
 export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
@@ -33,6 +38,7 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
   onClose,
   onStartOnlineCompetitive,
   onStartCpuTraining,
+  onStartMedievalArena,
 }) => {
   const [selectedDifficulty, setSelectedDifficulty] =
     useState<PvpCpuDifficulty>(initialDifficulty);
@@ -68,8 +74,8 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
               SELECCIONA MODALIDAD DE DUELO
             </h2>
             <p className="text-xs sm:text-sm text-teal-200/80">
-              Elige entre el modo competitivo contra jugadores reales o práctica
-              local contra CPU sin conexión al servidor.
+              Elige entre duelo espacial competitivo, Arena Medieval de
+              gladiadores o práctica local contra CPU sin conexión.
             </p>
           </div>
           <button
@@ -284,6 +290,66 @@ export const PvpModeSelectorModal: React.FC<PvpModeSelectorModalProps> = ({
               <span>INICIAR ENTRENAMIENTO · {activeProfile.label}</span>
             </SciFiButton>
           </div>
+
+          {/* 3. ARENA MEDIEVAL (GLADIADORES 1 VS 1 ONLINE) */}
+          {onStartMedievalArena && (
+            <div
+              className={`lg:col-span-12 rounded-xl border p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-[#1a120a]/95 ${
+                initialTab === 'MEDIEVAL'
+                  ? 'border-amber-400/85 shadow-[0_0_28px_rgba(245,158,11,0.22)]'
+                  : 'border-amber-500/45'
+              }`}
+              data-testid="pvp-mode-card-medieval"
+            >
+              <div className="space-y-2.5 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-950/90 border border-amber-400/60 text-[10px] font-mono-tabular font-bold uppercase text-amber-200">
+                    <Globe className="w-3 h-3" />
+                    <span>COMPETITIVO · COLISEO ONLINE</span>
+                  </span>
+                  <span className="text-[11px] font-mono-tabular text-amber-300/90 font-bold">
+                    03:00 min · {MEDIEVAL_TARGET_KILLS} bajas
+                  </span>
+                </div>
+
+                <div>
+                  <h3 className="text-lg font-extrabold text-amber-100">
+                    3. ARENA MEDIEVAL
+                  </h3>
+                  <p className="text-xs text-stone-200/85 mt-1 leading-relaxed max-w-2xl">
+                    Combate cuerpo a cuerpo online entre gladiadores con armas
+                    medievales, defensa con escudo y progresión independiente de
+                    tu Gladiador (nivel, atributos y arsenal medieval).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-2 text-[11px] font-mono-tabular">
+                  <span className="px-2.5 py-1 rounded-md border border-amber-500/35 bg-black/40 text-amber-200">
+                    Victoria: +{MEDIEVAL_MATCH_REWARDS.WIN.estelas} Estelas · +{MEDIEVAL_MATCH_REWARDS.WIN.baseXp}+ XP
+                  </span>
+                  <span className="px-2.5 py-1 rounded-md border border-stone-600/50 bg-black/35 text-stone-200">
+                    Empate: +{MEDIEVAL_MATCH_REWARDS.DRAW.estelas} Estelas · +{MEDIEVAL_MATCH_REWARDS.DRAW.baseXp}+ XP
+                  </span>
+                  <span className="px-2.5 py-1 rounded-md border border-stone-700/60 bg-black/35 text-stone-300">
+                    Derrota: +{MEDIEVAL_MATCH_REWARDS.LOSS.estelas} Estelas · +{MEDIEVAL_MATCH_REWARDS.LOSS.baseXp}+ XP
+                  </span>
+                </div>
+              </div>
+
+              <div className="md:w-64 shrink-0">
+                <SciFiButton
+                  size="md"
+                  tone="amber"
+                  onClick={onStartMedievalArena}
+                  className="w-full"
+                  data-testid="pvp-mode-select-medieval-btn"
+                >
+                  <Swords className="w-4 h-4" />
+                  <span>ENTRAR A ARENA MEDIEVAL</span>
+                </SciFiButton>
+              </div>
+            </div>
+          )}
         </div>
       </SciFiPanel>
     </div>
