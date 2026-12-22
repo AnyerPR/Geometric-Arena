@@ -40,6 +40,7 @@ import { getPvpTankEvolutionSpec } from '../game/config/PvpTankVisuals';
 import { useHudLayout } from '../game/systems/HudLayoutStore';
 import type { AccountClientSnapshot } from '../network/AccountClient';
 import type { PvpSessionSnapshot } from '../network/PvpClientService';
+import { PvpCameraSettingsControl } from './PvpCameraSettingsControl';
 import { PvpNetworkDiagnosticsPanel } from './PvpNetworkDiagnosticsPanel';
 import { PvpShopPanel } from './PvpShopPanel';
 import {
@@ -310,6 +311,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                 <span className="hidden md:inline">Red</span>
               </SciFiButton>
             )}
+            <PvpCameraSettingsControl variant="popover" />
             {onOpenHudEditor && (
               <SciFiButton
                 size="sm"

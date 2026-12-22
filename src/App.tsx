@@ -57,6 +57,8 @@ import {
 import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
 import { ProfileModal } from './components/ProfileModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { PvpCameraSettingsControl } from './components/PvpCameraSettingsControl';
 import { PvpMatchOverlay } from './components/PvpMatchOverlay';
 import { PvpModeSelectorModal } from './components/PvpModeSelectorModal';
 import { RankingModal } from './components/RankingModal';
@@ -6123,6 +6125,12 @@ export default function App() {
                 <span>Editar HUD</span>
               </SciFiButton>
             </div>
+
+            {/* Configuración de cámara dedicada para PVP Online y PVP vs CPU */}
+            <PvpCameraSettingsControl variant="settings" />
+
+            {/* Instalación como App (PWA) en PC y móviles */}
+            <PWAInstallButton variant="settings" />
 
             <div
               className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${

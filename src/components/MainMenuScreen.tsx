@@ -25,6 +25,7 @@ import {
   type EquippedCosmeticsSnapshot,
 } from '../game/systems/PlayerCosmeticStore';
 import { TankPreviewSvg } from './TankPreviewSvg';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface MainMenuScreenProps {
   readonly onSelectOfflineAegis: () => void;
@@ -337,6 +338,8 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                   : 'Ajustes / HUD'}
             </span>
           </SciFiButton>
+
+          <PWAInstallButton variant="header" />
 
           <button
             type="button"

@@ -52,6 +52,15 @@ import {
 } from '../systems/PlayerCosmeticStore';
 import { CameraSystem } from '../systems/CameraSystem';
 import {
+  PVP_CAMERA_ZOOM_DEFAULT,
+  PVP_CAMERA_ZOOM_MAX,
+  PVP_CAMERA_ZOOM_MIN,
+  adjustPvpCameraZoom,
+  getPvpCameraZoom,
+  resetPvpCameraZoom,
+  subscribePvpCameraZoom,
+} from '../systems/PvpCameraSettings';
+import {
   MobileTargetLockController,
   type LockableEnemyCandidate,
   type LockedTargetResult,
@@ -81,9 +90,9 @@ export const PVP_ARENA_VISUAL_CONFIG: ArenaConfigSpec = {
   ...ARENA_CONFIG,
   worldWidth: PVP_ARENA_WIDTH,
   worldHeight: PVP_ARENA_HEIGHT,
-  cameraDefaultZoom: 0.75,
-  cameraMinZoom: 0.62,
-  cameraMaxZoom: 1.25,
+  cameraDefaultZoom: PVP_CAMERA_ZOOM_DEFAULT,
+  cameraMinZoom: PVP_CAMERA_ZOOM_MIN,
+  cameraMaxZoom: PVP_CAMERA_ZOOM_MAX,
   cameraLerp: 0.12,
   cameraLookAheadFactor: 0.14,
   cameraMaxLookAheadPx: 115,
@@ -309,6 +318,7 @@ function parseAbilityKind(raw: unknown): PvpTankAbilityKind {
 export class PvpArenaScene extends Phaser.Scene {
   private mapBuilder!: ArenaMapBuilder;
   private cameraSystem!: CameraSystem;
+  private unsubscribeCameraZoom: (() => void) | null = null;
   private vfxSystem!: OnlineVfxSystem;
 
   private arenaDividerGraphics!: Phaser.GameObjects.Graphics;
@@ -485,13 +495,13 @@ export class PvpArenaScene extends Phaser.Scene {
   }
 
   public adjustZoom(delta: number): void {
-    if (!this.cameraSystem) return;
-    this.cameraSystem.setZoom(this.cameraSystem.getZoom() + delta);
+    const nextZoom = adjustPvpCameraZoom(delta);
+    this.cameraSystem?.setZoom(nextZoom);
   }
 
   public resetZoom(): void {
-    if (!this.cameraSystem) return;
-    this.cameraSystem.resetZoomToDefault();
+    const defaultZoom = resetPvpCameraZoom();
+    this.cameraSystem?.setZoom(defaultZoom);
   }
 
   public setTouchMoveInput(x: number, y: number): void {
@@ -642,13 +652,18 @@ export class PvpArenaScene extends Phaser.Scene {
     this.shipHudGraphics = this.add.graphics().setDepth(26);
     this.targetLockGraphics = this.add.graphics().setDepth(32);
 
-    // 5. Cámara táctica oficial (zoom responsivo 0.75 + look-ahead suavizado)
+    // 5. Cámara táctica PvP más alejada por defecto (0.56x) y configurable en vivo
     this.cameraSystem = new CameraSystem(
       this,
       PVP_ARENA_VISUAL_CONFIG,
       PVP_ARENA_WIDTH / 2,
-      PVP_ARENA_HEIGHT / 2
+      PVP_ARENA_HEIGHT / 2,
+      { allowOutOfBoundsZoom: true }
     );
+    this.cameraSystem.setZoom(getPvpCameraZoom());
+    this.unsubscribeCameraZoom = subscribePvpCameraZoom((nextZoom) => {
+      this.cameraSystem?.setZoom(nextZoom);
+    });
     this.cameraInitialized = false;
 
     // 6. Controles de teclado y ratón (incluyendo rueda de zoom y clic derecho Láser/Parry)
@@ -977,6 +992,10 @@ export class PvpArenaScene extends Phaser.Scene {
     if (this.unsubscribeReconnect) {
       this.unsubscribeReconnect();
       this.unsubscribeReconnect = null;
+    }
+    if (this.unsubscribeCameraZoom) {
+      this.unsubscribeCameraZoom();
+      this.unsubscribeCameraZoom = null;
     }
     this.unbindControlSafetyListeners();
     this.stopAmbientLoop();

@@ -8,10 +8,15 @@ import { PlayerInputSnapshot } from '../types/GameTypes';
  * Sigue al jugador con interpolación suave, respeta los límites extendidos de la arena
  * y añade un desplazamiento táctico (look-ahead) hacia el cursor del ratón.
  */
+export interface CameraSystemOptions {
+  readonly allowOutOfBoundsZoom?: boolean;
+}
+
 export class CameraSystem {
   private readonly scene: Phaser.Scene;
   private readonly camera: Phaser.Cameras.Scene2D.Camera;
   private config: ArenaConfigSpec;
+  private readonly allowOutOfBoundsZoom: boolean;
   private readonly cameraFocusTarget: Phaser.GameObjects.Zone;
   private desiredZoom: number;
   private readonly handleScaleResize: () => void;
@@ -20,11 +25,13 @@ export class CameraSystem {
     scene: Phaser.Scene,
     config: ArenaConfigSpec,
     initialX: number,
-    initialY: number
+    initialY: number,
+    options?: CameraSystemOptions
   ) {
     this.scene = scene;
     this.camera = scene.cameras.main;
     this.config = { ...config };
+    this.allowOutOfBoundsZoom = options?.allowOutOfBoundsZoom ?? false;
     this.desiredZoom = this.config.cameraDefaultZoom;
 
     // Zona invisible de enfoque que combina la posición del jugador + look-ahead del ratón
@@ -48,12 +55,14 @@ export class CameraSystem {
     );
 
     this.handleScaleResize = () => {
-      this.camera.setBounds(
-        0,
-        0,
-        this.config.worldWidth,
-        this.config.worldHeight
-      );
+      if (!this.allowOutOfBoundsZoom) {
+        this.camera.setBounds(
+          0,
+          0,
+          this.config.worldWidth,
+          this.config.worldHeight
+        );
+      }
       this.applyResponsiveZoom(this.desiredZoom);
     };
 
@@ -175,6 +184,33 @@ export class CameraSystem {
     const mobileScale =
       minDim < 460 ? 0.76 : minDim < 680 ? 0.86 : 1;
     const adjustedTarget = targetZoom * mobileScale;
+
+    if (this.allowOutOfBoundsZoom) {
+      const effectiveMin = Math.max(0.28, this.config.cameraMinZoom * mobileScale);
+      const clampedZoom = Phaser.Math.Clamp(
+        adjustedTarget,
+        effectiveMin,
+        this.config.cameraMaxZoom
+      );
+      const viewW = viewportW / clampedZoom;
+      const viewH = viewportH / clampedZoom;
+      const padX =
+        viewW > this.config.worldWidth
+          ? (viewW - this.config.worldWidth) / 2 + 48
+          : 0;
+      const padY =
+        viewH > this.config.worldHeight
+          ? (viewH - this.config.worldHeight) / 2 + 48
+          : 0;
+      this.camera.setBounds(
+        -padX,
+        -padY,
+        this.config.worldWidth + padX * 2,
+        this.config.worldHeight + padY * 2
+      );
+      this.camera.setZoom(clampedZoom);
+      return;
+    }
 
     // Garantizar que el área visible nunca exceda el tamaño del mundo en resoluciones muy grandes
     const viewportSafeMinZoom = Math.max(
