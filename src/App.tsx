@@ -804,6 +804,11 @@ export default function App() {
   const onlineSceneRef = useRef<OnlineArenaScene | null>(null);
   const pvpSceneRef = useRef<PvpArenaScene | null>(null);
   const medievalSceneRef = useRef<MedievalArenaScene | null>(null);
+  const medievalCombatNoticeTimerRef = useRef<number | null>(null);
+  const [medievalCombatNotice, setMedievalCombatNotice] = useState<{
+    readonly text: string;
+    readonly tone: 'LOCKED' | 'COOLDOWN' | 'STAMINA';
+  } | null>(null);
   const wasInOnlineGameRef = useRef<boolean>(false);
   const [isInMainMenu, setIsInMainMenu] = useState<boolean>(true);
   const [showReturnToMainMenuConfirm, setShowReturnToMainMenuConfirm] =
@@ -1195,6 +1200,16 @@ export default function App() {
       const medievalScene = new MedievalArenaScene(
         sessionMode === 'MEDIEVAL_TRAINING' ? 'TRAINING' : 'ONLINE'
       );
+      medievalScene.setCombatFeedbackListener((notice) => {
+        setMedievalCombatNotice(notice);
+        if (medievalCombatNoticeTimerRef.current !== null) {
+          window.clearTimeout(medievalCombatNoticeTimerRef.current);
+        }
+        medievalCombatNoticeTimerRef.current = window.setTimeout(() => {
+          setMedievalCombatNotice(null);
+          medievalCombatNoticeTimerRef.current = null;
+        }, 1600);
+      });
       medievalSceneRef.current = medievalScene;
       pvpSceneRef.current = null;
       onlineSceneRef.current = null;
@@ -1204,6 +1219,11 @@ export default function App() {
       const game = new Phaser.Game(config);
 
       return () => {
+        if (medievalCombatNoticeTimerRef.current !== null) {
+          window.clearTimeout(medievalCombatNoticeTimerRef.current);
+          medievalCombatNoticeTimerRef.current = null;
+        }
+        setMedievalCombatNotice(null);
         medievalSceneRef.current = null;
         game.destroy(true);
       };
@@ -2292,8 +2312,8 @@ export default function App() {
   }, []);
 
   const handleMedievalTouchAimAndAttack = useCallback(
-    (x: number, y: number, attacking: boolean) => {
-      medievalSceneRef.current?.setTouchAimAndAttack(x, y, attacking);
+    (x: number, y: number, active: boolean) => {
+      medievalSceneRef.current?.setTouchAim(x, y, active);
     },
     []
   );
@@ -2983,6 +3003,7 @@ export default function App() {
             }
             onOpenMedievalShop={() => void handleOpenMedievalShopFromMatch()}
             onLeaveMatch={() => void handleLeaveMedievalToMainMenu()}
+            combatNotice={medievalCombatNotice}
           />
           <MobileMedievalTouchControls
             visible={
@@ -3032,6 +3053,7 @@ export default function App() {
             onSwitchTrainingWeapon={handleSwitchMedievalTrainingWeapon}
             onChangeDummyBehavior={handleChangeMedievalTrainingDummy}
             onFinishFreePractice={handleFinishMedievalFreePractice}
+            combatNotice={medievalCombatNotice}
           />
           <MobileMedievalTouchControls
             visible={

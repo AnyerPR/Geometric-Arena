@@ -47,15 +47,32 @@ export const MEDIEVAL_IMAGE_ASSETS = {
 } as const;
 
 export const MEDIEVAL_AUDIO_ASSETS = {
+  // Base física para maza / impactos contundentes y eventos generales
   swingLight: 'assets/aistudio/Cuerpo_a_Cuerpo_PUNCH_A_pie__47686dc8.mp3',
   swingHeavy:
     'assets/aistudio/floraphonic-punch-5-166698_batazo_principal__3a6ff2e0.mp3',
   hitImpact: 'assets/aistudio/pwlpl-punch-impact-377293_e89338e0.mp3',
   hitHeavy:
     'assets/aistudio/floraphonic-punch-3-166696_batazo_final__81429463.mp3',
-  shieldBlock: 'assets/aistudio/Esquive_Perfecto_661562fd.mp3',
   eliminated: 'assets/aistudio/Muerte_de_Invasores_4809e444.mp3',
   fanfare: 'assets/aistudio/universfield-level-up-chime-132474_5d329d70.mp3',
+
+  // 12 sonidos auténticos de Arena Medieval (armas, cortes, escudo, parries e inicio)
+  swordNormal: 'assets/aistudio/ataque_normal__Espada_de_Acero__70003ad6.mp3',
+  swordHeavy: 'assets/aistudio/Ataque_fuerte__Espada_de_Acero__610719fe.mp3',
+  swordSpecial:
+    'assets/aistudio/Habilidad_Especial__Espada_de_Acero__2e4742e1.mp3',
+  bladeCut: 'assets/aistudio/corte_e026bc6d.mp3',
+  daggerNormal: 'assets/aistudio/sonido_de_peque_os_cuchillos_4dd5d6b2.mp3',
+  daggerHeavy: 'assets/aistudio/golpe_fuerte__Daga__9df16fed.mp3',
+  daggerParry:
+    'assets/aistudio/Daga_de_Gladiador___devio_o_parry__acc8500e.mp3',
+  swordParry:
+    'assets/aistudio/dragon-studio-sword-clashhit-393837_devio_o_parry__c5853618.mp3',
+  shieldBlock: 'assets/aistudio/Shield_Sonud_c7028380.mp3',
+  spearNormal: 'assets/aistudio/swing__Lanza_Basica__4dd5d6b2.mp3',
+  spearHeavy: 'assets/aistudio/Golpe_fuerte__Lanza_Basica__5f104f1e.mp3',
+  combatStartHorn: 'assets/aistudio/sound_inicio_de_combate_48f20230.mp3',
 } as const;
 
 export function getGladiatorBodyTextureKey(colorId: GladiatorColorId): string {

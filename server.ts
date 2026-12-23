@@ -10,17 +10,26 @@ import { createHttpApp } from './server/http/createHttpApp';
 async function bootstrapServer(): Promise<void> {
   const config = loadServerConfig();
   const app = createHttpApp(config);
+  const httpServer = http.createServer(app);
+  let viteServer: { close: () => Promise<void> } | null = null;
 
   if (!config.standaloneServer) {
     if (!config.isProduction) {
-      // En desarrollo unificado, Vite sirve el frontend sobre el mismo puerto 3000
+      // En desarrollo unificado, Vite sirve el frontend y su WebSocket sobre el mismo puerto 3000
+      // sin abrir un puerto 24678 aislado ni colisionar con los upgrades WebSocket de Colyseus.
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
+          allowedHosts: true,
+          ws: {
+            server: httpServer,
+            path: '/__vite_ws',
+          },
         },
         appType: 'spa',
       });
+      viteServer = vite;
       app.use(vite.middlewares);
     } else {
       const distDir = path.resolve(process.cwd(), 'dist');
@@ -45,12 +54,25 @@ async function bootstrapServer(): Promise<void> {
     }
   }
 
-  const httpServer = http.createServer(app);
   const { gameServer } = createColyseusServer({
     httpServer,
     gracefullyShutdown: true,
     greet: false,
+    upgradeFilter: viteServer
+      ? (req) => {
+          const protocol = req.headers['sec-websocket-protocol'];
+          return protocol !== 'vite-hmr' && protocol !== 'vite-ping';
+        }
+      : undefined,
   });
+
+  if (viteServer) {
+    const activeViteServer = viteServer;
+    gameServer.onShutdown(async () => {
+      await activeViteServer.close();
+      httpServer.close();
+    });
+  }
 
   await gameServer.listen(config.port, config.host);
 

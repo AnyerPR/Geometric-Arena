@@ -147,6 +147,7 @@ export interface MedievalInputTrackingState {
   attacking: boolean;
   attackKind: MedievalAttackKind;
   lastSeq: number;
+  lastAttackSeq: number;
   lastInputAtElapsedMs: number;
   staleInputsDiscarded: number;
   inputTimeoutStops: number;
@@ -411,6 +412,7 @@ export class MedievalMatchEngine {
       attacking: false,
       attackKind: 'NORMAL',
       lastSeq: 0,
+      lastAttackSeq: 0,
       lastInputAtElapsedMs: this.elapsedMs,
       staleInputsDiscarded: 0,
       inputTimeoutStops: 0,
@@ -528,7 +530,7 @@ export class MedievalMatchEngine {
     const track = this.inputs.get(sessionId);
     if (!g || !track) return false;
 
-    const seq = Math.max(0, Math.floor(input.seq));
+    const seq = Number.isFinite(input.seq) ? Math.max(0, Math.floor(input.seq)) : 0;
     if (seq > 0 && seq < track.lastSeq) {
       track.staleInputsDiscarded += 1;
       return false;
@@ -539,20 +541,24 @@ export class MedievalMatchEngine {
       g.lastProcessedInputSeq = seq;
     }
 
+    const validatedAimAngle = Number.isFinite(input.aimAngle)
+      ? normalizeAngleRad(input.aimAngle)
+      : track.aimAngle;
+
     // Durante celebración entre rondas o cuenta regresiva, no se aceptan acciones ofensivas ni deriva
     if (this.phase !== 'IN_GAME') {
       track.moveX = 0;
       track.moveY = 0;
       track.blocking = false;
       track.attacking = false;
-      track.aimAngle = normalizeAngleRad(input.aimAngle);
+      track.aimAngle = validatedAimAngle;
       track.lastInputAtElapsedMs = this.elapsedMs;
       return true;
     }
 
-    track.moveX = clamp(input.moveX, -1, 1);
-    track.moveY = clamp(input.moveY, -1, 1);
-    track.aimAngle = normalizeAngleRad(input.aimAngle);
+    track.moveX = Number.isFinite(input.moveX) ? clamp(input.moveX, -1, 1) : 0;
+    track.moveY = Number.isFinite(input.moveY) ? clamp(input.moveY, -1, 1) : 0;
+    track.aimAngle = validatedAimAngle;
     track.blocking = input.blocking === true;
     track.attacking = input.attacking === true;
     track.attackKind =
@@ -560,6 +566,11 @@ export class MedievalMatchEngine {
         ? input.attackKind
         : 'NORMAL';
     track.lastInputAtElapsedMs = this.elapsedMs;
+
+    // Actualizar orientación de inmediato (incluyendo cuando el gladiador está quieto)
+    if (g.alive && (g.attackPhase === 'IDLE' || g.attackPhase === 'RECOVERY')) {
+      g.aimAngle = validatedAimAngle;
+    }
 
     if (input.dodge === true) {
       this.tryStartDodge(g, track.moveX, track.moveY, track.aimAngle);
@@ -597,11 +608,24 @@ export class MedievalMatchEngine {
     if (this.phase !== 'IN_GAME') return false;
     const g = this.gladiators.get(sessionId);
     const track = this.inputs.get(sessionId);
-    if (!g || !track) return false;
+    if (!g || !track || !g.alive) return false;
 
-    if (hint?.seq !== undefined && hint.seq > track.lastSeq) {
-      track.lastSeq = hint.seq;
-      g.lastProcessedInputSeq = hint.seq;
+    if (hint?.seq !== undefined) {
+      const attackSeq = Number.isFinite(hint.seq)
+        ? Math.max(0, Math.floor(hint.seq))
+        : 0;
+      // Deduplicación estricta: descartar ataques repetidos o fuera de orden
+      if (attackSeq > 0 && attackSeq <= track.lastAttackSeq) {
+        track.staleInputsDiscarded += 1;
+        return false;
+      }
+      if (attackSeq > 0) {
+        track.lastAttackSeq = attackSeq;
+      }
+      if (attackSeq > track.lastSeq) {
+        track.lastSeq = attackSeq;
+        g.lastProcessedInputSeq = attackSeq;
+      }
     }
 
     const aimAngle =
@@ -740,13 +764,14 @@ export class MedievalMatchEngine {
       const track = this.inputs.get(g.sessionId);
       if (!track) return;
 
-      // Watchdog anti-deriva
+      // Watchdog anti-deriva y anti-botones pegados (preserva la orientación en reposo)
       const sinceInputMs = this.elapsedMs - track.lastInputAtElapsedMs;
       if (
         sinceInputMs > this.inputTimeoutMs &&
         (Math.abs(track.moveX) > 0.01 ||
           Math.abs(track.moveY) > 0.01 ||
-          track.attacking)
+          track.attacking ||
+          track.blocking)
       ) {
         track.moveX = 0;
         track.moveY = 0;

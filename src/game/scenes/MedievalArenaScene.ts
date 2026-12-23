@@ -12,7 +12,9 @@ import {
   MEDIEVAL_COMBAT_RX,
   MEDIEVAL_COMBAT_RY,
   MEDIEVAL_GLADIATOR_RADIUS,
+  MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_NETWORK_CONFIG,
+  MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_SUPREME_MASTERY_LEVEL,
   getMedievalWeaponSpec,
   isValidGladiatorColorId,
@@ -24,7 +26,10 @@ import {
   type MedievalWeaponId,
 } from '../../../shared/config/MedievalArenaConfig';
 import { lerpAngleRad, normalizeAngleRad } from '../../../shared/math/PlayerPhysicsMath';
-import { resolveMedievalColiseumBounds } from '../../../shared/medieval/MedievalMatchEngine';
+import {
+  resolveMedievalColiseumBounds,
+  shortestAngleDiffRad,
+} from '../../../shared/medieval/MedievalMatchEngine';
 import { medievalPvpClientService } from '../../network/MedievalPvpClientService';
 import { medievalTrainingController } from '../systems/MedievalTrainingController';
 import {
@@ -176,7 +181,7 @@ export class MedievalArenaScene extends Phaser.Scene {
   private emberGraphics!: Phaser.GameObjects.Graphics;
   private attackTelegraphGraphics!: Phaser.GameObjects.Graphics;
 
-  // Controles PC
+  // Controles definitivos PC (sin teclas heredadas ni conflictos)
   private keys!: {
     w: Phaser.Input.Keyboard.Key;
     a: Phaser.Input.Keyboard.Key;
@@ -186,22 +191,15 @@ export class MedievalArenaScene extends Phaser.Scene {
     down: Phaser.Input.Keyboard.Key;
     left: Phaser.Input.Keyboard.Key;
     right: Phaser.Input.Keyboard.Key;
-    space: Phaser.Input.Keyboard.Key;
-    shift: Phaser.Input.Keyboard.Key;
-    j: Phaser.Input.Keyboard.Key;
-    k: Phaser.Input.Keyboard.Key;
-    q: Phaser.Input.Keyboard.Key;
-    f: Phaser.Input.Keyboard.Key;
-    u: Phaser.Input.Keyboard.Key;
-    r: Phaser.Input.Keyboard.Key;
-    i: Phaser.Input.Keyboard.Key;
     e: Phaser.Input.Keyboard.Key;
-    l: Phaser.Input.Keyboard.Key;
+    shift: Phaser.Input.Keyboard.Key;
+    space: Phaser.Input.Keyboard.Key;
   };
-  private pointerDownPrimary = false;
-  private pointerDownSecondary = false;
   private lastAimAngle = 0;
-  private prevHeavyKeyDown = false;
+  private activeAimSource: 'MOUSE' | 'TOUCH' = 'MOUSE';
+  private lastMouseScreenX = 0;
+  private lastMouseScreenY = 0;
+  private hasMousePointerPos = false;
   private prevSpecialKeyDown = false;
   private prevDodgeKeyDown = false;
 
@@ -211,17 +209,26 @@ export class MedievalArenaScene extends Phaser.Scene {
   private touchAimX = 0;
   private touchAimY = 0;
   private touchAimActive = false;
-  private touchAttacking = false;
+  private touchAimLockUntilMs = 0;
   private touchBlocking = false;
   private isTouchDevice = false;
+
+  // Estado local del combate para feedback de desbloqueos / enfriamientos
+  private currentPhase = 'MATCHMAKING';
+  private lastLocalServerGladiator: RawServerGladiator | null = null;
+  private lastFeedbackNoticeAtMs = 0;
+  private onCombatFeedbackNotice?: (notice: {
+    readonly text: string;
+    readonly tone: 'LOCKED' | 'COOLDOWN' | 'STAMINA';
+  }) => void;
 
   // Red y anti-deriva
   private inputSeq = 1;
   private lastInputSendAtMs = 0;
   private lastSentMoveX = 0;
   private lastSentMoveY = 0;
+  private lastSentAimAngle = 0;
   private lastSentBlocking = false;
-  private lastSentAttacking = false;
   private pendingStopConfirmAtMs = 0;
   private localPredictedX = MEDIEVAL_COLISEUM_CENTER_X;
   private localPredictedY = MEDIEVAL_COLISEUM_CENTER_Y;
@@ -233,9 +240,11 @@ export class MedievalArenaScene extends Phaser.Scene {
   private unsubZoom: (() => void) | null = null;
   private audioMuted = false;
   private lastAudioPlayAtMs = new Map<string, number>();
+  private lastObservedPhase = '';
   private configuredZoom = getPvpCameraZoom();
   private windowBlurHandler: (() => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
+  private canvasContextMenuHandler: ((e: MouseEvent) => void) | null = null;
 
   constructor(mode: MedievalArenaSceneMode = 'ONLINE') {
     super({ key: 'MedievalArenaScene' });
@@ -254,6 +263,11 @@ export class MedievalArenaScene extends Phaser.Scene {
       ('ontouchstart' in window ||
         navigator.maxTouchPoints > 0 ||
         window.matchMedia('(pointer: coarse)').matches);
+    this.activeAimSource =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(pointer: coarse)').matches
+        ? 'TOUCH'
+        : 'MOUSE';
 
     this.cameras.main.setBackgroundColor('#1b140e');
     this.cameras.main.setBounds(0, 0, MEDIEVAL_ARENA_WIDTH, MEDIEVAL_ARENA_HEIGHT);
@@ -305,14 +319,22 @@ export class MedievalArenaScene extends Phaser.Scene {
     this.touchMoveY = Phaser.Math.Clamp(y, -1, 1);
   }
 
-  public setTouchAimAndAttack(x: number, y: number, attacking: boolean): void {
-    this.touchAimX = x;
-    this.touchAimY = y;
-    this.touchAimActive = Math.hypot(x, y) > 0.14;
-    if (this.touchAimActive) {
-      this.lastAimAngle = normalizeAngleRad(Math.atan2(y, x));
+  public setTouchAim(x: number, y: number, active: boolean): void {
+    this.touchAimX = Phaser.Math.Clamp(x, -1, 1);
+    this.touchAimY = Phaser.Math.Clamp(y, -1, 1);
+    const hasDir = active && Math.hypot(this.touchAimX, this.touchAimY) > 0.14;
+    this.touchAimActive = hasDir;
+    if (hasDir) {
+      this.activeAimSource = 'TOUCH';
+      this.lastAimAngle = normalizeAngleRad(
+        Math.atan2(this.touchAimY, this.touchAimX)
+      );
+      this.touchAimLockUntilMs = (this.time?.now ?? 0) + 2400;
     }
-    this.touchAttacking = attacking;
+  }
+
+  public setTouchAimAndAttack(x: number, y: number, _attacking: boolean): void {
+    this.setTouchAim(x, y, Math.hypot(x, y) > 0.14);
   }
 
   public triggerTouchAttack(kind: MedievalAttackKind = 'NORMAL'): void {
@@ -331,10 +353,73 @@ export class MedievalArenaScene extends Phaser.Scene {
     this.audioMuted = muted;
   }
 
+  public setCombatFeedbackListener(
+    listener?: (notice: {
+      readonly text: string;
+      readonly tone: 'LOCKED' | 'COOLDOWN' | 'STAMINA';
+    }) => void
+  ): void {
+    this.onCombatFeedbackNotice = listener;
+  }
+
   private getCurrentLocalSessionId(): string {
     return this.sceneMode === 'TRAINING'
       ? medievalTrainingController.getSnapshot().localSessionId
       : medievalPvpClientService.getSnapshot().localSessionId;
+  }
+
+  private isTouchPointer(pointer: Phaser.Input.Pointer): boolean {
+    const ev = pointer.event as
+      | PointerEvent
+      | MouseEvent
+      | TouchEvent
+      | undefined;
+    if (ev && 'pointerType' in ev) {
+      return ev.pointerType === 'touch';
+    }
+    if (typeof TouchEvent !== 'undefined' && ev instanceof TouchEvent) {
+      return true;
+    }
+    return Boolean(pointer.wasTouch);
+  }
+
+  private updateAimFromScreenPoint(screenX: number, screenY: number): void {
+    const cam = this.cameras?.main;
+    if (!cam) return;
+    const localNode = this.visuals.get(this.getCurrentLocalSessionId());
+    if (!localNode) return;
+    const worldPt = cam.getWorldPoint(screenX, screenY);
+    const dx = worldPt.x - localNode.renderX;
+    const dy = worldPt.y - localNode.renderY;
+    if (Math.hypot(dx, dy) > 4) {
+      this.lastAimAngle = normalizeAngleRad(Math.atan2(dy, dx));
+    }
+  }
+
+  private emitCombatFeedback(
+    text: string,
+    tone: 'LOCKED' | 'COOLDOWN' | 'STAMINA'
+  ): void {
+    const now = this.time?.now ?? Date.now();
+    if (now - this.lastFeedbackNoticeAtMs < 480) return;
+    this.lastFeedbackNoticeAtMs = now;
+
+    const localNode = this.visuals.get(this.getCurrentLocalSessionId());
+    if (localNode) {
+      const color =
+        tone === 'LOCKED'
+          ? '#fb923c'
+          : tone === 'COOLDOWN'
+            ? '#38bdf8'
+            : '#facc15';
+      this.spawnFloatingText(
+        localNode.renderX,
+        localNode.renderY - 54,
+        text,
+        color
+      );
+    }
+    this.onCombatFeedbackNotice?.({ text, tone });
   }
 
   private dispatchAttack(kind: MedievalAttackKind): void {
@@ -344,6 +429,58 @@ export class MedievalArenaScene extends Phaser.Scene {
     ) {
       return;
     }
+    if (this.currentPhase !== 'IN_GAME') {
+      return;
+    }
+
+    const local = this.lastLocalServerGladiator;
+    if (local) {
+      if (local.alive === false) return;
+      if (kind === 'HEAVY' && local.unlockedHeavyAttack === false) {
+        this.emitCombatFeedback(
+          `Ataque Fuerte · Nv.${MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL} requerido`,
+          'LOCKED'
+        );
+        return;
+      }
+      if (kind === 'SPECIAL' && local.unlockedSpecialSkill === false) {
+        this.emitCombatFeedback(
+          `Habilidad Especial · Nv.${MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL} requerida`,
+          'LOCKED'
+        );
+        return;
+      }
+      if (
+        kind === 'SPECIAL' &&
+        Number(local.specialCooldownRemainingMs ?? 0) > 80
+      ) {
+        const cdSec = (
+          Number(local.specialCooldownRemainingMs ?? 0) / 1000
+        ).toFixed(1);
+        this.emitCombatFeedback(`Especial en recarga (${cdSec}s)`, 'COOLDOWN');
+        return;
+      }
+      if (Number(local.guardBrokenRemainingMs ?? 0) > 80) {
+        this.emitCombatFeedback('Guardia rota', 'STAMINA');
+        return;
+      }
+      if (kind === 'HEAVY' || kind === 'SPECIAL') {
+        const weapon = getMedievalWeaponSpec(local.weaponId);
+        const minExpectedCost = Math.max(
+          8,
+          Math.floor(weapon.moves[kind].staminaCost * 0.72)
+        );
+        if (Number(local.guardStamina ?? 100) < minExpectedCost) {
+          this.emitCombatFeedback('Resistencia insuficiente', 'STAMINA');
+        }
+      }
+    }
+
+    // Recalcular orientación exacta al instante del disparo cuando se apunta con ratón
+    if (this.activeAimSource === 'MOUSE' && this.hasMousePointerPos) {
+      this.updateAimFromScreenPoint(this.lastMouseScreenX, this.lastMouseScreenY);
+    }
+
     this.inputSeq += 1;
     if (this.sceneMode === 'TRAINING') {
       medievalTrainingController.sendAttack({
@@ -365,6 +502,13 @@ export class MedievalArenaScene extends Phaser.Scene {
       this.sceneMode === 'TRAINING' &&
       medievalTrainingController.getSnapshot().trainingSubMode === 'CPU_VS_CPU'
     ) {
+      return;
+    }
+    if (this.currentPhase !== 'IN_GAME') {
+      return;
+    }
+    const local = this.lastLocalServerGladiator;
+    if (local && local.alive === false) {
       return;
     }
     const hasDir = Math.hypot(moveX, moveY) > 0.12;
@@ -699,37 +843,65 @@ export class MedievalArenaScene extends Phaser.Scene {
         down: kb.addKey(Phaser.Input.Keyboard.KeyCodes.DOWN),
         left: kb.addKey(Phaser.Input.Keyboard.KeyCodes.LEFT),
         right: kb.addKey(Phaser.Input.Keyboard.KeyCodes.RIGHT),
-        space: kb.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE),
-        shift: kb.addKey(Phaser.Input.Keyboard.KeyCodes.SHIFT),
-        j: kb.addKey(Phaser.Input.Keyboard.KeyCodes.J),
-        k: kb.addKey(Phaser.Input.Keyboard.KeyCodes.K),
-        q: kb.addKey(Phaser.Input.Keyboard.KeyCodes.Q),
-        f: kb.addKey(Phaser.Input.Keyboard.KeyCodes.F),
-        u: kb.addKey(Phaser.Input.Keyboard.KeyCodes.U),
-        r: kb.addKey(Phaser.Input.Keyboard.KeyCodes.R),
-        i: kb.addKey(Phaser.Input.Keyboard.KeyCodes.I),
         e: kb.addKey(Phaser.Input.Keyboard.KeyCodes.E),
-        l: kb.addKey(Phaser.Input.Keyboard.KeyCodes.L),
+        shift: kb.addKey(Phaser.Input.Keyboard.KeyCodes.SHIFT),
+        space: kb.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE),
       };
     }
 
-    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      if (this.isTouchDevice) return;
-      if (pointer.rightButtonDown()) {
-        this.pointerDownSecondary = true;
-      } else {
-        this.pointerDownPrimary = true;
-        this.dispatchAttack('NORMAL');
-      }
+    // Desactivar menú contextual del navegador sobre el lienzo para que Clic Derecho ataque sin interrupciones
+    this.input.mouse?.disableContextMenu();
+    if (this.game?.canvas) {
+      this.canvasContextMenuHandler = (e: MouseEvent) => {
+        e.preventDefault();
+      };
+      this.game.canvas.addEventListener(
+        'contextmenu',
+        this.canvasContextMenuHandler
+      );
+    }
+
+    // Seguimiento continuo del ratón (funciona también en portátiles con pantalla táctil y en reposo)
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      if (this.isTouchPointer(pointer)) return;
+      this.activeAimSource = 'MOUSE';
+      this.lastMouseScreenX = pointer.x;
+      this.lastMouseScreenY = pointer.y;
+      this.hasMousePointerPos = true;
+      this.updateAimFromScreenPoint(pointer.x, pointer.y);
     });
 
-    this.input.on('pointerup', (pointer: Phaser.Input.Pointer) => {
-      if (this.isTouchDevice) return;
-      if (!pointer.rightButtonDown()) {
-        this.pointerDownSecondary = false;
+    // Controles definitivos de ratón PC:
+    //  - Clic Derecho (button 2) -> Ataque Normal (combo 1-2-3 por clic discreto)
+    //  - Clic Izquierdo (button 0) -> Ataque Fuerte (Nv.5+)
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      if (this.isTouchPointer(pointer)) return;
+      const ev = pointer.event as MouseEvent | PointerEvent | undefined;
+      if (
+        this.game?.canvas &&
+        ev?.target &&
+        ev.target !== this.game.canvas
+      ) {
+        return;
       }
-      if (!pointer.leftButtonDown()) {
-        this.pointerDownPrimary = false;
+
+      this.activeAimSource = 'MOUSE';
+      this.lastMouseScreenX = pointer.x;
+      this.lastMouseScreenY = pointer.y;
+      this.hasMousePointerPos = true;
+      this.updateAimFromScreenPoint(pointer.x, pointer.y);
+
+      const mouseButton =
+        typeof ev?.button === 'number' ? ev.button : pointer.button;
+
+      if (mouseButton === 2) {
+        this.dispatchAttack('NORMAL');
+      } else if (mouseButton === 0) {
+        this.dispatchAttack('HEAVY');
+      } else if (pointer.rightButtonDown()) {
+        this.dispatchAttack('NORMAL');
+      } else if (pointer.leftButtonDown()) {
+        this.dispatchAttack('HEAVY');
       }
     });
 
@@ -759,16 +931,20 @@ export class MedievalArenaScene extends Phaser.Scene {
   }
 
   private resetLocalInputs(): void {
-    this.pointerDownPrimary = false;
-    this.pointerDownSecondary = false;
     this.touchMoveX = 0;
     this.touchMoveY = 0;
-    this.touchAttacking = false;
+    this.touchAimActive = false;
     this.touchBlocking = false;
-    this.prevHeavyKeyDown = false;
     this.prevSpecialKeyDown = false;
     this.prevDodgeKeyDown = false;
     this.input.keyboard?.resetKeys();
+
+    if (
+      this.sceneMode === 'TRAINING' &&
+      medievalTrainingController.getSnapshot().trainingSubMode === 'CPU_VS_CPU'
+    ) {
+      return;
+    }
 
     this.inputSeq += 1;
     if (this.sceneMode === 'TRAINING') {
@@ -792,8 +968,8 @@ export class MedievalArenaScene extends Phaser.Scene {
     }
     this.lastSentMoveX = 0;
     this.lastSentMoveY = 0;
+    this.lastSentAimAngle = this.lastAimAngle;
     this.lastSentBlocking = false;
-    this.lastSentAttacking = false;
   }
 
   // ============================================================================
@@ -869,6 +1045,15 @@ export class MedievalArenaScene extends Phaser.Scene {
       return;
     }
 
+    if (phase === 'IN_GAME' && this.lastObservedPhase !== 'IN_GAME') {
+      this.playSfx('combatStartHorn', 0.72, 1800);
+    }
+    if (this.lastObservedPhase === 'IN_GAME' && phase !== 'IN_GAME') {
+      this.resetLocalInputs();
+    }
+    this.currentPhase = phase;
+    this.lastObservedPhase = phase;
+
     let localServerGladiator: RawServerGladiator | null = null;
     const seenIds = new Set<string>();
 
@@ -882,6 +1067,7 @@ export class MedievalArenaScene extends Phaser.Scene {
       }
       this.syncGladiatorVisual(sid, sg, isLocal, time, dtSec);
     }
+    this.lastLocalServerGladiator = localServerGladiator;
 
     this.visuals.forEach((node, sid) => {
       if (!seenIds.has(sid)) {
@@ -967,65 +1153,66 @@ export class MedievalArenaScene extends Phaser.Scene {
 
     const localNode = this.visuals.get(this.getCurrentLocalSessionId());
 
-    if (!this.isTouchDevice && localNode) {
-      const pointer = this.input.activePointer;
-      const worldPt = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-      const dx = worldPt.x - localNode.renderX;
-      const dy = worldPt.y - localNode.renderY;
-      if (Math.hypot(dx, dy) > 6) {
-        this.lastAimAngle = normalizeAngleRad(Math.atan2(dy, dx));
+    // Orientación continua:
+    //  - PC (Mouse): apunta siempre desde el centro del gladiador hacia el puntero,
+    //    incluso en reposo y de forma totalmente independiente de la dirección de movimiento.
+    //  - Móvil (Touch): zona dedicada de apuntado derecho; mantiene el ángulo apuntado
+    //    para golpear con precisión mientras se desplaza.
+    if (this.activeAimSource === 'MOUSE' && localNode) {
+      if (this.hasMousePointerPos) {
+        this.updateAimFromScreenPoint(
+          this.lastMouseScreenX,
+          this.lastMouseScreenY
+        );
+      } else {
+        const activePointer = this.input.activePointer;
+        if (activePointer && !this.isTouchPointer(activePointer)) {
+          this.updateAimFromScreenPoint(activePointer.x, activePointer.y);
+        }
       }
     } else if (this.touchAimActive) {
       this.lastAimAngle = normalizeAngleRad(
         Math.atan2(this.touchAimY, this.touchAimX)
       );
-    } else if (Math.hypot(moveX, moveY) > 0.2) {
+    } else if (
+      timeMs > this.touchAimLockUntilMs &&
+      Math.hypot(moveX, moveY) > 0.2
+    ) {
       this.lastAimAngle = normalizeAngleRad(Math.atan2(moveY, moveX));
     }
 
-    // Disparadores de borde en PC para Fuerte (Q/F/U), Especial (R/I) y Esquiva (E/L)
-    if (this.keys && phase === 'IN_GAME') {
-      const heavyDown =
-        this.keys.q.isDown || this.keys.f.isDown || this.keys.u.isDown;
-      if (heavyDown && !this.prevHeavyKeyDown) {
-        this.dispatchAttack('HEAVY');
-      }
-      this.prevHeavyKeyDown = heavyDown;
-
-      const specialDown = this.keys.r.isDown || this.keys.i.isDown;
-      if (specialDown && !this.prevSpecialKeyDown) {
+    // Disparadores de borde en PC definitivos:
+    //  - E: Habilidad Especial (Nv.12+)
+    //  - Espacio: Esquivar
+    if (this.keys) {
+      const specialDown = this.keys.e.isDown;
+      if (phase === 'IN_GAME' && specialDown && !this.prevSpecialKeyDown) {
         this.dispatchAttack('SPECIAL');
       }
       this.prevSpecialKeyDown = specialDown;
 
-      const dodgeDown = this.keys.e.isDown || this.keys.l.isDown;
-      if (dodgeDown && !this.prevDodgeKeyDown) {
+      const dodgeDown = this.keys.space.isDown;
+      if (phase === 'IN_GAME' && dodgeDown && !this.prevDodgeKeyDown) {
         this.dispatchDodge(moveX, moveY);
       }
       this.prevDodgeKeyDown = dodgeDown;
     }
 
-    const attacking =
-      this.touchAttacking ||
-      this.pointerDownPrimary ||
-      Boolean(this.keys && (this.keys.space.isDown || this.keys.j.isDown));
-
+    // Shift (PC) o botón Escudo (Móvil): mantener escudo
     const blocking =
-      this.touchBlocking ||
-      this.pointerDownSecondary ||
-      Boolean(this.keys && (this.keys.shift.isDown || this.keys.k.isDown));
+      phase === 'IN_GAME' &&
+      (this.touchBlocking || Boolean(this.keys && this.keys.shift.isDown));
 
     // En modo entrenamiento local no hace falta predicción de red: el motor ya es 0 ms
     if (this.sceneMode === 'TRAINING') {
       this.inputSeq += 1;
       medievalTrainingController.sendInput({
         seq: this.inputSeq,
-        moveX,
-        moveY,
+        moveX: phase === 'IN_GAME' ? moveX : 0,
+        moveY: phase === 'IN_GAME' ? moveY : 0,
         aimAngle: this.lastAimAngle,
         blocking,
-        attacking,
-        attackKind: 'NORMAL',
+        attacking: false,
       });
       this.hasLocalPrediction = false;
       return;
@@ -1073,11 +1260,14 @@ export class MedievalArenaScene extends Phaser.Scene {
       Math.abs(this.lastSentMoveX) > 0.04 || Math.abs(this.lastSentMoveY) > 0.04;
     const isMoving = Math.abs(moveX) > 0.04 || Math.abs(moveY) > 0.04;
     const justStopped = wasMoving && !isMoving;
-    const stateToggled =
-      blocking !== this.lastSentBlocking || attacking !== this.lastSentAttacking;
+    const stateToggled = blocking !== this.lastSentBlocking;
+    const aimChanged =
+      Math.abs(shortestAngleDiffRad(this.lastAimAngle, this.lastSentAimAngle)) >
+      0.03;
 
+    // Enviar también actualizaciones rápidas cuando el jugador gira el ratón estando quieto
     const minInterval =
-      isMoving || attacking || blocking
+      isMoving || blocking || aimChanged
         ? MEDIEVAL_NETWORK_CONFIG.inputSendIntervalMs
         : MEDIEVAL_NETWORK_CONFIG.inputIdleKeepaliveMs;
 
@@ -1093,18 +1283,17 @@ export class MedievalArenaScene extends Phaser.Scene {
       this.inputSeq += 1;
       medievalPvpClientService.sendInput({
         seq: this.inputSeq,
-        moveX,
-        moveY,
+        moveX: phase === 'IN_GAME' ? moveX : 0,
+        moveY: phase === 'IN_GAME' ? moveY : 0,
         aimAngle: this.lastAimAngle,
         blocking,
-        attacking,
-        attackKind: 'NORMAL',
+        attacking: false,
       });
       this.lastInputSendAtMs = timeMs;
       this.lastSentMoveX = moveX;
       this.lastSentMoveY = moveY;
+      this.lastSentAimAngle = this.lastAimAngle;
       this.lastSentBlocking = blocking;
-      this.lastSentAttacking = attacking;
 
       if (justStopped) {
         this.pendingStopConfirmAtMs =
@@ -1655,12 +1844,7 @@ export class MedievalArenaScene extends Phaser.Scene {
 
     switch (evt.type) {
       case 'ATTACK_SWING': {
-        this.playSfx(
-          attackKind !== 'NORMAL' || weapon.baseDamage >= 32
-            ? 'swingHeavy'
-            : 'swingLight',
-          attackKind === 'SPECIAL' ? 0.52 : attackKind === 'HEAVY' ? 0.44 : 0.34
-        );
+        this.playWeaponSwingAudio(weapon.id, attackKind);
         this.spawnSwingVfx(evt.x, evt.y, evt.angle ?? 0, weapon, attackKind);
         break;
       }
@@ -1670,12 +1854,7 @@ export class MedievalArenaScene extends Phaser.Scene {
         break;
       }
       case 'HIT_LANDED': {
-        this.playSfx(
-          attackKind !== 'NORMAL' || weapon.baseDamage >= 32
-            ? 'hitHeavy'
-            : 'hitImpact',
-          attackKind === 'SPECIAL' ? 0.58 : 0.48
-        );
+        this.playWeaponHitAudio(weapon.id, attackKind);
         const sparkColor =
           attackKind === 'SPECIAL'
             ? weapon.moves.SPECIAL.vfxColorNumber
@@ -1725,7 +1904,10 @@ export class MedievalArenaScene extends Phaser.Scene {
         break;
       }
       case 'HIT_BLOCKED': {
-        this.playSfx('shieldBlock', 0.5);
+        const defenderWeaponId = evt.targetSessionId
+          ? this.visuals.get(evt.targetSessionId)?.weaponId
+          : undefined;
+        this.playBlockOrParryAudio(defenderWeaponId, weapon.id);
         this.spawnAnimatedVfx(
           evt.x,
           evt.y,
@@ -1743,7 +1925,8 @@ export class MedievalArenaScene extends Phaser.Scene {
         break;
       }
       case 'GUARD_BROKEN': {
-        this.playSfx('hitHeavy', 0.55);
+        this.playSfx('swordParry', 0.72, 60, -180);
+        this.playSfx('shieldBlock', 0.56, 60, -240);
         this.spawnAnimatedVfx(
           evt.x,
           evt.y,
@@ -1991,19 +2174,158 @@ export class MedievalArenaScene extends Phaser.Scene {
     }
   }
 
+  private playWeaponSwingAudio(
+    weaponId: MedievalWeaponId,
+    attackKind: MedievalAttackKind
+  ): void {
+    switch (weaponId) {
+      case 'SWORD_IRON': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('swordSpecial', 0.72, 60, 0);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('swordHeavy', 0.66, 60, 0);
+        } else {
+          this.playSfx('swordNormal', 0.56, 50, 0);
+        }
+        return;
+      }
+      case 'GREATSWORD': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('swordSpecial', 0.76, 60, -180);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('swordHeavy', 0.72, 60, -210);
+        } else {
+          this.playSfx('swordNormal', 0.6, 55, -230);
+        }
+        return;
+      }
+      case 'DAGGER_GLADIATOR': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('daggerHeavy', 0.66, 50, 80);
+          this.playSfx('daggerNormal', 0.52, 45, 110);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('daggerHeavy', 0.66, 50, 0);
+        } else {
+          this.playSfx('daggerNormal', 0.56, 45, 0);
+        }
+        return;
+      }
+      case 'SPEAR_BASIC': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('spearHeavy', 0.72, 60, 90);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('spearHeavy', 0.68, 60, 0);
+        } else {
+          this.playSfx('spearNormal', 0.56, 50, 0);
+        }
+        return;
+      }
+      case 'ROYAL_HALBERD': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('swordSpecial', 0.72, 60, -140);
+          this.playSfx('spearHeavy', 0.56, 60, -120);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('spearHeavy', 0.7, 60, -160);
+        } else {
+          this.playSfx('spearNormal', 0.58, 55, -140);
+        }
+        return;
+      }
+      case 'BATTLE_AXE': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('swordHeavy', 0.74, 60, -280);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('spearHeavy', 0.72, 60, -240);
+        } else {
+          this.playSfx('spearNormal', 0.6, 55, -240);
+        }
+        return;
+      }
+      case 'WAR_MACE':
+      default: {
+        if (attackKind === 'SPECIAL' || attackKind === 'HEAVY') {
+          this.playSfx('spearHeavy', 0.74, 60, -320);
+        } else {
+          this.playSfx('swingHeavy', 0.44, 55, -120);
+        }
+        return;
+      }
+    }
+  }
+
+  private playWeaponHitAudio(
+    weaponId: MedievalWeaponId,
+    attackKind: MedievalAttackKind
+  ): void {
+    const isBladed = weaponId !== 'WAR_MACE';
+    if (isBladed) {
+      const detune =
+        weaponId === 'DAGGER_GLADIATOR'
+          ? 180
+          : weaponId === 'GREATSWORD' || weaponId === 'BATTLE_AXE'
+            ? -180
+            : weaponId === 'ROYAL_HALBERD'
+              ? -90
+              : 0;
+      const vol =
+        attackKind === 'SPECIAL' ? 0.72 : attackKind === 'HEAVY' ? 0.64 : 0.54;
+      this.playSfx('bladeCut', vol, 45, detune);
+      if (attackKind === 'SPECIAL' || attackKind === 'HEAVY') {
+        this.playSfx('hitImpact', 0.34, 55, detune);
+      }
+      return;
+    }
+
+    this.playSfx(
+      attackKind !== 'NORMAL' ? 'hitHeavy' : 'hitImpact',
+      attackKind === 'SPECIAL' ? 0.64 : 0.52,
+      50,
+      -120
+    );
+  }
+
+  private playBlockOrParryAudio(
+    defenderWeaponId: MedievalWeaponId | undefined,
+    attackerWeaponId: MedievalWeaponId
+  ): void {
+    // Escudo medieval real como base de bloqueo
+    this.playSfx('shieldBlock', 0.64, 55, 0);
+
+    // Choque metálico específico del desvío / parry según arma
+    if (defenderWeaponId === 'DAGGER_GLADIATOR') {
+      this.playSfx('daggerParry', 0.68, 55, 0);
+    } else if (
+      defenderWeaponId === 'SWORD_IRON' ||
+      defenderWeaponId === 'GREATSWORD' ||
+      attackerWeaponId === 'SWORD_IRON' ||
+      attackerWeaponId === 'GREATSWORD' ||
+      attackerWeaponId === 'BATTLE_AXE' ||
+      attackerWeaponId === 'ROYAL_HALBERD'
+    ) {
+      this.playSfx(
+        'swordParry',
+        0.62,
+        55,
+        defenderWeaponId === 'GREATSWORD' ? -140 : 0
+      );
+    }
+  }
+
   private playSfx(
     id: keyof typeof import('../config/MedievalAssetsConfig').MEDIEVAL_AUDIO_ASSETS,
-    volume: number
+    volume: number,
+    minIntervalMs = 55,
+    detune = 0
   ): void {
     if (this.audioMuted) return;
     const key = getMedievalAudioKey(id);
     if (!this.cache.audio.exists(key)) return;
     const now = this.time.now;
-    const last = this.lastAudioPlayAtMs.get(key) ?? 0;
-    if (now - last < 55) return;
+    const last = this.lastAudioPlayAtMs.get(key) ?? -Infinity;
+    if (now - last < minIntervalMs) return;
     this.lastAudioPlayAtMs.set(key, now);
     try {
-      this.sound.play(key, { volume });
+      this.sound.play(key, detune !== 0 ? { volume, detune } : { volume });
     } catch {
       // Ignorar restricciones de autoplay
     }
@@ -2018,6 +2340,14 @@ export class MedievalArenaScene extends Phaser.Scene {
     this.unsubZoom?.();
     this.unsubZoom = null;
 
+    if (this.game?.canvas && this.canvasContextMenuHandler) {
+      this.game.canvas.removeEventListener(
+        'contextmenu',
+        this.canvasContextMenuHandler
+      );
+      this.canvasContextMenuHandler = null;
+    }
+
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (this.windowBlurHandler) {
         window.removeEventListener('blur', this.windowBlurHandler);
@@ -2027,6 +2357,8 @@ export class MedievalArenaScene extends Phaser.Scene {
         document.removeEventListener('visibilitychange', this.visibilityHandler);
       }
     }
+    this.onCombatFeedbackNotice = undefined;
+    this.lastLocalServerGladiator = null;
 
     this.visuals.forEach((node) => {
       node.root.destroy(true);

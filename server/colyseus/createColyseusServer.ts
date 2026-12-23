@@ -12,6 +12,7 @@ export interface CreateColyseusServerOptions {
   readonly httpServer: http.Server;
   readonly gracefullyShutdown?: boolean;
   readonly greet?: boolean;
+  readonly upgradeFilter?: (req: http.IncomingMessage) => boolean;
 }
 
 export interface ColyseusServerBundle {
@@ -34,10 +35,21 @@ export function createColyseusServer(
   });
 
   // Desactivar perMessageDeflate evita compresión zlib por paquete (CPU y jitter en Render)
-  const transport = new WebSocketTransport({
-    server: options.httpServer,
-    perMessageDeflate: false,
-  });
+  let transport: WebSocketTransport;
+  if (options.upgradeFilter) {
+    transport = new WebSocketTransport({
+      noServer: true,
+      perMessageDeflate: false,
+    });
+    transport.attachToServer(options.httpServer, {
+      filter: options.upgradeFilter,
+    });
+  } else {
+    transport = new WebSocketTransport({
+      server: options.httpServer,
+      perMessageDeflate: false,
+    });
+  }
 
   const gameServer = new Server({
     transport,

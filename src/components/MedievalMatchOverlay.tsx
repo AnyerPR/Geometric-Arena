@@ -55,6 +55,10 @@ export interface MedievalMatchOverlayProps {
   onSwitchTrainingWeapon?: (weaponId: MedievalWeaponId) => void;
   onChangeDummyBehavior?: (behavior: 'PASSIVE' | 'GUARD' | 'LIGHT_SPAR') => void;
   onFinishFreePractice?: () => void;
+  combatNotice?: {
+    readonly text: string;
+    readonly tone: 'LOCKED' | 'COOLDOWN' | 'STAMINA';
+  } | null;
 }
 
 function formatTimer(ms: number): string {
@@ -82,6 +86,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
   onSwitchTrainingWeapon,
   onChangeDummyBehavior,
   onFinishFreePractice,
+  combatNotice = null,
 }) => {
   const isTraining = Boolean(snapshot.isTraining);
   const isFreePractice =
@@ -822,10 +827,31 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
       {/* BARRA INFERIOR: SALUD, RESISTENCIA, COMBO Y HABILIDADES DEL ARMA */}
       {localGladiator && snapshot.phase !== 'FINISHED' && !isCpuVsCpu && (
         <div
-          className={`flex items-end justify-center w-full ${
+          className={`flex flex-col items-center justify-end gap-1.5 w-full ${
             isTouchDevice ? 'pb-1' : 'pb-2'
           }`}
         >
+          {/* Aviso claro cuando se intenta usar un ataque bloqueado / en recarga / sin resistencia */}
+          {combatNotice && (
+            <div
+              data-testid="medieval-combat-feedback-notice"
+              className={`pointer-events-none px-3 py-1 rounded-full border text-[11px] font-bold shadow-lg backdrop-blur-md flex items-center gap-1.5 ${
+                combatNotice.tone === 'LOCKED'
+                  ? 'border-orange-400/75 bg-orange-950/90 text-orange-100'
+                  : combatNotice.tone === 'COOLDOWN'
+                    ? 'border-sky-400/75 bg-sky-950/90 text-sky-100'
+                    : 'border-amber-400/75 bg-amber-950/90 text-amber-100'
+              }`}
+            >
+              {combatNotice.tone === 'LOCKED' ? (
+                <Lock className="w-3.5 h-3.5 text-orange-300" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-sky-300" />
+              )}
+              <span>{combatNotice.text}</span>
+            </div>
+          )}
+
           <div className="pointer-events-auto rounded-xl border border-amber-500/45 bg-[#1b120a]/92 px-3 py-2 shadow-xl backdrop-blur-md flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-w-[96vw]">
             {localWeapon && (
               <div className="relative w-10 h-10 rounded-lg border border-amber-500/45 bg-black/50 flex items-center justify-center shrink-0">
@@ -840,7 +866,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
               </div>
             )}
 
-            <div className="w-36 sm:w-48 space-y-1.5">
+            <div className="w-36 sm:w-44 space-y-1.5">
               {/* Vida */}
               <div>
                 <div className="flex justify-between text-[10px] font-bold text-amber-100">
@@ -892,24 +918,41 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
               </div>
             </div>
 
-            {/* Indicadores de los 3 ataques + esquiva (PC y tablets) */}
+            {/* Indicadores definitivos de los 5 controles de combate en PC */}
             {!isTouchDevice && localWeapon && (
-              <div className="hidden sm:flex items-center gap-1.5 border-l border-amber-500/25 pl-2.5">
-                {/* Ataque Fuerte */}
+              <div
+                className="hidden sm:flex items-center gap-1.5 border-l border-amber-500/25 pl-2.5"
+                data-testid="medieval-pc-controls-bar"
+              >
+                {/* Ataque Normal — Clic Derecho */}
+                <div
+                  className="px-2 py-1 rounded-lg border border-amber-400/60 bg-amber-950/60 text-amber-100 text-[10px] font-mono-tabular flex items-center gap-1"
+                  title={`${localWeapon.moves.NORMAL.name} (Clic Derecho)`}
+                >
+                  <Swords className="w-3 h-3 text-amber-300" />
+                  <span className="font-bold">Der</span>
+                  <span className="text-[9px]">Normal</span>
+                </div>
+
+                {/* Ataque Fuerte — Clic Izquierdo (Nv.5+) */}
                 <div
                   className={`px-2 py-1 rounded-lg border text-[10px] font-mono-tabular flex items-center gap-1 ${
                     localGladiator.unlockedHeavyAttack
-                      ? 'border-orange-400/60 bg-orange-950/60 text-orange-100'
+                      ? 'border-orange-400/65 bg-orange-950/65 text-orange-100'
                       : 'border-stone-700 bg-stone-950/80 text-stone-500'
                   }`}
-                  title={localWeapon.moves.HEAVY.name}
+                  title={
+                    localGladiator.unlockedHeavyAttack
+                      ? `${localWeapon.moves.HEAVY.name} (Clic Izquierdo)`
+                      : `Se desbloquea al mejorar el arma a Nv.${MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL}`
+                  }
                 >
                   {localGladiator.unlockedHeavyAttack ? (
                     <Flame className="w-3 h-3 text-orange-300" />
                   ) : (
                     <Lock className="w-3 h-3" />
                   )}
-                  <span className="font-bold">Q</span>
+                  <span className="font-bold">Izq</span>
                   <span className="text-[9px]">
                     {localGladiator.unlockedHeavyAttack
                       ? 'Fuerte'
@@ -917,23 +960,27 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   </span>
                 </div>
 
-                {/* Habilidad Especial */}
+                {/* Habilidad Especial — Tecla E (Nv.12+) */}
                 <div
                   className={`px-2 py-1 rounded-lg border text-[10px] font-mono-tabular flex items-center gap-1 ${
                     !localGladiator.unlockedSpecialSkill
                       ? 'border-stone-700 bg-stone-950/80 text-stone-500'
                       : specialCdSec > 0.05
                         ? 'border-sky-600/45 bg-sky-950/50 text-sky-300/80'
-                        : 'border-sky-400/75 bg-sky-950/80 text-sky-100 shadow-[0_0_10px_rgba(56,189,248,0.28)]'
+                        : 'border-sky-400/80 bg-sky-950/85 text-sky-100 shadow-[0_0_10px_rgba(56,189,248,0.32)]'
                   }`}
-                  title={localWeapon.moves.SPECIAL.name}
+                  title={
+                    localGladiator.unlockedSpecialSkill
+                      ? `${localWeapon.moves.SPECIAL.name} (Tecla E)`
+                      : `Se desbloquea al mejorar el arma a Nv.${MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL}`
+                  }
                 >
                   {localGladiator.unlockedSpecialSkill ? (
                     <Sparkles className="w-3 h-3 text-sky-300" />
                   ) : (
                     <Lock className="w-3 h-3" />
                   )}
-                  <span className="font-bold">R</span>
+                  <span className="font-bold">E</span>
                   <span className="text-[9px]">
                     {!localGladiator.unlockedSpecialSkill
                       ? `Nv.${MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL}`
@@ -943,16 +990,33 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   </span>
                 </div>
 
-                {/* Esquiva */}
+                {/* Escudo — Mantener Shift */}
+                <div
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-mono-tabular flex items-center gap-1 ${
+                    localGladiator.guardBrokenRemainingMs > 0
+                      ? 'border-rose-500/70 bg-rose-950/75 text-rose-200'
+                      : localGladiator.blocking
+                        ? 'border-yellow-300 bg-amber-500/35 text-yellow-100'
+                        : 'border-amber-500/45 bg-stone-950/70 text-amber-200/90'
+                  }`}
+                  title="Mantener Escudo (Shift)"
+                >
+                  <Shield className="w-3 h-3 text-amber-300" />
+                  <span className="font-bold">Shift</span>
+                  <span className="text-[9px]">Escudo</span>
+                </div>
+
+                {/* Esquiva — Espacio */}
                 <div
                   className={`px-2 py-1 rounded-lg border text-[10px] font-mono-tabular flex items-center gap-1 ${
                     dodgeCdSec > 0.05
                       ? 'border-stone-700 bg-stone-950/70 text-stone-400'
                       : 'border-emerald-400/60 bg-emerald-950/60 text-emerald-100'
                   }`}
+                  title="Esquivar (Espacio)"
                 >
                   <Wind className="w-3 h-3 text-emerald-300" />
-                  <span className="font-bold">E</span>
+                  <span className="font-bold">Espacio</span>
                   <span className="text-[9px]">
                     {dodgeCdSec > 0.05 ? `${dodgeCdSec.toFixed(1)}s` : 'Esquiva'}
                   </span>
@@ -960,18 +1024,19 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
               </div>
             )}
 
-            {/* Ayuda compacta de controles en PC */}
+            {/* Ayuda compacta de controles definitivos en PC */}
             {!isTouchDevice && (
-              <div className="hidden xl:flex flex-col text-[10px] text-stone-300 border-l border-amber-500/25 pl-2.5 leading-snug">
+              <div className="hidden 2xl:flex flex-col text-[10px] text-stone-300 border-l border-amber-500/25 pl-2.5 leading-snug">
                 <span>
-                  <strong className="text-amber-300">WASD</strong> Moverse ·{' '}
-                  <strong className="text-amber-300">Clic Izq/J</strong> Normal ·{' '}
-                  <strong className="text-orange-300">Q/F</strong> Fuerte
+                  <strong className="text-amber-300">WASD/Flechas</strong> Mover ·{' '}
+                  <strong className="text-cyan-300">Mouse</strong> Apuntar ·{' '}
+                  <strong className="text-amber-300">Clic Der</strong> Normal
                 </span>
                 <span>
-                  <strong className="text-sky-300">R/I</strong> Especial ·{' '}
-                  <strong className="text-amber-300">Clic Der/Shift</strong> Escudo ·{' '}
-                  <strong className="text-emerald-300">E/L</strong> Esquivar
+                  <strong className="text-orange-300">Clic Izq</strong> Fuerte ·{' '}
+                  <strong className="text-sky-300">E</strong> Especial ·{' '}
+                  <strong className="text-amber-300">Shift</strong> Escudo ·{' '}
+                  <strong className="text-emerald-300">Espacio</strong> Esquiva
                 </span>
               </div>
             )}

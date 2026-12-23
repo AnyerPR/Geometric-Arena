@@ -74,7 +74,7 @@ function parseMedievalInput(raw: unknown): MedievalClientInputMessage | null {
   const aimAngle =
     typeof obj.aimAngle === 'number' && Number.isFinite(obj.aimAngle)
       ? normalizeAngleRad(obj.aimAngle)
-      : 0;
+      : Number.NaN;
   const blocking = obj.blocking === true;
   const attacking = obj.attacking === true;
   const attackKind: MedievalAttackKind = isMedievalAttackKind(obj.attackKind)
