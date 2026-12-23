@@ -24,6 +24,7 @@ import {
   MEDIEVAL_GLADIATOR_MAX_LEVEL,
   MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE,
   MEDIEVAL_WEAPON_MAX_LEVEL,
+  MEDIEVAL_WEAPONS_CATALOG,
   type GladiatorColorId,
   type MedievalAttributeKey,
 } from '../../shared/config/MedievalArenaConfig';
@@ -392,7 +393,7 @@ export const GladiatorProfilePanel: React.FC<GladiatorProfilePanelProps> = ({
               <span>
                 {weaponReadyUpgrade
                   ? 'Mejorar Arma en Forja Medieval'
-                  : `Forja y Tienda Medieval (${gladiator.ownedWeaponIds.length}/7 armas)`}
+                  : `Forja y Tienda Medieval (${gladiator.ownedWeaponIds.length}/${MEDIEVAL_WEAPONS_CATALOG.length} armas)`}
               </span>
             </SciFiButton>
           )}

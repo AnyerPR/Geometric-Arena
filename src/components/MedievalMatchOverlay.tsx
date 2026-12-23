@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Settings,
   Shield,
   ShieldOff,
   Sliders,
@@ -45,6 +46,7 @@ export interface MedievalMatchOverlayProps {
   freePracticeDummyBehavior?: 'PASSIVE' | 'GUARD' | 'LIGHT_SPAR';
   onToggleAudioMuted: () => void;
   onOpenHudEditor: () => void;
+  onOpenSettings?: () => void;
   onPlayAgain: () => void;
   onOpenGladiatorProfile: () => void;
   onOpenMedievalShop?: () => void;
@@ -77,6 +79,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
   freePracticeDummyBehavior = 'GUARD',
   onToggleAudioMuted,
   onOpenHudEditor,
+  onOpenSettings,
   onPlayAgain,
   onOpenGladiatorProfile,
   onOpenMedievalShop,
@@ -274,6 +277,18 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   <ZoomIn className="w-3.5 h-3.5" />
                 </button>
               </div>
+            )}
+
+            {isTouchDevice && !isCpuVsCpu && onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                title="Ajustes (Apuntado Automático / Manual)"
+                data-testid="medieval-open-settings-btn"
+                className="w-9 h-9 rounded-lg border border-amber-500/45 bg-[#1c130b]/90 text-amber-200 flex items-center justify-center active:scale-95 cursor-pointer"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
             )}
 
             {isTouchDevice && !isCpuVsCpu && (
@@ -924,17 +939,17 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                 className="hidden sm:flex items-center gap-1.5 border-l border-amber-500/25 pl-2.5"
                 data-testid="medieval-pc-controls-bar"
               >
-                {/* Ataque Normal — Clic Derecho */}
+                {/* Ataque Normal — Clic Izquierdo */}
                 <div
                   className="px-2 py-1 rounded-lg border border-amber-400/60 bg-amber-950/60 text-amber-100 text-[10px] font-mono-tabular flex items-center gap-1"
-                  title={`${localWeapon.moves.NORMAL.name} (Clic Derecho)`}
+                  title={`${localWeapon.moves.NORMAL.name} (Clic Izquierdo)`}
                 >
                   <Swords className="w-3 h-3 text-amber-300" />
-                  <span className="font-bold">Der</span>
+                  <span className="font-bold">Izq</span>
                   <span className="text-[9px]">Normal</span>
                 </div>
 
-                {/* Ataque Fuerte — Clic Izquierdo (Nv.5+) */}
+                {/* Ataque Fuerte — Clic Derecho (Nv.5+) */}
                 <div
                   className={`px-2 py-1 rounded-lg border text-[10px] font-mono-tabular flex items-center gap-1 ${
                     localGladiator.unlockedHeavyAttack
@@ -943,7 +958,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   }`}
                   title={
                     localGladiator.unlockedHeavyAttack
-                      ? `${localWeapon.moves.HEAVY.name} (Clic Izquierdo)`
+                      ? `${localWeapon.moves.HEAVY.name} (Clic Derecho)`
                       : `Se desbloquea al mejorar el arma a Nv.${MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL}`
                   }
                 >
@@ -952,7 +967,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   ) : (
                     <Lock className="w-3 h-3" />
                   )}
-                  <span className="font-bold">Izq</span>
+                  <span className="font-bold">Der</span>
                   <span className="text-[9px]">
                     {localGladiator.unlockedHeavyAttack
                       ? 'Fuerte'
@@ -1030,10 +1045,10 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                 <span>
                   <strong className="text-amber-300">WASD/Flechas</strong> Mover ·{' '}
                   <strong className="text-cyan-300">Mouse</strong> Apuntar ·{' '}
-                  <strong className="text-amber-300">Clic Der</strong> Normal
+                  <strong className="text-amber-300">Clic Izq</strong> Normal
                 </span>
                 <span>
-                  <strong className="text-orange-300">Clic Izq</strong> Fuerte ·{' '}
+                  <strong className="text-orange-300">Clic Der</strong> Fuerte ·{' '}
                   <strong className="text-sky-300">E</strong> Especial ·{' '}
                   <strong className="text-amber-300">Shift</strong> Escudo ·{' '}
                   <strong className="text-emerald-300">Espacio</strong> Esquiva

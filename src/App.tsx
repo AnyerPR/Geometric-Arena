@@ -111,6 +111,7 @@ import {
   useHudLayout,
   type HudLayoutProfileKey,
 } from './game/systems/HudLayoutStore';
+import { useMedievalMobileAimMode } from './game/systems/MedievalControlSettings';
 import { ARENA_CONFIG } from './game/config/ArenaConfig';
 import {
   ALL_BOSS_ARCHETYPE_IDS,
@@ -924,6 +925,7 @@ export default function App() {
   const deviceProfile = useDeviceProfile();
   const isCompactViewport = deviceProfile.isCompactViewport;
   const isTouchDevice = deviceProfile.isTouchPreferred;
+  const medievalMobileAim = useMedievalMobileAimMode();
   const [mobileLockedTarget, setMobileLockedTarget] =
     useState<MobileLockedTargetBadge | null>(null);
   const [touchControlsMode, setTouchControlsMode] = useState<
@@ -2997,6 +2999,7 @@ export default function App() {
             isAudioMuted={isAudioMuted}
             onToggleAudioMuted={handleToggleAudioMute}
             onOpenHudEditor={() => setShowHudEditor(true)}
+            onOpenSettings={() => setShowControlsGuide(true)}
             onPlayAgain={handleFindAnotherMedievalMatch}
             onOpenGladiatorProfile={() =>
               void handleOpenGladiatorProfileFromMedieval()
@@ -3037,6 +3040,7 @@ export default function App() {
             freePracticeDummyBehavior={medievalTrainingDummyMode}
             onToggleAudioMuted={handleToggleAudioMute}
             onOpenHudEditor={() => setShowHudEditor(true)}
+            onOpenSettings={() => setShowControlsGuide(true)}
             onPlayAgain={handleRestartMedievalTraining}
             onOpenGladiatorProfile={() => {
               handleLeaveMedievalTrainingToMainMenu();
@@ -6461,7 +6465,7 @@ export default function App() {
           aria-modal="true"
           role="dialog"
           aria-label="Ajustes de cámara, HUD, evoluciones y controles"
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#02080a]/82 backdrop-blur-sm p-1.5 sm:p-4"
+          className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#02080a]/82 backdrop-blur-sm p-1.5 sm:p-4"
         >
           <SciFiPanel
             variant="modal"
@@ -6522,6 +6526,59 @@ export default function App() {
 
             {/* Configuración de cámara dedicada para PVP Online y PVP vs CPU */}
             <PvpCameraSettingsControl variant="settings" />
+
+            {/* Apuntado móvil dedicado para Arena Medieval (Automático por defecto, cambiable a Manual) */}
+            <div
+              className="rounded-xl border border-amber-500/45 bg-amber-950/25 p-3 space-y-2.5"
+              data-testid="settings-medieval-mobile-aim-card"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                    <Swords className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    <span>Arena Medieval · Apuntado en Celulares</span>
+                  </div>
+                  <p className="text-[11px] text-amber-100/80 mt-0.5 leading-snug">
+                    {medievalMobileAim.isAutoAim
+                      ? 'Automático activo: tu gladiador orienta cada ataque (Normal, Fuerte y Especial) hacia el objetivo enemigo.'
+                      : 'Manual activo: controla la dirección de tu gladiador con el pad táctil derecho de apuntado.'}
+                  </p>
+                </div>
+                <span className="shrink-0 px-2 py-0.5 rounded bg-black/50 border border-amber-400/45 text-[10px] font-mono-tabular font-bold text-amber-200 uppercase">
+                  {medievalMobileAim.isAutoAim ? 'Auto' : 'Manual'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => medievalMobileAim.setMode('AUTO')}
+                  data-testid="settings-medieval-aim-auto"
+                  aria-pressed={medievalMobileAim.isAutoAim}
+                  className={`py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    medievalMobileAim.isAutoAim
+                      ? 'border-emerald-400 bg-emerald-950/80 text-emerald-100 shadow-[0_0_12px_rgba(16,185,129,0.28)]'
+                      : 'border-stone-700/80 bg-black/40 text-stone-300 hover:border-amber-400/50'
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                  <span>Automático</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => medievalMobileAim.setMode('MANUAL')}
+                  data-testid="settings-medieval-aim-manual"
+                  aria-pressed={!medievalMobileAim.isAutoAim}
+                  className={`py-2 px-3 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    !medievalMobileAim.isAutoAim
+                      ? 'border-cyan-400 bg-cyan-950/80 text-cyan-100 shadow-[0_0_12px_rgba(34,211,238,0.28)]'
+                      : 'border-stone-700/80 bg-black/40 text-stone-300 hover:border-amber-400/50'
+                  }`}
+                >
+                  <Compass className="w-3.5 h-3.5 shrink-0" />
+                  <span>Manual</span>
+                </button>
+              </div>
+            </div>
 
             {/* Instalación como App (PWA) en PC y móviles */}
             <PWAInstallButton variant="settings" />

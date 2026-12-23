@@ -21,6 +21,7 @@ import {
   createInitialMedievalSnapshot,
   type MedievalCombatEventListener,
   type MedievalGladiatorSnapshot,
+  type MedievalProjectileSnapshot,
   type MedievalSessionSnapshot,
   type MedievalSnapshotListener,
 } from '../../network/MedievalPvpClientService';
@@ -467,6 +468,21 @@ export class MedievalTrainingController {
     });
     gladiators.sort((a, b) => a.slotIndex - b.slotIndex);
 
+    const projectiles: MedievalProjectileSnapshot[] = [];
+    this.engine.projectiles.forEach((p) => {
+      projectiles.push({
+        id: p.id,
+        ownerSessionId: p.ownerSessionId,
+        weaponId: p.weaponId,
+        attackKind: p.attackKind,
+        x: p.x,
+        y: p.y,
+        vx: p.vx,
+        vy: p.vy,
+        angle: p.angle,
+      });
+    });
+
     const localSessionId =
       this.activeConfig.subMode === 'CPU_VS_CPU'
         ? ''
@@ -494,6 +510,7 @@ export class MedievalTrainingController {
       winnerSessionId: matchResult?.winnerSessionId ?? '',
       rewardsSettled: Boolean(matchResult),
       gladiators,
+      projectiles,
       matchResult: force ? (explicitResult ?? null) : this.snapshot.matchResult,
       pingMs: 0,
       errorMessage: null,

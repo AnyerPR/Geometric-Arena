@@ -27,9 +27,10 @@ import {
   type MedievalCpuDifficulty,
 } from '../config/MedievalArenaConfig';
 import { normalizeAngleRad } from '../math/PlayerPhysicsMath';
-import type {
-  MedievalGladiatorState,
-  MedievalMatchEngine,
+import {
+  hasMedievalLineOfSight,
+  type MedievalGladiatorState,
+  type MedievalMatchEngine,
 } from './MedievalMatchEngine';
 
 export interface MedievalCpuOptions {
@@ -242,10 +243,36 @@ export class MedievalCpuController {
       const jitter = (this.nextRand() * 2 - 1) * spec.aimJitterRad;
       this.lastAimAngle = normalizeAngleRad(exactAngleToOpp + jitter);
 
-      // 1. Defensa reactiva si el oponente está cargando o ejecutando ataque en alcance
+      // 1. Defensa reactiva si el oponente está cargando o ejecutando ataque en alcance,
+      //    o si una flecha enemiga se aproxima hacia el gladiador
       const oppIsAttacking =
         opp.attackPhase === 'WINDUP' || opp.attackPhase === 'ACTIVE';
-      const inDanger = oppIsAttacking && dist <= oppThreatRange;
+      let incomingProjectileThreat = false;
+      let incomingProjectileHeavy = false;
+      engine.projectiles.forEach((proj) => {
+        if (proj.ownerSessionId === this.sessionId) return;
+        const rx = self.x - proj.x;
+        const ry = self.y - proj.y;
+        const pDist = Math.hypot(rx, ry);
+        if (pDist > 260) return;
+        const speed = Math.hypot(proj.vx, proj.vy);
+        if (speed < 1) return;
+        const dot = (rx * proj.vx + ry * proj.vy) / (pDist * speed);
+        if (dot > 0.84) {
+          incomingProjectileThreat = true;
+          if (proj.attackKind === 'HEAVY' || proj.attackKind === 'SPECIAL') {
+            incomingProjectileHeavy = true;
+          }
+        }
+      });
+
+      const inDanger =
+        (oppIsAttacking &&
+          (oppWeapon.attackStyle === 'RANGED'
+            ? dist <= oppThreatRange &&
+              hasMedievalLineOfSight(opp.x, opp.y, self.x, self.y, 4)
+            : dist <= oppThreatRange)) ||
+        incomingProjectileThreat;
 
       if (
         inDanger &&
@@ -253,7 +280,9 @@ export class MedievalCpuController {
         self.guardBrokenRemainingMs <= 0
       ) {
         const oppIsHeavyOrSpecial =
-          opp.attackKind === 'HEAVY' || opp.attackKind === 'SPECIAL';
+          opp.attackKind === 'HEAVY' ||
+          opp.attackKind === 'SPECIAL' ||
+          incomingProjectileHeavy;
         const dodgeProb = oppIsHeavyOrSpecial
           ? spec.dodgeReactionChance * 1.25
           : spec.dodgeReactionChance;
@@ -274,13 +303,18 @@ export class MedievalCpuController {
         }
       }
 
+      const isRangedWeapon = myWeapon.attackStyle === 'RANGED';
+      const hasClearShot =
+        !isRangedWeapon || hasMedievalLineOfSight(self.x, self.y, opp.x, opp.y, 6);
+
       // 2. Oportunidad ofensiva si no está bloqueando ni esquivando
       if (
         !triggerDodge &&
         this.holdBlockRemainingMs <= 0 &&
         self.attackPhase === 'IDLE' &&
         self.attackCooldownRemainingMs <= 0 &&
-        self.guardBrokenRemainingMs <= 0
+        self.guardBrokenRemainingMs <= 0 &&
+        hasClearShot
       ) {
         const oppRecoveringOrBroken =
           opp.attackPhase === 'RECOVERY' || opp.guardBrokenRemainingMs > 0;
@@ -331,7 +365,9 @@ export class MedievalCpuController {
       }
 
       // 3. Planificación de posicionamiento táctico (espaciado óptimo por arma + esquiva de pilares)
-      const desiredDist = Math.max(52, self.derived.reachPx * 0.84);
+      const desiredDist = isRangedWeapon
+        ? Math.min(320, Math.max(220, self.derived.reachPx * 0.68))
+        : Math.max(52, self.derived.reachPx * 0.84);
       let moveX = 0;
       let moveY = 0;
 
@@ -348,7 +384,15 @@ export class MedievalCpuController {
           self.guardStamina < spec.staminaReserveFloor &&
           this.difficulty === 'HARD';
 
-        if (lowStaminaRetreat && dist < desiredDist + 90) {
+        if (isRangedWeapon && !hasClearShot) {
+          // Buscar ángulo limpio rodeando el pilar
+          moveX = perpX * 0.95 + dirX * 0.25;
+          moveY = perpY * 0.95 + dirY * 0.25;
+        } else if (isRangedWeapon && dist < 175) {
+          // Arquero mantiene distancia segura cuando el rival se acerca demasiado
+          moveX = -dirX * 0.85 + perpX * (0.65 * spec.strafeWeight + 0.25);
+          moveY = -dirY * 0.85 + perpY * (0.65 * spec.strafeWeight + 0.25);
+        } else if (lowStaminaRetreat && dist < desiredDist + 90) {
           // En Difícil, gestionar distancia brevemente para recuperar resistencia
           moveX = -dirX * 0.8 + perpX * 0.6;
           moveY = -dirY * 0.8 + perpY * 0.6;
@@ -357,7 +401,7 @@ export class MedievalCpuController {
           moveX = dirX * 0.92 + perpX * (spec.strafeWeight * 0.42);
           moveY = dirY * 0.92 + perpY * (spec.strafeWeight * 0.42);
         } else if (dist < desiredDist - 26 && myWeapon.reachPx >= 96) {
-          // Armas largas (Lanza / Alabarda) mantienen distancia óptima
+          // Armas largas (Lanza / Alabarda / Arco) mantienen distancia óptima
           moveX = -dirX * 0.55 + perpX * (0.75 * spec.strafeWeight + 0.2);
           moveY = -dirY * 0.55 + perpY * (0.75 * spec.strafeWeight + 0.2);
         } else {

@@ -44,6 +44,11 @@ export const MEDIEVAL_IMAGE_ASSETS = {
   // Escudos
   shieldCurved: 'assets/aistudio/shield_curved_85c236db.png',
   shieldStraight: 'assets/aistudio/shield_straight_461f37c4.png',
+
+  // Arco y Flecha (estado en reposo, tensado y proyectil)
+  weaponBowIdle: 'assets/aistudio/weapon_bow_e27c40d9.png',
+  weaponBowDrawn: 'assets/aistudio/weapon_bow_arrow_5dfe0bd8.png',
+  weaponArrow: 'assets/aistudio/weapon_arrow_952de888.png',
 } as const;
 
 export const MEDIEVAL_AUDIO_ASSETS = {

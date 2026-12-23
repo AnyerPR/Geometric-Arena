@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Compass,
+  Crosshair,
   Flame,
   Lock,
   Shield,
@@ -15,6 +16,7 @@ import {
   type MedievalAttackKind,
 } from '../../shared/config/MedievalArenaConfig';
 import { useHudLayout } from '../game/systems/HudLayoutStore';
+import { useMedievalMobileAimMode } from '../game/systems/MedievalControlSettings';
 import type { MedievalGladiatorSnapshot } from '../network/MedievalPvpClientService';
 
 export interface MobileMedievalTouchControlsProps {
@@ -79,6 +81,7 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
       onBlockChange,
     }) => {
       const hudLayout = useHudLayout('MOBILE');
+      const { isAutoAim } = useMedievalMobileAimMode();
 
       // Refs de nodos DOM para mover los joysticks a 60/120 FPS sin provocar re-renders de React
       const moveBaseRef = useRef<HTMLDivElement | null>(null);
@@ -184,6 +187,17 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
           releaseAll();
         }
       }, [visible, releaseAll]);
+
+      useEffect(() => {
+        if (!isAutoAim) return;
+        aimPointerIdRef.current = null;
+        setAimEngaged(false);
+        setKnobTransform(aimKnobRef.current, 0, 0);
+        if (aimArrowRef.current) {
+          aimArrowRef.current.style.opacity = '0';
+        }
+        onAimChange(0, 0, false);
+      }, [isAutoAim, onAimChange, setKnobTransform]);
 
       useEffect(() => {
         const handleBlur = () => releaseAll();
@@ -523,11 +537,23 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
             </div>
           </div>
 
-          {/* CLÚSTER DERECHO: ZONA DE APUNTADO + 5 BOTONES INDEPENDIENTES */}
+          {/* CLÚSTER DERECHO: 5 BOTONES INDEPENDIENTES (+ ZONA DE APUNTADO EN MODO MANUAL) */}
           <div
             className="pointer-events-auto fixed touch-none flex flex-col items-end gap-2"
             style={{
-              left: `min(calc(100% - env(safe-area-inset-right) - ${isShortLandscape ? 116 : isVeryNarrow ? 118 : 132}px), ${aimX}%)`,
+              left: `min(calc(100% - env(safe-area-inset-right) - ${
+                isAutoAim
+                  ? isShortLandscape
+                    ? 88
+                    : isVeryNarrow
+                      ? 92
+                      : 102
+                  : isShortLandscape
+                    ? 116
+                    : isVeryNarrow
+                      ? 118
+                      : 132
+              }px), ${aimX}%)`,
               top: `min(calc(100% - env(safe-area-inset-bottom) - ${isShortLandscape ? 92 : 108}px), ${aimY}%)`,
               transform: `translate(-50%, -50%) scale(${aimScale})`,
               opacity: aimLayout?.opacity ?? 0.96,
@@ -683,47 +709,49 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
                 </span>
               </button>
 
-              {/* Zona dedicada de apuntado derecho (arrastrar para girar al gladiador sin atacar por error) */}
-              <div
-                ref={aimBaseRef}
-                onPointerDown={handleAimDown}
-                onPointerMove={handleAimMove}
-                onPointerUp={handleAimUp}
-                onPointerCancel={handleAimUp}
-                onLostPointerCapture={handleAimUp}
-                onContextMenu={preventContext}
-                data-testid="mobile-medieval-aim-zone"
-                aria-label="Zona de apuntado del gladiador"
-                style={{
-                  width: aimPadSize,
-                  height: aimPadSize,
-                  touchAction: 'none',
-                }}
-                className={`relative rounded-full border-2 flex items-center justify-center shadow-[0_6px_22px_rgba(0,0,0,0.5)] touch-none transition-colors ${
-                  aimEngaged
-                    ? 'border-cyan-300 bg-cyan-950/75 shadow-[0_0_18px_rgba(34,211,238,0.35)]'
-                    : 'border-amber-400/55 bg-[#20130a]/75'
-                }`}
-              >
-                <div className="absolute inset-2 rounded-full border border-dashed border-amber-300/25 pointer-events-none" />
-                {/* Indicador direccional de orientación */}
+              {/* Zona dedicada de apuntado derecho (solo visible en modo de apuntado Manual) */}
+              {!isAutoAim && (
                 <div
-                  ref={aimArrowRef}
-                  style={{ opacity: 0 }}
-                  className="absolute inset-0 pointer-events-none flex items-center justify-end pr-1"
+                  ref={aimBaseRef}
+                  onPointerDown={handleAimDown}
+                  onPointerMove={handleAimMove}
+                  onPointerUp={handleAimUp}
+                  onPointerCancel={handleAimUp}
+                  onLostPointerCapture={handleAimUp}
+                  onContextMenu={preventContext}
+                  data-testid="mobile-medieval-aim-zone"
+                  aria-label="Zona de apuntado del gladiador"
+                  style={{
+                    width: aimPadSize,
+                    height: aimPadSize,
+                    touchAction: 'none',
+                  }}
+                  className={`relative rounded-full border-2 flex items-center justify-center shadow-[0_6px_22px_rgba(0,0,0,0.5)] touch-none transition-colors ${
+                    aimEngaged
+                      ? 'border-cyan-300 bg-cyan-950/75 shadow-[0_0_18px_rgba(34,211,238,0.35)]'
+                      : 'border-amber-400/55 bg-[#20130a]/75'
+                  }`}
                 >
-                  <span className="w-2.5 h-2.5 rounded-full bg-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+                  <div className="absolute inset-2 rounded-full border border-dashed border-amber-300/25 pointer-events-none" />
+                  {/* Indicador direccional de orientación */}
+                  <div
+                    ref={aimArrowRef}
+                    style={{ opacity: 0 }}
+                    className="absolute inset-0 pointer-events-none flex items-center justify-end pr-1"
+                  >
+                    <span className="w-2.5 h-2.5 rounded-full bg-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+                  </div>
+                  <div
+                    ref={aimKnobRef}
+                    className="w-9 h-9 rounded-full bg-gradient-to-br from-stone-200/90 to-amber-500/90 border-2 border-amber-100/80 shadow-md flex items-center justify-center pointer-events-none will-change-transform"
+                  >
+                    <Compass className="w-4 h-4 text-stone-950" />
+                  </div>
+                  <span className="absolute -bottom-4 text-[8px] font-bold uppercase tracking-wider text-cyan-200/85 pointer-events-none">
+                    Apuntar
+                  </span>
                 </div>
-                <div
-                  ref={aimKnobRef}
-                  className="w-9 h-9 rounded-full bg-gradient-to-br from-stone-200/90 to-amber-500/90 border-2 border-amber-100/80 shadow-md flex items-center justify-center pointer-events-none will-change-transform"
-                >
-                  <Compass className="w-4 h-4 text-stone-950" />
-                </div>
-                <span className="absolute -bottom-4 text-[8px] font-bold uppercase tracking-wider text-cyan-200/85 pointer-events-none">
-                  Apuntar
-                </span>
-              </div>
+              )}
 
               {/* 5. Botón dedicado de Ataque Normal (combo 1-2-3) */}
               <button
@@ -750,6 +778,15 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
                 <span className="text-[8px] font-black uppercase tracking-wider mt-0.5 leading-none pointer-events-none">
                   NORMAL
                 </span>
+                {isAutoAim && (
+                  <span
+                    data-testid="mobile-medieval-auto-aim-badge"
+                    className="absolute -bottom-2.5 px-1.5 py-0.5 rounded-full bg-emerald-950/95 border border-emerald-400/80 text-emerald-200 text-[7px] font-black uppercase tracking-wider flex items-center gap-0.5 shadow pointer-events-none"
+                  >
+                    <Crosshair className="w-2.5 h-2.5" />
+                    AUTO
+                  </span>
+                )}
                 {comboStep > 1 && (
                   <span className="absolute -top-1.5 -right-1 px-1.5 py-0.5 rounded-full bg-amber-300 text-stone-950 text-[9px] font-black font-mono-tabular shadow pointer-events-none">
                     x{comboStep}

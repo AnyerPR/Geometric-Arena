@@ -32,6 +32,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Client as ColyseusClient, type Room } from '@colyseus/sdk';
 import {
+  MEDIEVAL_ARENA_OBSTACLES,
   MEDIEVAL_CLIENT_MESSAGES,
   MEDIEVAL_COLISEUM_CENTER_X,
   MEDIEVAL_COLISEUM_CENTER_Y,
@@ -39,6 +40,8 @@ import {
   MEDIEVAL_ROOM_NAME,
   MEDIEVAL_SERVER_MESSAGES,
   MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+  MEDIEVAL_WEAPONS_CATALOG,
+  getMedievalWeaponSpec,
   type MedievalCombatEventPayload,
 } from '../shared/config/MedievalArenaConfig';
 import {
@@ -46,6 +49,14 @@ import {
   shortestAngleDiffRad,
 } from '../shared/medieval/MedievalMatchEngine';
 import { MedievalTrainingController } from '../src/game/systems/MedievalTrainingController';
+import {
+  MEDIEVAL_MOBILE_AIM_DEFAULT,
+  computeMedievalAutoAimAngle,
+  getMedievalMobileAimMode,
+  setMedievalMobileAimMode,
+  subscribeMedievalMobileAimMode,
+  toggleMedievalMobileAimMode,
+} from '../src/game/systems/MedievalControlSettings';
 import { loadServerConfig } from '../server/config/ServerConfig';
 import { createHttpApp } from '../server/http/createHttpApp';
 import { createColyseusServer } from '../server/colyseus/createColyseusServer';
@@ -546,11 +557,11 @@ function testClientSceneHudAndMobileContracts(): void {
     'MedievalArenaScene debe suprimir el menú contextual sobre el canvas'
   );
   assert.ok(
-    sceneSrc.includes('if (mouseButton === 2)') &&
+    sceneSrc.includes('if (mouseButton === 0)') &&
       sceneSrc.includes("this.dispatchAttack('NORMAL')") &&
-      sceneSrc.includes('else if (mouseButton === 0)') &&
+      sceneSrc.includes('else if (mouseButton === 2)') &&
       sceneSrc.includes("this.dispatchAttack('HEAVY')"),
-    'Clic derecho debe ejecutar NORMAL y clic izquierdo debe ejecutar HEAVY'
+    'Clic izquierdo debe ejecutar NORMAL y clic derecho debe ejecutar HEAVY'
   );
   assert.ok(
     sceneSrc.includes('const specialDown = this.keys.e.isDown;') &&
@@ -577,14 +588,14 @@ function testClientSceneHudAndMobileContracts(): void {
     'Las animaciones fluidas de combate deben conservarse intactas'
   );
 
-  // HUD PC actualizado
+  // HUD PC actualizado (Clic Izq Normal, Clic Der Fuerte)
   assert.ok(
-    overlaySrc.includes('Clic Der') &&
-      overlaySrc.includes('Clic Izq') &&
+    overlaySrc.includes('<strong className="text-amber-300">Clic Izq</strong> Normal') &&
+      overlaySrc.includes('<strong className="text-orange-300">Clic Der</strong> Fuerte') &&
       overlaySrc.includes('Shift') &&
       overlaySrc.includes('Espacio') &&
       overlaySrc.includes('medieval-combat-feedback-notice'),
-    'MedievalMatchOverlay debe mostrar los controles definitivos y los avisos de desbloqueo'
+    'MedievalMatchOverlay debe mostrar Clic Izq Normal, Clic Der Fuerte y los avisos de desbloqueo'
   );
 
   // Controles móviles optimizados
@@ -622,12 +633,290 @@ function testClientSceneHudAndMobileContracts(): void {
     mobileSrc.includes('touchAction: \'none\'') &&
       mobileSrc.includes('env(safe-area-inset-bottom)') &&
       mobileSrc.includes('useHudLayout(\'MOBILE\')') &&
-      mobileSrc.includes('visibilitychange'),
-    'MobileMedievalTouchControls debe prevenir gestos, respetar safe-area, editor HUD y liberar en visibilitychange'
+      mobileSrc.includes('visibilitychange') &&
+      mobileSrc.includes('useMedievalMobileAimMode') &&
+      mobileSrc.includes('mobile-medieval-auto-aim-badge'),
+    'MobileMedievalTouchControls debe prevenir gestos, respetar safe-area, editor HUD, visibilitychange y apuntado automático móvil'
+  );
+
+  // Contratos de apuntado automático móvil en Arena Medieval + Ajustes
+  const appSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/App.tsx'),
+    'utf8'
+  );
+  assert.ok(
+    sceneSrc.includes('subscribeMedievalMobileAimMode') &&
+      sceneSrc.includes('isMobileAutoAimActive()') &&
+      sceneSrc.includes('computeAutoAimAngleToTarget()'),
+    'MedievalArenaScene debe suscribirse al ajuste móvil y apuntar cada ataque al objetivo en modo AUTO'
+  );
+  assert.ok(
+    overlaySrc.includes('medieval-open-settings-btn') &&
+      appSrc.includes('settings-medieval-mobile-aim-card') &&
+      appSrc.includes('settings-medieval-aim-auto') &&
+      appSrc.includes('settings-medieval-aim-manual'),
+    'Ajustes y el overlay móvil deben exponer el selector Automático/Manual de Arena Medieval'
   );
 
   console.log(
-    '  [PASS] 13-15. Contratos PC, HUD de avisos, animaciones intactas y controles móviles multi-touch verificados.'
+    '  [PASS] 13-15. Contratos PC, HUD de avisos, animaciones intactas, controles móviles y ajuste Auto/Manual verificados.'
+  );
+}
+
+function testMobileAutoAimSettingsAndTargeting(): void {
+  // Por defecto debe arrancar en Automático ('AUTO')
+  assert.equal(MEDIEVAL_MOBILE_AIM_DEFAULT, 'AUTO');
+  assert.equal(getMedievalMobileAimMode(), 'AUTO');
+
+  const seenModes: string[] = [];
+  const unsubscribe = subscribeMedievalMobileAimMode((mode) => {
+    seenModes.push(mode);
+  });
+  try {
+    assert.equal(setMedievalMobileAimMode('MANUAL'), 'MANUAL');
+    assert.equal(getMedievalMobileAimMode(), 'MANUAL');
+    assert.equal(toggleMedievalMobileAimMode(), 'AUTO');
+    assert.equal(getMedievalMobileAimMode(), 'AUTO');
+    assert.deepEqual(seenModes, ['MANUAL', 'AUTO']);
+  } finally {
+    unsubscribe();
+    setMedievalMobileAimMode('AUTO');
+  }
+
+  // Selección precisa del enemigo vivo más cercano (ignorando al jugador local y a objetivos muertos)
+  const angleNorth = computeMedievalAutoAimAngle('p1', 100, 100, [
+    { sessionId: 'p1', x: 100, y: 100, alive: true },
+    { sessionId: 'dead_near', x: 110, y: 100, alive: false },
+    { sessionId: 'enemy_far', x: 400, y: 100, alive: true },
+    { sessionId: 'enemy_near', x: 100, y: 20, alive: true },
+  ]);
+  assert.ok(angleNorth !== null, 'Debe calcular ángulo cuando hay rival vivo');
+  assert.ok(
+    Math.abs(shortestAngleDiffRad(angleNorth!, -Math.PI / 2)) < 0.001,
+    'Debe apuntar exactamente hacia el rival vivo más cercano (Norte = -PI/2)'
+  );
+
+  const angleNone = computeMedievalAutoAimAngle('p1', 100, 100, [
+    { sessionId: 'p1', x: 100, y: 100, alive: true },
+    { sessionId: 'enemy_dead', x: 180, y: 100, alive: false },
+  ]);
+  assert.equal(
+    angleNone,
+    null,
+    'Debe devolver null si no existen objetivos vivos'
+  );
+
+  // Verificar que un ataque con el ángulo calculado por auto-aim impacta al objetivo real en el motor
+  const { engine, events } = createDuelEngine(12, 12);
+  const p1 = engine.gladiators.get('p1')!;
+  const p2 = engine.gladiators.get('p2')!;
+  p1.x = MEDIEVAL_COLISEUM_CENTER_X - 35;
+  p1.y = MEDIEVAL_COLISEUM_CENTER_Y + 35;
+  p2.x = MEDIEVAL_COLISEUM_CENTER_X + 15;
+  p2.y = MEDIEVAL_COLISEUM_CENTER_Y - 15;
+  const computedAim = computeMedievalAutoAimAngle('p1', p1.x, p1.y, [
+    { sessionId: 'p1', x: p1.x, y: p1.y, alive: p1.alive },
+    { sessionId: 'p2', x: p2.x, y: p2.y, alive: p2.alive },
+  ]);
+  assert.ok(computedAim !== null);
+  const started = engine.requestAttack('p1', {
+    seq: 1,
+    aimAngle: computedAim!,
+    kind: 'NORMAL',
+  });
+  assert.equal(started, true);
+  for (let i = 0; i < 18; i++) engine.step(25);
+  assert.ok(
+    events.some((e) => e.type === 'HIT_LANDED' && e.attackerSessionId === 'p1'),
+    'El ataque disparado con el ángulo de apuntado automático debe impactar al enemigo'
+  );
+
+  console.log(
+    '  [PASS] 16. Apuntado automático móvil (default AUTO, cambio en Ajustes y acierto exacto al objetivo) verificado.'
+  );
+}
+
+function testHunterBowRangedCombat(): void {
+  const bowSpec = getMedievalWeaponSpec('HUNTER_BOW');
+  assert.equal(bowSpec.id, 'HUNTER_BOW');
+  assert.equal(bowSpec.attackStyle, 'RANGED');
+  assert.ok(
+    MEDIEVAL_WEAPONS_CATALOG.some((w) => w.id === 'HUNTER_BOW'),
+    'HUNTER_BOW debe estar en el catálogo oficial de armas medievales'
+  );
+
+  // Verificar existencia real de los 3 sprites del usuario
+  for (const relPath of [
+    'public/assets/aistudio/weapon_arrow_952de888.png',
+    'public/assets/aistudio/weapon_bow_e27c40d9.png',
+    'public/assets/aistudio/weapon_bow_arrow_5dfe0bd8.png',
+  ]) {
+    assert.ok(
+      fs.existsSync(path.resolve(process.cwd(), relPath)),
+      `Debe existir el sprite del arco/flecha en ${relPath}`
+    );
+  }
+
+  const events: MedievalCombatEventPayload[] = [];
+  const engine = new MedievalMatchEngine('test_bow_duel', {
+    inputTimeoutMs: 600,
+    onCombatEvent: (e) => events.push(e),
+  });
+  engine.addParticipant({
+    sessionId: 'archer',
+    accountId: 'acc_arch',
+    isAuthenticated: true,
+    slotIndex: 0,
+    name: 'Arquero',
+    colorId: 'GREEN',
+    level: 10,
+    weaponId: 'HUNTER_BOW',
+    weaponLevel: 12,
+    attributes: { vitality: 2, attack: 2, defense: 2, attackSpeed: 2 },
+  });
+  engine.addParticipant({
+    sessionId: 'target',
+    accountId: 'acc_tgt',
+    isAuthenticated: true,
+    slotIndex: 1,
+    name: 'Objetivo',
+    colorId: 'RED',
+    level: 10,
+    weaponId: 'SWORD_IRON',
+    weaponLevel: 12,
+    attributes: { vitality: 2, attack: 2, defense: 2, attackSpeed: 2 },
+  });
+  engine.startCountdown(100);
+  engine.step(100);
+
+  const archer = engine.gladiators.get('archer')!;
+  const target = engine.gladiators.get('target')!;
+
+  // 1. Disparo Normal a distancia (260 px) -> crea proyectil e impacta al objetivo
+  archer.x = MEDIEVAL_COLISEUM_CENTER_X - 130;
+  archer.y = MEDIEVAL_COLISEUM_CENTER_Y;
+  target.x = MEDIEVAL_COLISEUM_CENTER_X + 130;
+  target.y = MEDIEVAL_COLISEUM_CENTER_Y;
+  const hpBeforeShot = target.hp;
+
+  assert.equal(
+    engine.requestAttack('archer', { seq: 1, aimAngle: 0, kind: 'NORMAL' }),
+    true
+  );
+  let sawArrowInFlight = false;
+  for (let i = 0; i < 30; i += 1) {
+    engine.step(30);
+    if (engine.projectiles.size > 0) sawArrowInFlight = true;
+    if (target.hp < hpBeforeShot) break;
+  }
+  assert.equal(sawArrowInFlight, true, 'El disparo normal del arco debe generar una flecha en vuelo');
+  assert.ok(target.hp < hpBeforeShot, 'La flecha debe impactar y causar daño a distancia');
+  assert.ok(
+    events.some((e) => e.type === 'HIT_LANDED' && e.weaponId === 'HUNTER_BOW'),
+    'El impacto de flecha debe emitir HIT_LANDED con weaponId HUNTER_BOW'
+  );
+
+  // Esperar enfriamiento
+  for (let i = 0; i < 30; i += 1) engine.step(30);
+
+  // 2. Bloqueo frontal con escudo contra flecha
+  target.hp = target.maxHp;
+  target.guardStamina = 100;
+  archer.x = MEDIEVAL_COLISEUM_CENTER_X - 130;
+  archer.y = MEDIEVAL_COLISEUM_CENTER_Y;
+  target.x = MEDIEVAL_COLISEUM_CENTER_X + 130;
+  target.y = MEDIEVAL_COLISEUM_CENTER_Y;
+  engine.setParticipantInput('target', {
+    seq: 1,
+    moveX: 0,
+    moveY: 0,
+    aimAngle: Math.PI, // Mirando hacia el arquero
+    blocking: true,
+    attacking: false,
+  });
+  engine.step(30);
+  assert.equal(
+    engine.requestAttack('archer', { seq: 2, aimAngle: 0, kind: 'NORMAL' }),
+    true
+  );
+  for (let i = 0; i < 30; i += 1) {
+    engine.setParticipantInput('target', {
+      seq: 2 + i,
+      moveX: 0,
+      moveY: 0,
+      aimAngle: Math.PI,
+      blocking: true,
+      attacking: false,
+    });
+    engine.step(30);
+    if (events.some((e) => e.type === 'HIT_BLOCKED' && e.weaponId === 'HUNTER_BOW')) {
+      break;
+    }
+  }
+  assert.ok(
+    events.some((e) => e.type === 'HIT_BLOCKED' && e.weaponId === 'HUNTER_BOW'),
+    'El escudo frontal debe bloquear flechas entrantes'
+  );
+
+  // Esperar enfriamiento
+  for (let i = 0; i < 30; i += 1) engine.step(30);
+
+  // 3. Pilar del coliseo detiene la flecha y emite PROJECTILE_HIT_WALL
+  const pillar = MEDIEVAL_ARENA_OBSTACLES[0];
+  archer.x = pillar.x - 110;
+  archer.y = pillar.y;
+  target.x = pillar.x + 120;
+  target.y = pillar.y;
+  target.hp = target.maxHp;
+  engine.setParticipantInput('target', {
+    seq: 100,
+    moveX: 0,
+    moveY: 0,
+    aimAngle: Math.PI,
+    blocking: false,
+    attacking: false,
+  });
+  assert.equal(
+    engine.requestAttack('archer', { seq: 3, aimAngle: 0, kind: 'HEAVY' }),
+    true
+  );
+  for (let i = 0; i < 25; i += 1) {
+    engine.step(30);
+  }
+  assert.ok(
+    events.some((e) => e.type === 'PROJECTILE_HIT_WALL' && e.weaponId === 'HUNTER_BOW'),
+    'Los pilares del coliseo deben bloquear flechas y emitir PROJECTILE_HIT_WALL'
+  );
+  assert.equal(
+    target.hp,
+    target.maxHp,
+    'El objetivo cubierto detrás de un pilar no debe recibir daño de la flecha'
+  );
+
+  // Esperar enfriamiento y probar Habilidad Especial (Salva de 3 flechas)
+  for (let i = 0; i < 40; i += 1) engine.step(30);
+  archer.x = MEDIEVAL_COLISEUM_CENTER_X - 180;
+  archer.y = MEDIEVAL_COLISEUM_CENTER_Y;
+  target.x = MEDIEVAL_COLISEUM_CENTER_X + 220;
+  target.y = MEDIEVAL_COLISEUM_CENTER_Y;
+  archer.guardStamina = 100;
+  assert.equal(
+    engine.requestAttack('archer', { seq: 4, aimAngle: 0, kind: 'SPECIAL' }),
+    true
+  );
+  let maxSimultaneousArrows = 0;
+  for (let i = 0; i < 20; i += 1) {
+    engine.step(25);
+    maxSimultaneousArrows = Math.max(maxSimultaneousArrows, engine.projectiles.size);
+  }
+  assert.equal(
+    maxSimultaneousArrows,
+    3,
+    'La Habilidad Especial del Arco de Cazador debe disparar exactamente 3 flechas en abanico'
+  );
+
+  console.log(
+    '  [PASS] 17. Arco de Cazador (flechas autoritativas, impacto a distancia, escudo, bloqueo por pilar y Salva de 3 flechas) verificado.'
   );
 }
 
@@ -807,8 +1096,10 @@ async function main(): Promise<void> {
   testDirectionalAttacksComboDedupAndLocks();
   testTrainingModesControlsAndCpuAutonomy();
   testClientSceneHudAndMobileContracts();
+  testMobileAutoAimSettingsAndTargeting();
+  testHunterBowRangedCombat();
   await testOnlineColyseusMouseAndControlsE2E();
-  console.log('\n[EXITO] Todos los checks de controles de Arena Medieval pasaron.\n');
+  console.log('\n[EXITO] Todos los checks de controles y Arco de Cazador de Arena Medieval pasaron.\n');
 }
 
 main().catch((err) => {

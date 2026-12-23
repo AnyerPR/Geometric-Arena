@@ -67,6 +67,23 @@ export const MedievalGladiatorSchema = schema(
 
 export type MedievalGladiatorSchema = SchemaType<typeof MedievalGladiatorSchema>;
 
+export const MedievalProjectileSchema = schema(
+  {
+    id: t.uint32().default(0),
+    ownerSessionId: t.string().default(''),
+    weaponId: t.string().default('HUNTER_BOW'),
+    attackKind: t.string().default('NORMAL'),
+    x: t.number().default(0),
+    y: t.number().default(0),
+    vx: t.number().default(0),
+    vy: t.number().default(0),
+    angle: t.number().default(0),
+  },
+  'MedievalProjectileSchema'
+);
+
+export type MedievalProjectileSchema = SchemaType<typeof MedievalProjectileSchema>;
+
 export const MedievalRoomState = schema(
   {
     matchId: t.string().default(''),
@@ -86,6 +103,7 @@ export const MedievalRoomState = schema(
     winnerSessionId: t.string().default(''),
     rewardsSettled: t.boolean().default(false),
     gladiators: t.map(MedievalGladiatorSchema),
+    projectiles: t.map(MedievalProjectileSchema),
   },
   'MedievalRoomState'
 );

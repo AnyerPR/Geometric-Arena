@@ -45,6 +45,7 @@ import {
 import { SlidingWindowRateLimiter } from '../validation/MessageValidator';
 import {
   MedievalGladiatorSchema,
+  MedievalProjectileSchema,
   MedievalRoomState,
 } from '../schema/MedievalRoomState';
 
@@ -148,6 +149,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
   private tickWindowCount = 0;
   private measuredServerTickHz = 30;
   private readonly seenPlayersScratch = new Set<string>();
+  private readonly seenProjectilesScratch = new Set<string>();
 
   public async onCreate(rawOptions?: unknown): Promise<void> {
     this.maxClients = MEDIEVAL_MAX_PLAYERS;
@@ -838,6 +840,37 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     st.gladiators.forEach((_g, sid) => {
       if (!seen.has(sid)) {
         st.gladiators.delete(sid);
+      }
+    });
+
+    const seenProj = this.seenProjectilesScratch;
+    seenProj.clear();
+    this.engine.projectiles.forEach((p, id) => {
+      const key = String(id);
+      seenProj.add(key);
+      let sp = st.projectiles.get(key);
+      if (!sp) {
+        sp = new MedievalProjectileSchema();
+        sp.id = id;
+        sp.ownerSessionId = p.ownerSessionId;
+        sp.weaponId = p.weaponId;
+        sp.attackKind = p.attackKind;
+        st.projectiles.set(key, sp);
+      }
+      const qx = quantize1(p.x);
+      const qy = quantize1(p.y);
+      const qvx = quantizeHalf(p.vx);
+      const qvy = quantizeHalf(p.vy);
+      const qAng = quantizeAngle3(p.angle);
+      if (sp.x !== qx) sp.x = qx;
+      if (sp.y !== qy) sp.y = qy;
+      if (sp.vx !== qvx) sp.vx = qvx;
+      if (sp.vy !== qvy) sp.vy = qvy;
+      if (sp.angle !== qAng) sp.angle = qAng;
+    });
+    st.projectiles.forEach((_p, key) => {
+      if (!seenProj.has(key)) {
+        st.projectiles.delete(key);
       }
     });
   }

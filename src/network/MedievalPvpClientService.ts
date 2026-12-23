@@ -86,6 +86,18 @@ export interface MedievalGladiatorSnapshot {
   readonly lastProcessedInputSeq: number;
 }
 
+export interface MedievalProjectileSnapshot {
+  readonly id: number;
+  readonly ownerSessionId: string;
+  readonly weaponId: MedievalWeaponId;
+  readonly attackKind: MedievalAttackKind;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly angle: number;
+}
+
 export interface MedievalSessionSnapshot {
   readonly connectionState: MedievalConnectionState;
   readonly phase: MedievalPhase;
@@ -104,6 +116,7 @@ export interface MedievalSessionSnapshot {
   readonly winnerSessionId: string;
   readonly rewardsSettled: boolean;
   readonly gladiators: readonly MedievalGladiatorSnapshot[];
+  readonly projectiles: readonly MedievalProjectileSnapshot[];
   readonly matchResult: MedievalMatchResultPayload | null;
   readonly pingMs: number;
   readonly errorMessage: string | null;
@@ -166,6 +179,18 @@ interface RawMedievalGladiator {
   lastProcessedInputSeq?: number;
 }
 
+interface RawMedievalProjectile {
+  id?: number;
+  ownerSessionId?: string;
+  weaponId?: string;
+  attackKind?: string;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  angle?: number;
+}
+
 interface RawMedievalRoomState {
   matchId?: string;
   phase?: string;
@@ -182,6 +207,9 @@ interface RawMedievalRoomState {
   rewardsSettled?: boolean;
   gladiators?: {
     forEach?: (cb: (g: RawMedievalGladiator, key: string) => void) => void;
+  };
+  projectiles?: {
+    forEach?: (cb: (p: RawMedievalProjectile, key: string) => void) => void;
   };
 }
 
@@ -204,6 +232,7 @@ export function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
     winnerSessionId: '',
     rewardsSettled: false,
     gladiators: [],
+    projectiles: [],
     matchResult: null,
     pingMs: 0,
     errorMessage: null,
@@ -500,6 +529,24 @@ export class MedievalPvpClientService {
       });
       gladiators.sort((a, b) => a.slotIndex - b.slotIndex);
 
+      const projectiles: MedievalProjectileSnapshot[] = [];
+      st.projectiles?.forEach?.((p, key) => {
+        const weaponId: MedievalWeaponId = isValidMedievalWeaponId(p.weaponId)
+          ? p.weaponId
+          : 'HUNTER_BOW';
+        projectiles.push({
+          id: Number(p.id ?? key ?? 0),
+          ownerSessionId: p.ownerSessionId || '',
+          weaponId,
+          attackKind: parseAttackKind(p.attackKind),
+          x: Number(p.x ?? 0),
+          y: Number(p.y ?? 0),
+          vx: Number(p.vx ?? 0),
+          vy: Number(p.vy ?? 0),
+          angle: Number(p.angle ?? 0),
+        });
+      });
+
       this.updateSnapshot({
         phase,
         matchId,
@@ -515,6 +562,7 @@ export class MedievalPvpClientService {
         winnerSessionId,
         rewardsSettled,
         gladiators,
+        projectiles,
         isTraining: false,
       });
 

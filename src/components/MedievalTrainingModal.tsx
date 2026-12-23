@@ -39,7 +39,7 @@ const SUB_MODES: readonly {
   {
     id: 'FREE_PRACTICE',
     title: 'Entrenamiento Libre',
-    subtitle: 'Prueba las 7 armas en vivo y practica combos, bloqueos y esquivas.',
+    subtitle: `Prueba las ${MEDIEVAL_WEAPONS_CATALOG.length} armas en vivo y practica combos, bloqueos y esquivas.`,
     icon: <Swords className="w-4 h-4 text-amber-300" />,
   },
   {

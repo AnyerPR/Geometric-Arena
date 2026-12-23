@@ -122,6 +122,7 @@ export interface MedievalGladiatorState {
   currentAttackId: number;
   attackPulseIndex: number;
   attackPulseCount: number;
+  rangedPulseSpawnedIndex: number;
   hitTargetSessionIdsInCurrentPulse: Set<string>;
   hitFlashRemainingMs: number;
 
@@ -137,6 +138,26 @@ export interface MedievalGladiatorState {
   damageDealt: number;
   blocksLanded: number;
   lastProcessedInputSeq: number;
+}
+
+export interface MedievalProjectileState {
+  readonly id: number;
+  readonly ownerSessionId: string;
+  readonly weaponId: MedievalWeaponId;
+  readonly attackKind: MedievalAttackKind;
+  readonly comboStep: number;
+  readonly attackId: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  radius: number;
+  remainingRangePx: number;
+  damageMultiplier: number;
+  guardDamageMultiplier: number;
+  knockbackMultiplier: number;
+  staggerMs: number;
 }
 
 export interface MedievalInputTrackingState {
@@ -236,6 +257,57 @@ export function shortestAngleDiffRad(a: number, b: number): number {
   return diff;
 }
 
+/**
+ * Intersección barrida segmento-círculo. Devuelve el parámetro t en [0, 1]
+ * del primer punto de contacto o `null` si no intersectan.
+ */
+export function segmentCircleHitT(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  cx: number,
+  cy: number,
+  radius: number
+): number | null {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const fx = x1 - cx;
+  const fy = y1 - cy;
+  const rSq = radius * radius;
+  const c = fx * fx + fy * fy - rSq;
+  if (c <= 0) return 0;
+
+  const a = dx * dx + dy * dy;
+  if (a < 1e-8) return null;
+
+  const b = 2 * (fx * dx + fy * dy);
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+
+  const t = (-b - Math.sqrt(disc)) / (2 * a);
+  if (t >= 0 && t <= 1) return t;
+  return null;
+}
+
+/**
+ * Comprueba si existe línea de visión libre de pilares entre dos puntos del coliseo.
+ */
+export function hasMedievalLineOfSight(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  padPx = 4
+): boolean {
+  for (const obs of MEDIEVAL_ARENA_OBSTACLES) {
+    if (segmentCircleHitT(x1, y1, x2, y2, obs.x, obs.y, obs.radius + padPx) !== null) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function resolveMedievalOutcomesForPair(
   a: { readonly sessionId: string; readonly kills: number; readonly forfeited: boolean },
   b: { readonly sessionId: string; readonly kills: number; readonly forfeited: boolean }
@@ -297,6 +369,7 @@ export class MedievalMatchEngine {
 
   public readonly gladiators = new Map<string, MedievalGladiatorState>();
   public readonly inputs = new Map<string, MedievalInputTrackingState>();
+  public readonly projectiles = new Map<number, MedievalProjectileState>();
 
   private readonly inputTimeoutMs: number;
   private readonly onCombatEvent?: (event: MedievalCombatEventPayload) => void;
@@ -304,6 +377,7 @@ export class MedievalMatchEngine {
     reason: 'TIME_EXPIRED' | 'TARGET_KILLS_REACHED' | 'OPPONENT_LEFT'
   ) => void;
   private nextAttackId = 1;
+  private nextProjectileId = 1;
   private endNotified = false;
   private roundEndingLocked = false;
 
@@ -386,6 +460,7 @@ export class MedievalMatchEngine {
       currentAttackId: 0,
       attackPulseIndex: 0,
       attackPulseCount: 1,
+      rangedPulseSpawnedIndex: -1,
       hitTargetSessionIdsInCurrentPulse: new Set<string>(),
       hitFlashRemainingMs: 0,
 
@@ -480,6 +555,7 @@ export class MedievalMatchEngine {
   }
 
   private resetGladiatorsForRound(): void {
+    this.projectiles.clear();
     this.gladiators.forEach((g) => {
       const spawn = MEDIEVAL_SPAWN_POINTS[g.slotIndex];
       g.x = spawn.x;
@@ -510,6 +586,7 @@ export class MedievalMatchEngine {
       g.hitFlashRemainingMs = 0;
       g.comboStep = 0;
       g.comboWindowRemainingMs = 0;
+      g.rangedPulseSpawnedIndex = -1;
       g.hitTargetSessionIdsInCurrentPulse.clear();
       const track = this.inputs.get(g.sessionId);
       if (track) {
@@ -940,6 +1017,11 @@ export class MedievalMatchEngine {
       this.stepGladiatorAttack(g, dtMs);
     });
 
+    // 3b. Avanzar proyectiles autoritativos (flechas del Arco de Cazador)
+    if (this.phase === 'IN_GAME' && this.projectiles.size > 0) {
+      this.stepProjectiles(dtSec);
+    }
+
     // 4. Comprobar fin de partida por tiempo agotado
     if (this.phase === 'IN_GAME' && !this.freePracticeMode) {
       if (this.remainingTimeMs <= 0) {
@@ -1077,6 +1159,7 @@ export class MedievalMatchEngine {
     g.currentAttackId = this.nextAttackId++;
     g.attackPulseIndex = 0;
     g.attackPulseCount = Math.max(1, move.pulseCount);
+    g.rangedPulseSpawnedIndex = -1;
     g.hitTargetSessionIdsInCurrentPulse.clear();
 
     const lungeScale = hadLowStamina ? 0.55 : 1.0;
@@ -1172,6 +1255,185 @@ export class MedievalMatchEngine {
     }
   }
 
+  private spawnRangedProjectiles(
+    attacker: MedievalGladiatorState,
+    move: MedievalWeaponMoveSpec
+  ): void {
+    if (attacker.rangedPulseSpawnedIndex === attacker.attackPulseIndex) {
+      return;
+    }
+    attacker.rangedPulseSpawnedIndex = attacker.attackPulseIndex;
+
+    const count = Math.max(1, move.projectileCount ?? 1);
+    const speed = Math.max(260, move.projectileSpeedPxPerSec ?? 760);
+    const spreadRad = ((move.projectileSpreadDeg ?? 0) * Math.PI) / 180;
+    const radius = Math.max(5, move.projectileRadiusPx ?? 8);
+    const maxRange = Math.max(180, attacker.derived.reachPx + move.reachBonusPx);
+    const spawnOffsetPx = 14;
+
+    for (let i = 0; i < count; i += 1) {
+      const angleOffset =
+        count === 1 ? 0 : (i / (count - 1) - 0.5) * spreadRad;
+      const shotAngle = normalizeAngleRad(attacker.attackAngle + angleOffset);
+      const cosA = Math.cos(shotAngle);
+      const sinA = Math.sin(shotAngle);
+      const id = this.nextProjectileId++;
+
+      this.projectiles.set(id, {
+        id,
+        ownerSessionId: attacker.sessionId,
+        weaponId: attacker.weaponId,
+        attackKind: attacker.attackKind,
+        comboStep: attacker.comboStep,
+        attackId: attacker.currentAttackId,
+        x: attacker.x + cosA * spawnOffsetPx,
+        y: attacker.y + sinA * spawnOffsetPx,
+        vx: cosA * speed,
+        vy: sinA * speed,
+        angle: shotAngle,
+        radius,
+        remainingRangePx: maxRange,
+        damageMultiplier: move.damageMultiplier,
+        guardDamageMultiplier: move.guardDamageMultiplier,
+        knockbackMultiplier: move.knockbackMultiplier,
+        staggerMs: move.staggerMs,
+      });
+    }
+  }
+
+  private stepProjectiles(dtSec: number): void {
+    const ids = Array.from(this.projectiles.keys());
+    for (const id of ids) {
+      if (this.phase !== 'IN_GAME' || this.roundEndingLocked) break;
+      const p = this.projectiles.get(id);
+      if (!p) continue;
+
+      const prevX = p.x;
+      const prevY = p.y;
+      const nextX = prevX + p.vx * dtSec;
+      const nextY = prevY + p.vy * dtSec;
+      const stepDist = Math.hypot(nextX - prevX, nextY - prevY);
+
+      // 1. Comprobar colisión barrida contra pilares del coliseo
+      let earliestPillarT: number | null = null;
+      for (const obs of MEDIEVAL_ARENA_OBSTACLES) {
+        const hitT = segmentCircleHitT(
+          prevX,
+          prevY,
+          nextX,
+          nextY,
+          obs.x,
+          obs.y,
+          obs.radius + p.radius * 0.65
+        );
+        if (hitT !== null && (earliestPillarT === null || hitT < earliestPillarT)) {
+          earliestPillarT = hitT;
+        }
+      }
+
+      // 2. Comprobar colisión barrida contra gladiadores vivos
+      let earliestTargetT: number | null = null;
+      let hitTarget: MedievalGladiatorState | null = null;
+      this.gladiators.forEach((target) => {
+        if (target.sessionId === p.ownerSessionId) return;
+        if (!target.alive) return;
+        if (target.spawnProtectionRemainingMs > 0) return;
+        if (target.dodgeInvulnRemainingMs > 0) return; // Esquiva atraviesa flechas
+
+        const hitT = segmentCircleHitT(
+          prevX,
+          prevY,
+          nextX,
+          nextY,
+          target.x,
+          target.y,
+          MEDIEVAL_GLADIATOR_RADIUS + p.radius
+        );
+        if (hitT !== null && (earliestTargetT === null || hitT < earliestTargetT)) {
+          earliestTargetT = hitT;
+          hitTarget = target;
+        }
+      });
+
+      // Impacto confirmado sobre un gladiador antes de cualquier pilar
+      if (
+        hitTarget !== null &&
+        earliestTargetT !== null &&
+        (earliestPillarT === null || earliestTargetT <= earliestPillarT)
+      ) {
+        const hitX = prevX + (nextX - prevX) * earliestTargetT;
+        const hitY = prevY + (nextY - prevY) * earliestTargetT;
+        this.projectiles.delete(id);
+
+        const attacker = this.gladiators.get(p.ownerSessionId);
+        if (attacker) {
+          this.applyConfirmedHit(attacker, hitTarget, {
+            hitX,
+            hitY,
+            impactAngle: p.angle,
+            incomingOriginX: prevX - Math.cos(p.angle) * 24,
+            incomingOriginY: prevY - Math.sin(p.angle) * 24,
+            pushDirX: Math.cos(p.angle),
+            pushDirY: Math.sin(p.angle),
+            attackKind: p.attackKind,
+            comboStep: p.comboStep,
+            attackId: p.attackId,
+            damageMultiplier: p.damageMultiplier,
+            guardDamageMultiplier: p.guardDamageMultiplier,
+            knockbackMultiplier: p.knockbackMultiplier,
+            staggerMs: p.staggerMs,
+          });
+        }
+        continue;
+      }
+
+      // Impacto contra un pilar del coliseo
+      if (earliestPillarT !== null) {
+        const hitX = prevX + (nextX - prevX) * earliestPillarT;
+        const hitY = prevY + (nextY - prevY) * earliestPillarT;
+        this.projectiles.delete(id);
+        this.onCombatEvent?.({
+          type: 'PROJECTILE_HIT_WALL',
+          x: hitX,
+          y: hitY,
+          angle: p.angle,
+          attackerSessionId: p.ownerSessionId,
+          weaponId: p.weaponId,
+          attackKind: p.attackKind,
+          attackId: p.attackId,
+        });
+        continue;
+      }
+
+      // Avanzar proyectil
+      p.x = nextX;
+      p.y = nextY;
+      p.remainingRangePx -= stepDist;
+
+      // Comprobar muro elíptico exterior del coliseo
+      const ex = (p.x - MEDIEVAL_COLISEUM_CENTER_X) / MEDIEVAL_COMBAT_RX;
+      const ey = (p.y - MEDIEVAL_COLISEUM_CENTER_Y) / MEDIEVAL_COMBAT_RY;
+      if (ex * ex + ey * ey >= 1) {
+        this.projectiles.delete(id);
+        this.onCombatEvent?.({
+          type: 'PROJECTILE_HIT_WALL',
+          x: p.x,
+          y: p.y,
+          angle: p.angle,
+          attackerSessionId: p.ownerSessionId,
+          weaponId: p.weaponId,
+          attackKind: p.attackKind,
+          attackId: p.attackId,
+        });
+        continue;
+      }
+
+      if (p.remainingRangePx <= 0) {
+        this.projectiles.delete(id);
+      }
+    }
+  }
+
   private evaluateAttackHits(
     attacker: MedievalGladiatorState,
     move: MedievalWeaponMoveSpec
@@ -1179,6 +1441,11 @@ export class MedievalMatchEngine {
     if (this.phase !== 'IN_GAME' || this.roundEndingLocked) return;
 
     const weapon = getMedievalWeaponSpec(attacker.weaponId);
+    if (weapon.attackStyle === 'RANGED') {
+      this.spawnRangedProjectiles(attacker, move);
+      return;
+    }
+
     const effectiveReach = attacker.derived.reachPx + move.reachBonusPx;
     const maxHitDist = effectiveReach + MEDIEVAL_GLADIATOR_RADIUS;
     const arcDeg = move.arcDegOverride ?? attacker.derived.arcDeg;
@@ -1214,129 +1481,169 @@ export class MedievalMatchEngine {
       // Impacto confirmado por el servidor
       attacker.hitTargetSessionIdsInCurrentPulse.add(target.sessionId);
 
-      // Comprobar bloqueo frontal con escudo
-      const angleFromTargetToAttacker = Math.atan2(
-        attacker.y - target.y,
-        attacker.x - target.x
-      );
-      const facingDiff = Math.abs(
-        shortestAngleDiffRad(angleFromTargetToAttacker, target.aimAngle)
-      );
-      const isFrontalBlock =
-        target.blocking &&
-        target.guardStamina > 0 &&
-        facingDiff <= MEDIEVAL_GUARD_BLOCK_HALF_ANGLE_RAD;
-
-      // Daño base con nivel de arma + atributo ATAQUE + multiplicador de ataque/combo/especial
-      const comboMult =
-        attacker.attackKind === 'NORMAL'
-          ? MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS[
-              Math.max(0, Math.min(2, attacker.comboStep - 1))
-            ]
-          : 1.0;
-      const specialMult =
-        attacker.attackKind === 'SPECIAL'
-          ? attacker.derived.specialPowerMultiplier
-          : 1.0;
-      const rawDamage =
-        attacker.derived.damagePerHit *
-        move.damageMultiplier *
-        comboMult *
-        specialMult;
-      const afterPassiveDefense =
-        rawDamage * (1 - target.derived.defenseReduction);
-
-      const effectiveGuardDamage = Math.round(
-        attacker.derived.guardDamage * move.guardDamageMultiplier
-      );
-
-      let finalDamage: number;
-      if (isFrontalBlock) {
-        finalDamage = Math.max(
-          1,
-          Math.round(
-            afterPassiveDefense * (1 - MEDIEVAL_GUARD_BLOCK_DAMAGE_REDUCTION)
-          )
-        );
-        target.guardStamina = Math.max(
-          0,
-          target.guardStamina - effectiveGuardDamage
-        );
-        target.guardRegenDelayMs = MEDIEVAL_GUARD_REGEN_DELAY_MS;
-        target.blocksLanded += 1;
-
-        if (target.guardStamina <= 0) {
-          target.blocking = false;
-          target.guardBrokenRemainingMs = MEDIEVAL_GUARD_BREAK_STUN_MS;
-          this.onCombatEvent?.({
-            type: 'GUARD_BROKEN',
-            x: target.x,
-            y: target.y,
-            attackerSessionId: attacker.sessionId,
-            targetSessionId: target.sessionId,
-            weaponId: attacker.weaponId,
-            attackKind: attacker.attackKind,
-            attackId: attacker.currentAttackId,
-          });
-        }
-      } else {
-        finalDamage = Math.max(1, Math.round(afterPassiveDefense));
-        const staggerMs = Math.max(weapon.staggerOnHitMs, move.staggerMs);
-        if (staggerMs > 0) {
-          target.staggerRemainingMs = Math.max(
-            target.staggerRemainingMs,
-            staggerMs
-          );
-        }
-      }
-
-      target.hp = Math.max(0, target.hp - finalDamage);
-      target.hitFlashRemainingMs = 190;
-      attacker.damageDealt += finalDamage;
-      attacker.hitsLanded += 1;
-      if (attacker.attackKind === 'HEAVY') attacker.heavyHitsLanded += 1;
-      if (attacker.attackKind === 'SPECIAL') attacker.specialHitsLanded += 1;
-      if (attacker.attackKind === 'NORMAL' && attacker.comboStep >= 2) {
-        attacker.combosCompleted += 1;
-      }
-
-      // Empuje reducido si se bloqueó con escudo
       const pushDirX = dist > 0.001 ? dx / dist : Math.cos(attacker.attackAngle);
       const pushDirY = dist > 0.001 ? dy / dist : Math.sin(attacker.attackAngle);
-      const kbMult = (isFrontalBlock ? 0.5 : 1.0) * move.knockbackMultiplier;
-      target.knockbackVx += pushDirX * weapon.knockbackSpeed * kbMult;
-      target.knockbackVy += pushDirY * weapon.knockbackSpeed * kbMult;
 
-      const hitX = (attacker.x + target.x) * 0.5;
-      const hitY = (attacker.y + target.y) * 0.5;
-
-      this.onCombatEvent?.({
-        type: isFrontalBlock ? 'HIT_BLOCKED' : 'HIT_LANDED',
-        x: hitX,
-        y: hitY,
-        angle: attacker.attackAngle,
-        attackerSessionId: attacker.sessionId,
-        targetSessionId: target.sessionId,
-        weaponId: attacker.weaponId,
+      this.applyConfirmedHit(attacker, target, {
+        hitX: (attacker.x + target.x) * 0.5,
+        hitY: (attacker.y + target.y) * 0.5,
+        impactAngle: attacker.attackAngle,
+        incomingOriginX: attacker.x,
+        incomingOriginY: attacker.y,
+        pushDirX,
+        pushDirY,
         attackKind: attacker.attackKind,
         comboStep: attacker.comboStep,
-        damage: finalDamage,
-        blocked: isFrontalBlock,
         attackId: attacker.currentAttackId,
+        damageMultiplier: move.damageMultiplier,
+        guardDamageMultiplier: move.guardDamageMultiplier,
+        knockbackMultiplier: move.knockbackMultiplier,
+        staggerMs: move.staggerMs,
       });
-
-      if (target.hp <= 0) {
-        if (this.freePracticeMode) {
-          // En Entrenamiento Libre el objetivo nunca detiene la práctica: se restaura al instante
-          target.hp = target.maxHp;
-          target.guardStamina = target.maxGuardStamina;
-          target.guardBrokenRemainingMs = 0;
-          attacker.kills += 1;
-        } else {
-          this.handleRoundElimination(attacker, target);
-        }
-      }
     });
+  }
+
+  private applyConfirmedHit(
+    attacker: MedievalGladiatorState,
+    target: MedievalGladiatorState,
+    hit: {
+      readonly hitX: number;
+      readonly hitY: number;
+      readonly impactAngle: number;
+      readonly incomingOriginX: number;
+      readonly incomingOriginY: number;
+      readonly pushDirX: number;
+      readonly pushDirY: number;
+      readonly attackKind: MedievalAttackKind;
+      readonly comboStep: number;
+      readonly attackId: number;
+      readonly damageMultiplier: number;
+      readonly guardDamageMultiplier: number;
+      readonly knockbackMultiplier: number;
+      readonly staggerMs: number;
+    }
+  ): void {
+    if (this.phase !== 'IN_GAME' || this.roundEndingLocked || !target.alive) {
+      return;
+    }
+
+    const weapon = getMedievalWeaponSpec(attacker.weaponId);
+
+    // Comprobar bloqueo frontal con escudo hacia el origen del golpe o proyectil
+    const angleFromTargetToThreat = Math.atan2(
+      hit.incomingOriginY - target.y,
+      hit.incomingOriginX - target.x
+    );
+    const facingDiff = Math.abs(
+      shortestAngleDiffRad(angleFromTargetToThreat, target.aimAngle)
+    );
+    const isFrontalBlock =
+      target.blocking &&
+      target.guardStamina > 0 &&
+      facingDiff <= MEDIEVAL_GUARD_BLOCK_HALF_ANGLE_RAD;
+
+    // Daño base con nivel de arma + atributo ATAQUE + multiplicador de ataque/combo/especial
+    const comboMult =
+      hit.attackKind === 'NORMAL'
+        ? MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS[
+            Math.max(0, Math.min(2, hit.comboStep - 1))
+          ]
+        : 1.0;
+    const specialMult =
+      hit.attackKind === 'SPECIAL' ? attacker.derived.specialPowerMultiplier : 1.0;
+    const rawDamage =
+      attacker.derived.damagePerHit *
+      hit.damageMultiplier *
+      comboMult *
+      specialMult;
+    const afterPassiveDefense =
+      rawDamage * (1 - target.derived.defenseReduction);
+
+    const effectiveGuardDamage = Math.round(
+      attacker.derived.guardDamage * hit.guardDamageMultiplier
+    );
+
+    let finalDamage: number;
+    if (isFrontalBlock) {
+      finalDamage = Math.max(
+        1,
+        Math.round(
+          afterPassiveDefense * (1 - MEDIEVAL_GUARD_BLOCK_DAMAGE_REDUCTION)
+        )
+      );
+      target.guardStamina = Math.max(
+        0,
+        target.guardStamina - effectiveGuardDamage
+      );
+      target.guardRegenDelayMs = MEDIEVAL_GUARD_REGEN_DELAY_MS;
+      target.blocksLanded += 1;
+
+      if (target.guardStamina <= 0) {
+        target.blocking = false;
+        target.guardBrokenRemainingMs = MEDIEVAL_GUARD_BREAK_STUN_MS;
+        this.onCombatEvent?.({
+          type: 'GUARD_BROKEN',
+          x: target.x,
+          y: target.y,
+          attackerSessionId: attacker.sessionId,
+          targetSessionId: target.sessionId,
+          weaponId: attacker.weaponId,
+          attackKind: hit.attackKind,
+          attackId: hit.attackId,
+        });
+      }
+    } else {
+      finalDamage = Math.max(1, Math.round(afterPassiveDefense));
+      const staggerMs = Math.max(weapon.staggerOnHitMs, hit.staggerMs);
+      if (staggerMs > 0) {
+        target.staggerRemainingMs = Math.max(
+          target.staggerRemainingMs,
+          staggerMs
+        );
+      }
+    }
+
+    target.hp = Math.max(0, target.hp - finalDamage);
+    target.hitFlashRemainingMs = 190;
+    attacker.damageDealt += finalDamage;
+    attacker.hitsLanded += 1;
+    if (hit.attackKind === 'HEAVY') attacker.heavyHitsLanded += 1;
+    if (hit.attackKind === 'SPECIAL') attacker.specialHitsLanded += 1;
+    if (hit.attackKind === 'NORMAL' && hit.comboStep >= 2) {
+      attacker.combosCompleted += 1;
+    }
+
+    // Empuje reducido si se bloqueó con escudo
+    const kbMult = (isFrontalBlock ? 0.5 : 1.0) * hit.knockbackMultiplier;
+    target.knockbackVx += hit.pushDirX * weapon.knockbackSpeed * kbMult;
+    target.knockbackVy += hit.pushDirY * weapon.knockbackSpeed * kbMult;
+
+    this.onCombatEvent?.({
+      type: isFrontalBlock ? 'HIT_BLOCKED' : 'HIT_LANDED',
+      x: hit.hitX,
+      y: hit.hitY,
+      angle: hit.impactAngle,
+      attackerSessionId: attacker.sessionId,
+      targetSessionId: target.sessionId,
+      weaponId: attacker.weaponId,
+      attackKind: hit.attackKind,
+      comboStep: hit.comboStep,
+      damage: finalDamage,
+      blocked: isFrontalBlock,
+      attackId: hit.attackId,
+    });
+
+    if (target.hp <= 0) {
+      if (this.freePracticeMode) {
+        // En Entrenamiento Libre el objetivo nunca detiene la práctica: se restaura al instante
+        target.hp = target.maxHp;
+        target.guardStamina = target.maxGuardStamina;
+        target.guardBrokenRemainingMs = 0;
+        attacker.kills += 1;
+      } else {
+        this.handleRoundElimination(attacker, target);
+      }
+    }
   }
 
   /**
@@ -1352,6 +1659,7 @@ export class MedievalMatchEngine {
       return;
     }
     this.roundEndingLocked = true;
+    this.projectiles.clear();
 
     target.alive = false;
     target.knockedOut = true;
@@ -1456,6 +1764,7 @@ export class MedievalMatchEngine {
     this.endNotified = true;
     this.phase = 'FINISHED';
     this.roundCelebrationRemainingMs = 0;
+    this.projectiles.clear();
     this.gladiators.forEach((g) => {
       g.vx = 0;
       g.vy = 0;

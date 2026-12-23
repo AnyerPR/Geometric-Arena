@@ -50,6 +50,13 @@ import {
   getPvpCameraZoom,
   subscribePvpCameraZoom,
 } from '../systems/PvpCameraSettings';
+import {
+  computeMedievalAutoAimAngle,
+  getMedievalMobileAimMode,
+  subscribeMedievalMobileAimMode,
+  type MedievalAutoAimCandidate,
+  type MedievalMobileAimMode,
+} from '../systems/MedievalControlSettings';
 
 export type MedievalArenaSceneMode = 'ONLINE' | 'TRAINING';
 
@@ -98,11 +105,40 @@ interface RawServerGladiator {
   lastProcessedInputSeq?: number;
 }
 
+interface RawServerProjectile {
+  id?: number;
+  ownerSessionId?: string;
+  weaponId?: string;
+  attackKind?: string;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  angle?: number;
+}
+
 interface RawServerMedievalState {
   phase?: string;
   gladiators?: {
     forEach?: (cb: (g: RawServerGladiator, key: string) => void) => void;
   };
+  projectiles?: {
+    forEach?: (cb: (p: RawServerProjectile, key: string) => void) => void;
+  };
+}
+
+interface ProjectileVisualNode {
+  readonly key: string;
+  readonly sprite: Phaser.GameObjects.Image;
+  readonly trail: Phaser.GameObjects.Rectangle;
+  renderX: number;
+  renderY: number;
+  targetX: number;
+  targetY: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  attackKind: MedievalAttackKind;
 }
 
 interface GladiatorVisualNode {
@@ -174,6 +210,7 @@ interface FloatingTextEffect {
 export class MedievalArenaScene extends Phaser.Scene {
   private readonly sceneMode: MedievalArenaSceneMode;
   private readonly visuals = new Map<string, GladiatorVisualNode>();
+  private readonly projectileVisuals = new Map<string, ProjectileVisualNode>();
   private readonly braziers: BrazierVisual[] = [];
   private readonly embers: EmberParticle[] = [];
   private readonly floatingTexts: FloatingTextEffect[] = [];
@@ -216,6 +253,8 @@ export class MedievalArenaScene extends Phaser.Scene {
   // Estado local del combate para feedback de desbloqueos / enfriamientos
   private currentPhase = 'MATCHMAKING';
   private lastLocalServerGladiator: RawServerGladiator | null = null;
+  private latestAutoAimCandidates: MedievalAutoAimCandidate[] = [];
+  private mobileAimMode: MedievalMobileAimMode = getMedievalMobileAimMode();
   private lastFeedbackNoticeAtMs = 0;
   private onCombatFeedbackNotice?: (notice: {
     readonly text: string;
@@ -238,6 +277,7 @@ export class MedievalArenaScene extends Phaser.Scene {
   private unsubCombatEvents: (() => void) | null = null;
   private unsubReconnect: (() => void) | null = null;
   private unsubZoom: (() => void) | null = null;
+  private unsubMobileAimMode: (() => void) | null = null;
   private audioMuted = false;
   private lastAudioPlayAtMs = new Map<string, number>();
   private lastObservedPhase = '';
@@ -290,6 +330,13 @@ export class MedievalArenaScene extends Phaser.Scene {
       this.configuredZoom = zoom;
       this.applyResponsiveCameraZoom();
     });
+    this.mobileAimMode = getMedievalMobileAimMode();
+    this.unsubMobileAimMode = subscribeMedievalMobileAimMode((mode) => {
+      this.mobileAimMode = mode;
+      if (mode === 'AUTO') {
+        this.touchAimActive = false;
+      }
+    });
 
     // 5. Suscribirse a eventos autoritativos del servidor o del controlador de entrenamiento
     if (this.sceneMode === 'TRAINING') {
@@ -317,6 +364,9 @@ export class MedievalArenaScene extends Phaser.Scene {
   public setTouchMove(x: number, y: number): void {
     this.touchMoveX = Phaser.Math.Clamp(x, -1, 1);
     this.touchMoveY = Phaser.Math.Clamp(y, -1, 1);
+    if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
+      this.activeAimSource = 'TOUCH';
+    }
   }
 
   public setTouchAim(x: number, y: number, active: boolean): void {
@@ -338,14 +388,19 @@ export class MedievalArenaScene extends Phaser.Scene {
   }
 
   public triggerTouchAttack(kind: MedievalAttackKind = 'NORMAL'): void {
+    this.activeAimSource = 'TOUCH';
     this.dispatchAttack(kind);
   }
 
   public triggerTouchDodge(): void {
+    this.activeAimSource = 'TOUCH';
     this.dispatchDodge(this.touchMoveX, this.touchMoveY);
   }
 
   public setTouchBlock(blocking: boolean): void {
+    if (blocking) {
+      this.activeAimSource = 'TOUCH';
+    }
     this.touchBlocking = blocking;
   }
 
@@ -476,8 +531,15 @@ export class MedievalArenaScene extends Phaser.Scene {
       }
     }
 
-    // Recalcular orientación exacta al instante del disparo cuando se apunta con ratón
-    if (this.activeAimSource === 'MOUSE' && this.hasMousePointerPos) {
+    // Recalcular orientación exacta al instante del ataque:
+    //  - Celular con apuntado automático: apuntar siempre directamente al objetivo rival.
+    //  - PC con mouse: recalcular desde el puntero del ratón.
+    if (this.isMobileAutoAimActive()) {
+      const autoAngle = this.computeAutoAimAngleToTarget();
+      if (autoAngle !== null) {
+        this.lastAimAngle = autoAngle;
+      }
+    } else if (this.activeAimSource === 'MOUSE' && this.hasMousePointerPos) {
       this.updateAimFromScreenPoint(this.lastMouseScreenX, this.lastMouseScreenY);
     }
 
@@ -495,6 +557,42 @@ export class MedievalArenaScene extends Phaser.Scene {
         kind,
       });
     }
+  }
+
+  private isMobileAutoAimActive(): boolean {
+    return (
+      this.mobileAimMode === 'AUTO' &&
+      (this.activeAimSource === 'TOUCH' ||
+        (this.isTouchDevice && !this.hasMousePointerPos))
+    );
+  }
+
+  private computeAutoAimAngleToTarget(): number | null {
+    const localSessionId = this.getCurrentLocalSessionId();
+    if (!localSessionId) return null;
+
+    const localNode = this.visuals.get(localSessionId);
+    const localX =
+      localNode?.renderX ??
+      (this.hasLocalPrediction
+        ? this.localPredictedX
+        : Number(
+            this.lastLocalServerGladiator?.x ?? MEDIEVAL_COLISEUM_CENTER_X
+          ));
+    const localY =
+      localNode?.renderY ??
+      (this.hasLocalPrediction
+        ? this.localPredictedY
+        : Number(
+            this.lastLocalServerGladiator?.y ?? MEDIEVAL_COLISEUM_CENTER_Y
+          ));
+
+    return computeMedievalAutoAimAngle(
+      localSessionId,
+      localX,
+      localY,
+      this.latestAutoAimCandidates
+    );
   }
 
   private dispatchDodge(moveX: number, moveY: number): void {
@@ -872,8 +970,8 @@ export class MedievalArenaScene extends Phaser.Scene {
     });
 
     // Controles definitivos de ratón PC:
-    //  - Clic Derecho (button 2) -> Ataque Normal (combo 1-2-3 por clic discreto)
-    //  - Clic Izquierdo (button 0) -> Ataque Fuerte (Nv.5+)
+    //  - Clic Izquierdo (button 0) -> Ataque Normal (combo 1-2-3 por clic discreto)
+    //  - Clic Derecho (button 2) -> Ataque Fuerte (Nv.5+)
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
       if (this.isTouchPointer(pointer)) return;
       const ev = pointer.event as MouseEvent | PointerEvent | undefined;
@@ -894,13 +992,13 @@ export class MedievalArenaScene extends Phaser.Scene {
       const mouseButton =
         typeof ev?.button === 'number' ? ev.button : pointer.button;
 
-      if (mouseButton === 2) {
+      if (mouseButton === 0) {
         this.dispatchAttack('NORMAL');
-      } else if (mouseButton === 0) {
+      } else if (mouseButton === 2) {
         this.dispatchAttack('HEAVY');
-      } else if (pointer.rightButtonDown()) {
-        this.dispatchAttack('NORMAL');
       } else if (pointer.leftButtonDown()) {
+        this.dispatchAttack('NORMAL');
+      } else if (pointer.rightButtonDown()) {
         this.dispatchAttack('HEAVY');
       }
     });
@@ -1011,6 +1109,7 @@ export class MedievalArenaScene extends Phaser.Scene {
     let localSessionId = '';
     let isSpectatorCpuMatch = false;
     const activeGladiators: RawServerGladiator[] = [];
+    const activeProjectiles: RawServerProjectile[] = [];
 
     if (this.sceneMode === 'TRAINING') {
       const snap = medievalTrainingController.getSnapshot();
@@ -1020,11 +1119,28 @@ export class MedievalArenaScene extends Phaser.Scene {
       for (const g of snap.gladiators) {
         activeGladiators.push(g);
       }
+      const engine = medievalTrainingController.getEngine();
+      if (engine) {
+        engine.projectiles.forEach((p) => {
+          activeProjectiles.push({
+            id: p.id,
+            ownerSessionId: p.ownerSessionId,
+            weaponId: p.weaponId,
+            attackKind: p.attackKind,
+            x: p.x,
+            y: p.y,
+            vx: p.vx,
+            vy: p.vy,
+            angle: p.angle,
+          });
+        });
+      }
     } else {
       const room = medievalPvpClientService.getActiveRoom();
       const rawState = (room?.state ?? null) as RawServerMedievalState | null;
       localSessionId = room?.sessionId ?? '';
       if (!rawState || !rawState.gladiators) {
+        this.syncProjectileVisuals([], dtSec);
         this.cameras.main.centerOn(
           MEDIEVAL_COLISEUM_CENTER_X,
           MEDIEVAL_COLISEUM_CENTER_Y
@@ -1035,9 +1151,16 @@ export class MedievalArenaScene extends Phaser.Scene {
       rawState.gladiators.forEach?.((sg, key) => {
         activeGladiators.push({ ...sg, sessionId: sg.sessionId || key });
       });
+      rawState.projectiles?.forEach?.((sp, key) => {
+        activeProjectiles.push({
+          ...sp,
+          id: Number(sp.id ?? key ?? 0),
+        });
+      });
     }
 
     if (activeGladiators.length === 0) {
+      this.syncProjectileVisuals([], dtSec);
       this.cameras.main.centerOn(
         MEDIEVAL_COLISEUM_CENTER_X,
         MEDIEVAL_COLISEUM_CENTER_Y
@@ -1056,6 +1179,7 @@ export class MedievalArenaScene extends Phaser.Scene {
 
     let localServerGladiator: RawServerGladiator | null = null;
     const seenIds = new Set<string>();
+    const autoAimCandidates: MedievalAutoAimCandidate[] = [];
 
     for (const sg of activeGladiators) {
       const sid = sg.sessionId ?? '';
@@ -1066,8 +1190,16 @@ export class MedievalArenaScene extends Phaser.Scene {
         localServerGladiator = sg;
       }
       this.syncGladiatorVisual(sid, sg, isLocal, time, dtSec);
+      const node = this.visuals.get(sid);
+      autoAimCandidates.push({
+        sessionId: sid,
+        x: node ? node.renderX : Number(sg.x ?? MEDIEVAL_COLISEUM_CENTER_X),
+        y: node ? node.renderY : Number(sg.y ?? MEDIEVAL_COLISEUM_CENTER_Y),
+        alive: sg.alive !== false,
+      });
     }
     this.lastLocalServerGladiator = localServerGladiator;
+    this.latestAutoAimCandidates = autoAimCandidates;
 
     this.visuals.forEach((node, sid) => {
       if (!seenIds.has(sid)) {
@@ -1076,6 +1208,8 @@ export class MedievalArenaScene extends Phaser.Scene {
         this.visuals.delete(sid);
       }
     });
+
+    this.syncProjectileVisuals(activeProjectiles, dtSec);
 
     if (!isSpectatorCpuMatch) {
       this.processAndSendLocalInput(
@@ -1156,8 +1290,8 @@ export class MedievalArenaScene extends Phaser.Scene {
     // Orientación continua:
     //  - PC (Mouse): apunta siempre desde el centro del gladiador hacia el puntero,
     //    incluso en reposo y de forma totalmente independiente de la dirección de movimiento.
-    //  - Móvil (Touch): zona dedicada de apuntado derecho; mantiene el ángulo apuntado
-    //    para golpear con precisión mientras se desplaza.
+    //  - Móvil (Automático): orienta automáticamente al objetivo rival en movimiento, guardia y cada ataque.
+    //  - Móvil (Manual): zona dedicada de apuntado derecho; mantiene el ángulo apuntado.
     if (this.activeAimSource === 'MOUSE' && localNode) {
       if (this.hasMousePointerPos) {
         this.updateAimFromScreenPoint(
@@ -1169,6 +1303,13 @@ export class MedievalArenaScene extends Phaser.Scene {
         if (activePointer && !this.isTouchPointer(activePointer)) {
           this.updateAimFromScreenPoint(activePointer.x, activePointer.y);
         }
+      }
+    } else if (this.isMobileAutoAimActive()) {
+      const autoAngle = this.computeAutoAimAngleToTarget();
+      if (autoAngle !== null) {
+        this.lastAimAngle = autoAngle;
+      } else if (Math.hypot(moveX, moveY) > 0.2) {
+        this.lastAimAngle = normalizeAngleRad(Math.atan2(moveY, moveX));
       }
     } else if (this.touchAimActive) {
       this.lastAimAngle = normalizeAngleRad(
@@ -1581,38 +1722,25 @@ export class MedievalArenaScene extends Phaser.Scene {
       const moveSpec = weaponSpec.moves.HEAVY;
       node.auraGraphics.lineStyle(3.5, moveSpec.vfxColorNumber, 0.9);
       node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 11);
-      // Telégrafo visible en el suelo para lectura justa (bloqueable/esquivable)
-      const halfArc =
-        (((moveSpec.arcDegOverride ?? weaponSpec.arcDeg) * Math.PI) / 180) * 0.5;
       const reach = weaponSpec.reachPx + moveSpec.reachBonusPx;
-      this.attackTelegraphGraphics.lineStyle(2.5, moveSpec.vfxColorNumber, 0.55);
-      this.attackTelegraphGraphics.fillStyle(moveSpec.vfxColorNumber, 0.1);
-      this.attackTelegraphGraphics.beginPath();
-      this.attackTelegraphGraphics.moveTo(node.renderX, node.renderY);
-      this.attackTelegraphGraphics.arc(
-        node.renderX,
-        node.renderY,
-        reach,
-        node.renderAimAngle - halfArc,
-        node.renderAimAngle + halfArc,
-        false
-      );
-      this.attackTelegraphGraphics.closePath();
-      this.attackTelegraphGraphics.fillPath();
-      this.attackTelegraphGraphics.strokePath();
-    } else if (attackPhase === 'WINDUP' && attackKind === 'SPECIAL') {
-      const moveSpec = weaponSpec.moves.SPECIAL;
-      node.auraGraphics.lineStyle(4, moveSpec.vfxColorNumber, 0.95);
-      node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 15);
-      const arcDeg = moveSpec.arcDegOverride ?? weaponSpec.arcDeg;
-      const reach = weaponSpec.reachPx + moveSpec.reachBonusPx;
-      this.attackTelegraphGraphics.lineStyle(3, moveSpec.vfxColorNumber, 0.65);
-      this.attackTelegraphGraphics.fillStyle(moveSpec.vfxColorNumber, 0.13);
-      if (arcDeg >= 355) {
-        this.attackTelegraphGraphics.fillCircle(node.renderX, node.renderY, reach);
-        this.attackTelegraphGraphics.strokeCircle(node.renderX, node.renderY, reach);
+      if (weaponSpec.attackStyle === 'RANGED') {
+        // Línea de apuntado nítida para Flecha Perforante
+        const lineLen = Math.min(440, reach);
+        const startX = node.renderX + Math.cos(node.renderAimAngle) * 26;
+        const startY = node.renderY + Math.sin(node.renderAimAngle) * 26;
+        const endX = node.renderX + Math.cos(node.renderAimAngle) * lineLen;
+        const endY = node.renderY + Math.sin(node.renderAimAngle) * lineLen;
+        this.attackTelegraphGraphics.lineStyle(3, moveSpec.vfxColorNumber, 0.65);
+        this.attackTelegraphGraphics.lineBetween(startX, startY, endX, endY);
+        this.attackTelegraphGraphics.fillStyle(moveSpec.vfxColorNumber, 0.75);
+        this.attackTelegraphGraphics.fillCircle(endX, endY, 5);
       } else {
-        const halfArc = ((arcDeg * Math.PI) / 180) * 0.5;
+        // Telégrafo visible en el suelo para lectura justa (bloqueable/esquivable)
+        const halfArc =
+          (((moveSpec.arcDegOverride ?? weaponSpec.arcDeg) * Math.PI) / 180) *
+          0.5;
+        this.attackTelegraphGraphics.lineStyle(2.5, moveSpec.vfxColorNumber, 0.55);
+        this.attackTelegraphGraphics.fillStyle(moveSpec.vfxColorNumber, 0.1);
         this.attackTelegraphGraphics.beginPath();
         this.attackTelegraphGraphics.moveTo(node.renderX, node.renderY);
         this.attackTelegraphGraphics.arc(
@@ -1626,6 +1754,50 @@ export class MedievalArenaScene extends Phaser.Scene {
         this.attackTelegraphGraphics.closePath();
         this.attackTelegraphGraphics.fillPath();
         this.attackTelegraphGraphics.strokePath();
+      }
+    } else if (attackPhase === 'WINDUP' && attackKind === 'SPECIAL') {
+      const moveSpec = weaponSpec.moves.SPECIAL;
+      node.auraGraphics.lineStyle(4, moveSpec.vfxColorNumber, 0.95);
+      node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 15);
+      const reach = weaponSpec.reachPx + moveSpec.reachBonusPx;
+      if (weaponSpec.attackStyle === 'RANGED') {
+        // 3 líneas en abanico para Salva de Tres Flechas
+        const count = Math.max(1, moveSpec.projectileCount ?? 3);
+        const spreadRad = ((moveSpec.projectileSpreadDeg ?? 22) * Math.PI) / 180;
+        const lineLen = Math.min(390, reach);
+        this.attackTelegraphGraphics.lineStyle(2.5, moveSpec.vfxColorNumber, 0.7);
+        for (let i = 0; i < count; i += 1) {
+          const offset = count === 1 ? 0 : (i / (count - 1) - 0.5) * spreadRad;
+          const ang = node.renderAimAngle + offset;
+          const sx = node.renderX + Math.cos(ang) * 26;
+          const sy = node.renderY + Math.sin(ang) * 26;
+          const ex = node.renderX + Math.cos(ang) * lineLen;
+          const ey = node.renderY + Math.sin(ang) * lineLen;
+          this.attackTelegraphGraphics.lineBetween(sx, sy, ex, ey);
+        }
+      } else {
+        const arcDeg = moveSpec.arcDegOverride ?? weaponSpec.arcDeg;
+        this.attackTelegraphGraphics.lineStyle(3, moveSpec.vfxColorNumber, 0.65);
+        this.attackTelegraphGraphics.fillStyle(moveSpec.vfxColorNumber, 0.13);
+        if (arcDeg >= 355) {
+          this.attackTelegraphGraphics.fillCircle(node.renderX, node.renderY, reach);
+          this.attackTelegraphGraphics.strokeCircle(node.renderX, node.renderY, reach);
+        } else {
+          const halfArc = ((arcDeg * Math.PI) / 180) * 0.5;
+          this.attackTelegraphGraphics.beginPath();
+          this.attackTelegraphGraphics.moveTo(node.renderX, node.renderY);
+          this.attackTelegraphGraphics.arc(
+            node.renderX,
+            node.renderY,
+            reach,
+            node.renderAimAngle - halfArc,
+            node.renderAimAngle + halfArc,
+            false
+          );
+          this.attackTelegraphGraphics.closePath();
+          this.attackTelegraphGraphics.fillPath();
+          this.attackTelegraphGraphics.strokePath();
+        }
       }
     } else if (weaponLevel >= MEDIEVAL_SUPREME_MASTERY_LEVEL && alive) {
       const pulse = 0.55 + 0.45 * Math.sin(timeMs * 0.007);
@@ -1744,6 +1916,85 @@ export class MedievalArenaScene extends Phaser.Scene {
   ): void {
     const baseRot = Math.PI / 2;
 
+    if (weapon.attackStyle === 'RANGED') {
+      const drawnKey = getMedievalTextureKey('weaponBowDrawn');
+      const idleKey = getMedievalTextureKey('weaponBowIdle');
+
+      if (attackPhase === 'IDLE') {
+        if (node.weaponSprite.texture.key !== drawnKey && this.textures.exists(drawnKey)) {
+          node.weaponSprite.setTexture(drawnKey);
+        }
+        node.weaponSprite
+          .setOrigin(0.5, 0.55)
+          .setPosition(22, 4)
+          .setRotation(baseRot)
+          .setScale(weapon.spriteScale);
+        node.rightHandSprite.setPosition(14, 7);
+        return;
+      }
+
+      const moveSpec = weapon.moves[attackKind] ?? weapon.moves.NORMAL;
+      const totalPhaseMs =
+        attackPhase === 'WINDUP'
+          ? Math.max(1, moveSpec.windupMs)
+          : attackPhase === 'ACTIVE'
+            ? Math.max(1, moveSpec.activeMs)
+            : Math.max(1, moveSpec.recoveryMs);
+      const t = Phaser.Math.Clamp(1 - phaseRemainingMs / totalPhaseMs, 0, 1);
+      const scaleBoost =
+        attackKind === 'SPECIAL' ? 1.15 : attackKind === 'HEAVY' ? 1.1 : 1.0;
+
+      if (attackPhase === 'WINDUP') {
+        if (node.weaponSprite.texture.key !== drawnKey && this.textures.exists(drawnKey)) {
+          node.weaponSprite.setTexture(drawnKey);
+        }
+        const bowX = Phaser.Math.Linear(22, 17, t);
+        const pullHandX = Phaser.Math.Linear(14, 2, t);
+        node.weaponSprite
+          .setOrigin(0.5, 0.55)
+          .setPosition(bowX, 2)
+          .setRotation(baseRot)
+          .setScale(weapon.spriteScale * scaleBoost);
+        node.rightHandSprite.setPosition(pullHandX, 4);
+      } else if (attackPhase === 'ACTIVE') {
+        if (node.weaponSprite.texture.key !== idleKey && this.textures.exists(idleKey)) {
+          node.weaponSprite.setTexture(idleKey);
+        }
+        const snapX = Phaser.Math.Linear(25, 21, t);
+        node.weaponSprite
+          .setOrigin(0.5, 0.55)
+          .setPosition(snapX, 2)
+          .setRotation(baseRot)
+          .setScale(weapon.spriteScale * scaleBoost);
+        node.rightHandSprite.setPosition(11, 6);
+      } else {
+        const useDrawn = t >= 0.55;
+        const targetKey = useDrawn ? drawnKey : idleKey;
+        if (node.weaponSprite.texture.key !== targetKey && this.textures.exists(targetKey)) {
+          node.weaponSprite.setTexture(targetKey);
+        }
+        node.weaponSprite
+          .setOrigin(0.5, 0.55)
+          .setPosition(Phaser.Math.Linear(21, 22, t), Phaser.Math.Linear(2, 4, t))
+          .setRotation(baseRot)
+          .setScale(weapon.spriteScale);
+        node.rightHandSprite.setPosition(
+          Phaser.Math.Linear(11, 14, t),
+          Phaser.Math.Linear(6, 7, t)
+        );
+      }
+      return;
+    }
+
+    // Restaurar origen estándar para armas cuerpo a cuerpo
+    node.weaponSprite.setOrigin(0.5, 0.72);
+    if (
+      node.weaponSprite.texture.key !== weapon.textureKey &&
+      this.textures.exists(weapon.textureKey)
+    ) {
+      node.weaponSprite.setTexture(weapon.textureKey);
+    }
+
     if (attackPhase === 'IDLE') {
       node.weaponSprite
         .setPosition(22, 18)
@@ -1832,6 +2083,108 @@ export class MedievalArenaScene extends Phaser.Scene {
     const wy = Math.sin(angleOffset) * armRadius;
     node.weaponSprite.setPosition(wx, wy).setRotation(baseRot + angleOffset);
     node.rightHandSprite.setPosition(wx * 0.72, wy * 0.72);
+  }
+
+  private syncProjectileVisuals(
+    activeProjectiles: readonly RawServerProjectile[],
+    dtSec: number
+  ): void {
+    const seen = new Set<string>();
+    const arrowKey = getMedievalTextureKey('weaponArrow');
+
+    for (const sp of activeProjectiles) {
+      const id = Number(sp.id ?? 0);
+      if (!id) continue;
+      const key = String(id);
+      seen.add(key);
+
+      const tx = Number(sp.x ?? 0);
+      const ty = Number(sp.y ?? 0);
+      const vx = Number(sp.vx ?? 0);
+      const vy = Number(sp.vy ?? 0);
+      const angle = Number(sp.angle ?? Math.atan2(vy, vx));
+      const attackKind: MedievalAttackKind =
+        sp.attackKind === 'HEAVY' || sp.attackKind === 'SPECIAL'
+          ? sp.attackKind
+          : 'NORMAL';
+
+      let node = this.projectileVisuals.get(key);
+      if (!node) {
+        const trailColor =
+          attackKind === 'SPECIAL'
+            ? 0x4ade80
+            : attackKind === 'HEAVY'
+              ? 0xfbbf24
+              : 0xfef3c7;
+        const trailLen =
+          attackKind === 'HEAVY' ? 30 : attackKind === 'SPECIAL' ? 24 : 18;
+        const trail = this.add
+          .rectangle(tx, ty, trailLen, attackKind === 'HEAVY' ? 4 : 2.8, trailColor, 0.6)
+          .setOrigin(1, 0.5)
+          .setDepth(31)
+          .setRotation(angle)
+          .setBlendMode(Phaser.BlendModes.ADD);
+
+        const sprite = this.add
+          .image(tx, ty, arrowKey)
+          .setDepth(32)
+          .setScale(
+            attackKind === 'HEAVY' ? 0.78 : attackKind === 'SPECIAL' ? 0.7 : 0.64
+          )
+          .setRotation(angle + Math.PI / 2);
+
+        if (attackKind === 'HEAVY') {
+          sprite.setTint(0xfde68a);
+        } else if (attackKind === 'SPECIAL') {
+          sprite.setTint(0xbbf7d0);
+        } else {
+          sprite.setTint(0xfef3c7);
+        }
+
+        node = {
+          key,
+          sprite,
+          trail,
+          renderX: tx,
+          renderY: ty,
+          targetX: tx,
+          targetY: ty,
+          vx,
+          vy,
+          angle,
+          attackKind,
+        };
+        this.projectileVisuals.set(key, node);
+      } else {
+        node.targetX = tx;
+        node.targetY = ty;
+        node.vx = vx;
+        node.vy = vy;
+        node.angle = angle;
+
+        // Extrapolación suave entre parches de red + corrección hacia la posición autoritativa
+        const predictedX = node.renderX + vx * dtSec;
+        const predictedY = node.renderY + vy * dtSec;
+        const blend = this.sceneMode === 'TRAINING' ? 0.85 : 0.42;
+        node.renderX = Phaser.Math.Linear(predictedX, tx, blend);
+        node.renderY = Phaser.Math.Linear(predictedY, ty, blend);
+      }
+
+      node.sprite
+        .setPosition(node.renderX, node.renderY)
+        .setRotation(node.angle + Math.PI / 2);
+      node.trail
+        .setPosition(node.renderX, node.renderY)
+        .setRotation(node.angle);
+    }
+
+    this.projectileVisuals.forEach((node, key) => {
+      if (!seen.has(key)) {
+        node.sprite.destroy();
+        node.trail.destroy();
+        this.projectileVisuals.delete(key);
+      }
+    });
   }
 
   // ============================================================================
@@ -1957,6 +2310,11 @@ export class MedievalArenaScene extends Phaser.Scene {
         this.cameras.main.shake(220, 0.009);
         break;
       }
+      case 'PROJECTILE_HIT_WALL': {
+        this.playSfx('hitImpact', 0.28, 45, 220);
+        this.spawnImpactSparks(evt.x, evt.y, 0xd6b57c, 7);
+        break;
+      }
       case 'GLADIATOR_RESPAWNED': {
         this.playSfx('fanfare', 0.32);
         this.spawnImpactSparks(evt.x, evt.y, 0xfde68a, 12);
@@ -1990,9 +2348,40 @@ export class MedievalArenaScene extends Phaser.Scene {
     attackKind: MedievalAttackKind
   ): void {
     const moveSpec = weapon.moves[attackKind] ?? weapon.moves.NORMAL;
+    const colorNum = moveSpec.vfxColorNumber;
+
+    // Para el Arco de Cazador: destello limpio de liberación de cuerda (en lugar de un cono cuerpo a cuerpo)
+    if (weapon.attackStyle === 'RANGED') {
+      const tipX = x + Math.cos(angle) * 28;
+      const tipY = y + Math.sin(angle) * 28;
+      const ring = this.add
+        .circle(
+          tipX,
+          tipY,
+          attackKind === 'SPECIAL' ? 16 : attackKind === 'HEAVY' ? 14 : 9,
+          colorNum,
+          0.22
+        )
+        .setStrokeStyle(2.5, colorNum, 0.85)
+        .setDepth(33);
+      this.tweens.add({
+        targets: ring,
+        scale: 1.7,
+        alpha: 0,
+        duration: 180,
+        onComplete: () => ring.destroy(),
+      });
+      this.spawnImpactSparks(
+        tipX,
+        tipY,
+        colorNum,
+        attackKind === 'SPECIAL' ? 9 : attackKind === 'HEAVY' ? 6 : 4
+      );
+      return;
+    }
+
     const reach = weapon.reachPx + moveSpec.reachBonusPx;
     const arcDeg = moveSpec.arcDegOverride ?? weapon.arcDeg;
-    const colorNum = moveSpec.vfxColorNumber;
 
     const dist = reach * 0.56;
     const vx = x + Math.cos(angle) * dist;
@@ -2241,6 +2630,17 @@ export class MedievalArenaScene extends Phaser.Scene {
         }
         return;
       }
+      case 'HUNTER_BOW': {
+        if (attackKind === 'SPECIAL') {
+          this.playSfx('spearHeavy', 0.62, 50, 260);
+          this.playSfx('daggerNormal', 0.48, 45, 220);
+        } else if (attackKind === 'HEAVY') {
+          this.playSfx('spearHeavy', 0.64, 55, 190);
+        } else {
+          this.playSfx('spearNormal', 0.52, 45, 240);
+        }
+        return;
+      }
       case 'WAR_MACE':
       default: {
         if (attackKind === 'SPECIAL' || attackKind === 'HEAVY') {
@@ -2262,11 +2662,13 @@ export class MedievalArenaScene extends Phaser.Scene {
       const detune =
         weaponId === 'DAGGER_GLADIATOR'
           ? 180
-          : weaponId === 'GREATSWORD' || weaponId === 'BATTLE_AXE'
-            ? -180
-            : weaponId === 'ROYAL_HALBERD'
-              ? -90
-              : 0;
+          : weaponId === 'HUNTER_BOW'
+            ? 140
+            : weaponId === 'GREATSWORD' || weaponId === 'BATTLE_AXE'
+              ? -180
+              : weaponId === 'ROYAL_HALBERD'
+                ? -90
+                : 0;
       const vol =
         attackKind === 'SPECIAL' ? 0.72 : attackKind === 'HEAVY' ? 0.64 : 0.54;
       this.playSfx('bladeCut', vol, 45, detune);
@@ -2339,6 +2741,8 @@ export class MedievalArenaScene extends Phaser.Scene {
     this.unsubReconnect = null;
     this.unsubZoom?.();
     this.unsubZoom = null;
+    this.unsubMobileAimMode?.();
+    this.unsubMobileAimMode = null;
 
     if (this.game?.canvas && this.canvasContextMenuHandler) {
       this.game.canvas.removeEventListener(
@@ -2359,12 +2763,18 @@ export class MedievalArenaScene extends Phaser.Scene {
     }
     this.onCombatFeedbackNotice = undefined;
     this.lastLocalServerGladiator = null;
+    this.latestAutoAimCandidates = [];
 
     this.visuals.forEach((node) => {
       node.root.destroy(true);
       node.nameplateContainer.destroy(true);
     });
     this.visuals.clear();
+    this.projectileVisuals.forEach((proj) => {
+      proj.sprite.destroy();
+      proj.trail.destroy();
+    });
+    this.projectileVisuals.clear();
     this.floatingTexts.forEach((ft) => ft.text.destroy());
     this.floatingTexts.length = 0;
     this.braziers.length = 0;

@@ -313,7 +313,8 @@ export type MedievalWeaponId =
   | 'BATTLE_AXE'
   | 'WAR_MACE'
   | 'GREATSWORD'
-  | 'ROYAL_HALBERD';
+  | 'ROYAL_HALBERD'
+  | 'HUNTER_BOW';
 
 export type MedievalAttackStyle =
   | 'THRUST'
@@ -321,7 +322,8 @@ export type MedievalAttackStyle =
   | 'JAB'
   | 'CLEAVE'
   | 'SMASH'
-  | 'SWEEP';
+  | 'SWEEP'
+  | 'RANGED';
 
 export type MedievalAttackKind = 'NORMAL' | 'HEAVY' | 'SPECIAL';
 
@@ -345,6 +347,11 @@ export interface MedievalWeaponMoveSpec {
   readonly staggerMs: number;
   readonly vfxColorHex: string;
   readonly vfxColorNumber: number;
+  // Propiedades opcionales para armas a distancia (Arco y Flecha)
+  readonly projectileSpeedPxPerSec?: number;
+  readonly projectileCount?: number;
+  readonly projectileSpreadDeg?: number;
+  readonly projectileRadiusPx?: number;
 }
 
 export interface MedievalWeaponLevelGrowthSpec {
@@ -1138,6 +1145,124 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         staggerMs: 320,
         vfxColorHex: '#f59e0b',
         vfxColorNumber: 0xf59e0b,
+      },
+    },
+  },
+  {
+    id: 'HUNTER_BOW',
+    name: 'Arco de Cazador',
+    subtitle: 'Arco Recurvo de Precisión',
+    description:
+      'Dispara flechas veloces a distancia para presionar desde lejos. Exige puntería, gestión de pilares y mantener espacio frente a luchadores cuerpo a cuerpo.',
+    traitLabel: 'Proyectiles a distancia · Control táctico',
+    priceEstelas: 1450,
+    upgradeCostMultiplier: 1.18,
+    isStarterFree: false,
+    rarity: 'RARO',
+    accentHex: '#bef264',
+    tintColor: 0xecfccb,
+    assetPath: '/assets/aistudio/weapon_bow_arrow_5dfe0bd8.png',
+    textureKey: 'med-weapon-bow-arrow',
+    shieldAssetPath: '/assets/aistudio/shield_curved_85c236db.png',
+    attackStyle: 'RANGED',
+    baseDamage: 22,
+    reachPx: 430,
+    arcDeg: 28,
+    baseCooldownMs: 640,
+    minCooldownMs: 460,
+    windupMs: 165,
+    activeMs: 90,
+    recoveryMs: 175,
+    normalStaminaCost: 8,
+    knockbackSpeed: 115,
+    guardDamage: 18,
+    moveSpeedMultiplier: 1.04,
+    staggerOnHitMs: 0,
+    spriteScale: 1.04,
+    growth: {
+      identitySummary: 'Alcance de flecha, velocidad de disparo y precisión letal',
+      damageMaxBonusPct: 0.18,
+      cooldownMaxReductionPct: 0.1,
+      reachMaxBonusPx: 65,
+      staminaCostMaxReductionPct: 0.18,
+      guardDamageMaxBonusPct: 0.16,
+      recoveryMaxReductionPct: 0.14,
+      specialPowerMaxBonusPct: 0.22,
+    },
+    moves: {
+      NORMAL: {
+        kind: 'NORMAL',
+        name: 'Flecha Rápida',
+        description: 'Tensa y dispara una flecha veloz hacia la dirección apuntada con combo de 3 tiros.',
+        unlockLevel: 1,
+        damageMultiplier: 1.0,
+        reachBonusPx: 0,
+        windupMs: 165,
+        activeMs: 90,
+        recoveryMs: 175,
+        cooldownMs: 640,
+        staminaCost: 8,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
+        lungeForce: -20,
+        pulseCount: 1,
+        staggerMs: 0,
+        vfxColorHex: '#d9f99d',
+        vfxColorNumber: 0xd9f99d,
+        projectileSpeedPxPerSec: 760,
+        projectileCount: 1,
+        projectileSpreadDeg: 0,
+        projectileRadiusPx: 9,
+      },
+      HEAVY: {
+        kind: 'HEAVY',
+        name: 'Flecha Perforante',
+        description: 'Tiro tensado de altísima velocidad y alcance extendido que presiona escudos y empuja al objetivo.',
+        unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+        damageMultiplier: 1.62,
+        reachBonusPx: 110,
+        arcDegOverride: 16,
+        windupMs: 280,
+        activeMs: 105,
+        recoveryMs: 255,
+        cooldownMs: 980,
+        staminaCost: 22,
+        guardDamageMultiplier: 1.9,
+        knockbackMultiplier: 1.55,
+        lungeForce: -70,
+        pulseCount: 1,
+        staggerMs: 220,
+        vfxColorHex: '#a3e635',
+        vfxColorNumber: 0xa3e635,
+        projectileSpeedPxPerSec: 980,
+        projectileCount: 1,
+        projectileSpreadDeg: 0,
+        projectileRadiusPx: 11,
+      },
+      SPECIAL: {
+        kind: 'SPECIAL',
+        name: 'Salva de Tres Flechas',
+        description: 'Retrocede tácticamente y dispara un abanico de 3 flechas veloces capaces de cubrir toda la trayectoria.',
+        unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+        damageMultiplier: 0.78, // Hasta 3 flechas en abanico
+        reachBonusPx: 60,
+        arcDegOverride: 28,
+        windupMs: 210,
+        activeMs: 115,
+        recoveryMs: 260,
+        cooldownMs: 6500,
+        staminaCost: 30,
+        guardDamageMultiplier: 1.05,
+        knockbackMultiplier: 1.05,
+        lungeForce: -115,
+        pulseCount: 1,
+        staggerMs: 240,
+        vfxColorHex: '#84cc16',
+        vfxColorNumber: 0x84cc16,
+        projectileSpeedPxPerSec: 840,
+        projectileCount: 3,
+        projectileSpreadDeg: 22,
+        projectileRadiusPx: 9,
       },
     },
   },
@@ -1991,6 +2116,7 @@ export interface MedievalAttackHintMessage {
 
 export type MedievalCombatEventType =
   | 'ATTACK_SWING'
+  | 'PROJECTILE_HIT_WALL'
   | 'HIT_LANDED'
   | 'HIT_BLOCKED'
   | 'GUARD_BROKEN'
