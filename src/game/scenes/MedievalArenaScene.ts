@@ -7,6 +7,7 @@ import {
   MEDIEVAL_ARENA_WIDTH,
   MEDIEVAL_BASE_MOVE_SPEED,
   MEDIEVAL_BLOCKING_MOVE_MULTIPLIER,
+  MEDIEVAL_BOW_CHARGE_CONFIG,
   MEDIEVAL_COLISEUM_CENTER_X,
   MEDIEVAL_COLISEUM_CENTER_Y,
   MEDIEVAL_COMBAT_RX,
@@ -16,12 +17,17 @@ import {
   MEDIEVAL_NETWORK_CONFIG,
   MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_SUPREME_MASTERY_LEVEL,
+  computeBowNormalChargeShot,
+  getBowChargeRatio,
+  getBowChargeTierFromMs,
   getMedievalWeaponSpec,
   isValidGladiatorColorId,
   isValidMedievalWeaponId,
   type GladiatorColorId,
   type MedievalAttackKind,
   type MedievalAttackPhase,
+  type MedievalBowChargeAction,
+  type MedievalBowChargeTier,
   type MedievalCombatEventPayload,
   type MedievalWeaponId,
 } from '../../../shared/config/MedievalArenaConfig';
@@ -33,6 +39,10 @@ import {
 import { medievalPvpClientService } from '../../network/MedievalPvpClientService';
 import { medievalTrainingController } from '../systems/MedievalTrainingController';
 import {
+  triggerMobileHapticsOnly,
+  triggerMobileImpactFeedback,
+} from '../systems/MobileFeedback';
+import {
   ensureMedievalVfxAnimations,
   getGladiatorBodyTextureKey,
   getGladiatorHandTextureKey,
@@ -41,10 +51,11 @@ import {
   preloadMedievalArenaAssets,
 } from '../config/MedievalAssetsConfig';
 import {
-  PARRY_HOLY_VFX_SPEC,
-  PUNCH_SWOOSH_VFX_SPEC,
-  SHIELD_HIT_VFX_SPEC,
-} from '../config/SpaceVfxAndMeteorAssets';
+  evaluateMedievalCombatPose,
+  evaluateMedievalLocomotion,
+  type MedievalCombatPoseOutput,
+} from '../systems/MedievalCombatAnimationSystem';
+import { MedievalCombatVfxManager } from '../systems/MedievalCombatVfxManager';
 import {
   adjustPvpCameraZoom,
   getPvpCameraZoom,
@@ -100,6 +111,9 @@ interface RawServerGladiator {
   currentAttackId?: number;
   hitFlashRemainingMs?: number;
   comboStep?: number;
+  bowCharging?: boolean;
+  bowChargeMs?: number;
+  bowChargeTier?: string;
   kills?: number;
   deaths?: number;
   lastProcessedInputSeq?: number;
@@ -110,6 +124,8 @@ interface RawServerProjectile {
   ownerSessionId?: string;
   weaponId?: string;
   attackKind?: string;
+  chargeTier?: string;
+  isPiercing?: boolean;
   x?: number;
   y?: number;
   vx?: number;
@@ -139,6 +155,8 @@ interface ProjectileVisualNode {
   vy: number;
   angle: number;
   attackKind: MedievalAttackKind;
+  chargeTier: MedievalBowChargeTier;
+  isPiercing: boolean;
 }
 
 interface GladiatorVisualNode {
@@ -168,10 +186,16 @@ interface GladiatorVisualNode {
   targetY: number;
   renderAimAngle: number;
   targetAimAngle: number;
+  prevAimAngle: number;
+  prevVx: number;
+  prevVy: number;
   walkPhase: number;
   lastAnimatedAttackId: number;
   attackAnimProgress: number;
   hitFlashUntilMs: number;
+  hitFlinchUntilMs: number;
+  hitFlinchAngle: number;
+  prevAlive: boolean;
 }
 
 interface BrazierVisual {
@@ -217,6 +241,7 @@ export class MedievalArenaScene extends Phaser.Scene {
 
   private emberGraphics!: Phaser.GameObjects.Graphics;
   private attackTelegraphGraphics!: Phaser.GameObjects.Graphics;
+  private vfxManager: MedievalCombatVfxManager | null = null;
 
   // Controles definitivos PC (sin teclas heredadas ni conflictos)
   private keys!: {
@@ -261,6 +286,11 @@ export class MedievalArenaScene extends Phaser.Scene {
     readonly tone: 'LOCKED' | 'COOLDOWN' | 'STAMINA';
   }) => void;
 
+  // Intención local de carga progresiva del Arco de Cazador (la carga real es 100% autoritativa del servidor)
+  private localBowChargingIntent = false;
+  private localBowChargeStartedAtMs = 0;
+  private localBowChargeSource: 'MOUSE' | 'TOUCH' | null = null;
+
   // Red y anti-deriva
   private inputSeq = 1;
   private lastInputSendAtMs = 0;
@@ -268,6 +298,7 @@ export class MedievalArenaScene extends Phaser.Scene {
   private lastSentMoveY = 0;
   private lastSentAimAngle = 0;
   private lastSentBlocking = false;
+  private lastSentBowCharging = false;
   private pendingStopConfirmAtMs = 0;
   private localPredictedX = MEDIEVAL_COLISEUM_CENTER_X;
   private localPredictedY = MEDIEVAL_COLISEUM_CENTER_Y;
@@ -285,6 +316,7 @@ export class MedievalArenaScene extends Phaser.Scene {
   private windowBlurHandler: (() => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
   private canvasContextMenuHandler: ((e: MouseEvent) => void) | null = null;
+  private windowPointerUpHandler: ((e: PointerEvent) => void) | null = null;
 
   constructor(mode: MedievalArenaSceneMode = 'ONLINE') {
     super({ key: 'MedievalArenaScene' });
@@ -315,9 +347,10 @@ export class MedievalArenaScene extends Phaser.Scene {
     // 1. Construir arquitectura completa del Coliseo Medieval
     this.buildMedievalColiseumEnvironment();
 
-    // 2. Capas dinámicas (brasas y telégrafos de combate)
+    // 2. Capas dinámicas (brasas, telégrafos y gestor modular de VFX de combate)
     this.attackTelegraphGraphics = this.add.graphics().setDepth(24);
     this.emberGraphics = this.add.graphics().setDepth(42);
+    this.vfxManager = new MedievalCombatVfxManager(this);
 
     // 3. Configurar controles PC + seguridad anti-teclas pegadas
     this.setupInputHandlers();
@@ -389,17 +422,54 @@ export class MedievalArenaScene extends Phaser.Scene {
 
   public triggerTouchAttack(kind: MedievalAttackKind = 'NORMAL'): void {
     this.activeAimSource = 'TOUCH';
+    if (this.localBowChargingIntent) {
+      this.cancelLocalBowCharge(kind !== 'NORMAL');
+    }
     this.dispatchAttack(kind);
+  }
+
+  /**
+   * Presión inicial del botón táctil de Ataque Normal:
+   *  - Con Arco de Cazador: inicia la carga progresiva (el disparo ocurre al soltar).
+   *  - Con armas cuerpo a cuerpo: ejecuta el ataque normal inmediato sin cambios.
+   */
+  public startTouchNormalAction(): void {
+    this.activeAimSource = 'TOUCH';
+    if (this.isLocalEquippedBow()) {
+      this.beginLocalBowCharge('TOUCH');
+      return;
+    }
+    this.dispatchAttack('NORMAL');
+  }
+
+  /** Soltar el botón táctil de Ataque Normal dispara la flecha cargada si el arco está tensado. */
+  public releaseTouchNormalAction(): void {
+    if (this.localBowChargingIntent && this.localBowChargeSource === 'TOUCH') {
+      this.releaseLocalBowCharge();
+    }
+  }
+
+  /** Cancela la carga del arco si el toque se interrumpe (blur, pointercancel, etc.). */
+  public cancelTouchNormalAction(): void {
+    if (this.localBowChargingIntent && this.localBowChargeSource === 'TOUCH') {
+      this.cancelLocalBowCharge(true);
+    }
   }
 
   public triggerTouchDodge(): void {
     this.activeAimSource = 'TOUCH';
+    if (this.localBowChargingIntent) {
+      this.cancelLocalBowCharge(false);
+    }
     this.dispatchDodge(this.touchMoveX, this.touchMoveY);
   }
 
   public setTouchBlock(blocking: boolean): void {
     if (blocking) {
       this.activeAimSource = 'TOUCH';
+      if (this.localBowChargingIntent) {
+        this.cancelLocalBowCharge(true);
+      }
     }
     this.touchBlocking = blocking;
   }
@@ -475,6 +545,104 @@ export class MedievalArenaScene extends Phaser.Scene {
       );
     }
     this.onCombatFeedbackNotice?.({ text, tone });
+  }
+
+  private isLocalEquippedBow(): boolean {
+    const weaponId = this.lastLocalServerGladiator?.weaponId;
+    return getMedievalWeaponSpec(weaponId).attackStyle === 'RANGED';
+  }
+
+  private refreshCurrentAimBeforeAction(): void {
+    if (this.isMobileAutoAimActive()) {
+      const autoAngle = this.computeAutoAimAngleToTarget();
+      if (autoAngle !== null) {
+        this.lastAimAngle = autoAngle;
+      }
+    } else if (this.activeAimSource === 'MOUSE' && this.hasMousePointerPos) {
+      this.updateAimFromScreenPoint(this.lastMouseScreenX, this.lastMouseScreenY);
+    }
+  }
+
+  private beginLocalBowCharge(source: 'MOUSE' | 'TOUCH'): void {
+    if (
+      this.sceneMode === 'TRAINING' &&
+      medievalTrainingController.getSnapshot().trainingSubMode === 'CPU_VS_CPU'
+    ) {
+      return;
+    }
+    if (this.currentPhase !== 'IN_GAME') {
+      return;
+    }
+    const local = this.lastLocalServerGladiator;
+    if (local) {
+      if (local.alive === false) return;
+      if (Number(local.guardBrokenRemainingMs ?? 0) > 80) {
+        this.emitCombatFeedback('Guardia rota', 'STAMINA');
+        return;
+      }
+      if (Number(local.staggerRemainingMs ?? 0) > 80) {
+        return;
+      }
+      if (Number(local.guardStamina ?? 100) < 4) {
+        this.emitCombatFeedback('Resistencia insuficiente', 'STAMINA');
+        return;
+      }
+    }
+    if (this.localBowChargingIntent) {
+      return;
+    }
+    this.localBowChargingIntent = true;
+    this.localBowChargeStartedAtMs = this.time?.now ?? Date.now();
+    this.localBowChargeSource = source;
+    this.playSfx('swingLight', 0.22, 120, -240);
+    this.dispatchBowChargeAction('START');
+  }
+
+  private releaseLocalBowCharge(): void {
+    if (!this.localBowChargingIntent) return;
+    this.localBowChargingIntent = false;
+    this.localBowChargeSource = null;
+    this.dispatchBowChargeAction('RELEASE');
+  }
+
+  private cancelLocalBowCharge(notifyServer: boolean): void {
+    const wasCharging = this.localBowChargingIntent;
+    this.localBowChargingIntent = false;
+    this.localBowChargeSource = null;
+    if (wasCharging && notifyServer) {
+      this.dispatchBowChargeAction('CANCEL');
+    }
+  }
+
+  private dispatchBowChargeAction(chargeAction: MedievalBowChargeAction): void {
+    if (
+      this.sceneMode === 'TRAINING' &&
+      medievalTrainingController.getSnapshot().trainingSubMode === 'CPU_VS_CPU'
+    ) {
+      return;
+    }
+    if (chargeAction !== 'CANCEL' && this.currentPhase !== 'IN_GAME') {
+      return;
+    }
+
+    this.refreshCurrentAimBeforeAction();
+
+    this.inputSeq += 1;
+    if (this.sceneMode === 'TRAINING') {
+      medievalTrainingController.sendAttack({
+        seq: this.inputSeq,
+        aimAngle: this.lastAimAngle,
+        kind: 'NORMAL',
+        chargeAction,
+      });
+    } else {
+      medievalPvpClientService.sendAttack({
+        seq: this.inputSeq,
+        aimAngle: this.lastAimAngle,
+        kind: 'NORMAL',
+        chargeAction,
+      });
+    }
   }
 
   private dispatchAttack(kind: MedievalAttackKind): void {
@@ -970,7 +1138,9 @@ export class MedievalArenaScene extends Phaser.Scene {
     });
 
     // Controles definitivos de ratón PC:
-    //  - Clic Izquierdo (button 0) -> Ataque Normal (combo 1-2-3 por clic discreto)
+    //  - Clic Izquierdo (button 0):
+    //      • Armas cuerpo a cuerpo -> Ataque Normal inmediato (combo 1-2-3)
+    //      • Arco de Cazador -> Mantener para cargar progresivamente, soltar para disparar
     //  - Clic Derecho (button 2) -> Ataque Fuerte (Nv.5+)
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
       if (this.isTouchPointer(pointer)) return;
@@ -993,13 +1163,44 @@ export class MedievalArenaScene extends Phaser.Scene {
         typeof ev?.button === 'number' ? ev.button : pointer.button;
 
       if (mouseButton === 0) {
-        this.dispatchAttack('NORMAL');
+        if (this.isLocalEquippedBow()) {
+          this.beginLocalBowCharge('MOUSE');
+        } else {
+          this.dispatchAttack('NORMAL');
+        }
       } else if (mouseButton === 2) {
+        if (this.localBowChargingIntent) {
+          this.cancelLocalBowCharge(false);
+        }
         this.dispatchAttack('HEAVY');
       } else if (pointer.leftButtonDown()) {
-        this.dispatchAttack('NORMAL');
+        if (this.isLocalEquippedBow()) {
+          this.beginLocalBowCharge('MOUSE');
+        } else {
+          this.dispatchAttack('NORMAL');
+        }
       } else if (pointer.rightButtonDown()) {
+        if (this.localBowChargingIntent) {
+          this.cancelLocalBowCharge(false);
+        }
         this.dispatchAttack('HEAVY');
+      }
+    });
+
+    this.input.on('pointerup', (pointer: Phaser.Input.Pointer) => {
+      if (this.isTouchPointer(pointer)) return;
+      if (!this.localBowChargingIntent || this.localBowChargeSource !== 'MOUSE') {
+        return;
+      }
+      const ev = pointer.event as MouseEvent | PointerEvent | undefined;
+      const mouseButton =
+        typeof ev?.button === 'number' ? ev.button : pointer.button;
+      if (mouseButton === 0 || !pointer.leftButtonDown()) {
+        this.lastMouseScreenX = pointer.x;
+        this.lastMouseScreenY = pointer.y;
+        this.hasMousePointerPos = true;
+        this.updateAimFromScreenPoint(pointer.x, pointer.y);
+        this.releaseLocalBowCharge();
       }
     });
 
@@ -1022,13 +1223,28 @@ export class MedievalArenaScene extends Phaser.Scene {
       this.visibilityHandler = () => {
         if (document.hidden) this.resetLocalInputs();
       };
+      // Capturar liberación del botón izquierdo incluso si el puntero salió del lienzo
+      this.windowPointerUpHandler = (e: PointerEvent) => {
+        if (e.pointerType === 'touch') return;
+        if (
+          e.button === 0 &&
+          this.localBowChargingIntent &&
+          this.localBowChargeSource === 'MOUSE'
+        ) {
+          this.releaseLocalBowCharge();
+        }
+      };
       window.addEventListener('blur', this.windowBlurHandler);
       window.addEventListener('pagehide', this.windowBlurHandler);
+      window.addEventListener('pointerup', this.windowPointerUpHandler);
       document.addEventListener('visibilitychange', this.visibilityHandler);
     }
   }
 
   private resetLocalInputs(): void {
+    const wasCharging = this.localBowChargingIntent;
+    this.localBowChargingIntent = false;
+    this.localBowChargeSource = null;
     this.touchMoveX = 0;
     this.touchMoveY = 0;
     this.touchAimActive = false;
@@ -1044,6 +1260,10 @@ export class MedievalArenaScene extends Phaser.Scene {
       return;
     }
 
+    if (wasCharging) {
+      this.dispatchBowChargeAction('CANCEL');
+    }
+
     this.inputSeq += 1;
     if (this.sceneMode === 'TRAINING') {
       medievalTrainingController.sendInput({
@@ -1053,6 +1273,7 @@ export class MedievalArenaScene extends Phaser.Scene {
         aimAngle: this.lastAimAngle,
         blocking: false,
         attacking: false,
+        chargingBow: false,
       });
     } else {
       medievalPvpClientService.sendInput({
@@ -1062,12 +1283,14 @@ export class MedievalArenaScene extends Phaser.Scene {
         aimAngle: this.lastAimAngle,
         blocking: false,
         attacking: false,
+        chargingBow: false,
       });
     }
     this.lastSentMoveX = 0;
     this.lastSentMoveY = 0;
     this.lastSentAimAngle = this.lastAimAngle;
     this.lastSentBlocking = false;
+    this.lastSentBowCharging = false;
   }
 
   // ============================================================================
@@ -1127,6 +1350,8 @@ export class MedievalArenaScene extends Phaser.Scene {
             ownerSessionId: p.ownerSessionId,
             weaponId: p.weaponId,
             attackKind: p.attackKind,
+            chargeTier: p.chargeTier,
+            isPiercing: p.maxPierceTargets > 1,
             x: p.x,
             y: p.y,
             vx: p.vx,
@@ -1203,12 +1428,14 @@ export class MedievalArenaScene extends Phaser.Scene {
 
     this.visuals.forEach((node, sid) => {
       if (!seenIds.has(sid)) {
+        this.vfxManager?.clearGladiatorOngoingVfx(sid);
         node.root.destroy(true);
         node.nameplateContainer.destroy(true);
         this.visuals.delete(sid);
       }
     });
 
+    this.vfxManager?.update(time, dtSec);
     this.syncProjectileVisuals(activeProjectiles, dtSec);
 
     if (!isSpectatorCpuMatch) {
@@ -1322,27 +1549,50 @@ export class MedievalArenaScene extends Phaser.Scene {
       this.lastAimAngle = normalizeAngleRad(Math.atan2(moveY, moveX));
     }
 
+    // Sincronizar cancelación automática si el servidor liberó/interrumpió la carga del arco
+    if (
+      this.localBowChargingIntent &&
+      localServer &&
+      !localServer.bowCharging &&
+      timeMs - this.localBowChargeStartedAtMs > 260
+    ) {
+      this.localBowChargingIntent = false;
+      this.localBowChargeSource = null;
+    }
+
     // Disparadores de borde en PC definitivos:
     //  - E: Habilidad Especial (Nv.12+)
     //  - Espacio: Esquivar
     if (this.keys) {
       const specialDown = this.keys.e.isDown;
       if (phase === 'IN_GAME' && specialDown && !this.prevSpecialKeyDown) {
+        if (this.localBowChargingIntent) {
+          this.cancelLocalBowCharge(false);
+        }
         this.dispatchAttack('SPECIAL');
       }
       this.prevSpecialKeyDown = specialDown;
 
       const dodgeDown = this.keys.space.isDown;
       if (phase === 'IN_GAME' && dodgeDown && !this.prevDodgeKeyDown) {
+        if (this.localBowChargingIntent) {
+          this.cancelLocalBowCharge(false);
+        }
         this.dispatchDodge(moveX, moveY);
       }
       this.prevDodgeKeyDown = dodgeDown;
     }
 
-    // Shift (PC) o botón Escudo (Móvil): mantener escudo
+    // Shift (PC) o botón Escudo (Móvil): mantener escudo (cancela la carga de arco si estaba activa)
     const blocking =
       phase === 'IN_GAME' &&
       (this.touchBlocking || Boolean(this.keys && this.keys.shift.isDown));
+    if (blocking && this.localBowChargingIntent) {
+      this.cancelLocalBowCharge(true);
+    }
+
+    const chargingBowIntent =
+      phase === 'IN_GAME' && this.localBowChargingIntent && !blocking;
 
     // En modo entrenamiento local no hace falta predicción de red: el motor ya es 0 ms
     if (this.sceneMode === 'TRAINING') {
@@ -1354,6 +1604,7 @@ export class MedievalArenaScene extends Phaser.Scene {
         aimAngle: this.lastAimAngle,
         blocking,
         attacking: false,
+        chargingBow: chargingBowIntent,
       });
       this.hasLocalPrediction = false;
       return;
@@ -1364,6 +1615,9 @@ export class MedievalArenaScene extends Phaser.Scene {
       const weapon = getMedievalWeaponSpec(localServer.weaponId);
       let speed = MEDIEVAL_BASE_MOVE_SPEED * weapon.moveSpeedMultiplier;
       if (blocking) speed *= MEDIEVAL_BLOCKING_MOVE_MULTIPLIER;
+      if (Boolean(localServer.bowCharging) || chargingBowIntent) {
+        speed *= MEDIEVAL_BOW_CHARGE_CONFIG.chargingMoveSpeedMultiplier;
+      }
       if ((localServer.attackPhase ?? 'IDLE') !== 'IDLE') speed *= 0.62;
 
       if (!this.hasLocalPrediction) {
@@ -1401,14 +1655,16 @@ export class MedievalArenaScene extends Phaser.Scene {
       Math.abs(this.lastSentMoveX) > 0.04 || Math.abs(this.lastSentMoveY) > 0.04;
     const isMoving = Math.abs(moveX) > 0.04 || Math.abs(moveY) > 0.04;
     const justStopped = wasMoving && !isMoving;
-    const stateToggled = blocking !== this.lastSentBlocking;
+    const stateToggled =
+      blocking !== this.lastSentBlocking ||
+      chargingBowIntent !== this.lastSentBowCharging;
     const aimChanged =
       Math.abs(shortestAngleDiffRad(this.lastAimAngle, this.lastSentAimAngle)) >
       0.03;
 
-    // Enviar también actualizaciones rápidas cuando el jugador gira el ratón estando quieto
+    // Enviar también actualizaciones rápidas cuando el jugador gira el ratón o tensa el arco estando quieto
     const minInterval =
-      isMoving || blocking || aimChanged
+      isMoving || blocking || aimChanged || chargingBowIntent
         ? MEDIEVAL_NETWORK_CONFIG.inputSendIntervalMs
         : MEDIEVAL_NETWORK_CONFIG.inputIdleKeepaliveMs;
 
@@ -1429,12 +1685,14 @@ export class MedievalArenaScene extends Phaser.Scene {
         aimAngle: this.lastAimAngle,
         blocking,
         attacking: false,
+        chargingBow: chargingBowIntent,
       });
       this.lastInputSendAtMs = timeMs;
       this.lastSentMoveX = moveX;
       this.lastSentMoveY = moveY;
       this.lastSentAimAngle = this.lastAimAngle;
       this.lastSentBlocking = blocking;
+      this.lastSentBowCharging = chargingBowIntent;
 
       if (justStopped) {
         this.pendingStopConfirmAtMs =
@@ -1587,10 +1845,16 @@ export class MedievalArenaScene extends Phaser.Scene {
       targetY: sy,
       renderAimAngle: Number(sg.aimAngle ?? 0),
       targetAimAngle: Number(sg.aimAngle ?? 0),
+      prevAimAngle: Number(sg.aimAngle ?? 0),
+      prevVx: 0,
+      prevVy: 0,
       walkPhase: 0,
       lastAnimatedAttackId: 0,
       attackAnimProgress: 0,
       hitFlashUntilMs: 0,
+      hitFlinchUntilMs: 0,
+      hitFlinchAngle: 0,
+      prevAlive: sg.alive !== false,
     };
   }
 
@@ -1678,53 +1942,201 @@ export class MedievalArenaScene extends Phaser.Scene {
       isLocal ? 0.48 : 0.28
     );
 
-    // Animación de victoria (salto de celebración) o derrota no violenta (KO lateral con estrellas)
-    let celebrationHopY = 0;
-    if (celebrating) {
-      celebrationHopY = -Math.abs(Math.sin(timeMs * 0.011)) * 12;
-      node.root.setScale(1.06);
-      node.root.setAlpha(1);
-    } else if (knockedOut) {
-      node.root.setScale(0.92, 0.72);
-      node.root.setAlpha(0.72);
-    } else {
-      const dodging = Number(sg.dodgeInvulnRemainingMs ?? 0) > 0;
-      node.root.setScale(1);
-      node.root.setAlpha(dodging ? 0.65 : 1);
-    }
+    const vx = Number(sg.vx ?? 0);
+    const vy = Number(sg.vy ?? 0);
+    const blocking = Boolean(sg.blocking);
+    const dodging = Number(sg.dodgeInvulnRemainingMs ?? 0) > 0;
+    const guardBroken = Number(sg.guardBrokenRemainingMs ?? 0) > 0;
+    const staggered = Number(sg.staggerRemainingMs ?? 0) > 0;
+    const weaponLevel = Number(sg.weaponLevel ?? 1);
+    const serverBowCharging =
+      weaponSpec.attackStyle === 'RANGED' && Boolean(sg.bowCharging) && alive;
+    const optimisticLocalBowCharging =
+      isLocal &&
+      weaponSpec.attackStyle === 'RANGED' &&
+      alive &&
+      this.localBowChargingIntent &&
+      timeMs - this.localBowChargeStartedAtMs < 220;
+    const isBowCharging = serverBowCharging || optimisticLocalBowCharging;
+    const rawBowChargeMs = serverBowCharging
+      ? Number(sg.bowChargeMs ?? 0)
+      : optimisticLocalBowCharging
+        ? Math.max(0, timeMs - this.localBowChargeStartedAtMs)
+        : 0;
+    const bowChargeRatio = isBowCharging ? getBowChargeRatio(rawBowChargeMs) : 0;
+    const bowChargeTier: MedievalBowChargeTier = isBowCharging
+      ? getBowChargeTierFromMs(rawBowChargeMs)
+      : 'QUICK';
 
-    node.root.setPosition(node.renderX, node.renderY + celebrationHopY);
-    node.root.setRotation(knockedOut ? node.renderAimAngle + 1.1 : node.renderAimAngle);
+    // Evaluar locomoción completa del gladiador (idle, caminar, correr, frenado, giro, esquiva, bloqueo, flinch, stun, victoria, KO)
+    const locomotion = evaluateMedievalLocomotion({
+      vx,
+      vy,
+      prevVx: node.prevVx,
+      prevVy: node.prevVy,
+      aimAngle: node.renderAimAngle,
+      prevAimAngle: node.prevAimAngle,
+      dtSec,
+      timeMs,
+      alive,
+      knockedOut,
+      celebrating,
+      blocking,
+      dodging,
+      guardBroken,
+      staggered,
+      hitFlinchRemainingMs: Math.max(0, node.hitFlinchUntilMs - timeMs),
+      hitFlinchAngle: node.hitFlinchAngle,
+      bowCharging: isBowCharging,
+      walkPhase: node.walkPhase,
+    });
+    node.walkPhase = locomotion.nextWalkPhase;
+    node.prevVx = vx;
+    node.prevVy = vy;
+    node.prevAimAngle = node.renderAimAngle;
+
+    const phaseRemainingMs = Number(sg.attackPhaseRemainingMs ?? 0);
+    const comboStep = Number(sg.comboStep ?? 0);
+    const currentAttackId = Number(sg.currentAttackId ?? 0);
+
+    // Evaluar coreografía de arma, manos, cuerpo y escudo sincronizada con fases del servidor
+    const pose = evaluateMedievalCombatPose({
+      weaponId: weaponSpec.id,
+      attackPhase,
+      attackKind,
+      phaseRemainingMs,
+      comboStep,
+      attackId: currentAttackId,
+      blocking,
+      dodging,
+      guardBroken,
+      staggered,
+      celebrating,
+      knockedOut,
+      bowCharging: isBowCharging,
+      bowChargeRatio,
+      bowChargeTier,
+      timeMs,
+      locomotion,
+    });
+
+    // Posicionamiento del contenedor raíz y sombra dinámica
+    node.root.setPosition(node.renderX, node.renderY + locomotion.rootOffsetY);
+    node.root.setRotation(node.renderAimAngle);
+    node.root.setScale(1);
+    node.root.setAlpha(locomotion.rootAlpha);
+    node.shadow.setScale(
+      celebrating ? 0.85 : dodging ? 1.15 : 1,
+      celebrating ? 0.85 : dodging ? 0.85 : 1
+    );
     node.nameplateContainer.setPosition(node.renderX, node.renderY - 48);
 
-    // Estrellas orbitales en KO (celebración entre rondas)
+    // Cuerpo con torsión orgánica, squash/stretch, inclinación y reacción de impacto
+    node.bodySprite
+      .setPosition(pose.bodyOffsetX, pose.bodyOffsetY)
+      .setRotation(pose.bodyRotationOffset)
+      .setScale(0.9 * pose.bodyScaleX, 0.9 * pose.bodyScaleY);
+
+    // Estrellas orbitales en KO o Guardia Rota (aturdimiento)
+    const showDizzyStars = knockedOut || (guardBroken && alive);
     node.koStars.forEach((star, idx) => {
-      star.setVisible(knockedOut);
-      if (knockedOut) {
-        const a = timeMs * 0.006 + (idx * Math.PI * 2) / 3;
+      star.setVisible(showDizzyStars);
+      if (showDizzyStars) {
+        const a = timeMs * (knockedOut ? 0.006 : 0.011) + (idx * Math.PI * 2) / 3;
         star.setPosition(Math.cos(a) * 18, Math.sin(a) * 12 - 4);
       }
     });
 
-    // Auras: Maestría Suprema (Nv.25), carga de Ataque Fuerte / Especial, celebración y esquiva
+    // Auras: Maestría Suprema (Nv.25), carga progresiva de arco, Ataque Fuerte / Especial, celebración y esquiva
     node.auraGraphics.clear();
-    const weaponLevel = Number(sg.weaponLevel ?? 1);
     if (celebrating) {
       const pulse = 0.65 + 0.35 * Math.sin(timeMs * 0.014);
       node.auraGraphics.lineStyle(3, 0xfbbf24, 0.85 * pulse);
       node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 14);
       node.auraGraphics.fillStyle(0xfef08a, 0.14 * pulse);
       node.auraGraphics.fillCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 10);
-    } else if (Number(sg.dodgeInvulnRemainingMs ?? 0) > 0) {
+    } else if (dodging) {
       node.auraGraphics.lineStyle(3, 0x38bdf8, 0.85);
       node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 8);
+    } else if (isBowCharging) {
+      const tierColor =
+        bowChargeTier === 'FULL'
+          ? 0xa3e635
+          : bowChargeTier === 'MEDIUM'
+            ? 0xfbbf24
+            : 0xfef3c7;
+      const ringRadius = MEDIEVAL_GLADIATOR_RADIUS + 13;
+
+      // Anillo base sutil + arco circular de progreso de carga
+      node.auraGraphics.lineStyle(2.5, 0x1c140e, 0.65);
+      node.auraGraphics.strokeCircle(0, 0, ringRadius);
+
+      const sweepRad = Math.max(0.18, bowChargeRatio * Math.PI * 2);
+      node.auraGraphics.lineStyle(
+        bowChargeTier === 'FULL' ? 4 : 3,
+        tierColor,
+        bowChargeTier === 'FULL' ? 0.96 : 0.85
+      );
+      node.auraGraphics.beginPath();
+      node.auraGraphics.arc(
+        0,
+        0,
+        ringRadius,
+        -Math.PI / 2,
+        -Math.PI / 2 + sweepRad,
+        false
+      );
+      node.auraGraphics.strokePath();
+
+      if (bowChargeTier === 'FULL') {
+        const fullPulse = 0.55 + 0.45 * Math.sin(timeMs * 0.02);
+        node.auraGraphics.lineStyle(2, 0xd9f99d, 0.7 * fullPulse);
+        node.auraGraphics.strokeCircle(0, 0, ringRadius + 4);
+      }
+
+      // Guía de precisión progresiva: el cono se estrecha al aumentar la tensión
+      const preview = computeBowNormalChargeShot(rawBowChargeMs, weaponSpec.reachPx);
+      const guideLen = isLocal
+        ? Math.min(350, preview.reachPx * 0.58)
+        : Math.min(180, preview.reachPx * 0.34);
+      const halfSpreadRad = Math.max(0.012, preview.spreadJitterRad * 1.4);
+      const startDist = 26;
+      const baseAlpha = isLocal
+        ? bowChargeTier === 'FULL'
+          ? 0.78
+          : 0.52
+        : 0.28;
+
+      if (bowChargeTier === 'FULL') {
+        const sx = node.renderX + Math.cos(node.renderAimAngle) * startDist;
+        const sy = node.renderY + Math.sin(node.renderAimAngle) * startDist;
+        const ex = node.renderX + Math.cos(node.renderAimAngle) * guideLen;
+        const ey = node.renderY + Math.sin(node.renderAimAngle) * guideLen;
+        this.attackTelegraphGraphics.lineStyle(2.6, tierColor, baseAlpha);
+        this.attackTelegraphGraphics.lineBetween(sx, sy, ex, ey);
+        if (isLocal) {
+          this.attackTelegraphGraphics.fillStyle(tierColor, 0.88);
+          this.attackTelegraphGraphics.fillCircle(ex, ey, 4.5);
+          this.attackTelegraphGraphics.lineStyle(1.5, 0xf7fee7, 0.8);
+          this.attackTelegraphGraphics.strokeCircle(ex, ey, 8.5);
+        }
+      } else {
+        this.attackTelegraphGraphics.lineStyle(1.8, tierColor, baseAlpha);
+        for (const sign of [-1, 1]) {
+          const ang = node.renderAimAngle + sign * halfSpreadRad;
+          const sx = node.renderX + Math.cos(ang) * startDist;
+          const sy = node.renderY + Math.sin(ang) * startDist;
+          const ex = node.renderX + Math.cos(ang) * guideLen;
+          const ey = node.renderY + Math.sin(ang) * guideLen;
+          this.attackTelegraphGraphics.lineBetween(sx, sy, ex, ey);
+        }
+      }
     } else if (attackPhase === 'WINDUP' && attackKind === 'HEAVY') {
       const moveSpec = weaponSpec.moves.HEAVY;
       node.auraGraphics.lineStyle(3.5, moveSpec.vfxColorNumber, 0.9);
       node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 11);
       const reach = weaponSpec.reachPx + moveSpec.reachBonusPx;
       if (weaponSpec.attackStyle === 'RANGED') {
-        // Línea de apuntado nítida para Flecha Perforante
         const lineLen = Math.min(440, reach);
         const startX = node.renderX + Math.cos(node.renderAimAngle) * 26;
         const startY = node.renderY + Math.sin(node.renderAimAngle) * 26;
@@ -1735,7 +2147,6 @@ export class MedievalArenaScene extends Phaser.Scene {
         this.attackTelegraphGraphics.fillStyle(moveSpec.vfxColorNumber, 0.75);
         this.attackTelegraphGraphics.fillCircle(endX, endY, 5);
       } else {
-        // Telégrafo visible en el suelo para lectura justa (bloqueable/esquivable)
         const halfArc =
           (((moveSpec.arcDegOverride ?? weaponSpec.arcDeg) * Math.PI) / 180) *
           0.5;
@@ -1761,7 +2172,6 @@ export class MedievalArenaScene extends Phaser.Scene {
       node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 15);
       const reach = weaponSpec.reachPx + moveSpec.reachBonusPx;
       if (weaponSpec.attackStyle === 'RANGED') {
-        // 3 líneas en abanico para Salva de Tres Flechas
         const count = Math.max(1, moveSpec.projectileCount ?? 3);
         const spreadRad = ((moveSpec.projectileSpreadDeg ?? 22) * Math.PI) / 180;
         const lineLen = Math.min(390, reach);
@@ -1805,15 +2215,6 @@ export class MedievalArenaScene extends Phaser.Scene {
       node.auraGraphics.strokeCircle(0, 0, MEDIEVAL_GLADIATOR_RADIUS + 6);
     }
 
-    const speedMag = Math.hypot(Number(sg.vx ?? 0), Number(sg.vy ?? 0));
-    if (speedMag > 20 && alive && !knockedOut) {
-      node.walkPhase += dtSec * 12;
-      const bob = Math.sin(node.walkPhase) * 2.2;
-      node.bodySprite.setPosition(0, bob * 0.4);
-    } else {
-      node.bodySprite.setPosition(0, 0);
-    }
-
     const hasSpawnProt = Number(sg.spawnProtectionRemainingMs ?? 0) > 0;
     node.protectionRing.setVisible(hasSpawnProt);
     if (hasSpawnProt) {
@@ -1828,13 +2229,9 @@ export class MedievalArenaScene extends Phaser.Scene {
       node.bodySprite.clearTint();
     }
 
-    const blocking = Boolean(sg.blocking);
-    const guardBroken = Number(sg.guardBrokenRemainingMs ?? 0) > 0;
+    // Escudo y arco frontal de bloqueo
     node.blockArcGraphics.clear();
-
     if (blocking && alive) {
-      node.shieldSprite.setPosition(28, 0).setRotation(Math.PI / 2).setScale(0.95);
-      node.leftHandSprite.setPosition(22, -6);
       node.blockArcGraphics.lineStyle(4, 0xfbbf24, 0.85);
       node.blockArcGraphics.beginPath();
       node.blockArcGraphics.arc(
@@ -1846,30 +2243,98 @@ export class MedievalArenaScene extends Phaser.Scene {
         false
       );
       node.blockArcGraphics.strokePath();
-    } else {
-      node.shieldSprite
-        .setPosition(16, -20)
-        .setRotation(Math.PI / 2 - 0.5)
-        .setScale(0.76);
-      node.leftHandSprite.setPosition(14, -18);
     }
 
-    const phaseRemainingMs = Number(sg.attackPhaseRemainingMs ?? 0);
-    const comboStep = Number(sg.comboStep ?? 0);
-    if (celebrating) {
-      const wave = Math.sin(timeMs * 0.014) * 0.35;
-      node.weaponSprite.setPosition(20, -20).setRotation(Math.PI / 2 - 0.8 + wave);
-      node.rightHandSprite.setPosition(16, -12);
+    // Aplicar pose de arma, manos y escudo evaluada por MedievalCombatAnimationSystem
+    this.animateWeaponPose(node, weaponSpec, pose);
+
+    // Sincronizar VFX continuos (estela del arma, aura de carga, polvo de carrera y sombras de esquiva)
+    if (!alive || knockedOut) {
+      if (node.prevAlive) {
+        this.vfxManager?.clearGladiatorOngoingVfx(sessionId);
+      }
     } else {
-      this.animateWeaponPose(
-        node,
-        weaponSpec,
-        attackPhase,
-        attackKind,
-        phaseRemainingMs,
-        comboStep
-      );
+      if (locomotion.emitDust) {
+        this.vfxManager?.spawnFootstepDust(
+          node.renderX,
+          node.renderY + 14,
+          locomotion.dustIntensity
+        );
+      }
+
+      if (dodging) {
+        this.vfxManager?.spawnDodgeGhost({
+          sessionId,
+          x: node.renderX,
+          y: node.renderY,
+          rotation: node.renderAimAngle,
+          bodyTextureKey: getGladiatorBodyTextureKey(node.colorId),
+          nowMs: timeMs,
+        });
+      }
+
+      // Estela del arma: activa exclusivamente durante fase ACTIVE
+      const cosA = Math.cos(node.renderAimAngle);
+      const sinA = Math.sin(node.renderAimAngle);
+      const tipWorldX =
+        node.renderX +
+        pose.trailTipLocalX * cosA -
+        pose.trailTipLocalY * sinA;
+      const tipWorldY =
+        node.renderY +
+        pose.trailTipLocalX * sinA +
+        pose.trailTipLocalY * cosA;
+      const baseWorldX =
+        node.renderX +
+        pose.trailBaseLocalX * cosA -
+        pose.trailBaseLocalY * sinA;
+      const baseWorldY =
+        node.renderY +
+        pose.trailBaseLocalX * sinA +
+        pose.trailBaseLocalY * cosA;
+      this.vfxManager?.updateWeaponTrailSample({
+        sessionId,
+        active: pose.trailActive,
+        tipWorldX,
+        tipWorldY,
+        baseWorldX,
+        baseWorldY,
+        color: pose.trailColor,
+        width: pose.trailWidth,
+        nowMs: timeMs,
+      });
+
+      // Aura energética de carga (Arco en carga completa / preparación Fuerte o Especial)
+      const bowFullAura = isBowCharging && bowChargeTier === 'FULL';
+      const heavyOrSpecialWindup =
+        attackPhase === 'WINDUP' &&
+        (attackKind === 'HEAVY' || attackKind === 'SPECIAL');
+      if (bowFullAura || heavyOrSpecialWindup) {
+        const auraTint = bowFullAura
+          ? 0xa3e635
+          : weaponSpec.moves[attackKind].vfxColorNumber;
+        this.vfxManager?.syncChargeAura({
+          sessionId,
+          active: true,
+          x: node.renderX,
+          y: node.renderY,
+          tint: auraTint,
+          scale: attackKind === 'SPECIAL' ? 0.72 : 0.56,
+          mode: bowFullAura ? 'BOW_FULL' : attackKind,
+        });
+      } else {
+        this.vfxManager?.syncChargeAura({
+          sessionId,
+          active: false,
+          x: node.renderX,
+          y: node.renderY,
+          tint: 0xffffff,
+          scale: 0.5,
+          mode: 'NONE',
+        });
+      }
     }
+    node.prevAlive = alive && !knockedOut;
 
     const hp = Math.max(0, Number(sg.hp ?? 0));
     const maxHp = Math.max(1, Number(sg.maxHp ?? 140));
@@ -1893,8 +2358,16 @@ export class MedievalArenaScene extends Phaser.Scene {
       node.statusText.setText('K.O.').setColor('#fca5a5');
     } else if (guardBroken) {
       node.statusText.setText('¡GUARDIA ROTA!').setColor('#f87171');
-    } else if (Number(sg.staggerRemainingMs ?? 0) > 0) {
+    } else if (staggered) {
       node.statusText.setText('ATURDIDO').setColor('#fbbf24');
+    } else if (isBowCharging) {
+      if (bowChargeTier === 'FULL') {
+        node.statusText.setText('¡CARGA MÁX!').setColor('#bef264');
+      } else if (bowChargeTier === 'MEDIUM') {
+        node.statusText.setText('CARGA MEDIA').setColor('#fbbf24');
+      } else {
+        node.statusText.setText('TENSANDO').setColor('#fef3c7');
+      }
     } else if (attackPhase !== 'IDLE' && attackKind === 'SPECIAL') {
       node.statusText.setText('¡ESPECIAL!').setColor(weaponSpec.moves.SPECIAL.vfxColorHex);
     } else if (attackPhase !== 'IDLE' && attackKind === 'HEAVY') {
@@ -1908,181 +2381,34 @@ export class MedievalArenaScene extends Phaser.Scene {
 
   private animateWeaponPose(
     node: GladiatorVisualNode,
-    weapon: ReturnType<typeof getMedievalWeaponSpec>,
-    attackPhase: MedievalAttackPhase,
-    attackKind: MedievalAttackKind,
-    phaseRemainingMs: number,
-    comboStep: number
+    weaponSpec: ReturnType<typeof getMedievalWeaponSpec>,
+    pose: MedievalCombatPoseOutput
   ): void {
-    const baseRot = Math.PI / 2;
-
-    if (weapon.attackStyle === 'RANGED') {
-      const drawnKey = getMedievalTextureKey('weaponBowDrawn');
-      const idleKey = getMedievalTextureKey('weaponBowIdle');
-
-      if (attackPhase === 'IDLE') {
-        if (node.weaponSprite.texture.key !== drawnKey && this.textures.exists(drawnKey)) {
-          node.weaponSprite.setTexture(drawnKey);
-        }
-        node.weaponSprite
-          .setOrigin(0.5, 0.55)
-          .setPosition(22, 4)
-          .setRotation(baseRot)
-          .setScale(weapon.spriteScale);
-        node.rightHandSprite.setPosition(14, 7);
-        return;
-      }
-
-      const moveSpec = weapon.moves[attackKind] ?? weapon.moves.NORMAL;
-      const totalPhaseMs =
-        attackPhase === 'WINDUP'
-          ? Math.max(1, moveSpec.windupMs)
-          : attackPhase === 'ACTIVE'
-            ? Math.max(1, moveSpec.activeMs)
-            : Math.max(1, moveSpec.recoveryMs);
-      const t = Phaser.Math.Clamp(1 - phaseRemainingMs / totalPhaseMs, 0, 1);
-      const scaleBoost =
-        attackKind === 'SPECIAL' ? 1.15 : attackKind === 'HEAVY' ? 1.1 : 1.0;
-
-      if (attackPhase === 'WINDUP') {
-        if (node.weaponSprite.texture.key !== drawnKey && this.textures.exists(drawnKey)) {
-          node.weaponSprite.setTexture(drawnKey);
-        }
-        const bowX = Phaser.Math.Linear(22, 17, t);
-        const pullHandX = Phaser.Math.Linear(14, 2, t);
-        node.weaponSprite
-          .setOrigin(0.5, 0.55)
-          .setPosition(bowX, 2)
-          .setRotation(baseRot)
-          .setScale(weapon.spriteScale * scaleBoost);
-        node.rightHandSprite.setPosition(pullHandX, 4);
-      } else if (attackPhase === 'ACTIVE') {
-        if (node.weaponSprite.texture.key !== idleKey && this.textures.exists(idleKey)) {
-          node.weaponSprite.setTexture(idleKey);
-        }
-        const snapX = Phaser.Math.Linear(25, 21, t);
-        node.weaponSprite
-          .setOrigin(0.5, 0.55)
-          .setPosition(snapX, 2)
-          .setRotation(baseRot)
-          .setScale(weapon.spriteScale * scaleBoost);
-        node.rightHandSprite.setPosition(11, 6);
-      } else {
-        const useDrawn = t >= 0.55;
-        const targetKey = useDrawn ? drawnKey : idleKey;
-        if (node.weaponSprite.texture.key !== targetKey && this.textures.exists(targetKey)) {
-          node.weaponSprite.setTexture(targetKey);
-        }
-        node.weaponSprite
-          .setOrigin(0.5, 0.55)
-          .setPosition(Phaser.Math.Linear(21, 22, t), Phaser.Math.Linear(2, 4, t))
-          .setRotation(baseRot)
-          .setScale(weapon.spriteScale);
-        node.rightHandSprite.setPosition(
-          Phaser.Math.Linear(11, 14, t),
-          Phaser.Math.Linear(6, 7, t)
-        );
-      }
-      return;
-    }
-
-    // Restaurar origen estándar para armas cuerpo a cuerpo
-    node.weaponSprite.setOrigin(0.5, 0.72);
+    const desiredTextureKey =
+      pose.weaponTextureMode === 'BOW_DRAWN'
+        ? getMedievalTextureKey('weaponBowDrawn')
+        : pose.weaponTextureMode === 'BOW_IDLE'
+          ? getMedievalTextureKey('weaponBowIdle')
+          : weaponSpec.textureKey;
     if (
-      node.weaponSprite.texture.key !== weapon.textureKey &&
-      this.textures.exists(weapon.textureKey)
+      node.weaponSprite.texture.key !== desiredTextureKey &&
+      this.textures.exists(desiredTextureKey)
     ) {
-      node.weaponSprite.setTexture(weapon.textureKey);
+      node.weaponSprite.setTexture(desiredTextureKey);
     }
-
-    if (attackPhase === 'IDLE') {
-      node.weaponSprite
-        .setPosition(22, 18)
-        .setRotation(baseRot + 0.18)
-        .setScale(weapon.spriteScale);
-      node.rightHandSprite.setPosition(16, 17);
-      return;
-    }
-
-    const moveSpec = weapon.moves[attackKind] ?? weapon.moves.NORMAL;
-    const totalPhaseMs =
-      attackPhase === 'WINDUP'
-        ? Math.max(1, moveSpec.windupMs)
-        : attackPhase === 'ACTIVE'
-          ? Math.max(1, moveSpec.activeMs)
-          : Math.max(1, moveSpec.recoveryMs);
-    const t = Phaser.Math.Clamp(1 - phaseRemainingMs / totalPhaseMs, 0, 1);
-
-    const scaleBoost =
-      attackKind === 'SPECIAL' ? 1.24 : attackKind === 'HEAVY' ? 1.14 : 1.0;
-    node.weaponSprite.setScale(weapon.spriteScale * scaleBoost);
-
-    // Especiales de 360° giran el arma alrededor del gladiador
-    if (attackKind === 'SPECIAL' && (moveSpec.arcDegOverride ?? 0) >= 300) {
-      const spinAngle =
-        attackPhase === 'WINDUP'
-          ? Phaser.Math.Linear(0.2, 1.4, t)
-          : attackPhase === 'ACTIVE'
-            ? t * Math.PI * 4
-            : Phaser.Math.Linear(Math.PI * 4, 0.18, t);
-      const armRadius = 32;
-      const wx = Math.cos(spinAngle) * armRadius;
-      const wy = Math.sin(spinAngle) * armRadius;
-      node.weaponSprite.setPosition(wx, wy).setRotation(baseRot + spinAngle);
-      node.rightHandSprite.setPosition(wx * 0.72, wy * 0.72);
-      return;
-    }
-
-    if (weapon.attackStyle === 'THRUST' || weapon.attackStyle === 'JAB') {
-      const thrustDist =
-        (weapon.attackStyle === 'THRUST' ? 36 : 22) +
-        (attackKind === 'SPECIAL' ? 18 : attackKind === 'HEAVY' ? 12 : 0);
-      let offsetX = 22;
-      let offsetY = 14;
-      if (attackPhase === 'WINDUP') {
-        offsetX = Phaser.Math.Linear(22, 4, t);
-        offsetY = Phaser.Math.Linear(16, 8, t);
-      } else if (attackPhase === 'ACTIVE') {
-        offsetX = Phaser.Math.Linear(12, 22 + thrustDist, Math.min(1, t * 1.45));
-        offsetY = comboStep === 2 ? -4 : 6;
-      } else {
-        offsetX = Phaser.Math.Linear(22 + thrustDist, 22, t);
-        offsetY = Phaser.Math.Linear(6, 18, t);
-      }
-      node.weaponSprite.setPosition(offsetX, offsetY).setRotation(baseRot);
-      node.rightHandSprite.setPosition(offsetX - 8, offsetY + 2);
-      return;
-    }
-
-    const dirFlip = comboStep === 2 ? -1 : 1;
-    const swingHalf =
-      (weapon.attackStyle === 'SWEEP'
-        ? 1.25
-        : weapon.attackStyle === 'CLEAVE'
-          ? 1.05
-          : 0.92) *
-      (attackKind === 'SPECIAL' ? 1.3 : attackKind === 'HEAVY' ? 1.16 : 1.0) *
-      dirFlip;
-    let angleOffset = 0;
-    let reachBonus = 0;
-    if (attackPhase === 'WINDUP') {
-      angleOffset = Phaser.Math.Linear(0.2 * dirFlip, swingHalf, t);
-      reachBonus = -5 * t;
-    } else if (attackPhase === 'ACTIVE') {
-      angleOffset = Phaser.Math.Linear(swingHalf, -swingHalf, t);
-      reachBonus =
-        (attackKind === 'SPECIAL' ? 22 : attackKind === 'HEAVY' ? 18 : 14) *
-        Math.sin(t * Math.PI);
-    } else {
-      angleOffset = Phaser.Math.Linear(-swingHalf, 0.18, t);
-      reachBonus = 0;
-    }
-
-    const armRadius = 25 + reachBonus;
-    const wx = Math.cos(angleOffset) * armRadius;
-    const wy = Math.sin(angleOffset) * armRadius;
-    node.weaponSprite.setPosition(wx, wy).setRotation(baseRot + angleOffset);
-    node.rightHandSprite.setPosition(wx * 0.72, wy * 0.72);
+    node.weaponSprite
+      .setOrigin(pose.weaponOriginX, pose.weaponOriginY)
+      .setPosition(pose.weaponX, pose.weaponY)
+      .setRotation(pose.weaponRotation)
+      .setScale(pose.weaponScaleX, pose.weaponScaleY)
+      .setTint(pose.weaponTint);
+    node.rightHandSprite.setPosition(pose.rightHandX, pose.rightHandY);
+    node.leftHandSprite.setPosition(pose.leftHandX, pose.leftHandY);
+    node.shieldSprite
+      .setPosition(pose.shieldX, pose.shieldY)
+      .setRotation(pose.shieldRotation)
+      .setScale(pose.shieldScale)
+      .setAlpha(pose.shieldAlpha);
   }
 
   private syncProjectileVisuals(
@@ -2107,36 +2433,77 @@ export class MedievalArenaScene extends Phaser.Scene {
         sp.attackKind === 'HEAVY' || sp.attackKind === 'SPECIAL'
           ? sp.attackKind
           : 'NORMAL';
+      const chargeTier: MedievalBowChargeTier =
+        sp.chargeTier === 'FULL' || sp.chargeTier === 'MEDIUM'
+          ? sp.chargeTier
+          : 'QUICK';
+      const isPiercing = Boolean(sp.isPiercing || attackKind === 'HEAVY');
 
       let node = this.projectileVisuals.get(key);
       if (!node) {
         const trailColor =
           attackKind === 'SPECIAL'
             ? 0x4ade80
-            : attackKind === 'HEAVY'
+            : isPiercing
               ? 0xfbbf24
-              : 0xfef3c7;
-        const trailLen =
-          attackKind === 'HEAVY' ? 30 : attackKind === 'SPECIAL' ? 24 : 18;
+              : chargeTier === 'FULL'
+                ? 0xa3e635
+                : chargeTier === 'MEDIUM'
+                  ? 0xfcd34d
+                  : 0xfef3c7;
+        const trailLen = isPiercing
+          ? 34
+          : attackKind === 'SPECIAL'
+            ? 24
+            : chargeTier === 'FULL'
+              ? 28
+              : chargeTier === 'MEDIUM'
+                ? 22
+                : 15;
+        const trailWidth = isPiercing
+          ? 4.4
+          : chargeTier === 'FULL'
+            ? 3.6
+            : attackKind === 'SPECIAL' || chargeTier === 'MEDIUM'
+              ? 3.0
+              : 2.3;
         const trail = this.add
-          .rectangle(tx, ty, trailLen, attackKind === 'HEAVY' ? 4 : 2.8, trailColor, 0.6)
+          .rectangle(
+            tx,
+            ty,
+            trailLen,
+            trailWidth,
+            trailColor,
+            isPiercing || chargeTier === 'FULL' ? 0.78 : 0.55
+          )
           .setOrigin(1, 0.5)
           .setDepth(31)
           .setRotation(angle)
           .setBlendMode(Phaser.BlendModes.ADD);
 
+        const arrowScale = isPiercing
+          ? 0.8
+          : chargeTier === 'FULL'
+            ? 0.75
+            : attackKind === 'SPECIAL'
+              ? 0.7
+              : chargeTier === 'MEDIUM'
+                ? 0.68
+                : 0.62;
         const sprite = this.add
           .image(tx, ty, arrowKey)
           .setDepth(32)
-          .setScale(
-            attackKind === 'HEAVY' ? 0.78 : attackKind === 'SPECIAL' ? 0.7 : 0.64
-          )
+          .setScale(arrowScale)
           .setRotation(angle + Math.PI / 2);
 
-        if (attackKind === 'HEAVY') {
+        if (isPiercing) {
           sprite.setTint(0xfde68a);
         } else if (attackKind === 'SPECIAL') {
           sprite.setTint(0xbbf7d0);
+        } else if (chargeTier === 'FULL') {
+          sprite.setTint(0xecfccb);
+        } else if (chargeTier === 'MEDIUM') {
+          sprite.setTint(0xfef08a);
         } else {
           sprite.setTint(0xfef3c7);
         }
@@ -2153,6 +2520,8 @@ export class MedievalArenaScene extends Phaser.Scene {
           vy,
           angle,
           attackKind,
+          chargeTier,
+          isPiercing,
         };
         this.projectileVisuals.set(key, node);
       } else {
@@ -2194,47 +2563,113 @@ export class MedievalArenaScene extends Phaser.Scene {
   private handleServerCombatEvent(evt: MedievalCombatEventPayload): void {
     const weapon = getMedievalWeaponSpec(evt.weaponId);
     const attackKind: MedievalAttackKind = evt.attackKind ?? 'NORMAL';
+    const nowMs = this.time.now;
 
     switch (evt.type) {
       case 'ATTACK_SWING': {
-        this.playWeaponSwingAudio(weapon.id, attackKind);
-        this.spawnSwingVfx(evt.x, evt.y, evt.angle ?? 0, weapon, attackKind);
+        this.playWeaponSwingAudio(weapon.id, attackKind, evt.chargeTier);
+        this.vfxManager?.spawnAttackSwingVfx({
+          sessionId: evt.attackerSessionId ?? 'unknown',
+          weaponId: weapon.id,
+          attackKind,
+          comboStep: evt.comboStep ?? 1,
+          attackId: evt.attackId ?? 0,
+          x: evt.x,
+          y: evt.y,
+          angleRad: evt.angle ?? 0,
+          chargeTier: evt.chargeTier,
+          nowMs,
+        });
+        // Arco táctico sutil únicamente en golpes Fuertes/Especiales cuerpo a cuerpo para claridad de rango
+        if (
+          weapon.attackStyle !== 'RANGED' &&
+          (attackKind === 'HEAVY' || attackKind === 'SPECIAL')
+        ) {
+          this.spawnSubtleAttackArcHint(
+            evt.x,
+            evt.y,
+            evt.angle ?? 0,
+            weapon,
+            attackKind
+          );
+        }
+        break;
+      }
+      case 'BOW_CHARGE_INTERRUPTED': {
+        if (evt.attackerSessionId) {
+          this.vfxManager?.clearGladiatorOngoingVfx(evt.attackerSessionId);
+        }
+        if (evt.attackerSessionId === this.getCurrentLocalSessionId()) {
+          this.localBowChargingIntent = false;
+          this.localBowChargeSource = null;
+        }
+        this.playSfx('hitImpact', 0.44, 50, -140);
+        this.vfxManager?.spawnBowChargeInterruptedEffect(evt.x, evt.y);
+        this.spawnFloatingText(
+          evt.x,
+          evt.y - 34,
+          '¡CARGA INTERRUMPIDA!',
+          '#fb923c'
+        );
         break;
       }
       case 'DODGE_DASH': {
+        if (evt.attackerSessionId) {
+          this.vfxManager?.clearGladiatorOngoingVfx(evt.attackerSessionId);
+        }
         this.playSfx('swingLight', 0.25);
-        this.spawnDodgeVfx(evt.x, evt.y);
+        this.vfxManager?.spawnDodgeEffect({
+          sessionId: evt.attackerSessionId ?? 'unknown',
+          x: evt.x,
+          y: evt.y,
+          angleRad: evt.angle ?? 0,
+        });
         break;
       }
       case 'HIT_LANDED': {
         this.playWeaponHitAudio(weapon.id, attackKind);
-        const sparkColor =
-          attackKind === 'SPECIAL'
-            ? weapon.moves.SPECIAL.vfxColorNumber
-            : attackKind === 'HEAVY'
-              ? weapon.moves.HEAVY.vfxColorNumber
-              : 0xef4444;
-        this.spawnImpactSparks(
-          evt.x,
-          evt.y,
-          sparkColor,
-          attackKind === 'SPECIAL' ? 18 : attackKind === 'HEAVY' ? 14 : 10
-        );
+        const isFullBowShot =
+          weapon.attackStyle === 'RANGED' &&
+          attackKind === 'NORMAL' &&
+          evt.chargeTier === 'FULL';
+
+        // Impacto VFX confirmado (nunca se dispara en ataques fallidos)
+        this.vfxManager?.spawnConfirmedHitImpact({
+          targetSessionId: evt.targetSessionId ?? 'unknown',
+          attackerSessionId: evt.attackerSessionId ?? 'unknown',
+          weaponId: weapon.id,
+          attackKind,
+          attackId: evt.attackId ?? 0,
+          comboStep: evt.comboStep ?? 1,
+          x: evt.x,
+          y: evt.y,
+          angleRad: evt.angle ?? 0,
+          chargeTier: evt.chargeTier,
+          pierced: evt.pierced,
+          nowMs,
+        });
+
         if (evt.damage) {
-          const suffix =
-            attackKind === 'SPECIAL'
+          const suffix = evt.pierced
+            ? ' ⇢'
+            : attackKind === 'SPECIAL'
               ? ' ★'
               : attackKind === 'HEAVY'
                 ? ' !'
-                : (evt.comboStep ?? 0) >= 3
-                  ? ' x3'
-                  : '';
-          const color =
-            attackKind === 'SPECIAL'
+                : isFullBowShot
+                  ? ' ★'
+                  : (evt.comboStep ?? 0) >= 3
+                    ? ' x3'
+                    : '';
+          const color = evt.pierced
+            ? '#fbbf24'
+            : attackKind === 'SPECIAL'
               ? weapon.moves.SPECIAL.vfxColorHex
               : attackKind === 'HEAVY'
                 ? '#fde047'
-                : '#fca5a5';
+                : isFullBowShot
+                  ? '#bef264'
+                  : '#fca5a5';
           this.spawnFloatingText(
             evt.x,
             evt.y - 18,
@@ -2242,17 +2677,64 @@ export class MedievalArenaScene extends Phaser.Scene {
             color
           );
         }
+
+        const localSessionId = this.getCurrentLocalSessionId();
         if (evt.targetSessionId) {
           const targetNode = this.visuals.get(evt.targetSessionId);
           if (targetNode) {
-            targetNode.hitFlashUntilMs = this.time.now + 180;
+            targetNode.hitFlashUntilMs = nowMs + 180;
+            targetNode.hitFlinchUntilMs = nowMs + 170;
+            targetNode.hitFlinchAngle = evt.angle ?? 0;
           }
-          if (evt.targetSessionId === this.getCurrentLocalSessionId()) {
+          if (evt.targetSessionId === localSessionId) {
             this.cameras.main.shake(
-              attackKind === 'SPECIAL' ? 170 : attackKind === 'HEAVY' ? 140 : 110,
+              attackKind === 'SPECIAL'
+                ? 170
+                : attackKind === 'HEAVY' || isFullBowShot
+                  ? 140
+                  : 110,
               attackKind === 'SPECIAL' ? 0.008 : 0.005
             );
+            triggerMobileHapticsOnly(
+              attackKind === 'SPECIAL'
+                ? [30, 16, 24]
+                : attackKind === 'HEAVY' || isFullBowShot
+                  ? 26
+                  : 16
+            );
           }
+        }
+        if (
+          evt.attackerSessionId &&
+          evt.attackerSessionId === localSessionId &&
+          evt.targetSessionId !== localSessionId
+        ) {
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs:
+              attackKind === 'SPECIAL'
+                ? 185
+                : attackKind === 'HEAVY'
+                  ? 165
+                  : isFullBowShot
+                    ? 135
+                    : 95,
+            shakeIntensity:
+              attackKind === 'SPECIAL'
+                ? 0.0105
+                : attackKind === 'HEAVY'
+                  ? 0.0095
+                  : isFullBowShot
+                    ? 0.0074
+                    : 0.0052,
+            vibratePattern:
+              attackKind === 'SPECIAL'
+                ? [32, 18, 28]
+                : attackKind === 'HEAVY'
+                  ? [28, 16, 22]
+                  : isFullBowShot
+                    ? 28
+                    : 18,
+          });
         }
         break;
       }
@@ -2261,40 +2743,58 @@ export class MedievalArenaScene extends Phaser.Scene {
           ? this.visuals.get(evt.targetSessionId)?.weaponId
           : undefined;
         this.playBlockOrParryAudio(defenderWeaponId, weapon.id);
-        this.spawnAnimatedVfx(
-          evt.x,
-          evt.y,
-          SHIELD_HIT_VFX_SPEC.frames[0].key,
-          SHIELD_HIT_VFX_SPEC.animKey,
-          0.95,
-          evt.angle ?? 0
-        );
+        this.vfxManager?.spawnBlockedImpact({
+          x: evt.x,
+          y: evt.y,
+          angleRad: evt.angle ?? 0,
+          weaponId: weapon.id,
+          pierced: evt.pierced,
+        });
+        if (evt.targetSessionId) {
+          const targetNode = this.visuals.get(evt.targetSessionId);
+          if (targetNode) {
+            targetNode.hitFlinchUntilMs = nowMs + 95;
+            targetNode.hitFlinchAngle = evt.angle ?? 0;
+          }
+        }
         this.spawnFloatingText(
           evt.x,
           evt.y - 18,
-          `BLOQ -${evt.damage ?? 1}`,
-          '#fde047'
+          evt.pierced
+            ? `PERFORA -${evt.damage ?? 1}`
+            : `BLOQ -${evt.damage ?? 1}`,
+          evt.pierced ? '#fb923c' : '#fde047'
         );
+        const localSessionId = this.getCurrentLocalSessionId();
+        if (
+          evt.attackerSessionId &&
+          evt.attackerSessionId === localSessionId &&
+          evt.targetSessionId !== localSessionId
+        ) {
+          const heavyOrPierced = attackKind === 'HEAVY' || Boolean(evt.pierced);
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: heavyOrPierced ? 120 : 75,
+            shakeIntensity: heavyOrPierced ? 0.0068 : 0.0042,
+            vibratePattern: heavyOrPierced ? 24 : 14,
+          });
+        }
         break;
       }
       case 'GUARD_BROKEN': {
+        if (evt.targetSessionId) {
+          this.vfxManager?.clearGladiatorOngoingVfx(evt.targetSessionId);
+        }
         this.playSfx('swordParry', 0.72, 60, -180);
         this.playSfx('shieldBlock', 0.56, 60, -240);
-        this.spawnAnimatedVfx(
-          evt.x,
-          evt.y,
-          PARRY_HOLY_VFX_SPEC.frames[0].key,
-          PARRY_HOLY_VFX_SPEC.animKey,
-          1.35,
-          0
-        );
+        this.vfxManager?.spawnGuardBrokenBurst(evt.x, evt.y);
         this.spawnFloatingText(evt.x, evt.y - 28, '¡GUARDIA ROTA!', '#f97316');
         this.cameras.main.shake(170, 0.008);
+        triggerMobileHapticsOnly([35, 20, 45], 0);
         break;
       }
       case 'ROUND_WON': {
         this.playSfx('fanfare', 0.55);
-        this.spawnImpactSparks(evt.x, evt.y, 0xfbbf24, 24);
+        this.vfxManager?.spawnRespawnOrVictoryAura(evt.x, evt.y, 1.45);
         this.spawnFloatingText(
           evt.x,
           evt.y - 34,
@@ -2304,20 +2804,24 @@ export class MedievalArenaScene extends Phaser.Scene {
         break;
       }
       case 'GLADIATOR_ELIMINATED': {
+        if (evt.targetSessionId) {
+          this.vfxManager?.clearGladiatorOngoingVfx(evt.targetSessionId);
+        }
         this.playSfx('eliminated', 0.55);
-        this.spawnImpactSparks(evt.x, evt.y, 0xf59e0b, 20);
+        this.vfxManager?.spawnGuardBrokenBurst(evt.x, evt.y);
         this.spawnFloatingText(evt.x, evt.y - 24, '¡K.O.!', '#fbbf24');
         this.cameras.main.shake(220, 0.009);
+        triggerMobileHapticsOnly([45, 25, 65], 0);
         break;
       }
       case 'PROJECTILE_HIT_WALL': {
         this.playSfx('hitImpact', 0.28, 45, 220);
-        this.spawnImpactSparks(evt.x, evt.y, 0xd6b57c, 7);
+        this.vfxManager?.spawnArrowWallImpact(evt.x, evt.y, evt.angle ?? 0);
         break;
       }
       case 'GLADIATOR_RESPAWNED': {
         this.playSfx('fanfare', 0.32);
-        this.spawnImpactSparks(evt.x, evt.y, 0xfde68a, 12);
+        this.vfxManager?.spawnRespawnOrVictoryAura(evt.x, evt.y, 1.2);
         break;
       }
       default:
@@ -2325,22 +2829,7 @@ export class MedievalArenaScene extends Phaser.Scene {
     }
   }
 
-  private spawnDodgeVfx(x: number, y: number): void {
-    const ring = this.add
-      .circle(x, y, MEDIEVAL_GLADIATOR_RADIUS, 0x38bdf8, 0.25)
-      .setStrokeStyle(3, 0x7dd3fc, 0.9)
-      .setDepth(26);
-    this.tweens.add({
-      targets: ring,
-      scale: 1.85,
-      alpha: 0,
-      duration: 240,
-      onComplete: () => ring.destroy(),
-    });
-    this.spawnImpactSparks(x, y, 0x7dd3fc, 8);
-  }
-
-  private spawnSwingVfx(
+  private spawnSubtleAttackArcHint(
     x: number,
     y: number,
     angle: number,
@@ -2349,66 +2838,13 @@ export class MedievalArenaScene extends Phaser.Scene {
   ): void {
     const moveSpec = weapon.moves[attackKind] ?? weapon.moves.NORMAL;
     const colorNum = moveSpec.vfxColorNumber;
-
-    // Para el Arco de Cazador: destello limpio de liberación de cuerda (en lugar de un cono cuerpo a cuerpo)
-    if (weapon.attackStyle === 'RANGED') {
-      const tipX = x + Math.cos(angle) * 28;
-      const tipY = y + Math.sin(angle) * 28;
-      const ring = this.add
-        .circle(
-          tipX,
-          tipY,
-          attackKind === 'SPECIAL' ? 16 : attackKind === 'HEAVY' ? 14 : 9,
-          colorNum,
-          0.22
-        )
-        .setStrokeStyle(2.5, colorNum, 0.85)
-        .setDepth(33);
-      this.tweens.add({
-        targets: ring,
-        scale: 1.7,
-        alpha: 0,
-        duration: 180,
-        onComplete: () => ring.destroy(),
-      });
-      this.spawnImpactSparks(
-        tipX,
-        tipY,
-        colorNum,
-        attackKind === 'SPECIAL' ? 9 : attackKind === 'HEAVY' ? 6 : 4
-      );
-      return;
-    }
-
     const reach = weapon.reachPx + moveSpec.reachBonusPx;
     const arcDeg = moveSpec.arcDegOverride ?? weapon.arcDeg;
 
-    const dist = reach * 0.56;
-    const vx = x + Math.cos(angle) * dist;
-    const vy = y + Math.sin(angle) * dist;
-
-    this.spawnAnimatedVfx(
-      vx,
-      vy,
-      PUNCH_SWOOSH_VFX_SPEC.frames[0].key,
-      PUNCH_SWOOSH_VFX_SPEC.animKey,
-      attackKind === 'SPECIAL'
-        ? 1.45
-        : attackKind === 'HEAVY'
-          ? 1.24
-          : weapon.reachPx >= 104
-            ? 1.12
-            : 0.88,
-      angle
-    );
-
-    const arcGfx = this.add.graphics().setDepth(25);
-    const fillAlpha =
-      attackKind === 'SPECIAL' ? 0.3 : attackKind === 'HEAVY' ? 0.24 : 0.16;
-    const strokeAlpha =
-      attackKind === 'SPECIAL' ? 0.92 : attackKind === 'HEAVY' ? 0.72 : 0.45;
-    const strokeWidth =
-      attackKind === 'SPECIAL' ? 4.5 : attackKind === 'HEAVY' ? 3.5 : 2.5;
+    const arcGfx = this.add.graphics().setDepth(23);
+    const fillAlpha = attackKind === 'SPECIAL' ? 0.14 : 0.1;
+    const strokeAlpha = attackKind === 'SPECIAL' ? 0.48 : 0.36;
+    const strokeWidth = attackKind === 'SPECIAL' ? 3 : 2;
 
     arcGfx.fillStyle(colorNum, fillAlpha);
     arcGfx.lineStyle(strokeWidth, colorNum, strokeAlpha);
@@ -2426,61 +2862,12 @@ export class MedievalArenaScene extends Phaser.Scene {
       arcGfx.strokePath();
     }
 
-    if (attackKind === 'SPECIAL') {
-      this.spawnImpactSparks(vx, vy, colorNum, 12);
-    }
-
     this.tweens.add({
       targets: arcGfx,
       alpha: 0,
-      duration: Math.max(150, moveSpec.activeMs + (attackKind === 'SPECIAL' ? 140 : 70)),
+      duration: Math.max(130, moveSpec.activeMs + 60),
       onComplete: () => arcGfx.destroy(),
     });
-  }
-
-  private spawnAnimatedVfx(
-    x: number,
-    y: number,
-    initialFrameKey: string,
-    animKey: string,
-    scale: number,
-    rotation: number
-  ): void {
-    if (!this.textures.exists(initialFrameKey) || !this.anims.exists(animKey)) {
-      return;
-    }
-    const sprite = this.add
-      .sprite(x, y, initialFrameKey)
-      .setDepth(38)
-      .setScale(scale)
-      .setRotation(rotation)
-      .setBlendMode(Phaser.BlendModes.ADD);
-    sprite.once(Phaser.Animations.Events.ANIMATION_COMPLETE, () => {
-      sprite.destroy();
-    });
-    sprite.play(animKey);
-  }
-
-  private spawnImpactSparks(
-    x: number,
-    y: number,
-    color: number,
-    count: number
-  ): void {
-    for (let i = 0; i < count; i += 1) {
-      const a = Math.random() * Math.PI * 2;
-      const spd = 70 + Math.random() * 170;
-      this.embers.push({
-        x,
-        y,
-        vx: Math.cos(a) * spd,
-        vy: Math.sin(a) * spd,
-        life: 0,
-        maxLife: 0.32 + Math.random() * 0.25,
-        size: 2.5 + Math.random() * 3,
-        color,
-      });
-    }
   }
 
   private spawnFloatingText(
@@ -2565,7 +2952,8 @@ export class MedievalArenaScene extends Phaser.Scene {
 
   private playWeaponSwingAudio(
     weaponId: MedievalWeaponId,
-    attackKind: MedievalAttackKind
+    attackKind: MedievalAttackKind,
+    chargeTier?: MedievalBowChargeTier
   ): void {
     switch (weaponId) {
       case 'SWORD_IRON': {
@@ -2636,8 +3024,12 @@ export class MedievalArenaScene extends Phaser.Scene {
           this.playSfx('daggerNormal', 0.48, 45, 220);
         } else if (attackKind === 'HEAVY') {
           this.playSfx('spearHeavy', 0.64, 55, 190);
+        } else if (chargeTier === 'FULL') {
+          this.playSfx('spearHeavy', 0.58, 45, 290);
+        } else if (chargeTier === 'MEDIUM') {
+          this.playSfx('spearNormal', 0.54, 45, 240);
         } else {
-          this.playSfx('spearNormal', 0.52, 45, 240);
+          this.playSfx('spearNormal', 0.44, 45, 310);
         }
         return;
       }
@@ -2757,13 +3149,22 @@ export class MedievalArenaScene extends Phaser.Scene {
         window.removeEventListener('blur', this.windowBlurHandler);
         window.removeEventListener('pagehide', this.windowBlurHandler);
       }
+      if (this.windowPointerUpHandler) {
+        window.removeEventListener('pointerup', this.windowPointerUpHandler);
+        this.windowPointerUpHandler = null;
+      }
       if (this.visibilityHandler) {
         document.removeEventListener('visibilitychange', this.visibilityHandler);
       }
     }
+    this.localBowChargingIntent = false;
+    this.localBowChargeSource = null;
     this.onCombatFeedbackNotice = undefined;
     this.lastLocalServerGladiator = null;
     this.latestAutoAimCandidates = [];
+
+    this.vfxManager?.destroy();
+    this.vfxManager = null;
 
     this.visuals.forEach((node) => {
       node.root.destroy(true);

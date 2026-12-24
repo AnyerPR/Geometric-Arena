@@ -12,6 +12,8 @@ import {
 import {
   MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+  getBowChargeRatio,
+  getBowChargeTierFromMs,
   getMedievalWeaponSpec,
   type MedievalAttackKind,
 } from '../../shared/config/MedievalArenaConfig';
@@ -27,6 +29,9 @@ export interface MobileMedievalTouchControlsProps {
   readonly onMoveChange: (x: number, y: number) => void;
   readonly onAimChange: (x: number, y: number, active: boolean) => void;
   readonly onQuickAttack: (kind: MedievalAttackKind) => void;
+  readonly onNormalPressStart?: () => void;
+  readonly onNormalPressEnd?: () => void;
+  readonly onNormalPressCancel?: () => void;
   readonly onDodge: () => void;
   readonly onBlockChange: (blocking: boolean) => void;
 }
@@ -77,11 +82,17 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
       onMoveChange,
       onAimChange,
       onQuickAttack,
+      onNormalPressStart,
+      onNormalPressEnd,
+      onNormalPressCancel,
       onDodge,
       onBlockChange,
     }) => {
       const hudLayout = useHudLayout('MOBILE');
       const { isAutoAim } = useMedievalMobileAimMode();
+      const isBowEquipped =
+        localGladiator !== null &&
+        getMedievalWeaponSpec(localGladiator.weaponId).attackStyle === 'RANGED';
 
       // Refs de nodos DOM para mover los joysticks a 60/120 FPS sin provocar re-renders de React
       const moveBaseRef = useRef<HTMLDivElement | null>(null);
@@ -155,6 +166,7 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
       );
 
       const releaseAll = useCallback(() => {
+        const wasHoldingNormal = normalPointerIdRef.current !== null;
         movePointerIdRef.current = null;
         aimPointerIdRef.current = null;
         normalPointerIdRef.current = null;
@@ -177,10 +189,19 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
         setBlockPressed(false);
         setDodgePressed(false);
 
+        if (wasHoldingNormal) {
+          onNormalPressCancel?.();
+        }
         onMoveChange(0, 0);
         onAimChange(0, 0, false);
         onBlockChange(false);
-      }, [onAimChange, onBlockChange, onMoveChange, setKnobTransform]);
+      }, [
+        onAimChange,
+        onBlockChange,
+        onMoveChange,
+        onNormalPressCancel,
+        setKnobTransform,
+      ]);
 
       useEffect(() => {
         if (!visible) {
@@ -348,7 +369,11 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
         } catch {
           // Ignorar
         }
-        onQuickAttack('NORMAL');
+        if (isBowEquipped && onNormalPressStart) {
+          onNormalPressStart();
+        } else {
+          onQuickAttack('NORMAL');
+        }
       };
 
       const handleNormalUp = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -357,6 +382,20 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
         e.stopPropagation();
         normalPointerIdRef.current = null;
         setNormalPressed(false);
+        if (isBowEquipped) {
+          onNormalPressEnd?.();
+        }
+      };
+
+      const handleNormalCancel = (e: React.PointerEvent<HTMLButtonElement>) => {
+        if (normalPointerIdRef.current !== e.pointerId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        normalPointerIdRef.current = null;
+        setNormalPressed(false);
+        if (isBowEquipped) {
+          onNormalPressCancel?.();
+        }
       };
 
       const handleHeavyDown = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -472,6 +511,26 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
       const weapon = localGladiator
         ? getMedievalWeaponSpec(localGladiator.weaponId)
         : null;
+      const isBow = weapon?.attackStyle === 'RANGED';
+      const bowCharging = Boolean(isBow && (localGladiator?.bowCharging || normalPressed));
+      const bowChargeMs = localGladiator?.bowCharging
+        ? (localGladiator.bowChargeMs ?? 0)
+        : 0;
+      const bowChargeRatio = bowCharging ? getBowChargeRatio(bowChargeMs) : 0;
+      const bowChargeTier = bowCharging
+        ? getBowChargeTierFromMs(bowChargeMs)
+        : 'QUICK';
+      const bowRingRadius = normalBtnSize * 0.5 - 3;
+      const bowRingCircumference = 2 * Math.PI * bowRingRadius;
+      const bowRingOffset =
+        bowRingCircumference * (1 - Math.max(0.06, bowChargeRatio));
+      const bowRingColor =
+        bowChargeTier === 'FULL'
+          ? '#a3e635'
+          : bowChargeTier === 'MEDIUM'
+            ? '#fbbf24'
+            : '#fef3c7';
+
       const staminaNow = localGladiator?.guardStamina ?? 100;
       const heavyLowStamina =
         heavyUnlocked &&
@@ -753,30 +812,81 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
                 </div>
               )}
 
-              {/* 5. Botón dedicado de Ataque Normal (combo 1-2-3) */}
+              {/* 5. Botón dedicado de Ataque Normal (combo 1-2-3 cuerpo a cuerpo / mantener-soltar para arco) */}
               <button
                 type="button"
                 onPointerDown={handleNormalDown}
                 onPointerUp={handleNormalUp}
-                onPointerCancel={handleNormalUp}
-                onLostPointerCapture={handleNormalUp}
+                onPointerCancel={handleNormalCancel}
+                onLostPointerCapture={handleNormalCancel}
                 onContextMenu={preventContext}
                 data-testid="mobile-medieval-normal-btn"
-                aria-label="Ataque Normal"
+                aria-label={
+                  isBow
+                    ? 'Mantener para tensar arco y soltar para disparar'
+                    : 'Ataque Normal'
+                }
                 style={{
                   width: normalBtnSize,
                   height: normalBtnSize,
                   touchAction: 'none',
                 }}
                 className={`relative rounded-full border-2 flex flex-col items-center justify-center shadow-[0_6px_24px_rgba(217,119,6,0.45)] touch-none transition-transform ${
-                  normalPressed
-                    ? 'scale-90 border-yellow-200 bg-gradient-to-br from-amber-400 to-orange-600 text-stone-950'
-                    : 'border-amber-300/90 bg-gradient-to-br from-amber-500/92 to-red-700/92 text-amber-50'
+                  bowCharging
+                    ? bowChargeTier === 'FULL'
+                      ? 'scale-95 border-lime-300 bg-gradient-to-br from-lime-500/95 to-emerald-700/95 text-stone-950 shadow-[0_0_24px_rgba(163,230,53,0.65)]'
+                      : 'scale-95 border-amber-200 bg-gradient-to-br from-amber-400/95 to-orange-600/95 text-stone-950'
+                    : normalPressed
+                      ? 'scale-90 border-yellow-200 bg-gradient-to-br from-amber-400 to-orange-600 text-stone-950'
+                      : isBow
+                        ? 'border-lime-300/85 bg-gradient-to-br from-emerald-700/92 to-amber-700/92 text-lime-50'
+                        : 'border-amber-300/90 bg-gradient-to-br from-amber-500/92 to-red-700/92 text-amber-50'
                 }`}
               >
-                <Swords className="w-6 h-6 pointer-events-none" />
+                {/* Anillo SVG circular de carga progresiva exclusivo del Arco de Cazador */}
+                {isBow && bowCharging && (
+                  <svg
+                    width={normalBtnSize}
+                    height={normalBtnSize}
+                    className="absolute inset-0 -rotate-90 pointer-events-none"
+                    data-testid="mobile-medieval-bow-charge-ring"
+                  >
+                    <circle
+                      cx={normalBtnSize * 0.5}
+                      cy={normalBtnSize * 0.5}
+                      r={bowRingRadius}
+                      fill="none"
+                      stroke="rgba(12, 10, 9, 0.55)"
+                      strokeWidth={4}
+                    />
+                    <circle
+                      cx={normalBtnSize * 0.5}
+                      cy={normalBtnSize * 0.5}
+                      r={bowRingRadius}
+                      fill="none"
+                      stroke={bowRingColor}
+                      strokeWidth={4.5}
+                      strokeLinecap="round"
+                      strokeDasharray={bowRingCircumference}
+                      strokeDashoffset={bowRingOffset}
+                    />
+                  </svg>
+                )}
+                {isBow ? (
+                  <Crosshair className="w-6 h-6 pointer-events-none" />
+                ) : (
+                  <Swords className="w-6 h-6 pointer-events-none" />
+                )}
                 <span className="text-[8px] font-black uppercase tracking-wider mt-0.5 leading-none pointer-events-none">
-                  NORMAL
+                  {isBow
+                    ? bowCharging
+                      ? bowChargeTier === 'FULL'
+                        ? '¡LISTA!'
+                        : bowChargeTier === 'MEDIUM'
+                          ? 'MEDIA'
+                          : 'TENSA'
+                      : 'TENSAR'
+                    : 'NORMAL'}
                 </span>
                 {isAutoAim && (
                   <span
@@ -787,7 +897,7 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
                     AUTO
                   </span>
                 )}
-                {comboStep > 1 && (
+                {!isBow && comboStep > 1 && (
                   <span className="absolute -top-1.5 -right-1 px-1.5 py-0.5 rounded-full bg-amber-300 text-stone-950 text-[9px] font-black font-mono-tabular shadow pointer-events-none">
                     x{comboStep}
                   </span>

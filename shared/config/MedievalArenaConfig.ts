@@ -343,6 +343,7 @@ export interface MedievalWeaponMoveSpec {
   readonly guardDamageMultiplier: number;
   readonly knockbackMultiplier: number;
   readonly lungeForce: number;
+  readonly recoilForce?: number; // Retroceso físico aplicado al atacante al conectar un ataque fuerte cuerpo a cuerpo
   readonly pulseCount: number; // Número de pulsos de impacto independientes durante ACTIVE (combos/ráfagas)
   readonly staggerMs: number;
   readonly vfxColorHex: string;
@@ -352,6 +353,224 @@ export interface MedievalWeaponMoveSpec {
   readonly projectileCount?: number;
   readonly projectileSpreadDeg?: number;
   readonly projectileRadiusPx?: number;
+  readonly maxPierceTargets?: number;
+  readonly shieldPierceDamageRatio?: number;
+}
+
+// ============================================================================
+// SISTEMA DE CARGA PROGRESIVA Y BALANCE DEL ARCO DE CAZADOR
+// ============================================================================
+
+export type MedievalBowChargeTier = 'QUICK' | 'MEDIUM' | 'FULL';
+export type MedievalBowChargeAction = 'START' | 'RELEASE' | 'CANCEL';
+
+export const MEDIEVAL_BOW_CHARGE_CONFIG = {
+  /** 0 .. 319 ms -> Carga rápida (QUICK) */
+  quickMaxMs: 320,
+  /** 320 .. 779 ms -> Carga media (MEDIUM) */
+  mediumMaxMs: 780,
+  /** >= 780 ms -> Carga completa (FULL), potencia estrictamente acotada al 100% */
+  fullChargeMs: 780,
+  /** Límite duro de retención: al alcanzar 2.2 s el servidor libera automáticamente el disparo */
+  maxHoldMs: 2200,
+  /** A partir de 1.15 s manteniendo tensión máxima aumenta el desgaste de resistencia */
+  overholdThresholdMs: 1150,
+  /** Drenaje de resistencia por segundo al tensar el arco */
+  chargeStaminaDrainPerSec: 7.5,
+  /** Drenaje de resistencia por segundo si se retiene demasiado tiempo al máximo */
+  overholdStaminaDrainPerSec: 15,
+  /** Velocidad de desplazamiento reducida al tensar (arquero vulnerable de cerca) */
+  chargingMoveSpeedMultiplier: 0.56,
+  /** Penalización si el arquero recibe un golpe sin bloquear mientras carga */
+  interruptStaggerMs: 220,
+  interruptCooldownMs: 260,
+  /** Penalización a quemarropa (<105 px): fuerte a media/larga distancia, vulnerable de cerca */
+  closeRangePenaltyDistPx: 105,
+  closeRangeDamageMultiplier: 0.78,
+  /** Un escudo frontal bloquea el 80% del daño de flechas normales / salva (solo 20% residual) */
+  normalArrowShieldDamageRatio: 0.2,
+  /** Escalado decreciente por impacto múltiple de la misma Salva de Tres Flechas */
+  volleyMultiHitMultipliers: [1.0, 0.7, 0.5] as readonly number[],
+  /** Parámetros de los 3 estados de carga */
+  tiers: {
+    QUICK: {
+      label: 'Carga rápida',
+      shortLabel: 'RÁPIDA',
+      minDamageMultiplier: 0.72,
+      maxDamageMultiplier: 0.94,
+      minSpeedPxPerSec: 650,
+      maxSpeedPxPerSec: 770,
+      minReachFactor: 0.64,
+      maxReachFactor: 0.82,
+      minGuardDamageMultiplier: 0.75,
+      maxGuardDamageMultiplier: 0.96,
+      minKnockbackMultiplier: 0.65,
+      maxKnockbackMultiplier: 0.86,
+      spreadJitterRad: 0.045,
+      staggerMs: 0,
+      colorHex: '#fef3c7',
+      colorNumber: 0xfef3c7,
+    },
+    MEDIUM: {
+      label: 'Carga media',
+      shortLabel: 'MEDIA',
+      minDamageMultiplier: 0.96,
+      maxDamageMultiplier: 1.24,
+      minSpeedPxPerSec: 780,
+      maxSpeedPxPerSec: 915,
+      minReachFactor: 0.84,
+      maxReachFactor: 1.04,
+      minGuardDamageMultiplier: 0.98,
+      maxGuardDamageMultiplier: 1.22,
+      minKnockbackMultiplier: 0.88,
+      maxKnockbackMultiplier: 1.12,
+      spreadJitterRad: 0.018,
+      staggerMs: 0,
+      colorHex: '#fbbf24',
+      colorNumber: 0xfbbf24,
+    },
+    FULL: {
+      label: 'Carga completa',
+      shortLabel: 'COMPLETA',
+      damageMultiplier: 1.38,
+      speedPxPerSec: 980,
+      reachFactor: 1.12,
+      guardDamageMultiplier: 1.35,
+      knockbackMultiplier: 1.25,
+      spreadJitterRad: 0,
+      staggerMs: 130,
+      colorHex: '#a3e635',
+      colorNumber: 0xa3e635,
+    },
+  },
+} as const;
+
+export function getBowChargeTierFromMs(chargeMs: number): MedievalBowChargeTier {
+  const safe = Number.isFinite(chargeMs) ? Math.max(0, chargeMs) : 0;
+  if (safe >= MEDIEVAL_BOW_CHARGE_CONFIG.fullChargeMs) return 'FULL';
+  if (safe >= MEDIEVAL_BOW_CHARGE_CONFIG.quickMaxMs) return 'MEDIUM';
+  return 'QUICK';
+}
+
+export function getBowChargeRatio(chargeMs: number): number {
+  const safe = Number.isFinite(chargeMs) ? Math.max(0, chargeMs) : 0;
+  return Math.max(
+    0,
+    Math.min(1, safe / Math.max(1, MEDIEVAL_BOW_CHARGE_CONFIG.fullChargeMs))
+  );
+}
+
+export interface ComputedBowChargeShot {
+  readonly tier: MedievalBowChargeTier;
+  readonly chargeRatio: number;
+  readonly effectiveChargeMs: number;
+  readonly damageMultiplier: number;
+  readonly speedPxPerSec: number;
+  readonly reachPx: number;
+  readonly guardDamageMultiplier: number;
+  readonly knockbackMultiplier: number;
+  readonly spreadJitterRad: number;
+  readonly staggerMs: number;
+}
+
+/**
+ * Fórmula autoritativa única del disparo normal cargado del Arco de Cazador.
+ * Estrictamente acotada al tope `fullChargeMs` (780 ms): mantener pulsado más tiempo
+ * nunca acumula potencia, velocidad ni alcance infinitos.
+ */
+export function computeBowNormalChargeShot(
+  chargeMs: number,
+  baseReachPx: number
+): ComputedBowChargeShot {
+  const cfg = MEDIEVAL_BOW_CHARGE_CONFIG;
+  const safeMs = Number.isFinite(chargeMs) ? Math.max(0, chargeMs) : 0;
+  const effectiveChargeMs = Math.min(cfg.fullChargeMs, safeMs);
+  const chargeRatio = getBowChargeRatio(effectiveChargeMs);
+  const tier = getBowChargeTierFromMs(effectiveChargeMs);
+
+  if (tier === 'FULL') {
+    const tSpec = cfg.tiers.FULL;
+    return {
+      tier: 'FULL',
+      chargeRatio: 1,
+      effectiveChargeMs: cfg.fullChargeMs,
+      damageMultiplier: tSpec.damageMultiplier,
+      speedPxPerSec: tSpec.speedPxPerSec,
+      reachPx: Math.round(baseReachPx * tSpec.reachFactor),
+      guardDamageMultiplier: tSpec.guardDamageMultiplier,
+      knockbackMultiplier: tSpec.knockbackMultiplier,
+      spreadJitterRad: tSpec.spreadJitterRad,
+      staggerMs: tSpec.staggerMs,
+    };
+  }
+
+  if (tier === 'MEDIUM') {
+    const tSpec = cfg.tiers.MEDIUM;
+    const localT = Math.max(
+      0,
+      Math.min(
+        1,
+        (effectiveChargeMs - cfg.quickMaxMs) /
+          Math.max(1, cfg.fullChargeMs - cfg.quickMaxMs)
+      )
+    );
+    const lerp = (a: number, b: number) => a + (b - a) * localT;
+    return {
+      tier: 'MEDIUM',
+      chargeRatio,
+      effectiveChargeMs,
+      damageMultiplier:
+        Math.round(lerp(tSpec.minDamageMultiplier, tSpec.maxDamageMultiplier) * 1000) /
+        1000,
+      speedPxPerSec: Math.round(
+        lerp(tSpec.minSpeedPxPerSec, tSpec.maxSpeedPxPerSec)
+      ),
+      reachPx: Math.round(
+        baseReachPx * lerp(tSpec.minReachFactor, tSpec.maxReachFactor)
+      ),
+      guardDamageMultiplier:
+        Math.round(
+          lerp(tSpec.minGuardDamageMultiplier, tSpec.maxGuardDamageMultiplier) * 1000
+        ) / 1000,
+      knockbackMultiplier:
+        Math.round(
+          lerp(tSpec.minKnockbackMultiplier, tSpec.maxKnockbackMultiplier) * 1000
+        ) / 1000,
+      spreadJitterRad: tSpec.spreadJitterRad * (1 - localT * 0.55),
+      staggerMs: tSpec.staggerMs,
+    };
+  }
+
+  const tSpec = cfg.tiers.QUICK;
+  const localT = Math.max(
+    0,
+    Math.min(1, effectiveChargeMs / Math.max(1, cfg.quickMaxMs))
+  );
+  const lerp = (a: number, b: number) => a + (b - a) * localT;
+  return {
+    tier: 'QUICK',
+    chargeRatio,
+    effectiveChargeMs,
+    damageMultiplier:
+      Math.round(lerp(tSpec.minDamageMultiplier, tSpec.maxDamageMultiplier) * 1000) /
+      1000,
+    speedPxPerSec: Math.round(
+      lerp(tSpec.minSpeedPxPerSec, tSpec.maxSpeedPxPerSec)
+    ),
+    reachPx: Math.round(
+      baseReachPx * lerp(tSpec.minReachFactor, tSpec.maxReachFactor)
+    ),
+    guardDamageMultiplier:
+      Math.round(
+        lerp(tSpec.minGuardDamageMultiplier, tSpec.maxGuardDamageMultiplier) * 1000
+      ) / 1000,
+    knockbackMultiplier:
+      Math.round(
+        lerp(tSpec.minKnockbackMultiplier, tSpec.maxKnockbackMultiplier) * 1000
+      ) / 1000,
+    spreadJitterRad: tSpec.spreadJitterRad * (1 - localT * 0.35),
+    staggerMs: tSpec.staggerMs,
+  };
 }
 
 export interface MedievalWeaponLevelGrowthSpec {
@@ -482,8 +701,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 920,
         staminaCost: 20,
         guardDamageMultiplier: 1.65,
-        knockbackMultiplier: 1.45,
+        knockbackMultiplier: 3.4,
         lungeForce: 265,
+        recoilForce: 135,
         pulseCount: 1,
         staggerMs: 180,
         vfxColorHex: '#fbbf24',
@@ -588,8 +808,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 880,
         staminaCost: 20,
         guardDamageMultiplier: 1.55,
-        knockbackMultiplier: 1.45,
+        knockbackMultiplier: 3.6,
         lungeForce: 165,
+        recoilForce: 130,
         pulseCount: 1,
         staggerMs: 160,
         vfxColorHex: '#60a5fa',
@@ -694,8 +915,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 740,
         staminaCost: 17,
         guardDamageMultiplier: 1.15,
-        knockbackMultiplier: 1.1,
+        knockbackMultiplier: 2.75,
         lungeForce: 225,
+        recoilForce: 115,
         pulseCount: 2,
         staggerMs: 120,
         vfxColorHex: '#34d399',
@@ -800,8 +1022,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 1080,
         staminaCost: 24,
         guardDamageMultiplier: 2.1,
-        knockbackMultiplier: 1.4,
+        knockbackMultiplier: 3.65,
         lungeForce: 155,
+        recoilForce: 185,
         pulseCount: 1,
         staggerMs: 280,
         vfxColorHex: '#f87171',
@@ -906,8 +1129,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 1120,
         staminaCost: 24,
         guardDamageMultiplier: 2.4,
-        knockbackMultiplier: 1.42,
+        knockbackMultiplier: 3.8,
         lungeForce: 150,
+        recoilForce: 205,
         pulseCount: 1,
         staggerMs: 620,
         vfxColorHex: '#f59e0b',
@@ -1012,8 +1236,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 1200,
         staminaCost: 26,
         guardDamageMultiplier: 1.8,
-        knockbackMultiplier: 1.4,
+        knockbackMultiplier: 3.7,
         lungeForce: 155,
+        recoilForce: 195,
         pulseCount: 1,
         staggerMs: 320,
         vfxColorHex: '#a78bfa',
@@ -1118,8 +1343,9 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         cooldownMs: 1060,
         staminaCost: 23,
         guardDamageMultiplier: 1.7,
-        knockbackMultiplier: 1.48,
+        knockbackMultiplier: 3.55,
         lungeForce: 140,
+        recoilForce: 165,
         pulseCount: 1,
         staggerMs: 240,
         vfxColorHex: '#fbbf24',
@@ -1153,8 +1379,8 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     name: 'Arco de Cazador',
     subtitle: 'Arco Recurvo de Precisión',
     description:
-      'Dispara flechas veloces a distancia para presionar desde lejos. Exige puntería, gestión de pilares y mantener espacio frente a luchadores cuerpo a cuerpo.',
-    traitLabel: 'Proyectiles a distancia · Control táctico',
+      'Arma táctica a distancia con tensión progresiva (carga rápida, media y completa). Letal a media y larga distancia, pero vulnerable al acoso cuerpo a cuerpo.',
+    traitLabel: 'Carga progresiva · Perforante Nv.5 · Salva x3 Nv.12',
     priceEstelas: 1450,
     upgradeCostMultiplier: 1.18,
     isStarterFree: false,
@@ -1168,39 +1394,40 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     baseDamage: 22,
     reachPx: 430,
     arcDeg: 28,
-    baseCooldownMs: 640,
-    minCooldownMs: 460,
-    windupMs: 165,
-    activeMs: 90,
-    recoveryMs: 175,
+    baseCooldownMs: 650,
+    minCooldownMs: 470,
+    windupMs: 55,
+    activeMs: 85,
+    recoveryMs: 185,
     normalStaminaCost: 8,
     knockbackSpeed: 115,
     guardDamage: 18,
-    moveSpeedMultiplier: 1.04,
+    moveSpeedMultiplier: 1.03,
     staggerOnHitMs: 0,
     spriteScale: 1.04,
     growth: {
-      identitySummary: 'Alcance de flecha, velocidad de disparo y precisión letal',
-      damageMaxBonusPct: 0.18,
-      cooldownMaxReductionPct: 0.1,
-      reachMaxBonusPx: 65,
-      staminaCostMaxReductionPct: 0.18,
+      identitySummary: 'Tensión de flecha, alcance controlado y precisión letal',
+      damageMaxBonusPct: 0.17,
+      cooldownMaxReductionPct: 0.09,
+      reachMaxBonusPx: 60,
+      staminaCostMaxReductionPct: 0.16,
       guardDamageMaxBonusPct: 0.16,
-      recoveryMaxReductionPct: 0.14,
-      specialPowerMaxBonusPct: 0.22,
+      recoveryMaxReductionPct: 0.12,
+      specialPowerMaxBonusPct: 0.18,
     },
     moves: {
       NORMAL: {
         kind: 'NORMAL',
-        name: 'Flecha Rápida',
-        description: 'Tensa y dispara una flecha veloz hacia la dirección apuntada con combo de 3 tiros.',
+        name: 'Disparo Tensado',
+        description:
+          'Mantén pulsado para cargar la flecha (rápida, media o completa) y suelta para disparar con mayor potencia, alcance y precisión.',
         unlockLevel: 1,
         damageMultiplier: 1.0,
         reachBonusPx: 0,
-        windupMs: 165,
-        activeMs: 90,
-        recoveryMs: 175,
-        cooldownMs: 640,
+        windupMs: 55,
+        activeMs: 85,
+        recoveryMs: 185,
+        cooldownMs: 650,
         staminaCost: 8,
         guardDamageMultiplier: 1.0,
         knockbackMultiplier: 1.0,
@@ -1213,56 +1440,62 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
         projectileCount: 1,
         projectileSpreadDeg: 0,
         projectileRadiusPx: 9,
+        maxPierceTargets: 1,
       },
       HEAVY: {
         kind: 'HEAVY',
-        name: 'Flecha Perforante',
-        description: 'Tiro tensado de altísima velocidad y alcance extendido que presiona escudos y empuja al objetivo.',
+        name: 'Disparo Perforante',
+        description:
+          'Flecha de alta velocidad capaz de atravesar objetivos (límite 2) y penetrar parcialmente escudos frontales con gran presión de guardia. Los pilares sólidos la detienen.',
         unlockLevel: MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
-        damageMultiplier: 1.62,
-        reachBonusPx: 110,
+        damageMultiplier: 1.56,
+        reachBonusPx: 105,
         arcDegOverride: 16,
         windupMs: 280,
         activeMs: 105,
-        recoveryMs: 255,
-        cooldownMs: 980,
-        staminaCost: 22,
-        guardDamageMultiplier: 1.9,
-        knockbackMultiplier: 1.55,
-        lungeForce: -70,
+        recoveryMs: 265,
+        cooldownMs: 1040,
+        staminaCost: 24,
+        guardDamageMultiplier: 1.85,
+        knockbackMultiplier: 3.6,
+        lungeForce: -185,
         pulseCount: 1,
         staggerMs: 220,
         vfxColorHex: '#a3e635',
         vfxColorNumber: 0xa3e635,
-        projectileSpeedPxPerSec: 980,
+        projectileSpeedPxPerSec: 1020,
         projectileCount: 1,
         projectileSpreadDeg: 0,
         projectileRadiusPx: 11,
+        maxPierceTargets: 2,
+        shieldPierceDamageRatio: 0.48,
       },
       SPECIAL: {
         kind: 'SPECIAL',
         name: 'Salva de Tres Flechas',
-        description: 'Retrocede tácticamente y dispara un abanico de 3 flechas veloces capaces de cubrir toda la trayectoria.',
+        description:
+          'Retrocede tácticamente y dispara 3 flechas independientes en abanico con ángulo controlado para cubrir toda la trayectoria.',
         unlockLevel: MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
-        damageMultiplier: 0.78, // Hasta 3 flechas en abanico
-        reachBonusPx: 60,
+        damageMultiplier: 0.76, // 3 flechas con escalado equilibrado (100% / 70% / 50% al mismo objetivo)
+        reachBonusPx: 55,
         arcDegOverride: 28,
-        windupMs: 210,
+        windupMs: 220,
         activeMs: 115,
-        recoveryMs: 260,
-        cooldownMs: 6500,
-        staminaCost: 30,
-        guardDamageMultiplier: 1.05,
-        knockbackMultiplier: 1.05,
+        recoveryMs: 275,
+        cooldownMs: 7200,
+        staminaCost: 32,
+        guardDamageMultiplier: 1.0,
+        knockbackMultiplier: 1.0,
         lungeForce: -115,
         pulseCount: 1,
-        staggerMs: 240,
+        staggerMs: 200,
         vfxColorHex: '#84cc16',
         vfxColorNumber: 0x84cc16,
-        projectileSpeedPxPerSec: 840,
+        projectileSpeedPxPerSec: 850,
         projectileCount: 3,
         projectileSpreadDeg: 22,
         projectileRadiusPx: 9,
+        maxPierceTargets: 1,
       },
     },
   },
@@ -2106,17 +2339,21 @@ export interface MedievalClientInputMessage {
   readonly attacking: boolean;
   readonly attackKind?: MedievalAttackKind;
   readonly dodge?: boolean;
+  readonly chargingBow?: boolean;
 }
 
 export interface MedievalAttackHintMessage {
   readonly seq?: number;
   readonly aimAngle?: number;
   readonly kind?: MedievalAttackKind;
+  /** Solo intención de carga para el Arco de Cazador; el servidor calcula siempre el tiempo y la potencia real */
+  readonly chargeAction?: MedievalBowChargeAction;
 }
 
 export type MedievalCombatEventType =
   | 'ATTACK_SWING'
   | 'PROJECTILE_HIT_WALL'
+  | 'BOW_CHARGE_INTERRUPTED'
   | 'HIT_LANDED'
   | 'HIT_BLOCKED'
   | 'GUARD_BROKEN'
@@ -2134,6 +2371,8 @@ export interface MedievalCombatEventPayload {
   readonly targetSessionId?: string;
   readonly weaponId?: MedievalWeaponId;
   readonly attackKind?: MedievalAttackKind;
+  readonly chargeTier?: MedievalBowChargeTier;
+  readonly pierced?: boolean;
   readonly comboStep?: number;
   readonly damage?: number;
   readonly blocked?: boolean;

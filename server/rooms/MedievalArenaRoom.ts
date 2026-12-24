@@ -24,6 +24,7 @@ import {
   type GladiatorColorId,
   type MedievalAttackHintMessage,
   type MedievalAttackKind,
+  type MedievalBowChargeAction,
   type MedievalClientInputMessage,
   type MedievalCombatEventPayload,
   type MedievalMatchResultPayload,
@@ -57,6 +58,12 @@ function isMedievalAttackKind(value: unknown): value is MedievalAttackKind {
   return value === 'NORMAL' || value === 'HEAVY' || value === 'SPECIAL';
 }
 
+function isMedievalBowChargeAction(
+  value: unknown
+): value is MedievalBowChargeAction {
+  return value === 'START' || value === 'RELEASE' || value === 'CANCEL';
+}
+
 function parseMedievalInput(raw: unknown): MedievalClientInputMessage | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -78,11 +85,22 @@ function parseMedievalInput(raw: unknown): MedievalClientInputMessage | null {
       : Number.NaN;
   const blocking = obj.blocking === true;
   const attacking = obj.attacking === true;
+  const chargingBow = obj.chargingBow === true;
   const attackKind: MedievalAttackKind = isMedievalAttackKind(obj.attackKind)
     ? obj.attackKind
     : 'NORMAL';
   const dodge = obj.dodge === true;
-  return { seq, moveX, moveY, aimAngle, blocking, attacking, attackKind, dodge };
+  return {
+    seq,
+    moveX,
+    moveY,
+    aimAngle,
+    blocking,
+    attacking,
+    chargingBow,
+    attackKind,
+    dodge,
+  };
 }
 
 function parseAttackHint(raw: unknown): MedievalAttackHintMessage | undefined {
@@ -99,10 +117,18 @@ function parseAttackHint(raw: unknown): MedievalAttackHintMessage | undefined {
   const kind: MedievalAttackKind | undefined = isMedievalAttackKind(obj.kind)
     ? obj.kind
     : undefined;
-  if (seq === undefined && aimAngle === undefined && kind === undefined) {
+  const chargeAction: MedievalBowChargeAction | undefined =
+    isMedievalBowChargeAction(obj.chargeAction) ? obj.chargeAction : undefined;
+  if (
+    seq === undefined &&
+    aimAngle === undefined &&
+    kind === undefined &&
+    chargeAction === undefined
+  ) {
     return undefined;
   }
-  return { seq, aimAngle, kind };
+  // NUNCA aceptar porcentajes ni tiempos de carga enviados por el cliente
+  return { seq, aimAngle, kind, chargeAction };
 }
 
 function quantize1(v: number): number {
@@ -205,6 +231,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
         Math.abs(parsed.moveY) < 0.05 &&
         !parsed.attacking &&
         !parsed.blocking &&
+        !parsed.chargingBow &&
         !parsed.dodge;
       if (!isStopPacket && !this.inputRateLimiter.allow(client.sessionId)) {
         return;
@@ -822,6 +849,14 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       if (sp.hitFlashRemainingMs !== hitFlashMs) {
         sp.hitFlashRemainingMs = hitFlashMs;
       }
+      const quantBowMs = g.bowCharging
+        ? Math.min(65535, Math.round(g.bowChargeMs / 20) * 20)
+        : 0;
+      if (sp.bowCharging !== g.bowCharging) sp.bowCharging = g.bowCharging;
+      if (sp.bowChargeMs !== quantBowMs) sp.bowChargeMs = quantBowMs;
+      if (sp.bowChargeTier !== g.bowChargeTier) {
+        sp.bowChargeTier = g.bowChargeTier;
+      }
       if (sp.comboStep !== g.comboStep) sp.comboStep = g.comboStep;
       if (sp.kills !== g.kills) sp.kills = g.kills;
       if (sp.deaths !== g.deaths) sp.deaths = g.deaths;
@@ -855,6 +890,8 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
         sp.ownerSessionId = p.ownerSessionId;
         sp.weaponId = p.weaponId;
         sp.attackKind = p.attackKind;
+        sp.chargeTier = p.chargeTier;
+        sp.isPiercing = p.maxPierceTargets > 1;
         st.projectiles.set(key, sp);
       }
       const qx = quantize1(p.x);

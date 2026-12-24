@@ -53,6 +53,7 @@ import {
 } from '../systems/EvolutionSystem';
 import { ExperienceSystem } from '../systems/ExperienceSystem';
 import { HealthSystem } from '../systems/HealthSystem';
+import { triggerMobileImpactFeedback } from '../systems/MobileFeedback';
 import {
   InputController,
   TouchOneShotAction,
@@ -716,6 +717,12 @@ export class ArenaScene extends Phaser.Scene {
             bossConfig.specialReward.bonusXp,
             'ENEMY'
           );
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: 280,
+            shakeIntensity: 0.013,
+            vibratePattern: [50, 28, 70],
+            minIntervalMs: 0,
+          });
           this.emitTelemetry(timeMs);
         },
         onBossShotAudio: (isHeavy) => {

@@ -80,9 +80,11 @@ import {
 } from '../../../shared/config/EconomyConfig';
 import { PARRY_DEFAULT_CONFIG } from '../../../shared/config/ParryConfig';
 import {
+  HEAVY_SPACE_ENEMY_ARCHETYPES,
   SHIP_MELEE_CONFIG,
   TACTICAL_LAUNCHERS_CATALOG,
 } from '../../../shared/config/ShipCombatConfig';
+import { triggerMobileImpactFeedback } from '../systems/MobileFeedback';
 import { resolveThermalConfigForEvolution } from '../../../shared/config/WeaponHeatConfig';
 import { ARENA_CONFIG } from '../config/ArenaConfig';
 import { ENEMY_ARCHETYPES } from '../config/EnemyConfig';
@@ -2701,12 +2703,39 @@ export class OnlineArenaScene extends Phaser.Scene {
           isLocal,
           now
         );
+        const isHeavyShip = HEAVY_SPACE_ENEMY_ARCHETYPES.has(archetypeId);
+        if (isLocal) {
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: isHeavyShip ? 180 : 130,
+            shakeIntensity: isHeavyShip ? 0.0095 : 0.0068,
+            vibratePattern: isHeavyShip ? [32, 18, 28] : 24,
+          });
+        } else {
+          const dist = Math.hypot(
+            event.x - listenerPos.x,
+            event.y - listenerPos.y
+          );
+          if (dist < 560) {
+            triggerMobileImpactFeedback(this, {
+              shakeDurationMs: isHeavyShip ? 115 : 85,
+              shakeIntensity: isHeavyShip ? 0.0052 : 0.0036,
+              vibratePattern: isHeavyShip ? 16 : 10,
+              minIntervalMs: 110,
+            });
+          }
+        }
         return;
       }
 
       case 'DOUBLE_KILL': {
         this.vfxSystem?.spawnShockwave(event.x, event.y, 120, 0xfde047, 460, now);
         if (isLocal) {
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: 210,
+            shakeIntensity: 0.011,
+            vibratePattern: [35, 20, 45],
+            minIntervalMs: 0,
+          });
           this.vfxSystem?.spawnFloatingLabel(
             event.x,
             event.y - 44,
@@ -2937,6 +2966,18 @@ export class OnlineArenaScene extends Phaser.Scene {
           0xfda4af,
           now
         );
+        const distToBlast = Math.hypot(
+          event.x - listenerPos.x,
+          event.y - listenerPos.y
+        );
+        if (isLocal || distToBlast < 680) {
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: isLocal ? 230 : 150,
+            shakeIntensity: isLocal ? 0.011 : 0.0072,
+            vibratePattern: isLocal ? [45, 22, 55] : 26,
+            minIntervalMs: 0,
+          });
+        }
         if (isLocal) {
           this.vfxSystem?.spawnFloatingLabel(
             event.x,
@@ -3385,6 +3426,13 @@ export class OnlineArenaScene extends Phaser.Scene {
             : 0xfda4af,
           now
         );
+        if (isLocal) {
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: 120,
+            shakeIntensity: 0.0062,
+            vibratePattern: 20,
+          });
+        }
         if (isLocal && (event.amount ?? 0) > 0) {
           this.vfxSystem?.spawnFloatingLabel(
             event.x,

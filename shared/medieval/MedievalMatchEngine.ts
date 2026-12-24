@@ -21,6 +21,7 @@ import {
   MEDIEVAL_ARENA_OBSTACLES,
   MEDIEVAL_ATTACKING_MOVE_MULTIPLIER,
   MEDIEVAL_BLOCKING_MOVE_MULTIPLIER,
+  MEDIEVAL_BOW_CHARGE_CONFIG,
   MEDIEVAL_COLISEUM_CENTER_X,
   MEDIEVAL_COLISEUM_CENTER_Y,
   MEDIEVAL_COMBAT_RX,
@@ -51,7 +52,9 @@ import {
   MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_STAGGER_MOVE_MULTIPLIER,
   MEDIEVAL_TARGET_KILLS,
+  computeBowNormalChargeShot,
   computeGladiatorDerivedStats,
+  getBowChargeTierFromMs,
   getMedievalWeaponSpec,
   type GladiatorAttributeAllocation,
   type GladiatorColorId,
@@ -59,6 +62,7 @@ import {
   type MedievalAttackHintMessage,
   type MedievalAttackKind,
   type MedievalAttackPhase,
+  type MedievalBowChargeTier,
   type MedievalClientInputMessage,
   type MedievalCombatEventPayload,
   type MedievalMatchOutcome,
@@ -126,6 +130,14 @@ export interface MedievalGladiatorState {
   hitTargetSessionIdsInCurrentPulse: Set<string>;
   hitFlashRemainingMs: number;
 
+  // Sistema de carga progresiva autoritativa del Arco de Cazador
+  bowCharging: boolean;
+  bowChargeMs: number;
+  bowChargeTier: MedievalBowChargeTier;
+  pendingShotChargeMs: number;
+  pendingShotChargeTier: MedievalBowChargeTier;
+  shotJitterSeed: number;
+
   comboStep: number; // 0, 1, 2, 3
   comboWindowRemainingMs: number;
 
@@ -145,8 +157,11 @@ export interface MedievalProjectileState {
   readonly ownerSessionId: string;
   readonly weaponId: MedievalWeaponId;
   readonly attackKind: MedievalAttackKind;
+  readonly chargeTier: MedievalBowChargeTier;
   readonly comboStep: number;
   readonly attackId: number;
+  readonly originX: number;
+  readonly originY: number;
   x: number;
   y: number;
   vx: number;
@@ -158,6 +173,9 @@ export interface MedievalProjectileState {
   guardDamageMultiplier: number;
   knockbackMultiplier: number;
   staggerMs: number;
+  maxPierceTargets: number;
+  piercedSessionIds: Set<string>;
+  shieldPierceDamageRatio: number;
 }
 
 export interface MedievalInputTrackingState {
@@ -166,6 +184,7 @@ export interface MedievalInputTrackingState {
   aimAngle: number;
   blocking: boolean;
   attacking: boolean;
+  chargingBow: boolean;
   attackKind: MedievalAttackKind;
   lastSeq: number;
   lastAttackSeq: number;
@@ -380,6 +399,7 @@ export class MedievalMatchEngine {
   private nextProjectileId = 1;
   private endNotified = false;
   private roundEndingLocked = false;
+  private readonly volleyHitsByAttackAndTarget = new Map<string, number>();
 
   constructor(matchId: string, callbacks?: MedievalMatchEngineCallbacks) {
     this.matchId = matchId;
@@ -464,6 +484,13 @@ export class MedievalMatchEngine {
       hitTargetSessionIdsInCurrentPulse: new Set<string>(),
       hitFlashRemainingMs: 0,
 
+      bowCharging: false,
+      bowChargeMs: 0,
+      bowChargeTier: 'QUICK',
+      pendingShotChargeMs: 0,
+      pendingShotChargeTier: 'QUICK',
+      shotJitterSeed: (opts.slotIndex + 1) * 0x9e3779b1,
+
       comboStep: 0,
       comboWindowRemainingMs: 0,
 
@@ -485,6 +512,7 @@ export class MedievalMatchEngine {
       aimAngle: spawn.aimAngle,
       blocking: false,
       attacking: false,
+      chargingBow: false,
       attackKind: 'NORMAL',
       lastSeq: 0,
       lastAttackSeq: 0,
@@ -522,6 +550,11 @@ export class MedievalMatchEngine {
     g.attackPhaseRemainingMs = 0;
     g.attackCooldownRemainingMs = 0;
     g.specialCooldownRemainingMs = 0;
+    g.bowCharging = false;
+    g.bowChargeMs = 0;
+    g.bowChargeTier = 'QUICK';
+    g.pendingShotChargeMs = 0;
+    g.pendingShotChargeTier = 'QUICK';
     g.comboStep = 0;
     g.comboWindowRemainingMs = 0;
     return true;
@@ -556,6 +589,7 @@ export class MedievalMatchEngine {
 
   private resetGladiatorsForRound(): void {
     this.projectiles.clear();
+    this.volleyHitsByAttackAndTarget.clear();
     this.gladiators.forEach((g) => {
       const spawn = MEDIEVAL_SPAWN_POINTS[g.slotIndex];
       g.x = spawn.x;
@@ -584,6 +618,11 @@ export class MedievalMatchEngine {
       g.guardBrokenRemainingMs = 0;
       g.staggerRemainingMs = 0;
       g.hitFlashRemainingMs = 0;
+      g.bowCharging = false;
+      g.bowChargeMs = 0;
+      g.bowChargeTier = 'QUICK';
+      g.pendingShotChargeMs = 0;
+      g.pendingShotChargeTier = 'QUICK';
       g.comboStep = 0;
       g.comboWindowRemainingMs = 0;
       g.rangedPulseSpawnedIndex = -1;
@@ -594,6 +633,7 @@ export class MedievalMatchEngine {
         track.moveY = 0;
         track.blocking = false;
         track.attacking = false;
+        track.chargingBow = false;
         track.aimAngle = spawn.aimAngle;
       }
     });
@@ -628,8 +668,10 @@ export class MedievalMatchEngine {
       track.moveY = 0;
       track.blocking = false;
       track.attacking = false;
+      track.chargingBow = false;
       track.aimAngle = validatedAimAngle;
       track.lastInputAtElapsedMs = this.elapsedMs;
+      this.cancelBowCharge(g);
       return true;
     }
 
@@ -638,15 +680,21 @@ export class MedievalMatchEngine {
     track.aimAngle = validatedAimAngle;
     track.blocking = input.blocking === true;
     track.attacking = input.attacking === true;
+    track.chargingBow = input.chargingBow === true;
     track.attackKind =
       input.attackKind === 'HEAVY' || input.attackKind === 'SPECIAL'
         ? input.attackKind
         : 'NORMAL';
     track.lastInputAtElapsedMs = this.elapsedMs;
 
-    // Actualizar orientación de inmediato (incluyendo cuando el gladiador está quieto)
+    // Actualizar orientación de inmediato (incluyendo cuando el gladiador está quieto o cargando arco)
     if (g.alive && (g.attackPhase === 'IDLE' || g.attackPhase === 'RECOVERY')) {
       g.aimAngle = validatedAimAngle;
+    }
+
+    // Levantar escudo cancela cualquier carga activa de arco
+    if (track.blocking && g.bowCharging) {
+      this.cancelBowCharge(g);
     }
 
     if (input.dodge === true) {
@@ -654,7 +702,17 @@ export class MedievalMatchEngine {
     }
 
     if (track.attacking) {
-      this.tryStartAttack(g, track.aimAngle, track.attackKind);
+      const weapon = getMedievalWeaponSpec(g.weaponId);
+      if (weapon.attackStyle === 'RANGED' && track.attackKind === 'NORMAL') {
+        if (!g.bowCharging) {
+          g.pendingShotChargeMs = 0;
+          g.pendingShotChargeTier = 'QUICK';
+          this.tryStartAttack(g, track.aimAngle, 'NORMAL');
+        }
+      } else {
+        this.cancelBowCharge(g);
+        this.tryStartAttack(g, track.aimAngle, track.attackKind);
+      }
     }
 
     return true;
@@ -668,6 +726,7 @@ export class MedievalMatchEngine {
       track.moveY = 0;
       track.blocking = false;
       track.attacking = false;
+      track.chargingBow = false;
       track.attackKind = 'NORMAL';
       track.lastInputAtElapsedMs = this.elapsedMs;
     }
@@ -675,6 +734,7 @@ export class MedievalMatchEngine {
       g.vx = 0;
       g.vy = 0;
       g.blocking = false;
+      this.cancelBowCharge(g);
     }
   }
 
@@ -714,8 +774,90 @@ export class MedievalMatchEngine {
 
     const kind: MedievalAttackKind =
       hint?.kind === 'HEAVY' || hint?.kind === 'SPECIAL' ? hint.kind : 'NORMAL';
+    const weapon = getMedievalWeaponSpec(g.weaponId);
+
+    // Carga progresiva autoritativa exclusiva del Arco de Cazador en Ataque Normal
+    if (weapon.attackStyle === 'RANGED' && kind === 'NORMAL') {
+      if (hint?.chargeAction === 'START') {
+        track.chargingBow = true;
+        return this.tryStartBowCharge(g, aimAngle);
+      }
+      if (hint?.chargeAction === 'RELEASE') {
+        track.chargingBow = false;
+        return this.tryReleaseBowCharge(g, aimAngle);
+      }
+      if (hint?.chargeAction === 'CANCEL') {
+        track.chargingBow = false;
+        return this.cancelBowCharge(g);
+      }
+      // Disparo directo retrocompatible sin chargeAction = Carga rápida (0 ms)
+      this.cancelBowCharge(g);
+      g.pendingShotChargeMs = 0;
+      g.pendingShotChargeTier = 'QUICK';
+      return this.tryStartAttack(g, aimAngle, 'NORMAL');
+    }
+
+    // Ataque Fuerte, Especial o armas cuerpo a cuerpo: cancelar carga de arco si existía
+    if (g.bowCharging) {
+      this.cancelBowCharge(g);
+      track.chargingBow = false;
+    }
 
     return this.tryStartAttack(g, aimAngle, kind);
+  }
+
+  private tryStartBowCharge(
+    g: MedievalGladiatorState,
+    aimAngle: number
+  ): boolean {
+    if (this.phase !== 'IN_GAME') return false;
+    if (!g.alive) return false;
+    if (g.bowCharging) return false;
+    if (g.attackPhase !== 'IDLE') return false;
+    if (g.attackCooldownRemainingMs > 0) return false;
+    if (g.guardBrokenRemainingMs > 0) return false;
+    if (g.staggerRemainingMs > 0) return false;
+    if (getMedievalWeaponSpec(g.weaponId).attackStyle !== 'RANGED') return false;
+
+    g.blocking = false;
+    g.aimAngle = aimAngle;
+    g.bowCharging = true;
+    g.bowChargeMs = 0;
+    g.bowChargeTier = 'QUICK';
+    return true;
+  }
+
+  private tryReleaseBowCharge(
+    g: MedievalGladiatorState,
+    aimAngle: number
+  ): boolean {
+    if (!g.bowCharging) return false;
+    const serverChargeMs = Math.min(
+      MEDIEVAL_BOW_CHARGE_CONFIG.fullChargeMs,
+      Math.max(0, g.bowChargeMs)
+    );
+    const serverTier = getBowChargeTierFromMs(serverChargeMs);
+
+    g.bowCharging = false;
+    g.bowChargeMs = 0;
+    g.bowChargeTier = 'QUICK';
+    g.pendingShotChargeMs = serverChargeMs;
+    g.pendingShotChargeTier = serverTier;
+
+    const fired = this.tryStartAttack(g, aimAngle, 'NORMAL');
+    if (!fired) {
+      g.pendingShotChargeMs = 0;
+      g.pendingShotChargeTier = 'QUICK';
+    }
+    return fired;
+  }
+
+  private cancelBowCharge(g: MedievalGladiatorState): boolean {
+    if (!g.bowCharging) return false;
+    g.bowCharging = false;
+    g.bowChargeMs = 0;
+    g.bowChargeTier = 'QUICK';
+    return true;
   }
 
   public requestDodge(
@@ -795,6 +937,9 @@ export class MedievalMatchEngine {
         g.knockbackVx = 0;
         g.knockbackVy = 0;
         g.blocking = false;
+        g.bowCharging = false;
+        g.bowChargeMs = 0;
+        g.bowChargeTier = 'QUICK';
         g.attackPhase = 'IDLE';
         g.attackPhaseRemainingMs = 0;
         if (g.hitFlashRemainingMs > 0) {
@@ -842,6 +987,8 @@ export class MedievalMatchEngine {
       if (!track) return;
 
       // Watchdog anti-deriva y anti-botones pegados (preserva la orientación en reposo)
+      // Nota: la carga de arco tiene su propio límite duro `maxHoldMs` (2200 ms) y drenaje de resistencia,
+      // por lo que el watchdog de movimiento (420 ms) no debe cancelar un tensado legítimo ante micro-jitter.
       const sinceInputMs = this.elapsedMs - track.lastInputAtElapsedMs;
       if (
         sinceInputMs > this.inputTimeoutMs &&
@@ -914,23 +1061,68 @@ export class MedievalMatchEngine {
         g.vx = 0;
         g.vy = 0;
         g.blocking = false;
+        this.cancelBowCharge(g);
         g.attackPhase = 'IDLE';
         return;
       }
 
-      // Apuntado (durante ataque activo se fija el ángulo del ataque)
+      // Apuntado (durante ataque activo se fija el ángulo del ataque; durante carga de arco sigue libremente)
       if (g.attackPhase === 'IDLE' || g.attackPhase === 'RECOVERY') {
         g.aimAngle = track.aimAngle;
       }
 
-      // Si mantiene pulsado atacar normal y terminó el cooldown, encadenar
-      if (track.attacking && g.attackPhase === 'IDLE') {
-        this.tryStartAttack(g, track.aimAngle, track.attackKind);
+      // Progreso autoritativo de carga del Arco de Cazador
+      if (g.bowCharging) {
+        const weaponSpec = getMedievalWeaponSpec(g.weaponId);
+        if (
+          weaponSpec.attackStyle !== 'RANGED' ||
+          g.attackPhase !== 'IDLE' ||
+          g.guardBrokenRemainingMs > 0 ||
+          g.staggerRemainingMs > 0 ||
+          track.blocking
+        ) {
+          this.cancelBowCharge(g);
+          track.chargingBow = false;
+        } else {
+          g.blocking = false;
+          g.bowChargeMs = Math.min(
+            MEDIEVAL_BOW_CHARGE_CONFIG.maxHoldMs,
+            g.bowChargeMs + dtMs
+          );
+          g.bowChargeTier = getBowChargeTierFromMs(g.bowChargeMs);
+
+          const drainRate =
+            g.bowChargeMs > MEDIEVAL_BOW_CHARGE_CONFIG.overholdThresholdMs
+              ? MEDIEVAL_BOW_CHARGE_CONFIG.overholdStaminaDrainPerSec
+              : MEDIEVAL_BOW_CHARGE_CONFIG.chargeStaminaDrainPerSec;
+          g.guardStamina = Math.max(0, g.guardStamina - drainRate * dtSec);
+          g.guardRegenDelayMs = MEDIEVAL_GUARD_REGEN_DELAY_MS;
+
+          // Tope máximo duro de retención: evita acumulación infinita o mantener eternamente tensado
+          const hitHardHoldLimit =
+            g.bowChargeMs >= MEDIEVAL_BOW_CHARGE_CONFIG.maxHoldMs;
+          const fatiguedAtFull =
+            g.guardStamina <= 0.5 &&
+            g.bowChargeMs >= MEDIEVAL_BOW_CHARGE_CONFIG.fullChargeMs;
+          if (hitHardHoldLimit || fatiguedAtFull) {
+            track.chargingBow = false;
+            this.tryReleaseBowCharge(g, track.aimAngle);
+          }
+        }
       }
 
-      // Estado de bloqueo activo con escudo
+      // Si mantiene pulsado atacar normal y terminó el cooldown, encadenar (solo armas cuerpo a cuerpo)
+      if (track.attacking && g.attackPhase === 'IDLE' && !g.bowCharging) {
+        const weaponSpec = getMedievalWeaponSpec(g.weaponId);
+        if (weaponSpec.attackStyle !== 'RANGED' || track.attackKind !== 'NORMAL') {
+          this.tryStartAttack(g, track.aimAngle, track.attackKind);
+        }
+      }
+
+      // Estado de bloqueo activo con escudo (no se puede bloquear mientras se tensa el arco)
       const wantsBlock =
         track.blocking &&
+        !g.bowCharging &&
         g.attackPhase === 'IDLE' &&
         g.dodgeInvulnRemainingMs <= 0 &&
         g.guardBrokenRemainingMs <= 0 &&
@@ -950,7 +1142,11 @@ export class MedievalMatchEngine {
         }
       } else {
         g.blocking = false;
-        if (g.guardRegenDelayMs <= 0 && g.guardBrokenRemainingMs <= 0) {
+        if (
+          !g.bowCharging &&
+          g.guardRegenDelayMs <= 0 &&
+          g.guardBrokenRemainingMs <= 0
+        ) {
           g.guardStamina = Math.min(
             g.maxGuardStamina,
             g.guardStamina + MEDIEVAL_GUARD_REGEN_PER_SEC * dtSec
@@ -961,6 +1157,9 @@ export class MedievalMatchEngine {
       // Movimiento y empuje
       let speedMult = 1.0;
       if (g.blocking) speedMult *= MEDIEVAL_BLOCKING_MOVE_MULTIPLIER;
+      if (g.bowCharging) {
+        speedMult *= MEDIEVAL_BOW_CHARGE_CONFIG.chargingMoveSpeedMultiplier;
+      }
       if (g.attackPhase !== 'IDLE') {
         speedMult *=
           g.attackKind === 'SPECIAL'
@@ -1048,6 +1247,7 @@ export class MedievalMatchEngine {
       mag > 0.15 ? Math.atan2(moveY, moveX) : normalizeAngleRad(aimAngle + Math.PI);
 
     g.blocking = false;
+    this.cancelBowCharge(g);
     g.attackPhase = 'IDLE';
     g.attackPhaseRemainingMs = 0;
     g.guardStamina = Math.max(0, g.guardStamina - MEDIEVAL_DODGE_STAMINA_COST);
@@ -1166,6 +1366,10 @@ export class MedievalMatchEngine {
     g.knockbackVx += Math.cos(aimAngle) * move.lungeForce * lungeScale;
     g.knockbackVy += Math.sin(aimAngle) * move.lungeForce * lungeScale;
 
+    const isRangedNormal =
+      getMedievalWeaponSpec(g.weaponId).attackStyle === 'RANGED' &&
+      requestedKind === 'NORMAL';
+
     this.onCombatEvent?.({
       type: 'ATTACK_SWING',
       x: g.x,
@@ -1174,6 +1378,7 @@ export class MedievalMatchEngine {
       attackerSessionId: g.sessionId,
       weaponId: g.weaponId,
       attackKind: requestedKind,
+      chargeTier: isRangedNormal ? g.pendingShotChargeTier : undefined,
       comboStep: requestedKind === 'NORMAL' ? comboStep : 0,
       attackId: g.currentAttackId,
     });
@@ -1255,6 +1460,17 @@ export class MedievalMatchEngine {
     }
   }
 
+  private nextShotJitterUnit(g: MedievalGladiatorState): number {
+    // PRNG determinista por gladiador (sin Math.random) para ligera dispersión en cargas rápidas
+    let x = g.shotJitterSeed >>> 0;
+    if (x === 0) x = 0x6d2b79f5;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    g.shotJitterSeed = x >>> 0;
+    return ((g.shotJitterSeed & 0x7fffffff) / 0x7fffffff) * 2 - 1;
+  }
+
   private spawnRangedProjectiles(
     attacker: MedievalGladiatorState,
     move: MedievalWeaponMoveSpec
@@ -1265,38 +1481,84 @@ export class MedievalMatchEngine {
     attacker.rangedPulseSpawnedIndex = attacker.attackPulseIndex;
 
     const count = Math.max(1, move.projectileCount ?? 1);
-    const speed = Math.max(260, move.projectileSpeedPxPerSec ?? 760);
     const spreadRad = ((move.projectileSpreadDeg ?? 0) * Math.PI) / 180;
     const radius = Math.max(5, move.projectileRadiusPx ?? 8);
-    const maxRange = Math.max(180, attacker.derived.reachPx + move.reachBonusPx);
     const spawnOffsetPx = 14;
+
+    let speed = Math.max(260, move.projectileSpeedPxPerSec ?? 760);
+    let maxRange = Math.max(180, attacker.derived.reachPx + move.reachBonusPx);
+    let damageMultiplier = move.damageMultiplier;
+    let guardDamageMultiplier = move.guardDamageMultiplier;
+    let knockbackMultiplier = move.knockbackMultiplier;
+    let staggerMs = move.staggerMs;
+    let chargeTier: MedievalBowChargeTier =
+      attacker.attackKind === 'HEAVY' ? 'FULL' : 'MEDIUM';
+    let spreadJitterRad = 0;
+
+    if (attacker.attackKind === 'NORMAL') {
+      const charged = computeBowNormalChargeShot(
+        attacker.pendingShotChargeMs,
+        attacker.derived.reachPx
+      );
+      speed = charged.speedPxPerSec;
+      maxRange = charged.reachPx;
+      damageMultiplier = charged.damageMultiplier;
+      guardDamageMultiplier = charged.guardDamageMultiplier;
+      knockbackMultiplier = charged.knockbackMultiplier;
+      staggerMs = charged.staggerMs;
+      chargeTier = charged.tier;
+      spreadJitterRad = charged.spreadJitterRad;
+      // Limpiar carga pendiente tras emitir la flecha para evitar reutilización
+      attacker.pendingShotChargeMs = 0;
+      attacker.pendingShotChargeTier = 'QUICK';
+    }
+
+    const maxPierceTargets = Math.max(1, move.maxPierceTargets ?? 1);
+    const shieldPierceDamageRatio = Math.max(
+      0,
+      Math.min(0.65, move.shieldPierceDamageRatio ?? 0)
+    );
 
     for (let i = 0; i < count; i += 1) {
       const angleOffset =
         count === 1 ? 0 : (i / (count - 1) - 0.5) * spreadRad;
-      const shotAngle = normalizeAngleRad(attacker.attackAngle + angleOffset);
+      const jitterOffset =
+        spreadJitterRad > 0
+          ? this.nextShotJitterUnit(attacker) * spreadJitterRad
+          : 0;
+      const shotAngle = normalizeAngleRad(
+        attacker.attackAngle + angleOffset + jitterOffset
+      );
       const cosA = Math.cos(shotAngle);
       const sinA = Math.sin(shotAngle);
       const id = this.nextProjectileId++;
+      const spawnX = attacker.x + cosA * spawnOffsetPx;
+      const spawnY = attacker.y + sinA * spawnOffsetPx;
 
       this.projectiles.set(id, {
         id,
         ownerSessionId: attacker.sessionId,
         weaponId: attacker.weaponId,
         attackKind: attacker.attackKind,
+        chargeTier,
         comboStep: attacker.comboStep,
         attackId: attacker.currentAttackId,
-        x: attacker.x + cosA * spawnOffsetPx,
-        y: attacker.y + sinA * spawnOffsetPx,
+        originX: spawnX,
+        originY: spawnY,
+        x: spawnX,
+        y: spawnY,
         vx: cosA * speed,
         vy: sinA * speed,
         angle: shotAngle,
         radius,
         remainingRangePx: maxRange,
-        damageMultiplier: move.damageMultiplier,
-        guardDamageMultiplier: move.guardDamageMultiplier,
-        knockbackMultiplier: move.knockbackMultiplier,
-        staggerMs: move.staggerMs,
+        damageMultiplier,
+        guardDamageMultiplier,
+        knockbackMultiplier,
+        staggerMs,
+        maxPierceTargets,
+        piercedSessionIds: new Set<string>(),
+        shieldPierceDamageRatio,
       });
     }
   }
@@ -1314,7 +1576,7 @@ export class MedievalMatchEngine {
       const nextY = prevY + p.vy * dtSec;
       const stepDist = Math.hypot(nextX - prevX, nextY - prevY);
 
-      // 1. Comprobar colisión barrida contra pilares del coliseo
+      // 1. Comprobar colisión barrida contra pilares del coliseo (SIEMPRE detienen incluso flechas perforantes)
       let earliestPillarT: number | null = null;
       for (const obs of MEDIEVAL_ARENA_OBSTACLES) {
         const hitT = segmentCircleHitT(
@@ -1331,14 +1593,14 @@ export class MedievalMatchEngine {
         }
       }
 
-      // 2. Comprobar colisión barrida contra gladiadores vivos
-      let earliestTargetT: number | null = null;
-      let hitTarget: MedievalGladiatorState | null = null;
+      // 2. Comprobar colisión barrida contra gladiadores vivos (omitiendo los ya atravesados)
+      const hitCandidates: Array<{ target: MedievalGladiatorState; t: number }> = [];
       this.gladiators.forEach((target) => {
         if (target.sessionId === p.ownerSessionId) return;
         if (!target.alive) return;
         if (target.spawnProtectionRemainingMs > 0) return;
         if (target.dodgeInvulnRemainingMs > 0) return; // Esquiva atraviesa flechas
+        if (p.piercedSessionIds.has(target.sessionId)) return;
 
         const hitT = segmentCircleHitT(
           prevX,
@@ -1349,25 +1611,42 @@ export class MedievalMatchEngine {
           target.y,
           MEDIEVAL_GLADIATOR_RADIUS + p.radius
         );
-        if (hitT !== null && (earliestTargetT === null || hitT < earliestTargetT)) {
-          earliestTargetT = hitT;
-          hitTarget = target;
+        if (hitT !== null && (earliestPillarT === null || hitT <= earliestPillarT)) {
+          hitCandidates.push({ target, t: hitT });
         }
       });
 
-      // Impacto confirmado sobre un gladiador antes de cualquier pilar
-      if (
-        hitTarget !== null &&
-        earliestTargetT !== null &&
-        (earliestPillarT === null || earliestTargetT <= earliestPillarT)
-      ) {
-        const hitX = prevX + (nextX - prevX) * earliestTargetT;
-        const hitY = prevY + (nextY - prevY) * earliestTargetT;
-        this.projectiles.delete(id);
+      hitCandidates.sort((a, b) => a.t - b.t);
 
-        const attacker = this.gladiators.get(p.ownerSessionId);
+      // Procesar impactos ordenados a lo largo de la trayectoria (soporta perforación acotada)
+      let destroyedOnHit = false;
+      const attacker = this.gladiators.get(p.ownerSessionId);
+      for (const cand of hitCandidates) {
+        if (this.phase !== 'IN_GAME' || this.roundEndingLocked) {
+          destroyedOnHit = true;
+          break;
+        }
+        const hitX = prevX + (nextX - prevX) * cand.t;
+        const hitY = prevY + (nextY - prevY) * cand.t;
+        p.piercedSessionIds.add(cand.target.sessionId);
+
+        let effectiveDamageMult = p.damageMultiplier;
+        if (p.attackKind === 'SPECIAL') {
+          const volleyKey = `${p.attackId}:${cand.target.sessionId}`;
+          const prevHits = this.volleyHitsByAttackAndTarget.get(volleyKey) ?? 0;
+          this.volleyHitsByAttackAndTarget.set(volleyKey, prevHits + 1);
+          const volleyMults = MEDIEVAL_BOW_CHARGE_CONFIG.volleyMultiHitMultipliers;
+          const volleyScale =
+            volleyMults[Math.min(volleyMults.length - 1, prevHits)] ?? 0.5;
+          effectiveDamageMult *= volleyScale;
+        }
+
+        const travelDistPx = Math.hypot(hitX - p.originX, hitY - p.originY);
+        const didPierceTarget = p.maxPierceTargets > 1;
+        let blockedAndHeld = false;
+
         if (attacker) {
-          this.applyConfirmedHit(attacker, hitTarget, {
+          const hitOutcome = this.applyConfirmedHit(attacker, cand.target, {
             hitX,
             hitY,
             impactAngle: p.angle,
@@ -1376,18 +1655,33 @@ export class MedievalMatchEngine {
             pushDirX: Math.cos(p.angle),
             pushDirY: Math.sin(p.angle),
             attackKind: p.attackKind,
+            chargeTier: p.chargeTier,
+            pierced: didPierceTarget,
             comboStep: p.comboStep,
             attackId: p.attackId,
-            damageMultiplier: p.damageMultiplier,
+            damageMultiplier: effectiveDamageMult,
             guardDamageMultiplier: p.guardDamageMultiplier,
             knockbackMultiplier: p.knockbackMultiplier,
             staggerMs: p.staggerMs,
+            travelDistPx,
+            shieldPierceDamageRatio: p.shieldPierceDamageRatio,
           });
+          blockedAndHeld = hitOutcome.blocked && !hitOutcome.guardBroken;
         }
+
+        // Un escudo que resistió detiene el proyectil; si alcanzó el límite de perforación también se destruye
+        if (blockedAndHeld || p.piercedSessionIds.size >= p.maxPierceTargets) {
+          this.projectiles.delete(id);
+          destroyedOnHit = true;
+          break;
+        }
+      }
+
+      if (destroyedOnHit || !this.projectiles.has(id)) {
         continue;
       }
 
-      // Impacto contra un pilar del coliseo
+      // Impacto contra un pilar del coliseo (incluyendo si la flecha perforó un objetivo delante del pilar)
       if (earliestPillarT !== null) {
         const hitX = prevX + (nextX - prevX) * earliestPillarT;
         const hitY = prevY + (nextY - prevY) * earliestPillarT;
@@ -1400,6 +1694,7 @@ export class MedievalMatchEngine {
           attackerSessionId: p.ownerSessionId,
           weaponId: p.weaponId,
           attackKind: p.attackKind,
+          chargeTier: p.chargeTier,
           attackId: p.attackId,
         });
         continue;
@@ -1423,6 +1718,7 @@ export class MedievalMatchEngine {
           attackerSessionId: p.ownerSessionId,
           weaponId: p.weaponId,
           attackKind: p.attackKind,
+          chargeTier: p.chargeTier,
           attackId: p.attackId,
         });
         continue;
@@ -1498,6 +1794,7 @@ export class MedievalMatchEngine {
         damageMultiplier: move.damageMultiplier,
         guardDamageMultiplier: move.guardDamageMultiplier,
         knockbackMultiplier: move.knockbackMultiplier,
+        recoilForce: move.recoilForce,
         staggerMs: move.staggerMs,
       });
     });
@@ -1515,16 +1812,21 @@ export class MedievalMatchEngine {
       readonly pushDirX: number;
       readonly pushDirY: number;
       readonly attackKind: MedievalAttackKind;
+      readonly chargeTier?: MedievalBowChargeTier;
+      readonly pierced?: boolean;
       readonly comboStep: number;
       readonly attackId: number;
       readonly damageMultiplier: number;
       readonly guardDamageMultiplier: number;
       readonly knockbackMultiplier: number;
+      readonly recoilForce?: number;
       readonly staggerMs: number;
+      readonly travelDistPx?: number;
+      readonly shieldPierceDamageRatio?: number;
     }
-  ): void {
+  ): { readonly blocked: boolean; readonly guardBroken: boolean } {
     if (this.phase !== 'IN_GAME' || this.roundEndingLocked || !target.alive) {
-      return;
+      return { blocked: false, guardBroken: false };
     }
 
     const weapon = getMedievalWeaponSpec(attacker.weaponId);
@@ -1545,17 +1847,27 @@ export class MedievalMatchEngine {
     // Daño base con nivel de arma + atributo ATAQUE + multiplicador de ataque/combo/especial
     const comboMult =
       hit.attackKind === 'NORMAL'
-        ? MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS[
-            Math.max(0, Math.min(2, hit.comboStep - 1))
-          ]
+        ? weapon.attackStyle === 'RANGED'
+          ? 1.0
+          : MEDIEVAL_COMBO_DAMAGE_MULTIPLIERS[
+              Math.max(0, Math.min(2, hit.comboStep - 1))
+            ]
         : 1.0;
     const specialMult =
       hit.attackKind === 'SPECIAL' ? attacker.derived.specialPowerMultiplier : 1.0;
+    // Penalización de arco a quemarropa (<105 px): fuerte a distancia, vulnerable de cerca
+    const closeRangeMult =
+      weapon.attackStyle === 'RANGED' &&
+      hit.travelDistPx !== undefined &&
+      hit.travelDistPx < MEDIEVAL_BOW_CHARGE_CONFIG.closeRangePenaltyDistPx
+        ? MEDIEVAL_BOW_CHARGE_CONFIG.closeRangeDamageMultiplier
+        : 1.0;
     const rawDamage =
       attacker.derived.damagePerHit *
       hit.damageMultiplier *
       comboMult *
-      specialMult;
+      specialMult *
+      closeRangeMult;
     const afterPassiveDefense =
       rawDamage * (1 - target.derived.defenseReduction);
 
@@ -1564,12 +1876,17 @@ export class MedievalMatchEngine {
     );
 
     let finalDamage: number;
+    let guardBroken = false;
     if (isFrontalBlock) {
+      const blockBleedRatio =
+        hit.shieldPierceDamageRatio && hit.shieldPierceDamageRatio > 0
+          ? hit.shieldPierceDamageRatio
+          : weapon.attackStyle === 'RANGED'
+            ? MEDIEVAL_BOW_CHARGE_CONFIG.normalArrowShieldDamageRatio
+            : 1 - MEDIEVAL_GUARD_BLOCK_DAMAGE_REDUCTION;
       finalDamage = Math.max(
         1,
-        Math.round(
-          afterPassiveDefense * (1 - MEDIEVAL_GUARD_BLOCK_DAMAGE_REDUCTION)
-        )
+        Math.round(afterPassiveDefense * blockBleedRatio)
       );
       target.guardStamina = Math.max(
         0,
@@ -1579,6 +1896,7 @@ export class MedievalMatchEngine {
       target.blocksLanded += 1;
 
       if (target.guardStamina <= 0) {
+        guardBroken = true;
         target.blocking = false;
         target.guardBrokenRemainingMs = MEDIEVAL_GUARD_BREAK_STUN_MS;
         this.onCombatEvent?.({
@@ -1601,6 +1919,31 @@ export class MedievalMatchEngine {
           staggerMs
         );
       }
+
+      // Penalización por impacto mientras el arquero está tensando el arco:
+      // cancela la carga, aplica breve aturdimiento y enfriamiento de recuperación.
+      if (target.bowCharging) {
+        this.cancelBowCharge(target);
+        const targetTrack = this.inputs.get(target.sessionId);
+        if (targetTrack) targetTrack.chargingBow = false;
+        target.staggerRemainingMs = Math.max(
+          target.staggerRemainingMs,
+          MEDIEVAL_BOW_CHARGE_CONFIG.interruptStaggerMs
+        );
+        target.attackCooldownRemainingMs = Math.max(
+          target.attackCooldownRemainingMs,
+          MEDIEVAL_BOW_CHARGE_CONFIG.interruptCooldownMs
+        );
+        this.onCombatEvent?.({
+          type: 'BOW_CHARGE_INTERRUPTED',
+          x: target.x,
+          y: target.y,
+          attackerSessionId: attacker.sessionId,
+          targetSessionId: target.sessionId,
+          weaponId: target.weaponId,
+          attackId: hit.attackId,
+        });
+      }
     }
 
     target.hp = Math.max(0, target.hp - finalDamage);
@@ -1613,10 +1956,18 @@ export class MedievalMatchEngine {
       attacker.combosCompleted += 1;
     }
 
-    // Empuje reducido si se bloqueó con escudo
-    const kbMult = (isFrontalBlock ? 0.5 : 1.0) * hit.knockbackMultiplier;
+    // Empuje hacia atrás al objetivo (los ataques fuertes conservan mayor retroceso incluso contra escudo)
+    const blockKbFactor = hit.attackKind === 'HEAVY' ? 0.65 : 0.5;
+    const kbMult = (isFrontalBlock ? blockKbFactor : 1.0) * hit.knockbackMultiplier;
     target.knockbackVx += hit.pushDirX * weapon.knockbackSpeed * kbMult;
     target.knockbackVy += hit.pushDirY * weapon.knockbackSpeed * kbMult;
+
+    // Retroceso físico del atacante al conectar un ataque fuerte cuerpo a cuerpo
+    if (hit.recoilForce && hit.recoilForce > 0 && attacker.alive) {
+      const recoilMult = isFrontalBlock ? 1.2 : 1.0;
+      attacker.knockbackVx -= hit.pushDirX * hit.recoilForce * recoilMult;
+      attacker.knockbackVy -= hit.pushDirY * hit.recoilForce * recoilMult;
+    }
 
     this.onCombatEvent?.({
       type: isFrontalBlock ? 'HIT_BLOCKED' : 'HIT_LANDED',
@@ -1627,6 +1978,8 @@ export class MedievalMatchEngine {
       targetSessionId: target.sessionId,
       weaponId: attacker.weaponId,
       attackKind: hit.attackKind,
+      chargeTier: hit.chargeTier,
+      pierced: hit.pierced,
       comboStep: hit.comboStep,
       damage: finalDamage,
       blocked: isFrontalBlock,
@@ -1644,6 +1997,8 @@ export class MedievalMatchEngine {
         this.handleRoundElimination(attacker, target);
       }
     }
+
+    return { blocked: isFrontalBlock, guardBroken };
   }
 
   /**
@@ -1660,6 +2015,7 @@ export class MedievalMatchEngine {
     }
     this.roundEndingLocked = true;
     this.projectiles.clear();
+    this.volleyHitsByAttackAndTarget.clear();
 
     target.alive = false;
     target.knockedOut = true;
@@ -1670,6 +2026,7 @@ export class MedievalMatchEngine {
     target.knockbackVx = 0;
     target.knockbackVy = 0;
     target.blocking = false;
+    this.cancelBowCharge(target);
     target.attackPhase = 'IDLE';
     target.attackPhaseRemainingMs = 0;
     target.deaths += 1;
@@ -1682,6 +2039,7 @@ export class MedievalMatchEngine {
     attacker.knockbackVx = 0;
     attacker.knockbackVy = 0;
     attacker.blocking = false;
+    this.cancelBowCharge(attacker);
     attacker.attackPhase = 'IDLE';
     attacker.attackPhaseRemainingMs = 0;
 
@@ -1765,10 +2123,12 @@ export class MedievalMatchEngine {
     this.phase = 'FINISHED';
     this.roundCelebrationRemainingMs = 0;
     this.projectiles.clear();
+    this.volleyHitsByAttackAndTarget.clear();
     this.gladiators.forEach((g) => {
       g.vx = 0;
       g.vy = 0;
       g.blocking = false;
+      this.cancelBowCharge(g);
       g.attackPhase = 'IDLE';
       g.celebrating = false;
     });

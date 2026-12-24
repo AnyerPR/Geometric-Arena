@@ -27,6 +27,8 @@ import {
   MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_WEAPONS_CATALOG,
+  getBowChargeRatio,
+  getBowChargeTierFromMs,
   getMedievalWeaponSpec,
   type MedievalWeaponId,
 } from '../../shared/config/MedievalArenaConfig';
@@ -157,6 +159,16 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
     : 0;
   const dodgeCdSec = localGladiator
     ? localGladiator.dodgeCooldownRemainingMs / 1000
+    : 0;
+  const isBowEquipped = localWeapon?.attackStyle === 'RANGED';
+  const bowCharging = Boolean(isBowEquipped && localGladiator?.bowCharging);
+  const bowChargeMs = bowCharging ? (localGladiator?.bowChargeMs ?? 0) : 0;
+  const bowChargePct = Math.round(getBowChargeRatio(bowChargeMs) * 100);
+  const bowChargeTier = bowCharging
+    ? getBowChargeTierFromMs(bowChargeMs)
+    : 'QUICK';
+  const bowReloadMs = isBowEquipped
+    ? (localGladiator?.attackCooldownRemainingMs ?? 0)
     : 0;
 
   return (
@@ -931,6 +943,71 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   />
                 </div>
               </div>
+
+              {/* Barra compacta de tensión / carga progresiva exclusiva del Arco de Cazador */}
+              {isBowEquipped && (
+                <div data-testid="medieval-bow-charge-hud">
+                  <div className="flex justify-between text-[9px] font-bold">
+                    <span
+                      className={
+                        bowCharging
+                          ? bowChargeTier === 'FULL'
+                            ? 'text-lime-300'
+                            : bowChargeTier === 'MEDIUM'
+                              ? 'text-amber-300'
+                              : 'text-amber-100'
+                          : bowReloadMs > 80
+                            ? 'text-stone-400'
+                            : 'text-emerald-300/90'
+                      }
+                    >
+                      {bowCharging
+                        ? bowChargeTier === 'FULL'
+                          ? '¡CARGA COMPLETA!'
+                          : bowChargeTier === 'MEDIUM'
+                            ? 'CARGA MEDIA'
+                            : 'CARGA RÁPIDA'
+                        : bowReloadMs > 80
+                          ? 'RECARGANDO ARCO'
+                          : 'ARCO LISTO'}
+                    </span>
+                    <span className="font-mono-tabular text-stone-200">
+                      {bowCharging
+                        ? `${bowChargePct}%`
+                        : bowReloadMs > 80
+                          ? `${(bowReloadMs / 1000).toFixed(2)}s`
+                          : '100%'}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-stone-900 overflow-hidden border border-stone-700/70">
+                    <div
+                      className={`h-full transition-all duration-75 ${
+                        bowCharging
+                          ? bowChargeTier === 'FULL'
+                            ? 'bg-gradient-to-r from-lime-400 to-emerald-300'
+                            : bowChargeTier === 'MEDIUM'
+                              ? 'bg-gradient-to-r from-amber-500 to-yellow-300'
+                              : 'bg-amber-200/90'
+                          : bowReloadMs > 80
+                            ? 'bg-stone-500/80'
+                            : 'bg-emerald-500/70'
+                      }`}
+                      style={{
+                        width: `${
+                          bowCharging
+                            ? Math.max(8, bowChargePct)
+                            : bowReloadMs > 80
+                              ? Math.max(
+                                  10,
+                                  Math.min(100, (1 - bowReloadMs / 460) * 100)
+                                )
+                              : 100
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Indicadores definitivos de los 5 controles de combate en PC */}
@@ -941,12 +1018,24 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
               >
                 {/* Ataque Normal — Clic Izquierdo */}
                 <div
-                  className="px-2 py-1 rounded-lg border border-amber-400/60 bg-amber-950/60 text-amber-100 text-[10px] font-mono-tabular flex items-center gap-1"
-                  title={`${localWeapon.moves.NORMAL.name} (Clic Izquierdo)`}
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-mono-tabular flex items-center gap-1 ${
+                    bowCharging
+                      ? bowChargeTier === 'FULL'
+                        ? 'border-lime-300 bg-lime-950/80 text-lime-100 shadow-[0_0_10px_rgba(163,230,53,0.4)]'
+                        : 'border-amber-300 bg-amber-900/75 text-amber-100'
+                      : 'border-amber-400/60 bg-amber-950/60 text-amber-100'
+                  }`}
+                  title={
+                    isBowEquipped
+                      ? `${localWeapon.moves.NORMAL.name} (Mantener Clic Izquierdo para cargar · Soltar para disparar)`
+                      : `${localWeapon.moves.NORMAL.name} (Clic Izquierdo)`
+                  }
                 >
                   <Swords className="w-3 h-3 text-amber-300" />
                   <span className="font-bold">Izq</span>
-                  <span className="text-[9px]">Normal</span>
+                  <span className="text-[9px]">
+                    {isBowEquipped ? 'Tensar' : 'Normal'}
+                  </span>
                 </div>
 
                 {/* Ataque Fuerte — Clic Derecho (Nv.5+) */}
@@ -1042,17 +1131,35 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
             {/* Ayuda compacta de controles definitivos en PC */}
             {!isTouchDevice && (
               <div className="hidden 2xl:flex flex-col text-[10px] text-stone-300 border-l border-amber-500/25 pl-2.5 leading-snug">
-                <span>
-                  <strong className="text-amber-300">WASD/Flechas</strong> Mover ·{' '}
-                  <strong className="text-cyan-300">Mouse</strong> Apuntar ·{' '}
-                  <strong className="text-amber-300">Clic Izq</strong> Normal
-                </span>
-                <span>
-                  <strong className="text-orange-300">Clic Der</strong> Fuerte ·{' '}
-                  <strong className="text-sky-300">E</strong> Especial ·{' '}
-                  <strong className="text-amber-300">Shift</strong> Escudo ·{' '}
-                  <strong className="text-emerald-300">Espacio</strong> Esquiva
-                </span>
+                {isBowEquipped ? (
+                  <>
+                    <span>
+                      <strong className="text-amber-300">WASD/Flechas</strong> Mover ·{' '}
+                      <strong className="text-cyan-300">Mouse</strong> Apuntar ·{' '}
+                      <strong className="text-lime-300">Mantener Izq</strong> Tensar/Soltar
+                    </span>
+                    <span>
+                      <strong className="text-orange-300">Clic Der</strong> Perforante ·{' '}
+                      <strong className="text-sky-300">E</strong> Salva x3 ·{' '}
+                      <strong className="text-amber-300">Shift</strong> Escudo ·{' '}
+                      <strong className="text-emerald-300">Espacio</strong> Esquiva
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      <strong className="text-amber-300">WASD/Flechas</strong> Mover ·{' '}
+                      <strong className="text-cyan-300">Mouse</strong> Apuntar ·{' '}
+                      <strong className="text-amber-300">Clic Izq</strong> Normal
+                    </span>
+                    <span>
+                      <strong className="text-orange-300">Clic Der</strong> Fuerte ·{' '}
+                      <strong className="text-sky-300">E</strong> Especial ·{' '}
+                      <strong className="text-amber-300">Shift</strong> Escudo ·{' '}
+                      <strong className="text-emerald-300">Espacio</strong> Esquiva
+                    </span>
+                  </>
+                )}
               </div>
             )}
           </div>

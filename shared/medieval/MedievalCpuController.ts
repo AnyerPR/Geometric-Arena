@@ -14,6 +14,7 @@
 
 import {
   MEDIEVAL_ARENA_OBSTACLES,
+  MEDIEVAL_BOW_CHARGE_CONFIG,
   MEDIEVAL_COLISEUM_CENTER_X,
   MEDIEVAL_COLISEUM_CENTER_Y,
   MEDIEVAL_COMBAT_RX,
@@ -48,6 +49,8 @@ export interface MedievalCpuTelemetry {
   readonly heavyAttacksTriggered: number;
   readonly specialAttacksTriggered: number;
   readonly normalAttacksTriggered: number;
+  readonly bowChargedShotsTriggered: number;
+  readonly bowChargesCanceled: number;
 }
 
 export class MedievalCpuController {
@@ -67,6 +70,7 @@ export class MedievalCpuController {
   private stuckCheckTimerMs = 0;
   private unstuckTimerMs = 0;
   private unstuckAngle = 0;
+  private cpuBowTargetChargeMs = 0;
 
   private lastMoveX = 0;
   private lastMoveY = 0;
@@ -80,6 +84,8 @@ export class MedievalCpuController {
   private heavyAttacksTriggered = 0;
   private specialAttacksTriggered = 0;
   private normalAttacksTriggered = 0;
+  private bowChargedShotsTriggered = 0;
+  private bowChargesCanceled = 0;
 
   constructor(options: MedievalCpuOptions) {
     this.sessionId = options.sessionId;
@@ -102,6 +108,8 @@ export class MedievalCpuController {
       heavyAttacksTriggered: this.heavyAttacksTriggered,
       specialAttacksTriggered: this.specialAttacksTriggered,
       normalAttacksTriggered: this.normalAttacksTriggered,
+      bowChargedShotsTriggered: this.bowChargedShotsTriggered,
+      bowChargesCanceled: this.bowChargesCanceled,
     };
   }
 
@@ -129,6 +137,7 @@ export class MedievalCpuController {
 
     if (engine.phase !== 'IN_GAME' || !self.alive || !opponent) {
       this.holdBlockRemainingMs = 0;
+      this.cpuBowTargetChargeMs = 0;
       engine.setParticipantInput(this.sessionId, {
         seq: this.seq++,
         moveX: 0,
@@ -136,6 +145,7 @@ export class MedievalCpuController {
         aimAngle: self.aimAngle,
         blocking: false,
         attacking: false,
+        chargingBow: false,
       });
       return;
     }
@@ -224,6 +234,10 @@ export class MedievalCpuController {
       this.reactionsTaken += 1;
 
       const myWeapon = getMedievalWeaponSpec(self.weaponId);
+      const isRangedWeapon = myWeapon.attackStyle === 'RANGED';
+      const hasClearShot =
+        !isRangedWeapon || hasMedievalLineOfSight(self.x, self.y, opp.x, opp.y, 6);
+
       const myNormalReach = self.derived.reachPx + MEDIEVAL_GLADIATOR_RADIUS;
       const myHeavyReach =
         myNormalReach + myWeapon.moves.HEAVY.reachBonusPx;
@@ -274,9 +288,41 @@ export class MedievalCpuController {
             : dist <= oppThreatRange)) ||
         incomingProjectileThreat;
 
+      // Si el arquero CPU está cargando y el rival ataca o cierra distancia peligrosamente,
+      // deja de cargar (o libera rápido) para poder esquivar o cubrirse.
+      if (isRangedWeapon && self.bowCharging) {
+        const pressuredUpClose = dist < 135 && oppWeapon.attackStyle !== 'RANGED';
+        if (inDanger || pressuredUpClose || !hasClearShot) {
+          if (
+            hasClearShot &&
+            self.bowChargeMs >= MEDIEVAL_BOW_CHARGE_CONFIG.quickMaxMs &&
+            !inDanger
+          ) {
+            engine.requestAttack(this.sessionId, {
+              seq: this.seq++,
+              aimAngle: this.lastAimAngle,
+              kind: 'NORMAL',
+              chargeAction: 'RELEASE',
+            });
+            this.bowChargedShotsTriggered += 1;
+            this.normalAttacksTriggered += 1;
+          } else {
+            engine.requestAttack(this.sessionId, {
+              seq: this.seq++,
+              aimAngle: this.lastAimAngle,
+              kind: 'NORMAL',
+              chargeAction: 'CANCEL',
+            });
+            this.bowChargesCanceled += 1;
+          }
+          this.cpuBowTargetChargeMs = 0;
+        }
+      }
+
       if (
         inDanger &&
         self.attackPhase === 'IDLE' &&
+        !self.bowCharging &&
         self.guardBrokenRemainingMs <= 0
       ) {
         const oppIsHeavyOrSpecial =
@@ -303,15 +349,12 @@ export class MedievalCpuController {
         }
       }
 
-      const isRangedWeapon = myWeapon.attackStyle === 'RANGED';
-      const hasClearShot =
-        !isRangedWeapon || hasMedievalLineOfSight(self.x, self.y, opp.x, opp.y, 6);
-
-      // 2. Oportunidad ofensiva si no está bloqueando ni esquivando
+      // 2. Oportunidad ofensiva si no está bloqueando, cargando ni esquivando
       if (
         !triggerDodge &&
         this.holdBlockRemainingMs <= 0 &&
         self.attackPhase === 'IDLE' &&
+        !self.bowCharging &&
         self.attackCooldownRemainingMs <= 0 &&
         self.guardBrokenRemainingMs <= 0 &&
         hasClearShot
@@ -345,21 +388,51 @@ export class MedievalCpuController {
           triggerAttackKind = 'SPECIAL';
           this.specialAttacksTriggered += 1;
         } else if (
-          // Ataque fuerte contra rival cubriéndose (rompe-guardias) o castigando recuperación
+          // Ataque fuerte contra rival cubriéndose (Disparo Perforante / rompe-guardias) o castigando recuperación
           canUseHeavy &&
           dist <= myHeavyReach + 8 &&
           (opp.blocking || oppRecoveringOrBroken || this.nextRand() < spec.heavyUseChance) &&
-          this.nextRand() < spec.heavyUseChance + (opp.blocking ? 0.35 : 0) + punishBonus
+          this.nextRand() < spec.heavyUseChance + (opp.blocking ? 0.38 : 0) + punishBonus
         ) {
           triggerAttackKind = 'HEAVY';
           this.heavyAttacksTriggered += 1;
-        } else if (dist <= myNormalReach + 6) {
-          // Ataque normal y continuación de combo
-          const continueChance =
-            self.comboStep > 0 ? spec.comboContinueChance : 0.65 + punishBonus;
-          if (this.nextRand() < continueChance) {
-            triggerAttackKind = 'NORMAL';
-            this.normalAttacksTriggered += 1;
+        } else if (dist <= myNormalReach + 35) {
+          if (isRangedWeapon) {
+            // Arco de Cazador: iniciar carga progresiva según dificultad y distancia al objetivo
+            const wantChargeStart =
+              this.nextRand() < (this.difficulty === 'EASY' ? 0.65 : 0.86);
+            if (wantChargeStart) {
+              if (this.difficulty === 'EASY') {
+                this.cpuBowTargetChargeMs = 120 + this.nextRand() * 340;
+              } else if (this.difficulty === 'NORMAL') {
+                this.cpuBowTargetChargeMs =
+                  dist > 260
+                    ? 520 + this.nextRand() * 290
+                    : 280 + this.nextRand() * 340;
+              } else {
+                // HARD: carga completa en distancia segura, carga media/rápida si el rival está cerca o a poca vida
+                this.cpuBowTargetChargeMs =
+                  opp.hp <= 28
+                    ? 140
+                    : dist > 235
+                      ? MEDIEVAL_BOW_CHARGE_CONFIG.fullChargeMs + 20
+                      : 420 + this.nextRand() * 260;
+              }
+              engine.requestAttack(this.sessionId, {
+                seq: this.seq++,
+                aimAngle: this.lastAimAngle,
+                kind: 'NORMAL',
+                chargeAction: 'START',
+              });
+            }
+          } else if (dist <= myNormalReach + 6) {
+            // Ataque normal cuerpo a cuerpo y continuación de combo
+            const continueChance =
+              self.comboStep > 0 ? spec.comboContinueChance : 0.65 + punishBonus;
+            if (this.nextRand() < continueChance) {
+              triggerAttackKind = 'NORMAL';
+              this.normalAttacksTriggered += 1;
+            }
           }
         }
       }
@@ -449,13 +522,41 @@ export class MedievalCpuController {
         this.holdBlockRemainingMs > 0 && self.guardBrokenRemainingMs <= 0;
     }
 
+    // Evaluación continua de liberación de arco cargado (en cada tick para precisión exacta)
+    if (self.bowCharging) {
+      const targetMs =
+        this.cpuBowTargetChargeMs > 0
+          ? this.cpuBowTargetChargeMs
+          : MEDIEVAL_BOW_CHARGE_CONFIG.quickMaxMs;
+      const shouldRelease =
+        self.bowChargeMs >= targetMs ||
+        self.guardStamina < 16 ||
+        self.bowChargeMs >= MEDIEVAL_BOW_CHARGE_CONFIG.fullChargeMs + 160;
+      if (shouldRelease) {
+        const releaseAngle = normalizeAngleRad(
+          exactAngleToOpp + (this.nextRand() * 2 - 1) * spec.aimJitterRad * 0.5
+        );
+        this.lastAimAngle = releaseAngle;
+        engine.requestAttack(this.sessionId, {
+          seq: this.seq++,
+          aimAngle: releaseAngle,
+          kind: 'NORMAL',
+          chargeAction: 'RELEASE',
+        });
+        this.bowChargedShotsTriggered += 1;
+        this.normalAttacksTriggered += 1;
+        this.cpuBowTargetChargeMs = 0;
+      }
+    }
+
     const input: MedievalClientInputMessage = {
       seq: this.seq++,
       moveX: this.lastMoveX,
       moveY: this.lastMoveY,
-      aimAngle: this.lastAimAngle,
-      blocking: this.lastBlocking && this.holdBlockRemainingMs > 0,
+      aimAngle: self.bowCharging ? exactAngleToOpp : this.lastAimAngle,
+      blocking: !self.bowCharging && this.lastBlocking && this.holdBlockRemainingMs > 0,
       attacking: triggerAttackKind !== null,
+      chargingBow: self.bowCharging,
       attackKind: triggerAttackKind ?? 'NORMAL',
       dodge: triggerDodge,
     };

@@ -5,8 +5,13 @@ import {
   type GladiatorColorId,
 } from '../../../shared/config/MedievalArenaConfig';
 import {
+  BUFF_UP_VFX_SPEC,
+  PARRY_HOLY_VFX_SPEC,
+  PUNCH_SWOOSH_VFX_SPEC,
+  SHIELD_HIT_VFX_SPEC,
   ensureSpaceVfxAnimations,
   preloadSpaceVfxAndMeteorAssets,
+  type FrameSequenceAssetSpec,
 } from './SpaceVfxAndMeteorAssets';
 import { resolvePublicAssetUrl } from './UiAssetsConfig';
 
@@ -80,6 +85,326 @@ export const MEDIEVAL_AUDIO_ASSETS = {
   combatStartHorn: 'assets/aistudio/sound_inicio_de_combate_48f20230.mp3',
 } as const;
 
+// ============================================================================
+// INVENTARIO VERIFICADO DE VFX DE COMBATE MEDIEVAL (49 FRAMES `rogue_skill*`)
+// Todos inspeccionados: PNG RGBA individuales con transparencia alfa real.
+// Ordenados estrictamente por número de frame (1..N).
+// ============================================================================
+
+/**
+ * `rogue_skill1` (9 frames, 128×128 RGBA):
+ * Corte creciente curvo con estela energética y gotas de chispa.
+ * Uso: Slash Effects / Weapon Trails (tintable por arma y espejable en combos).
+ */
+export const ROGUE_CRESCENT_SLASH_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-crescent-slash',
+  frameRate: 28,
+  repeat: 0,
+  frames: [
+    {
+      key: 'med-vfx-rogue-s1-f1',
+      path: 'assets/aistudio/rogue_skill1_frame1_0348fe45.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f2',
+      path: 'assets/aistudio/rogue_skill1_frame2_8a7118d0.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f3',
+      path: 'assets/aistudio/rogue_skill1_frame3_4d6bb67d.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f4',
+      path: 'assets/aistudio/rogue_skill1_frame4_95716a57.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f5',
+      path: 'assets/aistudio/rogue_skill1_frame5_05a6a0da.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f6',
+      path: 'assets/aistudio/rogue_skill1_frame6_74051782.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f7',
+      path: 'assets/aistudio/rogue_skill1_frame7_0e763bb7.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f8',
+      path: 'assets/aistudio/rogue_skill1_frame8_102ab4ed.png',
+    },
+    {
+      key: 'med-vfx-rogue-s1-f9',
+      path: 'assets/aistudio/rogue_skill1_frame9_1a584754.png',
+    },
+  ],
+};
+
+/**
+ * `rogue_skill2` (6 frames, 192×128 RGBA):
+ * Barrido amplio multi-cinta con destello estelar carmesí en el pico (frame 3).
+ * Uso: Heavy Slash / Wide Sweep Effects (Mandoble, Hacha, Alabarda, remate de combos).
+ */
+export const ROGUE_WIDE_SWEEP_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-wide-sweep',
+  frameRate: 22,
+  repeat: 0,
+  frames: [
+    {
+      key: 'med-vfx-rogue-s2-f1',
+      path: 'assets/aistudio/rogue_skill2_frame1_3a5812c3.png',
+    },
+    {
+      key: 'med-vfx-rogue-s2-f2',
+      path: 'assets/aistudio/rogue_skill2_frame2_f0f6cc64.png',
+    },
+    {
+      key: 'med-vfx-rogue-s2-f3',
+      path: 'assets/aistudio/rogue_skill2_frame3_27eda429.png',
+    },
+    {
+      key: 'med-vfx-rogue-s2-f4',
+      path: 'assets/aistudio/rogue_skill2_frame4_93f4e1ab.png',
+    },
+    {
+      key: 'med-vfx-rogue-s2-f5',
+      path: 'assets/aistudio/rogue_skill2_frame5_3bbb7f81.png',
+    },
+    {
+      key: 'med-vfx-rogue-s2-f6',
+      path: 'assets/aistudio/rogue_skill2_frame6_76dd8d68.png',
+    },
+  ],
+};
+
+/**
+ * `rogue_skill3` (9 frames, 128×128 RGBA):
+ * Doble corte cruzado en X veloz seguido de contracorte vertical.
+ * Uso: Daga (corte cruzado / golpe doble / ráfaga), Espada (secuencia especial) e impacto de cortes múltiples.
+ */
+export const ROGUE_CROSS_SLASH_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-cross-slash',
+  frameRate: 30,
+  repeat: 0,
+  frames: [
+    {
+      key: 'med-vfx-rogue-s3-f1',
+      path: 'assets/aistudio/rogue_skill3_frame1_25b642a9.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f2',
+      path: 'assets/aistudio/rogue_skill3_frame2_1501647c.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f3',
+      path: 'assets/aistudio/rogue_skill3_frame3_4fc44b37.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f4',
+      path: 'assets/aistudio/rogue_skill3_frame4_0609af44.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f5',
+      path: 'assets/aistudio/rogue_skill3_frame5_5d9dfa77.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f6',
+      path: 'assets/aistudio/rogue_skill3_frame6_d05dca6f.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f7',
+      path: 'assets/aistudio/rogue_skill3_frame7_61e25cce.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f8',
+      path: 'assets/aistudio/rogue_skill3_frame8_68f5ae46.png',
+    },
+    {
+      key: 'med-vfx-rogue-s3-f9',
+      path: 'assets/aistudio/rogue_skill3_frame9_14c79308.png',
+    },
+  ],
+};
+
+/**
+ * `rogue_skill4` (8 frames, 192×128 RGBA):
+ * Cono direccional de estocada perforante con anillo de onda expansiva y estallido frontal.
+ * Uso: Thrust Effects (Lanza, Alabarda, Daga), Disparo Perforante de Arco y estocadas especiales.
+ */
+export const ROGUE_THRUST_PIERCE_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-thrust-pierce',
+  frameRate: 26,
+  repeat: 0,
+  frames: [
+    {
+      key: 'med-vfx-rogue-s4-f1',
+      path: 'assets/aistudio/rogue_skill4_frame1_de9e4793.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f2',
+      path: 'assets/aistudio/rogue_skill4_frame2_c8aa04e2.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f3',
+      path: 'assets/aistudio/rogue_skill4_frame3_03eb0def.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f4',
+      path: 'assets/aistudio/rogue_skill4_frame4_b191dee5.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f5',
+      path: 'assets/aistudio/rogue_skill4_frame5_c803de61.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f6',
+      path: 'assets/aistudio/rogue_skill4_frame6_4700986b.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f7',
+      path: 'assets/aistudio/rogue_skill4_frame7_dcca5186.png',
+    },
+    {
+      key: 'med-vfx-rogue-s4-f8',
+      path: 'assets/aistudio/rogue_skill4_frame8_72586e64.png',
+    },
+  ],
+};
+
+/**
+ * `rogue_skill5` (17 frames, 192×128 RGBA):
+ * Secuencia completa: carga energética (f1–f7) -> descenso fulminante (f8–f9) -> explosión de impacto (f10–f17).
+ * Uso: Habilidades Especiales de impacto contundente (Maza Sísmica, Hacha Demoledora, Juicio del Coliseo).
+ */
+export const ROGUE_SLAM_IMPACT_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-slam-impact',
+  frameRate: 28,
+  repeat: 0,
+  frames: [
+    {
+      key: 'med-vfx-rogue-s5-f1',
+      path: 'assets/aistudio/rogue_skill5_frame1_46241644.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f2',
+      path: 'assets/aistudio/rogue_skill5_frame2_6d875361.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f3',
+      path: 'assets/aistudio/rogue_skill5_frame3_152d8c72.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f4',
+      path: 'assets/aistudio/rogue_skill5_frame4_b851e464.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f5',
+      path: 'assets/aistudio/rogue_skill5_frame5_fea9fcf5.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f6',
+      path: 'assets/aistudio/rogue_skill5_frame6_4c0a0c9f.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f7',
+      path: 'assets/aistudio/rogue_skill5_frame7_fddc26bf.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f8',
+      path: 'assets/aistudio/rogue_skill5_frame8_35e3a8c4.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f9',
+      path: 'assets/aistudio/rogue_skill5_frame9_2666aa0d.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f10',
+      path: 'assets/aistudio/rogue_skill5_frame10_dcf1b0bd.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f11',
+      path: 'assets/aistudio/rogue_skill5_frame11_3ec8955a.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f12',
+      path: 'assets/aistudio/rogue_skill5_frame12_15e44514.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f13',
+      path: 'assets/aistudio/rogue_skill5_frame13_f8259fb3.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f14',
+      path: 'assets/aistudio/rogue_skill5_frame14_72422927.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f15',
+      path: 'assets/aistudio/rogue_skill5_frame15_cbdd6d51.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f16',
+      path: 'assets/aistudio/rogue_skill5_frame16_b3128e78.png',
+    },
+    {
+      key: 'med-vfx-rogue-s5-f17',
+      path: 'assets/aistudio/rogue_skill5_frame17_880de39f.png',
+    },
+  ],
+};
+
+/**
+ * Sub-secuencia limpia reutilizando frames 1–7 de `rogue_skill5` (carga energética):
+ * Uso: Preparación de ataques fuertes/especiales y tensión completa del Arco de Cazador.
+ */
+export const ROGUE_ENERGY_CHARGE_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-energy-charge',
+  frameRate: 18,
+  repeat: -1,
+  frames: ROGUE_SLAM_IMPACT_VFX_SPEC.frames.slice(0, 7),
+};
+
+/**
+ * Sub-secuencia limpia reutilizando frames 10–17 de `rogue_skill5` (estallido de impacto):
+ * Uso: Impactos confirmados de ataques fuertes/especiales (`HIT_LANDED`).
+ */
+export const ROGUE_HEAVY_HIT_BURST_VFX_SPEC: FrameSequenceAssetSpec = {
+  animKey: 'med-vfx-heavy-hit-burst',
+  frameRate: 30,
+  repeat: 0,
+  frames: ROGUE_SLAM_IMPACT_VFX_SPEC.frames.slice(9, 17),
+};
+
+/** Las 5 secuencias base (49 archivos PNG únicos) provistas para Arena Medieval */
+export const MEDIEVAL_ROGUE_BASE_VFX_SEQUENCES: readonly FrameSequenceAssetSpec[] = [
+  ROGUE_CRESCENT_SLASH_VFX_SPEC,
+  ROGUE_WIDE_SWEEP_VFX_SPEC,
+  ROGUE_CROSS_SLASH_VFX_SPEC,
+  ROGUE_THRUST_PIERCE_VFX_SPEC,
+  ROGUE_SLAM_IMPACT_VFX_SPEC,
+];
+
+/** Todas las animaciones VFX medievales registradas en Phaser (5 base + 2 sub-secuencias) */
+export const MEDIEVAL_ALL_CUSTOM_VFX_SEQUENCES: readonly FrameSequenceAssetSpec[] = [
+  ...MEDIEVAL_ROGUE_BASE_VFX_SEQUENCES,
+  ROGUE_ENERGY_CHARGE_VFX_SPEC,
+  ROGUE_HEAVY_HIT_BURST_VFX_SPEC,
+];
+
+/** Inventario completo de secuencias VFX disponibles en Arena Medieval (nuevas + existentes verificadas) */
+export const MEDIEVAL_VERIFIED_VFX_CATALOG = {
+  crescentSlash: ROGUE_CRESCENT_SLASH_VFX_SPEC,
+  wideSweep: ROGUE_WIDE_SWEEP_VFX_SPEC,
+  crossSlash: ROGUE_CROSS_SLASH_VFX_SPEC,
+  thrustPierce: ROGUE_THRUST_PIERCE_VFX_SPEC,
+  slamImpact: ROGUE_SLAM_IMPACT_VFX_SPEC,
+  energyCharge: ROGUE_ENERGY_CHARGE_VFX_SPEC,
+  heavyHitBurst: ROGUE_HEAVY_HIT_BURST_VFX_SPEC,
+  punchSwoosh: PUNCH_SWOOSH_VFX_SPEC,
+  shieldHit: SHIELD_HIT_VFX_SPEC,
+  parryHoly: PARRY_HOLY_VFX_SPEC,
+  buffUp: BUFF_UP_VFX_SPEC,
+} as const;
+
 export function getGladiatorBodyTextureKey(colorId: GladiatorColorId): string {
   return `med-glad-body-${colorId.toLowerCase()}`;
 }
@@ -101,8 +426,17 @@ export function getMedievalAudioKey(
 }
 
 export function preloadMedievalArenaAssets(scene: Phaser.Scene): void {
-  // Reutilizar secuencias VFX existentes (swoosh, shield_hit, parry_holy, buff_up)
+  // Reutilizar secuencias VFX existentes verificadas (swoosh, shield_hit, parry_holy, buff_up)
   preloadSpaceVfxAndMeteorAssets(scene);
+
+  // Precargar los 49 frames verificados de `rogue_skill1..5` (sin duplicar texturas)
+  for (const seq of MEDIEVAL_ROGUE_BASE_VFX_SEQUENCES) {
+    for (const frame of seq.frames) {
+      if (!scene.textures.exists(frame.key)) {
+        scene.load.image(frame.key, resolvePublicAssetUrl(frame.path));
+      }
+    }
+  }
 
   // Entorno y utilería del Coliseo
   for (const [id, relPath] of Object.entries(MEDIEVAL_IMAGE_ASSETS)) {
@@ -151,4 +485,26 @@ export function preloadMedievalArenaAssets(scene: Phaser.Scene): void {
 
 export function ensureMedievalVfxAnimations(scene: Phaser.Scene): void {
   ensureSpaceVfxAnimations(scene);
+
+  for (const seq of MEDIEVAL_ALL_CUSTOM_VFX_SEQUENCES) {
+    let allLoaded = true;
+    for (const frame of seq.frames) {
+      if (!scene.textures.exists(frame.key)) {
+        allLoaded = false;
+        break;
+      }
+      scene.textures
+        .get(frame.key)
+        .setFilter(Phaser.Textures.FilterMode.NEAREST);
+    }
+    if (!allLoaded) continue;
+    if (!scene.anims.exists(seq.animKey)) {
+      scene.anims.create({
+        key: seq.animKey,
+        frames: seq.frames.map((f) => ({ key: f.key })),
+        frameRate: seq.frameRate,
+        repeat: seq.repeat,
+      });
+    }
+  }
 }

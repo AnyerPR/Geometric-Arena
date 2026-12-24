@@ -17,6 +17,7 @@ import {
   type MedievalAttackHintMessage,
   type MedievalAttackKind,
   type MedievalAttackPhase,
+  type MedievalBowChargeTier,
   type MedievalClientInputMessage,
   type MedievalCombatEventPayload,
   type MedievalMatchResultPayload,
@@ -76,6 +77,9 @@ export interface MedievalGladiatorSnapshot {
   readonly specialCooldownMaxMs: number;
   readonly currentAttackId: number;
   readonly hitFlashRemainingMs: number;
+  readonly bowCharging: boolean;
+  readonly bowChargeMs: number;
+  readonly bowChargeTier: MedievalBowChargeTier;
   readonly comboStep: number;
   readonly kills: number;
   readonly deaths: number;
@@ -91,6 +95,8 @@ export interface MedievalProjectileSnapshot {
   readonly ownerSessionId: string;
   readonly weaponId: MedievalWeaponId;
   readonly attackKind: MedievalAttackKind;
+  readonly chargeTier: MedievalBowChargeTier;
+  readonly isPiercing: boolean;
   readonly x: number;
   readonly y: number;
   readonly vx: number;
@@ -169,6 +175,9 @@ interface RawMedievalGladiator {
   specialCooldownMaxMs?: number;
   currentAttackId?: number;
   hitFlashRemainingMs?: number;
+  bowCharging?: boolean;
+  bowChargeMs?: number;
+  bowChargeTier?: string;
   comboStep?: number;
   kills?: number;
   deaths?: number;
@@ -184,6 +193,8 @@ interface RawMedievalProjectile {
   ownerSessionId?: string;
   weaponId?: string;
   attackKind?: string;
+  chargeTier?: string;
+  isPiercing?: boolean;
   x?: number;
   y?: number;
   vx?: number;
@@ -268,6 +279,11 @@ function parseAttackPhase(raw: unknown): MedievalAttackPhase {
 function parseAttackKind(raw: unknown): MedievalAttackKind {
   if (raw === 'HEAVY' || raw === 'SPECIAL') return raw;
   return 'NORMAL';
+}
+
+function parseBowChargeTier(raw: unknown): MedievalBowChargeTier {
+  if (raw === 'MEDIUM' || raw === 'FULL') return raw;
+  return 'QUICK';
 }
 
 function parseOutcomeType(raw: unknown): 'NONE' | 'WIN' | 'DRAW' {
@@ -440,8 +456,8 @@ export class MedievalPvpClientService {
       let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 250)}|${Math.ceil(roundCelebrationRemainingMs / 250)}`;
 
       st.gladiators?.forEach?.((g, sid) => {
-        urgentSig += `;${g.sessionId || sid}:${Number(g.kills ?? 0)}:${Number(g.deaths ?? 0)}:${Math.round(Number(g.hp ?? 0))}/${Math.round(Number(g.maxHp ?? MEDIEVAL_BASE_HP))}:${g.alive !== false ? 1 : 0}:${g.knockedOut ? 1 : 0}:${g.celebrating ? 1 : 0}:${g.blocking ? 1 : 0}:${Number(g.guardBrokenRemainingMs ?? 0) > 0 ? 1 : 0}:${g.weaponId ?? DEFAULT_MEDIEVAL_WEAPON_ID}:${Number(g.weaponLevel ?? 1)}`;
-        periodicExtra += `;${Math.round(Number(g.guardStamina ?? 0))}:${Math.ceil(Number(g.specialCooldownRemainingMs ?? 0) / 200)}:${Math.ceil(Number(g.dodgeCooldownRemainingMs ?? 0) / 200)}:${Number(g.comboStep ?? 0)}`;
+        urgentSig += `;${g.sessionId || sid}:${Number(g.kills ?? 0)}:${Number(g.deaths ?? 0)}:${Math.round(Number(g.hp ?? 0))}/${Math.round(Number(g.maxHp ?? MEDIEVAL_BASE_HP))}:${g.alive !== false ? 1 : 0}:${g.knockedOut ? 1 : 0}:${g.celebrating ? 1 : 0}:${g.blocking ? 1 : 0}:${g.bowCharging ? 1 : 0}:${g.bowChargeTier ?? 'QUICK'}:${Number(g.guardBrokenRemainingMs ?? 0) > 0 ? 1 : 0}:${g.weaponId ?? DEFAULT_MEDIEVAL_WEAPON_ID}:${Number(g.weaponLevel ?? 1)}`;
+        periodicExtra += `;${Math.round(Number(g.guardStamina ?? 0))}:${Math.round(Number(g.bowChargeMs ?? 0) / 40)}:${Math.ceil(Number(g.attackCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(g.specialCooldownRemainingMs ?? 0) / 200)}:${Math.ceil(Number(g.dodgeCooldownRemainingMs ?? 0) / 200)}:${Number(g.comboStep ?? 0)}`;
       });
 
       const hudSig = urgentSig + periodicExtra;
@@ -517,6 +533,9 @@ export class MedievalPvpClientService {
           ),
           currentAttackId: Number(g.currentAttackId ?? 0),
           hitFlashRemainingMs: Number(g.hitFlashRemainingMs ?? 0),
+          bowCharging: Boolean(g.bowCharging),
+          bowChargeMs: Math.max(0, Math.round(Number(g.bowChargeMs ?? 0))),
+          bowChargeTier: parseBowChargeTier(g.bowChargeTier),
           comboStep: Number(g.comboStep ?? 0),
           kills: Number(g.kills ?? 0),
           deaths: Number(g.deaths ?? 0),
@@ -539,6 +558,8 @@ export class MedievalPvpClientService {
           ownerSessionId: p.ownerSessionId || '',
           weaponId,
           attackKind: parseAttackKind(p.attackKind),
+          chargeTier: parseBowChargeTier(p.chargeTier),
+          isPiercing: Boolean(p.isPiercing),
           x: Number(p.x ?? 0),
           y: Number(p.y ?? 0),
           vx: Number(p.vx ?? 0),

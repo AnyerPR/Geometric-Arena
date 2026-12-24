@@ -47,6 +47,10 @@ import {
 } from '../config/SpaceVfxAndMeteorAssets';
 import { PlayerEntity } from '../entities/PlayerEntity';
 import {
+  triggerMobileHapticsOnly,
+  triggerMobileImpactFeedback,
+} from '../systems/MobileFeedback';
+import {
   applySkinPaletteToHullSpec,
   playerCosmeticStore,
 } from '../systems/PlayerCosmeticStore';
@@ -2984,6 +2988,14 @@ export class PvpArenaScene extends Phaser.Scene {
             });
           }
         }
+        if (isLocalActor) {
+          triggerMobileImpactFeedback(this, {
+            shakeDurationMs: 70,
+            shakeIntensity: 0.0038,
+            vibratePattern: 12,
+            minIntervalMs: 90,
+          });
+        }
         break;
       }
 
@@ -3008,6 +3020,12 @@ export class PvpArenaScene extends Phaser.Scene {
           nowMs
         );
         this.cameras.main.shake(220, 0.0085);
+        triggerMobileImpactFeedback(this, {
+          shakeDurationMs: 250,
+          shakeIntensity: 0.0115,
+          vibratePattern: [45, 22, 60],
+          minIntervalMs: 0,
+        });
         if (
           !this.tryPlayAudioKey(TANK_AUDIO_ASSETS.INVADER_DEATH.key, {
             volume: 0.72,
@@ -3187,6 +3205,7 @@ export class PvpArenaScene extends Phaser.Scene {
         );
         this.vfxSystem.spawnShockwave(evt.x, evt.y, 185, 0x38bdf8, 620, nowMs);
         this.cameras.main.shake(260, 0.01);
+        triggerMobileHapticsOnly([55, 28, 75], 0);
         this.tryPlayAudioKey(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, {
           volume: 0.76,
         });

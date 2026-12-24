@@ -14,6 +14,8 @@ import {
   EnemySpawnerConfigSpec,
   Vector2D,
 } from '../types/GameTypes';
+import { HEAVY_SPACE_ENEMY_ARCHETYPES } from '../../../shared/config/ShipCombatConfig';
+import { triggerMobileImpactFeedback } from './MobileFeedback';
 import { ProjectileSystem } from './ProjectileSystem';
 import { SafeZoneSystem } from './SafeZoneSystem';
 
@@ -223,6 +225,13 @@ export class EnemySystem {
         coreColor: enemy.config.coreColor,
         createdAtMs: currentTimeMs,
         durationMs: 380,
+      });
+
+      const isHeavyShip = HEAVY_SPACE_ENEMY_ARCHETYPES.has(enemy.config.id);
+      triggerMobileImpactFeedback(this.scene, {
+        shakeDurationMs: isHeavyShip ? 175 : 125,
+        shakeIntensity: isHeavyShip ? 0.0092 : 0.0065,
+        vibratePattern: isHeavyShip ? [30, 18, 26] : 24,
       });
 
       if (xpAwarded > 0) {

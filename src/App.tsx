@@ -2327,6 +2327,18 @@ export default function App() {
     []
   );
 
+  const handleMedievalTouchNormalStart = useCallback(() => {
+    medievalSceneRef.current?.startTouchNormalAction();
+  }, []);
+
+  const handleMedievalTouchNormalEnd = useCallback(() => {
+    medievalSceneRef.current?.releaseTouchNormalAction();
+  }, []);
+
+  const handleMedievalTouchNormalCancel = useCallback(() => {
+    medievalSceneRef.current?.cancelTouchNormalAction();
+  }, []);
+
   const handleMedievalTouchDodge = useCallback(() => {
     medievalSceneRef.current?.triggerTouchDodge();
   }, []);
@@ -3022,6 +3034,9 @@ export default function App() {
             onMoveChange={handleMedievalTouchMove}
             onAimChange={handleMedievalTouchAimAndAttack}
             onQuickAttack={handleMedievalTouchAttack}
+            onNormalPressStart={handleMedievalTouchNormalStart}
+            onNormalPressEnd={handleMedievalTouchNormalEnd}
+            onNormalPressCancel={handleMedievalTouchNormalCancel}
             onDodge={handleMedievalTouchDodge}
             onBlockChange={handleMedievalTouchBlock}
           />
@@ -3075,6 +3090,9 @@ export default function App() {
             onMoveChange={handleMedievalTouchMove}
             onAimChange={handleMedievalTouchAimAndAttack}
             onQuickAttack={handleMedievalTouchAttack}
+            onNormalPressStart={handleMedievalTouchNormalStart}
+            onNormalPressEnd={handleMedievalTouchNormalEnd}
+            onNormalPressCancel={handleMedievalTouchNormalCancel}
             onDodge={handleMedievalTouchDodge}
             onBlockChange={handleMedievalTouchBlock}
           />
