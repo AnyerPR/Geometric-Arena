@@ -123,6 +123,7 @@ export class WeaponSystem {
   private readonly muzzleEffectGraphics: Phaser.GameObjects.Graphics;
   private shotsTriggeredCount: number = 0;
   private fireRateMultiplier: number = 1;
+  private externalFireRateMultiplier: number = 1;
   private onWeaponFired?: OnWeaponFiredCallback;
   private canPrimaryFirePredicate?: CanPrimaryFirePredicate;
   private onPrimaryFireActionCompleted?: OnPrimaryFireActionCompletedCallback;
@@ -166,8 +167,12 @@ export class WeaponSystem {
     this.fireRateMultiplier = Math.max(0.1, multiplier);
   }
 
+  public setExternalFireRateMultiplier(multiplier: number): void {
+    this.externalFireRateMultiplier = Math.max(0.45, Math.min(1.5, multiplier));
+  }
+
   public getFireRateMultiplier(): number {
-    return this.fireRateMultiplier;
+    return Math.max(0.25, this.fireRateMultiplier * this.externalFireRateMultiplier);
   }
 
   /**
@@ -232,7 +237,7 @@ export class WeaponSystem {
   public getEffectivePrimaryCooldownMs(): number {
     const baseCooldown = this.getPrimaryCooldownMs();
     if (baseCooldown <= 0) return 0;
-    return Math.round(baseCooldown / this.fireRateMultiplier);
+    return Math.round(baseCooldown / this.getFireRateMultiplier());
   }
 
   public getPrimaryMountReachPx(): number {
@@ -260,7 +265,9 @@ export class WeaponSystem {
     const first = this.equippedModules.values().next().value as
       | IWeaponModule
       | undefined;
-    return first ? first.canFire(currentTimeMs, this.fireRateMultiplier) : false;
+    return first
+      ? first.canFire(currentTimeMs, this.getFireRateMultiplier())
+      : false;
   }
 
   public getShotsTriggeredCount(): number {
@@ -287,13 +294,14 @@ export class WeaponSystem {
       let muzzleSumX = 0;
       let muzzleSumY = 0;
 
+      const effectiveFireRate = this.getFireRateMultiplier();
       for (const module of this.equippedModules.values()) {
-        if (module.canFire(currentTimeMs, this.fireRateMultiplier)) {
+        if (module.canFire(currentTimeMs, effectiveFireRate)) {
           const fireResult = module.triggerFire(
             currentTimeMs,
             origin,
             aimAngle,
-            this.fireRateMultiplier
+            effectiveFireRate
           );
           if (fireResult.fired) {
             barrelsFiredThisTick += 1;

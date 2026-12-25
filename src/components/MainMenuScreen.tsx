@@ -1,35 +1,36 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  getCosmeticShopItem,
+  resolveValidatedLoadoutBonuses,
+} from '../../shared/config/CosmeticsAndRankingConfig';
 import {
   EVOLUTION_DEFINITIONS,
   INITIAL_EVOLUTION_ID,
 } from '../game/config/EvolutionConfig';
 import { SAFE_ZONE_PAVER_TEXTURES } from '../game/config/SafeZoneConfig';
 import {
-  BOSS_CREST_ICON_URL,
   getSciFiButtonCssVars,
   getSciFiSurfaceCssVars,
   resolvePublicAssetUrl,
 } from '../game/config/UiAssetsConfig';
 import {
-  GreenBadgeIcon,
-  SciFiBar,
-  SciFiButton,
-  SciFiPanel,
-  SkillArtIcon,
-  TacticalPips,
-  UiIcon,
-} from './SciFiUiKit';
-import { type AccountClientSnapshot } from '../network/AccountClient';
-import {
   playerCosmeticStore,
   type EquippedCosmeticsSnapshot,
 } from '../game/systems/PlayerCosmeticStore';
-import { TankPreviewSvg } from './TankPreviewSvg';
+import { type AccountClientSnapshot } from '../network/AccountClient';
 import { PWAInstallButton } from './PWAInstallButton';
+import { GreenBadgeIcon, SciFiButton, UiIcon } from './SciFiUiKit';
+import { TankPreviewSvg } from './TankPreviewSvg';
+
+export type PlayableMainModeId =
+  | 'ARENA_CLASICA_ONLINE'
+  | 'ARENA_CLASICA_CPU'
+  | 'SUPERVIVENCIA_OFFLINE'
+  | 'SUPERVIVENCIA_ONLINE'
+  | 'MEDIEVAL_ONLINE'
+  | 'MEDIEVAL_TRAINING';
 
 interface MainMenuScreenProps {
-  readonly onSelectOfflineAegis: () => void;
-  readonly hasOfflineAegisSave?: boolean;
   readonly onSelectSurvival: () => void;
   readonly onSelectOnlineCoop: () => void;
   readonly onSelectOnlinePvp: () => void;
@@ -44,49 +45,22 @@ interface MainMenuScreenProps {
   readonly isGamepadConnected: boolean;
   readonly accountSnapshot?: AccountClientSnapshot;
   readonly onOpenAccountModal?: () => void;
+  readonly onLogout?: () => void;
   readonly onOpenMenuShop?: () => void;
+  readonly onOpenCustomization?: () => void;
   readonly onOpenRanking?: () => void;
   readonly onOpenProfile?: () => void;
+  readonly onOpenAchievements?: () => void;
 }
 
-const SHOWCASE_TANKS = [
-  {
-    id: 'assault-l20-hyperion',
-    label: 'Asalto',
-    tag: 'Nv. 20',
-    ringClass: 'border-cyan-400/50 bg-cyan-950/35 shadow-[0_0_20px_rgba(34,211,238,0.18)]',
-    textClass: 'text-cyan-300',
-    size: 54,
-  },
-  {
-    id: INITIAL_EVOLUTION_ID,
-    label: 'Chasis Base',
-    tag: 'Mk. I',
-    ringClass: 'border-emerald-400/70 bg-emerald-950/45 shadow-[0_0_26px_rgba(52,211,153,0.28)]',
-    textClass: 'text-emerald-200',
-    size: 66,
-  },
-  {
-    id: 'artillery-l20-nova',
-    label: 'Artillería',
-    tag: 'Nv. 20',
-    ringClass: 'border-violet-400/50 bg-violet-950/35 shadow-[0_0_20px_rgba(167,139,250,0.18)]',
-    textClass: 'text-violet-300',
-    size: 54,
-  },
-  {
-    id: 'defense-l20-monolith',
-    label: 'Defensa',
-    tag: 'Nv. 20',
-    ringClass: 'border-teal-400/50 bg-teal-950/35 shadow-[0_0_20px_rgba(45,212,191,0.18)]',
-    textClass: 'text-teal-300',
-    size: 54,
-  },
+const SHOWCASE_HULLS = [
+  { id: INITIAL_EVOLUTION_ID, label: 'Base' },
+  { id: 'assault-l20-hyperion', label: 'Asalto' },
+  { id: 'artillery-l20-nova', label: 'Artillería' },
+  { id: 'defense-l20-monolith', label: 'Defensa' },
 ] as const;
 
 export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
-  onSelectOfflineAegis,
-  hasOfflineAegisSave = false,
   onSelectSurvival,
   onSelectOnlineCoop,
   onSelectOnlinePvp,
@@ -97,809 +71,839 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   onToggleAudioMute,
   onOpenControlsGuide,
   isTouchDevice,
-  devicePlatformLabel,
   isGamepadConnected,
   accountSnapshot,
   onOpenAccountModal,
+  onLogout,
   onOpenMenuShop,
+  onOpenCustomization,
   onOpenRanking,
   onOpenProfile,
+  onOpenAchievements,
 }) => {
-  const [cosmetics, setCosmetics] = React.useState<EquippedCosmeticsSnapshot>(
-    () => playerCosmeticStore.getEquippedSnapshot()
+  const [cosmetics, setCosmetics] = useState<EquippedCosmeticsSnapshot>(() =>
+    playerCosmeticStore.getEquippedSnapshot()
+  );
+  const [selectedMode, setSelectedMode] = useState<PlayableMainModeId>(
+    'SUPERVIVENCIA_OFFLINE'
+  );
+  const [showcaseHullId, setShowcaseHullId] = useState<string>(
+    INITIAL_EVOLUTION_ID
   );
 
-  React.useEffect(() => {
+  useEffect(() => {
     return playerCosmeticStore.subscribe(setCosmetics);
   }, []);
 
-  const showcaseEntries = SHOWCASE_TANKS.map((item) => ({
-    ...item,
-    def: EVOLUTION_DEFINITIONS.find((d) => d.id === item.id) ?? EVOLUTION_DEFINITIONS[0],
-  }));
+  const showcaseEvolution = useMemo(
+    () =>
+      EVOLUTION_DEFINITIONS.find((d) => d.id === showcaseHullId) ??
+      EVOLUTION_DEFINITIONS[0],
+    [showcaseHullId]
+  );
+
+  const survivalRecords = useMemo(
+    () => playerCosmeticStore.getSurvivalRecords(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cosmetics, accountSnapshot?.progress]
+  );
+
+  const claimableAchievementsCount = useMemo(
+    () =>
+      playerCosmeticStore
+        .getEvaluatedAchievements()
+        .filter((a) => a.unlocked && !a.claimed).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cosmetics, accountSnapshot?.progress]
+  );
+
+  const equippedSkin = getCosmeticShopItem(cosmetics.skinId);
+  const equippedTrail = getCosmeticShopItem(cosmetics.trailId);
+  const equippedTitle = getCosmeticShopItem(cosmetics.titleId);
+  const activeLoadout = resolveValidatedLoadoutBonuses({
+    skinId: cosmetics.skinId,
+    trailId: cosmetics.trailId,
+  });
+
+  const pilotName =
+    accountSnapshot?.isAuthenticated && accountSnapshot.account
+      ? `@${accountSnapshot.account.username}`
+      : 'Piloto Local';
+
+  const launchMode = (mode: PlayableMainModeId) => {
+    switch (mode) {
+      case 'ARENA_CLASICA_ONLINE':
+        onSelectOnlinePvp();
+        break;
+      case 'ARENA_CLASICA_CPU':
+        onSelectPvpCpuTraining();
+        break;
+      case 'SUPERVIVENCIA_OFFLINE':
+        onSelectSurvival();
+        break;
+      case 'SUPERVIVENCIA_ONLINE':
+        onSelectOnlineCoop();
+        break;
+      case 'MEDIEVAL_ONLINE':
+        onSelectMedievalArena?.();
+        break;
+      case 'MEDIEVAL_TRAINING':
+        onSelectMedievalTraining?.();
+        break;
+    }
+  };
+
+  const selectedModeMeta: Record<
+    PlayableMainModeId,
+    { readonly ctaLabel: string; readonly subtitle: string; readonly tone: 'mint' | 'amber' | 'rose' }
+  > = {
+    SUPERVIVENCIA_OFFLINE: {
+      ctaLabel: 'JUGAR SUPERVIVENCIA OFFLINE',
+      subtitle: 'Oleadas progresivas, drops físicos, 7 orbes y jefes cada 3 oleadas',
+      tone: 'mint',
+    },
+    SUPERVIVENCIA_ONLINE: {
+      ctaLabel: 'JUGAR SUPERVIVENCIA ONLINE',
+      subtitle: 'Cooperativo por código de sala con drops y oleadas autoritativas',
+      tone: 'mint',
+    },
+    ARENA_CLASICA_ONLINE: {
+      ctaLabel: 'JUGAR ARENA CLÁSICA 1v1',
+      subtitle: 'Combate espacial competitivo en tiempo real con matchmaking online',
+      tone: 'rose',
+    },
+    ARENA_CLASICA_CPU: {
+      ctaLabel: 'ENTRENAR ARENA VS CPU',
+      subtitle: 'Práctica espacial táctica contra oponente controlado por IA',
+      tone: 'mint',
+    },
+    MEDIEVAL_ONLINE: {
+      ctaLabel: 'ENTRAR A ARENA MEDIEVAL',
+      subtitle: 'Duelos 1 vs 1 de gladiadores con armas forjadas, combos y parries',
+      tone: 'amber',
+    },
+    MEDIEVAL_TRAINING: {
+      ctaLabel: 'ENTRENAMIENTO MEDIEVAL',
+      subtitle: 'Domina espada, lanza, daga y arco contra muñeco o IA',
+      tone: 'amber',
+    },
+  };
+
+  const activeCta = selectedModeMeta[selectedMode];
+  const trailHex = equippedTrail?.trailColorHex ?? '#22d3ee';
 
   return (
     <main
       aria-label="Menú Principal de Geometric Arena"
-      className="pointer-events-auto fixed inset-0 z-30 flex flex-col justify-between overflow-y-auto touch-scroll-y scifi-scroll bg-[#030b0e] text-slate-100 select-none"
+      data-testid="main-menu-screen"
+      className="pointer-events-auto fixed inset-0 z-30 flex flex-col overflow-hidden bg-[#030a0f] text-slate-100 select-none"
       style={{
         ...(getSciFiButtonCssVars() as unknown as React.CSSProperties),
         ...(getSciFiSurfaceCssVars() as unknown as React.CSSProperties),
       }}
     >
-      {/* Fondo geométrico espacial reutilizando la textura PBR de Zona Segura y la retícula táctica de la arena */}
+      {/* Fondo dinámico espacial animado */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 overflow-hidden"
       >
         <div
-          className="absolute inset-0 opacity-[0.07] mix-blend-screen bg-repeat"
+          className="absolute inset-0 opacity-[0.06] mix-blend-screen bg-repeat"
           style={{
             backgroundImage: `url("${resolvePublicAssetUrl(SAFE_ZONE_PAVER_TEXTURES.BASECOLOR.url)}")`,
-            backgroundSize: '360px 360px',
+            backgroundSize: '340px 340px',
           }}
         />
-
         <div
-          className="absolute inset-0 opacity-30"
+          className="absolute inset-0 opacity-25"
           style={{
             backgroundImage:
               'linear-gradient(to right, rgba(20, 184, 166, 0.14) 1px, transparent 1px), linear-gradient(to bottom, rgba(20, 184, 166, 0.14) 1px, transparent 1px)',
-            backgroundSize: '70px 70px',
+            backgroundSize: '64px 64px',
           }}
         />
-
         <div
           className="absolute inset-0"
           style={{
             background:
-              'radial-gradient(circle at 50% 24%, rgba(16, 185, 129, 0.2) 0%, rgba(6, 182, 212, 0.08) 38%, rgba(3, 11, 14, 0.95) 78%)',
+              'radial-gradient(ellipse 68% 58% at 24% 48%, rgba(16, 185, 129, 0.18) 0%, rgba(6, 182, 212, 0.08) 42%, rgba(3, 10, 15, 0.96) 82%)',
           }}
         />
-
+        {/* Radar orbital lento y polígonos flotantes */}
         <svg
-          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[720px] h-[720px] max-w-[95vw] max-h-[95vw] opacity-20"
+          className="absolute -left-24 top-1/2 -translate-y-1/2 w-[680px] h-[680px] opacity-[0.16] animate-[spin_90s_linear_infinite]"
           viewBox="0 0 600 600"
           fill="none"
         >
           <polygon
-            points="300,35 487,113 565,300 487,487 300,565 113,487 35,300 113,113"
+            points="300,30 491,109 570,300 491,491 300,570 109,491 30,300 109,109"
             stroke="#34d399"
-            strokeWidth="2"
-            strokeDasharray="10 6"
+            strokeWidth="1.8"
+            strokeDasharray="12 8"
           />
           <polygon
-            points="300,95 445,155 505,300 445,445 300,505 155,445 95,300 155,155"
+            points="300,98 442,158 502,300 442,442 300,502 158,442 98,300 158,158"
             stroke="#38bdf8"
-            strokeWidth="1.5"
-            strokeOpacity="0.6"
+            strokeWidth="1.2"
+            strokeOpacity="0.7"
           />
           <circle
             cx="300"
             cy="300"
-            r="138"
+            r="142"
             stroke="#2dd4bf"
-            strokeWidth="1.2"
-            strokeDasharray="4 6"
-          />
-          <polygon
-            points="135,175 155,210 115,210"
-            stroke="#f59e0b"
-            strokeWidth="2"
-            fill="rgba(245, 158, 11, 0.12)"
-          />
-          <rect
-            x="445"
-            y="165"
-            width="32"
-            height="32"
-            transform="rotate(18 461 181)"
-            stroke="#38bdf8"
-            strokeWidth="2"
-            fill="rgba(56, 189, 248, 0.12)"
-          />
-          <polygon
-            points="145,410 167,426 159,452 131,452 123,426"
-            stroke="#a855f7"
-            strokeWidth="2"
-            fill="rgba(168, 85, 247, 0.12)"
-          />
-          <polygon
-            points="455,405 477,417 477,442 455,454 433,442 433,417"
-            stroke="#10b981"
-            strokeWidth="2"
-            fill="rgba(16, 185, 129, 0.12)"
+            strokeWidth="1"
+            strokeDasharray="4 7"
           />
         </svg>
+        <div
+          className="absolute right-[8%] top-[14%] h-40 w-40 rounded-full blur-3xl opacity-20"
+          style={{ background: trailHex }}
+        />
+        <div className="absolute right-[12%] bottom-[10%] h-44 w-44 rounded-full bg-amber-500/15 blur-3xl" />
       </div>
 
-      {/* Barra Superior del Menú Principal */}
-      <header className="relative z-10 w-full max-w-6xl mx-auto px-2.5 sm:px-6 pt-2.5 sm:pt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-        <div className="flex items-center justify-between gap-2 w-full sm:w-auto">
-          <div className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#041418]/92 border border-emerald-400/35 shadow-lg min-w-0">
-            <GreenBadgeIcon name="SHIELD" tone="emerald" size={20} />
-            <span className="text-[11px] sm:text-xs font-mono-tabular font-semibold tracking-wider uppercase text-teal-100 truncate">
-              Geometric Arena · Aegis-Hex
-            </span>
+      {/* BARRA SUPERIOR COMPACTA (PC y Móvil) */}
+      <header className="relative z-10 shrink-0 border-b border-teal-500/20 bg-[#041016]/88 backdrop-blur-md px-3 sm:px-6 py-2 sm:py-2.5">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2">
+          {/* Identidad */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-400/50 bg-emerald-950/70 shadow-[0_0_16px_rgba(16,185,129,0.28)]">
+              <svg className="h-5 w-5 text-emerald-300" viewBox="0 0 24 24" fill="none">
+                <polygon
+                  points="12,2 21,7 21,17 12,22 3,17 3,7"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  fill="rgba(52,211,153,0.16)"
+                />
+                <circle cx="12" cy="12" r="3" fill="currentColor" />
+              </svg>
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-lg font-black tracking-[0.14em] uppercase text-white truncate">
+                GEOMETRIC ARENA
+              </h1>
+              <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-300/75 truncate">
+                Combate Geométrico Espacial · Supervivencia por Oleadas · Arena Medieval
+              </p>
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onToggleAudioMute}
-            aria-label={
-              isAudioMuted
-                ? 'Activar música de fondo (efectos activos)'
-                : 'Silenciar música de fondo (efectos activos)'
-            }
-            title={
-              isAudioMuted
-                ? 'Activar música (los efectos de sonido permanecen activos)'
-                : 'Silenciar solo la música (los efectos de sonido permanecen activos)'
-            }
-            className={`sm:hidden p-1.5 rounded-xl border transition-all cursor-pointer shrink-0 ${
-              isAudioMuted
-                ? 'bg-rose-950/75 border-rose-500/50'
-                : 'bg-[#05181c]/95 border-emerald-400/45'
-            }`}
-          >
-            <GreenBadgeIcon
-              name={isAudioMuted ? 'MUSIC_OFF' : 'MUSIC_ON'}
-              tone={isAudioMuted ? 'rose' : 'emerald'}
-              size={22}
-            />
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 xs:grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 sm:flex-wrap sm:justify-end w-full sm:w-auto">
-          {onOpenProfile && (
-            <SciFiButton
-              size="sm"
-              tone="mint"
-              onClick={onOpenProfile}
-              data-testid="main-menu-profile-btn"
-              className="w-full sm:w-auto"
-              title="Ver tu Perfil, Logros, Nivel y Posición de Ranking"
-            >
-              <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
-              <span>PERFIL</span>
-            </SciFiButton>
-          )}
-
-          {onOpenMenuShop && (
-            <SciFiButton
-              size="sm"
-              tone="amber"
+          {/* Saldo de Estelas + Cuenta + Utilidades */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
               onClick={onOpenMenuShop}
-              data-testid="main-menu-shop-btn"
-              className="w-full sm:w-auto"
-              title="Tienda de Skins, Estelas Láser, Títulos y Emblemas para Online y Offline"
+              data-testid="menu-estelas-pill"
+              className="flex items-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-950/55 px-2.5 py-1.5 text-xs font-mono-tabular font-extrabold text-amber-200 hover:bg-amber-900/60 transition-colors cursor-pointer"
+              title="Abrir Tienda de Estelas"
             >
-              <GreenBadgeIcon name="SHOP" tone="amber" size={16} />
-              <span className="truncate">
-                TIENDA · {cosmetics.estelas.toLocaleString('es-ES')} ★
-              </span>
-            </SciFiButton>
-          )}
+              <GreenBadgeIcon name="STAR" tone="amber" size={15} />
+              <span>{cosmetics.estelas.toLocaleString('es-ES')}</span>
+            </button>
 
-          {onOpenRanking && (
-            <SciFiButton
-              size="sm"
-              tone="mint"
-              onClick={onOpenRanking}
-              data-testid="main-menu-ranking-btn"
-              className="w-full sm:w-auto"
-              title="Ver Ranking Global, PVP y Nivel"
-            >
-              <GreenBadgeIcon name="STAR" tone="amber" size={16} />
-              <span>RANKING</span>
-            </SciFiButton>
-          )}
-
-          {onOpenAccountModal && (
-            <SciFiButton
-              size="sm"
-              tone={accountSnapshot?.isAuthenticated ? 'mint' : 'amber'}
+            <button
+              type="button"
               onClick={onOpenAccountModal}
-              className="w-full sm:w-auto"
-              title={
-                accountSnapshot?.isAuthenticated && accountSnapshot.account
-                  ? `Cuenta @${accountSnapshot.account.username} · ${
-                      accountSnapshot.firestoreConfigured
-                        ? 'Guardado Firestore'
-                        : 'Sesión activa'
-                    }`
-                  : 'Iniciar sesión, crear cuenta o migrar progreso'
-              }
+              data-testid="menu-account-btn"
+              className="flex items-center gap-1.5 rounded-lg border border-teal-400/35 bg-[#061920]/90 px-2.5 py-1.5 text-xs font-semibold text-teal-100 hover:border-teal-300/65 transition-colors cursor-pointer max-w-[130px] sm:max-w-[190px]"
             >
-              <GreenBadgeIcon
-                name={accountSnapshot?.isAuthenticated ? 'CHECK' : 'SHIELD'}
-                tone={accountSnapshot?.isAuthenticated ? 'emerald' : 'amber'}
-                size={16}
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  accountSnapshot?.isAuthenticated ? 'bg-emerald-400' : 'bg-slate-400'
+                }`}
               />
               <span className="truncate">
-                {accountSnapshot?.isAuthenticated && accountSnapshot.account
-                  ? `@${accountSnapshot.account.username}`
-                  : accountSnapshot?.pendingGuestMigration
-                    ? 'Guardar'
-                    : 'Cuenta'}
+                {accountSnapshot?.isAuthenticated ? pilotName : 'Iniciar Sesión'}
               </span>
-            </SciFiButton>
-          )}
+            </button>
 
-          <SciFiButton
-            size="sm"
-            tone="mint"
-            onClick={onOpenControlsGuide}
-            className="col-span-2 xs:col-span-1 w-full sm:w-auto"
-            title="Abrir Ajustes, Editor de HUD y guía de controles"
-          >
-            <GreenBadgeIcon name="OPTIONS" tone="cyan" size={16} />
-            <span>
-              {isGamepadConnected
-                ? 'Mando / HUD'
-                : isTouchDevice
-                  ? 'Ajustes / HUD'
-                  : 'Ajustes / HUD'}
-            </span>
-          </SciFiButton>
+            {accountSnapshot?.isAuthenticated && onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                data-testid="menu-logout-btn"
+                className="hidden sm:inline-flex items-center rounded-lg border border-rose-400/35 bg-rose-950/40 px-2.5 py-1.5 text-[11px] font-bold text-rose-200 hover:bg-rose-900/55 transition-colors cursor-pointer"
+                title="Cerrar sesión"
+              >
+                Salir
+              </button>
+            )}
 
-          <PWAInstallButton variant="header" />
+            <button
+              type="button"
+              onClick={onToggleAudioMute}
+              aria-label={isAudioMuted ? 'Activar sonido' : 'Silenciar sonido'}
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-teal-500/30 bg-[#06181f]/90 text-teal-200 hover:border-teal-300/65 transition-colors cursor-pointer"
+            >
+              <UiIcon name={isAudioMuted ? 'SOUND_OFF' : 'SOUND_ON'} size={17} />
+            </button>
 
-          <button
-            type="button"
-            onClick={onToggleAudioMute}
-            aria-label={
-              isAudioMuted
-                ? 'Activar música de fondo (efectos activos)'
-                : 'Silenciar música de fondo (efectos activos)'
-            }
-            title={
-              isAudioMuted
-                ? 'Activar música (los efectos de sonido permanecen activos)'
-                : 'Silenciar solo la música (los efectos de sonido permanecen activos)'
-            }
-            className={`hidden sm:inline-flex p-1.5 rounded-xl border transition-all cursor-pointer hover:scale-105 ${
-              isAudioMuted
-                ? 'bg-rose-950/75 border-rose-500/50'
-                : 'bg-[#05181c]/95 border-emerald-400/45 hover:border-emerald-300/80'
-            }`}
-          >
-            <GreenBadgeIcon
-              name={isAudioMuted ? 'MUSIC_OFF' : 'MUSIC_ON'}
-              tone={isAudioMuted ? 'rose' : 'emerald'}
-              size={24}
-            />
-          </button>
+            <div className="hidden md:block">
+              <PWAInstallButton />
+            </div>
+          </div>
         </div>
       </header>
 
-      {/* Sección Central: Cabecera Hero con Hangar de Tanques + 4 Tarjetas de Modo */}
-      <div className="relative z-10 w-full max-w-6xl mx-auto px-2.5 sm:px-6 py-2.5 sm:py-5 pb-8 my-auto space-y-3 sm:space-y-5">
-        <SciFiPanel
-          variant="modal-header-line"
-          className="px-3 py-3 sm:px-8 sm:py-5 text-center relative overflow-hidden"
-        >
-          <div className="flex flex-col items-center justify-center space-y-2">
-            <div className="inline-flex items-center gap-2 px-2.5 sm:px-3.5 py-1 rounded-lg bg-[#031216]/90 border border-emerald-400/40 max-w-full">
-              <GreenBadgeIcon name="ATTACK_CROSSHAIR" tone="emerald" size={16} />
-              <span className="text-[10px] sm:text-[11px] font-mono-tabular font-bold uppercase tracking-[0.14em] sm:tracking-[0.2em] text-emerald-300 truncate">
-                Sistema de Combate Geométrico
-              </span>
-              <GreenBadgeIcon name="ATTACK_COMBAT" tone="cyan" size={16} />
-            </div>
-
-            <h1 className="text-xl sm:text-4xl md:text-5xl font-extrabold tracking-[0.1em] sm:tracking-[0.12em] uppercase text-teal-50 drop-shadow-[0_2px_18px_rgba(52,211,153,0.4)]">
-              GEOMETRIC ARENA
-            </h1>
-
-            <p className="text-[11px] sm:text-sm md:text-base font-mono-tabular font-bold tracking-[0.18em] sm:tracking-[0.22em] uppercase text-cyan-300">
-              ELIGE TU MODO DE JUEGO
-            </p>
-
-            {/* Barra táctica segmentada del nuevo pack (BqBarGreen + BarGreen) */}
-            <div className="w-full max-w-md pt-0.5">
-              <SciFiBar
-                percent={100}
-                heightClass="h-2"
-                useMintSpriteFill
-                segmented
-              />
-            </div>
-
-            {/* Vitrina en vivo de los chasis vectoriales del juego (Base + 3 ramas Apex) */}
-            <div className="pt-1 grid grid-cols-4 sm:flex sm:flex-wrap items-end justify-center gap-1.5 sm:gap-4 w-full sm:w-auto">
-              {showcaseEntries.map((entry) => (
+      {/* CUERPO PRINCIPAL — LAYOUT DIFERENCIADO PC vs MÓVIL */}
+      <div className="relative z-10 flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll">
+        <div className="mx-auto max-w-7xl px-3 sm:px-6 py-4 sm:py-6 pb-24 lg:pb-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start">
+            {/* COLUMNA IZQUIERDA (PC 5 cols): ESCAPARATE DE NAVE PROTAGONISTA + ACCESOS RÁPIDOS */}
+            <section
+              aria-label="Escaparate de Nave y Hangar"
+              className="lg:col-span-5 flex flex-col gap-3.5"
+            >
+              {/* Escenario de Nave Protagonista */}
+              <div className="relative overflow-hidden rounded-2xl border border-emerald-400/35 bg-gradient-to-b from-[#061c24]/95 via-[#041319]/95 to-[#030d12]/95 p-4 sm:p-5 shadow-2xl">
                 <div
-                  key={entry.id}
-                  className="flex flex-col items-center gap-1 min-w-0"
-                >
-                  <div
-                    className={`rounded-xl sm:rounded-2xl border p-1 sm:p-2 transition-transform duration-200 hover:scale-105 ${entry.ringClass}`}
-                    style={{
-                      backgroundImage:
-                        'radial-gradient(rgba(94,234,212,0.16) 1px, transparent 1px)',
-                      backgroundSize: '10px 10px',
-                    }}
-                  >
-                    <TankPreviewSvg
-                      evolution={entry.def}
-                      skinId={cosmetics.skinId}
-                      size={Math.min(entry.size, 56)}
-                    />
-                  </div>
-                  <span
-                    className={`text-[9px] sm:text-[10px] font-mono-tabular font-bold uppercase tracking-wider truncate max-w-full ${entry.textClass}`}
-                  >
-                    {entry.label}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {/* Resumen visual compacto */}
-            <div className="pt-1 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-[11px] text-teal-100/90">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
-                <SkillArtIcon
-                  abilityKind="KINETIC_OVERDRIVE"
-                  size={20}
-                  active
-                />
-                <span>13 Evoluciones</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
-                <SkillArtIcon
-                  abilityKind="DEVASTATOR_CANNON"
-                  size={20}
-                  active
-                />
-                <span>Láser · Cañón · Aturdimiento</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#041519]/90 border border-teal-500/30 whitespace-nowrap">
-                <img
-                  src={resolvePublicAssetUrl(BOSS_CREST_ICON_URL)}
-                  alt=""
                   aria-hidden="true"
-                  referrerPolicy="no-referrer"
-                  draggable={false}
-                  className="w-5 h-5 rounded object-cover border border-rose-400/60"
+                  className="pointer-events-none absolute inset-0 opacity-25"
+                  style={{
+                    background: `radial-gradient(circle at 50% 44%, ${trailHex} 0%, transparent 62%)`,
+                  }}
                 />
-                <span>5 Jefes · Aegis-Hex</span>
-              </span>
-            </div>
-          </div>
-        </SciFiPanel>
 
-        {/* Grid de Modos Activos: OFFLINE, ONLINE y SUPERVIVENCIA claramente diferenciados */}
-        <section
-          aria-label="Selección de modos de juego"
-          className="space-y-3.5 sm:space-y-4"
-        >
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4">
-            {/* 1. OFFLINE — AEGIS-HEX 1 JUGADOR LOCAL (SIN INTERNET) */}
-            <SciFiPanel
-              variant="modal"
-              className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-emerald-400/75 shadow-[0_0_32px_rgba(16,185,129,0.28)] transition-transform duration-200 hover:-translate-y-0.5"
-              data-testid="main-menu-offline-aegis-card"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-950/95 border border-emerald-400/70 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-emerald-200">
-                    <GreenBadgeIcon name="CHECK" tone="emerald" size={14} />
-                    <span>SIN CONEXIÓN</span>
-                  </span>
-                  <TacticalPips
-                    filled={4}
-                    total={4}
-                    variant="stars"
-                    tone="emerald"
-                    size={13}
-                    ariaLabel="Estación Aegis-Hex completa disponible sin conexión"
-                  />
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <GreenBadgeIcon
-                    name="STAR"
-                    tone="emerald"
-                    size={44}
-                    className="shrink-0"
-                  />
-                  <div>
-                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
-                      OFFLINE
-                    </h2>
-                    <p className="text-[11px] font-mono-tabular text-emerald-300">
-                      Aegis-Hex · 1 Jugador Local
-                    </p>
+                {/* Identidad del piloto */}
+                <div className="relative z-10 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-mono-tabular font-bold uppercase tracking-wider text-emerald-300/90">
+                      {equippedTitle?.name ?? 'Piloto de Combate'}
+                    </div>
+                    <div className="text-base sm:text-lg font-extrabold text-white truncate">
+                      {pilotName}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={onOpenCustomization ?? onOpenMenuShop}
+                    data-testid="menu-customize-btn"
+                    className="shrink-0 rounded-lg border border-cyan-400/45 bg-cyan-950/60 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-cyan-100 hover:bg-cyan-900/70 transition-colors cursor-pointer"
+                  >
+                    Personalizar
+                  </button>
                 </div>
 
-                <p className="text-xs text-teal-100/90 leading-snug">
-                  Estación Aegis-Hex y hangar completos en local: nave, combate a pie, campaña y guardado en tu dispositivo.
-                </p>
+                {/* Nave protagonista con propulsor y haz láser */}
+                <div className="relative z-10 my-3 sm:my-4 flex flex-col items-center justify-center">
+                  <div className="relative flex h-36 w-36 sm:h-48 sm:w-48 items-center justify-center">
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-2 rounded-full border border-dashed border-teal-400/30 animate-[spin_28s_linear_infinite]"
+                    />
+                    <div className="transition-transform duration-500 hover:scale-105">
+                      <TankPreviewSvg
+                        evolution={showcaseEvolution}
+                        skinId={cosmetics.skinId}
+                        size={isTouchDevice ? 126 : 164}
+                        showThrusterFx
+                      />
+                    </div>
+                  </div>
 
-                <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="SHIELD" tone="emerald" size={16} />
-                    <span>Mismo mapa y hangar sin Internet</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
-                    <span>
-                      {hasOfflineAegisSave
-                        ? 'Progreso local guardado detectado'
-                        : 'Guardado local independiente'}
+                  {/* Muestra de estela láser equipada */}
+                  <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-teal-200/85">
+                    <span
+                      className="h-1.5 w-16 rounded-full"
+                      style={{
+                        background: `linear-gradient(90deg, transparent 0%, ${trailHex} 55%, #ffffff 100%)`,
+                        boxShadow: `0 0 10px ${trailHex}`,
+                      }}
+                    />
+                    <span>{equippedSkin?.name ?? 'Chasis Clásico'}</span>
+                    <span className="text-teal-500">·</span>
+                    <span style={{ color: trailHex }}>
+                      {equippedTrail?.name ?? 'Láser Estándar'}
                     </span>
-                  </li>
-                </ul>
-              </div>
-
-              <SciFiButton
-                size="md"
-                tone="mint"
-                onClick={onSelectOfflineAegis}
-                className="w-full"
-                data-testid="main-menu-offline-aegis-btn"
-              >
-                <GreenBadgeIcon name="ENERGY" tone="emerald" size={18} />
-                <span>
-                  {hasOfflineAegisSave ? 'CONTINUAR OFFLINE' : 'JUGAR OFFLINE'}
-                </span>
-              </SciFiButton>
-            </SciFiPanel>
-
-            {/* 2. ONLINE — MULTIJUGADOR COOPERATIVO AEGIS-HEX */}
-            <SciFiPanel
-              variant="modal"
-              className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-cyan-400/75 shadow-[0_0_32px_rgba(34,211,238,0.26)] transition-transform duration-200 hover:-translate-y-0.5"
-              data-testid="main-menu-online-coop-card"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-950/95 border border-cyan-400/70 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-cyan-200">
-                    <GreenBadgeIcon name="CHECK" tone="cyan" size={14} />
-                    <span>MULTIJUGADOR</span>
-                  </span>
-                  <TacticalPips
-                    filled={8}
-                    total={8}
-                    variant="dots"
-                    tone="cyan"
-                    size={8}
-                    ariaLabel="Hasta 8 pilotos cooperativos"
-                  />
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <GreenBadgeIcon
-                    name="DISCORD"
-                    tone="cyan"
-                    size={44}
-                    className="shrink-0"
-                  />
-                  <div>
-                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
-                      ONLINE
-                    </h2>
-                    <p className="text-[11px] font-mono-tabular text-cyan-300">
-                      Aegis-Hex · 1-8 Pilotos Coop
-                    </p>
                   </div>
                 </div>
 
-                <p className="text-xs text-teal-100/90 leading-snug">
-                  Campaña cooperativa en Aegis-Hex en tiempo real: nave + combate a pie con sala por código.
-                </p>
-
-                <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="SHARE" tone="cyan" size={16} />
-                    <span>Hasta 8 pilotos aliados por sala</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="ENERGY" tone="amber" size={16} />
-                    <span>Servidor autoritativo sincronizado</span>
-                  </li>
-                </ul>
-              </div>
-
-              <SciFiButton
-                size="md"
-                tone="amber"
-                onClick={onSelectOnlineCoop}
-                className="w-full"
-                data-testid="main-menu-online-coop-btn"
-              >
-                <GreenBadgeIcon name="DISCORD" tone="amber" size={18} />
-                <span>JUGAR ONLINE</span>
-              </SciFiButton>
-            </SciFiPanel>
-
-            {/* 3. SUPERVIVENCIA (ARENA CLÁSICA OFFLINE) */}
-            <SciFiPanel
-              variant="modal"
-              className="p-4 sm:p-5 flex flex-col justify-between gap-4 ring-1 ring-teal-400/50 shadow-[0_0_24px_rgba(20,184,166,0.16)] transition-transform duration-200 hover:-translate-y-0.5"
-              data-testid="main-menu-survival-card"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-teal-950/90 border border-teal-400/55 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-teal-200">
-                    <GreenBadgeIcon name="CHECK" tone="emerald" size={14} />
-                    <span>ARENA CLÁSICA</span>
-                  </span>
-                  <TacticalPips
-                    filled={4}
-                    total={4}
-                    variant="stars"
-                    tone="emerald"
-                    size={13}
-                    ariaLabel="4 niveles de evolución disponibles"
-                  />
+                {/* Selector de chasis de vista previa */}
+                <div className="relative z-10 grid grid-cols-4 gap-1.5">
+                  {SHOWCASE_HULLS.map((h) => (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => setShowcaseHullId(h.id)}
+                      className={`rounded-lg border py-1.5 text-[11px] font-mono-tabular font-bold transition-colors cursor-pointer ${
+                        showcaseHullId === h.id
+                          ? 'border-emerald-400/75 bg-emerald-950/75 text-emerald-100'
+                          : 'border-teal-800/60 bg-[#031015]/80 text-teal-300/75 hover:border-teal-500/60'
+                      }`}
+                    >
+                      {h.label}
+                    </button>
+                  ))}
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <GreenBadgeIcon
-                    name="SHIELD"
-                    tone="emerald"
-                    size={44}
-                    className="shrink-0"
-                  />
-                  <div>
-                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-50">
-                      SUPERVIVENCIA
-                    </h2>
-                    <p className="text-[11px] font-mono-tabular text-teal-300">
-                      1 Jugador · Arena Abierta
-                    </p>
+                {/* Resumen de bonos activos y récord de Supervivencia */}
+                <div className="relative z-10 mt-3 grid grid-cols-3 gap-2 border-t border-teal-500/20 pt-3 font-mono-tabular text-center">
+                  <div className="rounded-lg bg-[#031117]/80 px-2 py-1.5 border border-teal-500/20">
+                    <span className="block text-[9px] uppercase text-teal-300/70">
+                      Bono Nave
+                    </span>
+                    <span className="text-xs font-extrabold text-emerald-300">
+                      +{activeLoadout.bonusMaxHp} HP · +{Math.round((activeLoadout.damageMultiplier - 1) * 100)}%
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#031117]/80 px-2 py-1.5 border border-teal-500/20">
+                    <span className="block text-[9px] uppercase text-teal-300/70">
+                      Mejor Oleada
+                    </span>
+                    <span className="text-xs font-extrabold text-cyan-200">
+                      {survivalRecords.bestWave > 0
+                        ? `Oleada ${survivalRecords.bestWave}`
+                        : 'Sin récord'}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#031117]/80 px-2 py-1.5 border border-teal-500/20">
+                    <span className="block text-[9px] uppercase text-teal-300/70">
+                      Récord Sup.
+                    </span>
+                    <span className="text-xs font-extrabold text-amber-200">
+                      {survivalRecords.maxScore.toLocaleString('es-ES')}
+                    </span>
                   </div>
                 </div>
-
-                <p className="text-xs text-teal-100/90 leading-snug">
-                  Arena clásica offline: evoluciona tu nave, derrota jefes y mejora en Zona Segura.
-                </p>
-
-                <ul className="space-y-1.5 text-[11px] text-teal-200/85 font-mono-tabular pt-2 border-t border-teal-500/25">
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="EXPERIENCE" tone="emerald" size={16} />
-                    <span>Árbol de 13 tanques y habilidades</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="SHOP" tone="amber" size={16} />
-                    <span>Estaciones, economía y botín de jefes</span>
-                  </li>
-                </ul>
               </div>
 
-              <SciFiButton
-                size="md"
-                tone="mint"
-                onClick={onSelectSurvival}
-                className="w-full"
-                data-testid="main-menu-survival-btn"
-              >
-                <GreenBadgeIcon name="ENERGY" tone="emerald" size={18} />
-                <span>JUGAR SUPERVIVENCIA</span>
-              </SciFiButton>
-            </SciFiPanel>
-          </div>
-
-          {/* Modos independientes conservados intactos: MODO HISTORIA y ONLINE PVP */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4">
-            {/* 4. MODO HISTORIA (CONSERVADO INDEPENDIENTE) */}
-            <SciFiPanel
-              variant="hud"
-              className="p-4 sm:p-5 flex flex-col justify-between gap-4 opacity-85 border border-slate-700/50"
-              data-testid="main-menu-story-card"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/45 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-amber-300">
-                    <GreenBadgeIcon name="PADLOCK" tone="amber" size={14} />
-                    <span>PRÓXIMAMENTE</span>
-                  </span>
-                  <TacticalPips
-                    filled={0}
-                    total={4}
-                    variant="dots"
-                    tone="slate"
-                    size={9}
-                  />
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <GreenBadgeIcon
-                    name="STAR"
-                    tone="slate"
-                    size={44}
-                    className="shrink-0 opacity-85"
-                  />
-                  <div>
-                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-teal-100/90">
-                      MODO HISTORIA
-                    </h2>
-                    <p className="text-[11px] font-mono-tabular text-teal-300/65">
-                      Campaña · Misiones
-                    </p>
-                  </div>
-                </div>
-
-                <p className="text-xs text-teal-100/75 leading-snug">
-                  Capítulos narrativos, misiones tácticas y jefes de sector.
-                </p>
-
-                <ul className="space-y-1.5 text-[11px] text-teal-200/60 font-mono-tabular pt-2 border-t border-teal-500/20">
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                    <span>Campaña narrativa por capítulos</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="PADLOCK" tone="slate" size={15} />
-                    <span>Objetivos progresivos y recompensas</span>
-                  </li>
-                </ul>
-              </div>
-
-              <SciFiButton
-                size="md"
-                tone="mint"
-                disabled
-                className="w-full"
-                aria-label="Modo Historia Próximamente"
-                data-testid="main-menu-story-btn"
-              >
-                <GreenBadgeIcon name="PADLOCK" tone="slate" size={16} />
-                <span>PRÓXIMAMENTE</span>
-              </SciFiButton>
-            </SciFiPanel>
-
-            {/* 5. ONLINE PVP 1 VS 1 */}
-            <SciFiPanel
-              variant="hud"
-              className="p-4 sm:p-5 flex flex-col justify-between gap-4 border border-rose-500/45 hover:border-rose-400/75 transition-colors"
-              data-testid="main-menu-pvp-card"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-rose-950/90 border border-rose-400/55 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-rose-200">
-                    <GreenBadgeIcon name="ATTACK_COMBAT" tone="rose" size={14} />
-                    <span>1 VS 1 · EN LÍNEA</span>
-                  </span>
-                  <TacticalPips
-                    filled={4}
-                    total={4}
-                    variant="dots"
-                    tone="rose"
-                    size={9}
-                  />
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <GreenBadgeIcon
-                    name="ATTACK_COMBAT"
-                    tone="rose"
-                    size={44}
-                    className="shrink-0"
-                  />
-                  <div>
-                    <h2 className="text-base sm:text-lg font-extrabold tracking-wide text-rose-100">
-                      ONLINE PVP
-                    </h2>
-                    <p className="text-[11px] font-mono-tabular text-rose-300/85">
-                      Duelo 1 vs 1 · 2:30 min
-                    </p>
-                  </div>
-                </div>
-
-                <p className="text-xs text-teal-100/85 leading-snug">
-                  Tres modalidades competitivas: duelo espacial 1v1, Arena Medieval
-                  de gladiadores y entrenamiento local contra CPU.
-                </p>
-
-                <ul className="space-y-1.5 text-[11px] text-teal-200/80 font-mono-tabular pt-2 border-t border-rose-500/25">
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="ATTACK_COMBAT" tone="amber" size={15} />
-                    <span>PVP Espacial: +1 PV · +100 / +40 / +20 Estelas</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="SHIELD" tone="amber" size={15} />
-                    <span>Arena Medieval: Gladiadores 1v1 · XP y Armas</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <GreenBadgeIcon name="ENERGY" tone="cyan" size={15} />
-                    <span>CPU Local: Principiante y Competidor</span>
-                  </li>
-                </ul>
-              </div>
-
-              <div className="space-y-2">
-                <SciFiButton
-                  size="md"
-                  tone="rose"
-                  onClick={onSelectOnlinePvp}
-                  className="w-full"
-                  aria-label="Jugar PVP Online 1 contra 1"
-                  data-testid="main-menu-pvp-btn"
-                >
-                  <GreenBadgeIcon name="ATTACK_COMBAT" tone="rose" size={16} />
-                  <span>PVP ONLINE 1V1</span>
-                </SciFiButton>
-                {onSelectMedievalArena && (
-                  <SciFiButton
-                    size="md"
-                    tone="amber"
-                    onClick={onSelectMedievalArena}
-                    className="w-full"
-                    aria-label="Jugar Arena Medieval PVP Online 1 contra 1"
-                    data-testid="main-menu-medieval-pvp-btn"
+              {/* Panel de Accesos Rápidos (visible en escritorio; en móvil se mueve al dock inferior táctil) */}
+              <div className="hidden lg:grid grid-cols-3 gap-2.5">
+                {[
+                  {
+                    id: 'profile',
+                    label: 'Perfil',
+                    sub: 'Récords y Nivel',
+                    icon: 'SHIELD' as const,
+                    tone: 'emerald' as const,
+                    onClick: onOpenProfile,
+                    badge: 0,
+                  },
+                  {
+                    id: 'shop',
+                    label: 'Tienda',
+                    sub: 'Skins y Láseres',
+                    icon: 'SHOP' as const,
+                    tone: 'amber' as const,
+                    onClick: onOpenMenuShop,
+                    badge: 0,
+                  },
+                  {
+                    id: 'achievements',
+                    label: 'Logros',
+                    sub: 'Estelas gratis',
+                    icon: 'STAR' as const,
+                    tone: 'amber' as const,
+                    onClick: onOpenAchievements ?? onOpenProfile,
+                    badge: claimableAchievementsCount,
+                  },
+                  {
+                    id: 'ranking',
+                    label: 'Récords',
+                    sub: 'Ranking Global',
+                    icon: 'ENERGY' as const,
+                    tone: 'cyan' as const,
+                    onClick: onOpenRanking,
+                    badge: 0,
+                  },
+                  {
+                    id: 'settings',
+                    label: 'Ajustes',
+                    sub: 'Controles y HUD',
+                    icon: 'CHECK' as const,
+                    tone: 'emerald' as const,
+                    onClick: onOpenControlsGuide,
+                    badge: 0,
+                  },
+                  {
+                    id: 'account',
+                    label: accountSnapshot?.isAuthenticated ? 'Cuenta' : 'Entrar',
+                    sub: accountSnapshot?.isAuthenticated ? 'Progreso Cloud' : 'Guardar avance',
+                    icon: 'STAR' as const,
+                    tone: 'cyan' as const,
+                    onClick: onOpenAccountModal,
+                    badge: 0,
+                  },
+                ].map((btn) => (
+                  <button
+                    key={btn.id}
+                    type="button"
+                    onClick={btn.onClick}
+                    data-testid={`menu-quick-${btn.id}`}
+                    className="relative flex flex-col items-start gap-1 rounded-xl border border-teal-500/25 bg-[#05151c]/90 p-3 text-left hover:border-emerald-400/55 hover:bg-[#07202a]/95 transition-all cursor-pointer"
                   >
-                    <GreenBadgeIcon name="SHIELD" tone="amber" size={16} />
-                    <span>ARENA MEDIEVAL</span>
-                  </SciFiButton>
-                )}
-                {onSelectMedievalTraining && (
-                  <SciFiButton
-                    size="sm"
-                    tone="amber"
-                    onClick={onSelectMedievalTraining}
-                    className="w-full"
-                    aria-label="Entrenamiento Medieval local (Libre, vs CPU y CPU vs CPU)"
-                    data-testid="main-menu-medieval-training-btn"
-                  >
-                    <GreenBadgeIcon name="ATTACK_COMBAT" tone="amber" size={15} />
-                    <span>ENTRENAMIENTO MEDIEVAL</span>
-                  </SciFiButton>
-                )}
-                <SciFiButton
-                  size="sm"
-                  tone="mint"
-                  onClick={onSelectPvpCpuTraining}
-                  className="w-full"
-                  aria-label="Entrenamiento 1 contra 1 contra CPU"
-                  data-testid="main-menu-pvp-cpu-btn"
-                >
-                  <GreenBadgeIcon name="ENERGY" tone="cyan" size={15} />
-                  <span>ENTRENAMIENTO CPU</span>
-                </SciFiButton>
+                    {btn.badge > 0 && (
+                      <span className="absolute right-2 top-2 rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-black text-slate-950 leading-none">
+                        {btn.badge}
+                      </span>
+                    )}
+                    <GreenBadgeIcon name={btn.icon} tone={btn.tone} size={20} />
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-teal-50">
+                      {btn.label}
+                    </span>
+                    <span className="text-[10px] text-teal-300/70">
+                      {btn.sub}
+                    </span>
+                  </button>
+                ))}
               </div>
-            </SciFiPanel>
+
+              {isGamepadConnected && (
+                <div className="hidden lg:flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/35 px-3 py-2 text-xs text-emerald-200">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                  <span>Mando conectado y listo para combate</span>
+                </div>
+              )}
+            </section>
+
+            {/* COLUMNA DERECHA (PC 7 cols): SELECTOR VISUAL DE MODOS + CTA PRINCIPAL JUGAR */}
+            <section
+              aria-label="Selector de Modos de Juego"
+              className="lg:col-span-7 flex flex-col gap-3.5"
+            >
+              {/* CTA PRINCIPAL PROMINENTE */}
+              <div className="rounded-2xl border border-emerald-400/45 bg-gradient-to-r from-[#062229]/95 via-[#072830]/95 to-[#061b26]/95 p-4 sm:p-5 shadow-[0_0_32px_rgba(16,185,129,0.16)]">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-mono-tabular font-bold uppercase tracking-[0.18em] text-emerald-300">
+                      MODO SELECCIONADO
+                    </div>
+                    <h2 className="text-base sm:text-xl font-black tracking-wide text-white truncate">
+                      {activeCta.ctaLabel}
+                    </h2>
+                    <p className="text-xs text-teal-200/80 mt-0.5">
+                      {activeCta.subtitle}
+                    </p>
+                  </div>
+                  <SciFiButton
+                    size="lg"
+                    tone={activeCta.tone}
+                    onClick={() => launchMode(selectedMode)}
+                    data-testid="menu-primary-play-cta"
+                    className="w-full sm:w-auto shrink-0 min-h-[48px] px-7 text-sm font-black tracking-widest"
+                  >
+                    <span>JUGAR AHORA</span>
+                  </SciFiButton>
+                </div>
+              </div>
+
+              {/* TARJETA 1: SUPERVIVENCIA (OFFLINE Y ONLINE) */}
+              <article
+                data-testid="mode-card-survival"
+                className={`rounded-2xl border p-4 sm:p-5 transition-all ${
+                  selectedMode === 'SUPERVIVENCIA_OFFLINE' ||
+                  selectedMode === 'SUPERVIVENCIA_ONLINE'
+                    ? 'border-emerald-400/75 bg-gradient-to-br from-[#062127]/95 to-[#04141a]/95 shadow-[0_0_24px_rgba(16,185,129,0.18)]'
+                    : 'border-teal-500/25 bg-[#05141b]/88 hover:border-emerald-400/45'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
+                      <h3 className="text-base sm:text-lg font-black uppercase tracking-wider text-emerald-100">
+                        SUPERVIVENCIA
+                      </h3>
+                      <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-mono-tabular font-extrabold text-emerald-300">
+                        OLEADAS · ORBES
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-teal-200/80 leading-relaxed">
+                      Sobrevive a oleadas progresivas que escalan cada 3 rondas, derrota jefes, recoge drops físicos y domina los 7 orbes temporales.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedMode('SUPERVIVENCIA_OFFLINE')}
+                    onClick={() => {
+                      setSelectedMode('SUPERVIVENCIA_OFFLINE');
+                      onSelectSurvival();
+                    }}
+                    data-testid="menu-mode-survival-offline"
+                    className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                      selectedMode === 'SUPERVIVENCIA_OFFLINE'
+                        ? 'border-emerald-400/80 bg-emerald-950/75 text-white'
+                        : 'border-teal-500/30 bg-[#041218]/90 text-teal-100 hover:border-emerald-400/60'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider">
+                        Supervivencia Offline
+                      </div>
+                      <div className="text-[11px] text-teal-300/75">
+                        Solo · Récords y logros
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-emerald-300">→</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedMode('SUPERVIVENCIA_ONLINE')}
+                    onClick={() => {
+                      setSelectedMode('SUPERVIVENCIA_ONLINE');
+                      onSelectOnlineCoop();
+                    }}
+                    data-testid="menu-mode-survival-online"
+                    className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                      selectedMode === 'SUPERVIVENCIA_ONLINE'
+                        ? 'border-cyan-400/80 bg-cyan-950/75 text-white'
+                        : 'border-teal-500/30 bg-[#041218]/90 text-teal-100 hover:border-cyan-400/60'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider">
+                        Supervivencia Online
+                      </div>
+                      <div className="text-[11px] text-cyan-200/75">
+                        Cooperativo por sala privada
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-cyan-300">→</span>
+                  </button>
+                </div>
+              </article>
+
+              {/* TARJETA 2: ARENA CLÁSICA (PVP 1v1 + CPU) */}
+              <article
+                data-testid="mode-card-classic-arena"
+                className={`rounded-2xl border p-4 sm:p-5 transition-all ${
+                  selectedMode === 'ARENA_CLASICA_ONLINE' ||
+                  selectedMode === 'ARENA_CLASICA_CPU'
+                    ? 'border-cyan-400/75 bg-gradient-to-br from-[#071d2c]/95 to-[#05121d]/95 shadow-[0_0_24px_rgba(34,211,238,0.18)]'
+                    : 'border-cyan-500/25 bg-[#05141d]/88 hover:border-cyan-400/45'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="h-2.5 w-2.5 rounded-full bg-cyan-400" />
+                      <h3 className="text-base sm:text-lg font-black uppercase tracking-wider text-cyan-100">
+                        ARENA CLÁSICA
+                      </h3>
+                      <span className="rounded bg-rose-500/20 px-2 py-0.5 text-[10px] font-mono-tabular font-extrabold text-rose-300">
+                        PVP 1 VS 1
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-300/85 leading-relaxed">
+                      Duelos tácticos espaciales con mejoras entre rondas, desvío láser, munición especial y clasificación competitiva.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedMode('ARENA_CLASICA_ONLINE')}
+                    onClick={() => {
+                      setSelectedMode('ARENA_CLASICA_ONLINE');
+                      onSelectOnlinePvp();
+                    }}
+                    data-testid="menu-mode-pvp-online"
+                    className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                      selectedMode === 'ARENA_CLASICA_ONLINE'
+                        ? 'border-rose-400/80 bg-rose-950/65 text-white'
+                        : 'border-cyan-500/30 bg-[#04121b]/90 text-slate-100 hover:border-rose-400/60'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider">
+                        PVP Online 1 vs 1
+                      </div>
+                      <div className="text-[11px] text-rose-200/75">
+                        Matchmaking y Puntos de Victoria
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-rose-300">→</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedMode('ARENA_CLASICA_CPU')}
+                    onClick={() => {
+                      setSelectedMode('ARENA_CLASICA_CPU');
+                      onSelectPvpCpuTraining();
+                    }}
+                    data-testid="menu-mode-pvp-cpu"
+                    className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                      selectedMode === 'ARENA_CLASICA_CPU'
+                        ? 'border-cyan-400/80 bg-cyan-950/70 text-white'
+                        : 'border-cyan-500/30 bg-[#04121b]/90 text-slate-100 hover:border-cyan-400/60'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider">
+                        Entrenamiento vs CPU
+                      </div>
+                      <div className="text-[11px] text-cyan-200/75">
+                        Duelo local contra IA ajustable
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-cyan-300">→</span>
+                  </button>
+                </div>
+              </article>
+
+              {/* TARJETA 3: ARENA MEDIEVAL (IDENTIDAD VISUAL PROPIA — PIEDRA, FORJA Y ORO) */}
+              <article
+                data-testid="mode-card-medieval-arena"
+                className={`relative overflow-hidden rounded-2xl border p-4 sm:p-5 transition-all ${
+                  selectedMode === 'MEDIEVAL_ONLINE' ||
+                  selectedMode === 'MEDIEVAL_TRAINING'
+                    ? 'border-amber-400/80 bg-gradient-to-br from-[#23170d]/95 via-[#1a120b]/95 to-[#120c08]/95 shadow-[0_0_26px_rgba(245,158,11,0.22)]'
+                    : 'border-amber-600/35 bg-gradient-to-br from-[#1c130b]/92 to-[#120d08]/92 hover:border-amber-400/60'
+                }`}
+              >
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -right-6 -top-6 h-28 w-28 rounded-full bg-amber-500/15 blur-2xl"
+                />
+                <div className="relative z-10 flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-amber-500/20 text-xs text-amber-300">
+                        ⚔
+                      </span>
+                      <h3 className="text-base sm:text-lg font-black uppercase tracking-wider text-amber-100">
+                        ARENA MEDIEVAL
+                      </h3>
+                      <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-mono-tabular font-extrabold text-amber-300">
+                        GLADIADORES
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-stone-300/85 leading-relaxed">
+                      Coliseo de combate cuerpo a cuerpo y arco de cazador con combos, bloqueos, esquives y progresión de gladiador.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="relative z-10 mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedMode('MEDIEVAL_ONLINE')}
+                    onClick={() => {
+                      setSelectedMode('MEDIEVAL_ONLINE');
+                      onSelectMedievalArena?.();
+                    }}
+                    data-testid="menu-mode-medieval-online"
+                    className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                      selectedMode === 'MEDIEVAL_ONLINE'
+                        ? 'border-amber-400/85 bg-amber-950/75 text-amber-50'
+                        : 'border-amber-700/45 bg-[#170f09]/90 text-stone-100 hover:border-amber-400/65'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-amber-100">
+                        Duelo Online 1 vs 1
+                      </div>
+                      <div className="text-[11px] text-amber-200/75">
+                        Arena de gladiadores en vivo
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-amber-300">→</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedMode('MEDIEVAL_TRAINING')}
+                    onClick={() => {
+                      setSelectedMode('MEDIEVAL_TRAINING');
+                      onSelectMedievalTraining?.();
+                    }}
+                    data-testid="menu-mode-medieval-training"
+                    className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                      selectedMode === 'MEDIEVAL_TRAINING'
+                        ? 'border-orange-400/85 bg-orange-950/65 text-amber-50'
+                        : 'border-amber-700/45 bg-[#170f09]/90 text-stone-100 hover:border-orange-400/65'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-stone-100">
+                        Entrenamiento Medieval
+                      </div>
+                      <div className="text-[11px] text-stone-300/75">
+                        Práctica libre y combate vs CPU
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-orange-300">→</span>
+                  </button>
+                </div>
+              </article>
+            </section>
           </div>
-        </section>
+        </div>
       </div>
 
-      {/* Pie del Menú Principal con Panel.png (sin estiramiento horizontal) */}
-      <footer className="relative z-10 w-full max-w-6xl mx-auto px-3 sm:px-6 pb-3 sm:pb-4">
-        <SciFiPanel
-          variant="bar"
-          className="px-3.5 py-2.5 sm:px-5 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-teal-200/80"
-        >
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 font-mono-tabular">
-              <UiIcon name="MODULES" size={13} />
-              <span>Módulos: Enemigos y Jefes</span>
-            </span>
-            <span className="text-teal-700" aria-hidden="true">
-              ·
-            </span>
-            <span className="inline-flex items-center gap-1.5 font-mono-tabular">
-              <UiIcon
-                name="PARTS"
-                size={13}
-                filter="hue-rotate(-130deg) saturate(1.6) brightness(1.1)"
-              />
-              <span>Piezas: Polígonos y Jefes</span>
-            </span>
-          </div>
-
-          <div className="inline-flex items-center gap-2 font-mono-tabular text-teal-300/90">
-            <GreenBadgeIcon name="INFO" tone="cyan" size={16} />
-            <span>
-              {isTouchDevice
-                ? `${devicePlatformLabel ?? 'Móvil táctil'} · Joysticks en partida + Botón APUNTAR en modos Offline`
-                : `${devicePlatformLabel ?? 'PC'} · Clic Izq Láser · Clic Der Cañón · Q/C Aturdir · Rueda Armas/Balas`}
-            </span>
-          </div>
-        </SciFiPanel>
-      </footer>
+      {/* BARRA INFERIOR TÁCTIL EXCLUSIVA PARA MÓVIL (respeta safe-area-inset-bottom) */}
+      <nav
+        aria-label="Accesos rápidos móvil"
+        className="lg:hidden fixed inset-x-0 bottom-0 z-20 border-t border-teal-500/25 bg-[#030e14]/96 backdrop-blur-md px-2 pt-1.5"
+        style={{ paddingBottom: 'max(0.45rem, env(safe-area-inset-bottom))' }}
+      >
+        <div className="mx-auto grid max-w-md grid-cols-5 gap-1">
+          {[
+            {
+              id: 'm-profile',
+              label: 'Perfil',
+              icon: 'SHIELD' as const,
+              tone: 'emerald' as const,
+              onClick: onOpenProfile,
+              badge: 0,
+            },
+            {
+              id: 'm-shop',
+              label: 'Tienda',
+              icon: 'SHOP' as const,
+              tone: 'amber' as const,
+              onClick: onOpenMenuShop,
+              badge: 0,
+            },
+            {
+              id: 'm-achv',
+              label: 'Logros',
+              icon: 'STAR' as const,
+              tone: 'amber' as const,
+              onClick: onOpenAchievements ?? onOpenProfile,
+              badge: claimableAchievementsCount,
+            },
+            {
+              id: 'm-rank',
+              label: 'Récords',
+              icon: 'ENERGY' as const,
+              tone: 'cyan' as const,
+              onClick: onOpenRanking,
+              badge: 0,
+            },
+            {
+              id: 'm-settings',
+              label: 'Ajustes',
+              icon: 'CHECK' as const,
+              tone: 'emerald' as const,
+              onClick: onOpenControlsGuide,
+              badge: 0,
+            },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={item.onClick}
+              className="relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold text-teal-100 active:bg-teal-900/50 cursor-pointer"
+            >
+              {item.badge > 0 && (
+                <span className="absolute right-2 top-1 rounded-full bg-amber-400 px-1 text-[9px] font-black text-slate-950 leading-tight">
+                  {item.badge}
+                </span>
+              )}
+              <GreenBadgeIcon name={item.icon} tone={item.tone} size={18} />
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+      </nav>
     </main>
   );
 };

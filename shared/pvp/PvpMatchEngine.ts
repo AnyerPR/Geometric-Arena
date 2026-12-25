@@ -32,6 +32,10 @@ import {
   type PvpTankId,
   type PvpUpgradeTiers,
 } from '../config/PvpConfig';
+import {
+  resolveValidatedLoadoutBonuses,
+  type ValidatedCosmeticLoadoutBonuses,
+} from '../config/CosmeticsAndRankingConfig';
 import { clamp, clampCircleWithinRect, normalizeVector } from '../math/GeometryMath';
 import {
   normalizeAngleRad,
@@ -131,6 +135,7 @@ export interface PvpEngineShip {
     shieldEff: number;
   };
   derived: PvpDerivedShipStats;
+  cosmeticLoadout: ValidatedCosmeticLoadoutBonuses;
   selectedAmmo: PvpAmmoType;
   ammoReserves: PvpEngineAmmoReserves;
 }
@@ -305,9 +310,22 @@ export class PvpMatchEngine {
     slotIndex: 0 | 1;
     accountId?: string;
     isAuthenticated?: boolean;
+    skinId?: string | null;
+    trailId?: string | null;
+    unlockedSkinIds?: readonly string[];
+    unlockedLaserTrailIds?: readonly string[];
   }): PvpEngineShip {
     const spawn = PVP_PRIMARY_SPAWN_POINTS[options.slotIndex];
-    const derived = computePvpShipDerivedStats('STANDARD', INITIAL_PVP_UPGRADE_TIERS);
+    const cosmeticLoadout = resolveValidatedLoadoutBonuses({
+      skinId: options.skinId,
+      trailId: options.trailId,
+      unlockedSkinIds: options.unlockedSkinIds,
+      unlockedLaserTrailIds: options.unlockedLaserTrailIds,
+    });
+    const derived = this.applyCosmeticLoadoutToDerived(
+      computePvpShipDerivedStats('STANDARD', INITIAL_PVP_UPGRADE_TIERS),
+      cosmeticLoadout
+    );
 
     const ship: PvpEngineShip = {
       sessionId: options.sessionId,
@@ -360,6 +378,7 @@ export class PvpMatchEngine {
       activeUpgrades: { ...INITIAL_PVP_UPGRADE_TIERS },
       pendingUpgrades: { ...INITIAL_PVP_UPGRADE_TIERS },
       derived,
+      cosmeticLoadout,
       selectedAmmo: 'NORMAL',
       ammoReserves: {
         RICOCHET: 0,
@@ -985,10 +1004,38 @@ export class PvpMatchEngine {
     }
   }
 
+  private applyCosmeticLoadoutToDerived(
+    base: PvpDerivedShipStats,
+    loadout: ValidatedCosmeticLoadoutBonuses
+  ): PvpDerivedShipStats {
+    return {
+      ...base,
+      maxHp: base.maxHp + loadout.bonusMaxHp,
+      maxShield: base.maxShield + loadout.bonusShield,
+      damageMultiplier: Number(
+        (base.damageMultiplier * loadout.damageMultiplier).toFixed(4)
+      ),
+      fireCooldownMultiplier: Number(
+        Math.max(
+          0.55,
+          base.fireCooldownMultiplier /
+            Math.max(0.75, loadout.fireRateMultiplier)
+        ).toFixed(4)
+      ),
+      movement: {
+        ...base.movement,
+        maxSpeed: Math.round(base.movement.maxSpeed * loadout.speedMultiplier),
+      },
+    };
+  }
+
   private commitPendingUpgradesForShip(ship: PvpEngineShip): void {
     ship.activeTankId = ship.pendingTankId;
     ship.activeUpgrades = { ...ship.pendingUpgrades };
-    ship.derived = computePvpShipDerivedStats(ship.activeTankId, ship.activeUpgrades);
+    ship.derived = this.applyCosmeticLoadoutToDerived(
+      computePvpShipDerivedStats(ship.activeTankId, ship.activeUpgrades),
+      ship.cosmeticLoadout
+    );
     ship.abilityKind = ship.derived.abilitySpec.kind;
     ship.abilityActiveRemainingMs = 0;
     ship.abilityCooldownRemainingMs = 0;

@@ -69,6 +69,20 @@ export class CollisionSystem {
     archetypeId: EnemyArchetypeId,
     currentTimeMs: number
   ) => void;
+  private onPhysicalEnemyDrop?: (
+    enemyId: string,
+    archetypeId: EnemyArchetypeId,
+    enemyDisplayName: string,
+    position: Vector2D,
+    currentTimeMs: number
+  ) => void;
+  private onPhysicalBossDrop?: (
+    bossId: string,
+    bossArchetypeId: BossArchetypeId,
+    bossDisplayName: string,
+    position: Vector2D,
+    currentTimeMs: number
+  ) => void;
   private readonly consumedProjectileIds: Set<string> = new Set();
 
   constructor(
@@ -100,6 +114,26 @@ export class CollisionSystem {
     this.bossSystem = bossSystem;
     this.economySystem = economySystem;
     this.onPlayerEnemyKilled = onPlayerEnemyKilled;
+  }
+
+  public setPhysicalDropHandlers(handlers: {
+    readonly onEnemyDrop?: (
+      enemyId: string,
+      archetypeId: EnemyArchetypeId,
+      enemyDisplayName: string,
+      position: Vector2D,
+      currentTimeMs: number
+    ) => void;
+    readonly onBossDrop?: (
+      bossId: string,
+      bossArchetypeId: BossArchetypeId,
+      bossDisplayName: string,
+      position: Vector2D,
+      currentTimeMs: number
+    ) => void;
+  }): void {
+    this.onPhysicalEnemyDrop = handlers.onEnemyDrop;
+    this.onPhysicalBossDrop = handlers.onBossDrop;
   }
 
   private lastPlayerPos: Vector2D | null = null;
@@ -1249,13 +1283,23 @@ export class CollisionSystem {
     );
 
     if (grantEvent.granted) {
-      this.economySystem?.awardBossResources(
-        bossId,
-        bossArchetypeId,
-        bossDisplayName,
-        bossPosition,
-        currentTimeMs
-      );
+      if (this.onPhysicalBossDrop) {
+        this.onPhysicalBossDrop(
+          bossId,
+          bossArchetypeId,
+          bossDisplayName,
+          bossPosition,
+          currentTimeMs
+        );
+      } else {
+        this.economySystem?.awardBossResources(
+          bossId,
+          bossArchetypeId,
+          bossDisplayName,
+          bossPosition,
+          currentTimeMs
+        );
+      }
       this.economySystem?.rollBossUniqueSkillDrop(
         bossArchetypeId,
         bossDisplayName,
@@ -1291,13 +1335,23 @@ export class CollisionSystem {
     );
 
     if (grantEvent.granted) {
-      this.economySystem?.awardEnemyResources(
-        enemyId,
-        archetypeId,
-        enemyDisplayName,
-        enemyPosition,
-        currentTimeMs
-      );
+      if (this.onPhysicalEnemyDrop) {
+        this.onPhysicalEnemyDrop(
+          enemyId,
+          archetypeId,
+          enemyDisplayName,
+          enemyPosition,
+          currentTimeMs
+        );
+      } else {
+        this.economySystem?.awardEnemyResources(
+          enemyId,
+          archetypeId,
+          enemyDisplayName,
+          enemyPosition,
+          currentTimeMs
+        );
+      }
       this.bossSystem?.registerPlayerEnemyKill(
         enemyId,
         archetypeId,

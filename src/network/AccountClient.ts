@@ -26,6 +26,7 @@ import {
   type GuestSessionMigrationPayload,
   type PublicAccountProfile,
   type SoloProgressCheckpointPayload,
+  type SurvivalMatchResultPayload,
 } from '../../shared/config/AccountSchemaConfig';
 import type {
   GladiatorColorId,
@@ -1189,6 +1190,60 @@ export class AccountClientService {
       lastSyncMessage: res.data.message,
     });
     return { ok: true, message: res.data.message };
+  }
+
+  public async recordSurvivalMatchResult(
+    payload: SurvivalMatchResultPayload
+  ): Promise<
+    AccountActionResult & {
+      readonly duplicate?: boolean;
+      readonly isNewBestScore?: boolean;
+      readonly isNewBestWave?: boolean;
+    }
+  > {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para guardar tus récords de Supervivencia.',
+      };
+    }
+    const res = await this.requestJson<{
+      ok: true;
+      duplicate: boolean;
+      isNewBestScore: boolean;
+      isNewBestWave: boolean;
+      storageMode: AccountStorageMode;
+      progress: AccountProgressDocument;
+    }>('/api/account/survival/record', {
+      method: 'POST',
+      body: payload,
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.isNewBestScore
+        ? '¡Nuevo récord histórico en Supervivencia guardado!'
+        : 'Récord de Supervivencia sincronizado.',
+    });
+    return {
+      ok: true,
+      duplicate: res.data.duplicate,
+      isNewBestScore: res.data.isNewBestScore,
+      isNewBestWave: res.data.isNewBestWave,
+      message: res.data.isNewBestScore
+        ? '¡Nuevo récord histórico guardado!'
+        : 'Resultado de Supervivencia guardado.',
+    };
   }
 
   public async claimAchievement(

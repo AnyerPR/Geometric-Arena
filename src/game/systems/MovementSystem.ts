@@ -22,6 +22,7 @@ export class MovementSystem {
   private readonly arenaConfig: ArenaConfigSpec;
   private speedMultiplier: number = 1;
   private auxiliarySpeedMultiplier: number = 1;
+  private externalSpeedMultiplier: number = 1;
   private readonly maxCombinedSpeedMultiplier: number = 1.78;
   private kineticBurstOverride: {
     dirX: number;
@@ -74,10 +75,26 @@ export class MovementSystem {
     return this.auxiliarySpeedMultiplier;
   }
 
+  /**
+   * Multiplicador externo para orbes temporales (Orbe de Peso) y pasiva de skin equipada.
+   */
+  public setExternalSpeedMultiplier(
+    multiplier: number,
+    player?: PlayerEntity
+  ): void {
+    this.externalSpeedMultiplier = Math.max(0.45, Math.min(1.35, multiplier));
+    this.syncPhysicsLimits(player);
+  }
+
   public getCombinedSpeedMultiplier(): number {
-    return Math.min(
-      this.maxCombinedSpeedMultiplier,
-      this.speedMultiplier * this.auxiliarySpeedMultiplier
+    return Math.max(
+      0.45,
+      Math.min(
+        this.maxCombinedSpeedMultiplier,
+        this.speedMultiplier *
+          this.auxiliarySpeedMultiplier *
+          this.externalSpeedMultiplier
+      )
     );
   }
 

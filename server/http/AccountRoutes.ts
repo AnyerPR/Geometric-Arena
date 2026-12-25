@@ -367,6 +367,25 @@ export function registerAccountRoutes(
     }
   });
 
+  app.post('/api/account/survival/record', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await authService.recordSurvivalMatchResult(
+        ctx.account.accountId,
+        body
+      );
+      res.json({
+        ...result,
+        storageMode: authService.storageMode,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   // ============================================================================
   // RUTAS DE ARENA MEDIEVAL (GLADIADOR PERSONAL, ATRIBUTOS Y TIENDA MEDIEVAL)
   // ============================================================================

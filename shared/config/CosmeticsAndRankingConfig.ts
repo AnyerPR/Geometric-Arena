@@ -18,6 +18,76 @@ export interface ShipSkinPaletteOverride {
   readonly barrelMuzzleColor: number;
 }
 
+export type ShipThrusterStyle =
+  | 'STANDARD_ION'
+  | 'SOLAR_FLARE'
+  | 'CRIMSON_AFTERBURNER'
+  | 'COBALT_SLIPSTREAM'
+  | 'EMERALD_PULSE'
+  | 'AMETHYST_RIFT'
+  | 'FROST_CRYO'
+  | 'OBSIDIAN_APEX';
+
+export type ShipAuraStyle =
+  | 'NONE'
+  | 'SOLAR_RING'
+  | 'CRIMSON_SPARKS'
+  | 'COBALT_HEX'
+  | 'EMERALD_CIRCUIT'
+  | 'AMETHYST_ORBIT'
+  | 'FROST_CRYSTAL'
+  | 'OBSIDIAN_CROWN';
+
+export type LaserTrailVfxStyle =
+  | 'CYAN_PULSE'
+  | 'SOLAR_BEAM'
+  | 'CRIMSON_PLASMA'
+  | 'VOID_LANCE'
+  | 'PRISM_BEAM';
+
+export interface ShipSkinGameplaySpec {
+  readonly bonusMaxHp: number;
+  readonly passiveName: string;
+  readonly passiveSummary: string;
+  readonly speedBonusRatio?: number;
+  readonly shieldBonus?: number;
+  readonly heatReductionRatio?: number;
+  readonly fireRateBonusRatio?: number;
+  readonly projectileSpeedBonusRatio?: number;
+  readonly thrusterStyle: ShipThrusterStyle;
+  readonly auraStyle: ShipAuraStyle;
+  readonly thrusterColorHex: string;
+  readonly thrusterColorNumber: number;
+}
+
+export interface LaserTrailGameplaySpec {
+  readonly damageBonusRatio: number;
+  readonly passiveName: string;
+  readonly passiveSummary: string;
+  readonly fireRateDeltaRatio?: number;
+  readonly heatReductionRatio?: number;
+  readonly projectileSpeedBonusRatio?: number;
+  readonly vfxStyle: LaserTrailVfxStyle;
+  readonly impactColorHex: string;
+  readonly impactColorNumber: number;
+}
+
+/**
+ * Topes competitivos duros (anti pay-to-win) aplicados por servidor y cliente
+ * al combinar Skin de Nave + Estela Láser. Las opciones gratuitas permanecen competitivas.
+ */
+export const COSMETIC_LOADOUT_BALANCE_CAPS = {
+  maxBonusHp: 12,
+  maxDamageBonusRatio: 0.06,
+  minDamageBonusRatio: 0,
+  maxSpeedBonusRatio: 0.04,
+  maxHeatReductionRatio: 0.12,
+  maxProjectileSpeedBonusRatio: 0.08,
+  maxFireRateBonusRatio: 0.04,
+  minFireRateBonusRatio: -0.04,
+  maxShieldBonus: 8,
+} as const;
+
 export interface CosmeticShopItemSpec {
   readonly id: string;
   readonly category: CosmeticShopCategory;
@@ -28,8 +98,10 @@ export interface CosmeticShopItemSpec {
   readonly accentHex: string;
   readonly accentNumber: number;
   readonly skinPalette?: ShipSkinPaletteOverride;
+  readonly skinGameplay?: ShipSkinGameplaySpec;
   readonly trailColorNumber?: number;
   readonly trailColorHex?: string;
+  readonly trailGameplay?: LaserTrailGameplaySpec;
   readonly badgeIconName?: 'SHIELD' | 'ATTACK_CROSSHAIR' | 'STAR' | 'ENERGY' | 'ATTACK_COMBAT';
   readonly badgeTone?: 'emerald' | 'cyan' | 'amber' | 'rose';
   readonly isDefaultFree?: boolean;
@@ -41,23 +113,33 @@ export const DEFAULT_TITLE_ID = 'TITLE_RECLUTA' as const;
 export const DEFAULT_BADGE_ID = 'BADGE_RECRUIT' as const;
 
 export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
-  // --- SKINS DE CHASIS (ONLINE Y OFFLINE) ---
+  // --- SKINS DE CHASIS (ONLINE, PVP Y SUPERVIVENCIA) ---
   {
     id: DEFAULT_SKIN_ID,
     category: 'SKIN',
-    name: 'Aegis Estándar',
-    description: 'Acabado táctico original de cada evolución geométrica.',
+    name: 'Chasis Clásico',
+    description: 'Acabado táctico original de cada evolución geométrica con estabilizador equilibrado.',
     priceEstelas: 0,
     rarity: 'ESTÁNDAR',
     accentHex: '#34d399',
     accentNumber: 0x34d399,
     isDefaultFree: true,
+    skinGameplay: {
+      bonusMaxHp: 6,
+      passiveName: 'Estabilizador Clásico',
+      passiveSummary: '+6 HP · -5% calentamiento del cañón',
+      heatReductionRatio: 0.05,
+      thrusterStyle: 'STANDARD_ION',
+      auraStyle: 'NONE',
+      thrusterColorHex: '#38bdf8',
+      thrusterColorNumber: 0x38bdf8,
+    },
   },
   {
     id: 'SKIN_SOLAR_APEX',
     category: 'SKIN',
     name: 'Ápex Solar',
-    description: 'Blindaje dorado fotovoltaico con núcleo incandescente visible en Online y Offline.',
+    description: 'Blindaje dorado fotovoltaico con propulsores solares y halo térmico radiante.',
     priceEstelas: 120,
     rarity: 'RARO',
     accentHex: '#facc15',
@@ -70,12 +152,22 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0xfbbf24,
       barrelMuzzleColor: 0xfef08a,
     },
+    skinGameplay: {
+      bonusMaxHp: 8,
+      passiveName: 'Disipación Fotovoltaica',
+      passiveSummary: '+8 HP · -7% generación de calor',
+      heatReductionRatio: 0.07,
+      thrusterStyle: 'SOLAR_FLARE',
+      auraStyle: 'SOLAR_RING',
+      thrusterColorHex: '#facc15',
+      thrusterColorNumber: 0xfacc15,
+    },
   },
   {
     id: 'SKIN_CRIMSON_VORTEX',
     category: 'SKIN',
     name: 'Vórtice Carmesí',
-    description: 'Placas de obsidiana y aristas rubí de alta temperatura para combate cercano.',
+    description: 'Placas de obsidiana y aristas rubí con postquemadores de empuje táctico.',
     priceEstelas: 180,
     rarity: 'RARO',
     accentHex: '#fb7185',
@@ -88,12 +180,22 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0xf43f5e,
       barrelMuzzleColor: 0xfda4af,
     },
+    skinGameplay: {
+      bonusMaxHp: 6,
+      passiveName: 'Postquemador Rubí',
+      passiveSummary: '+6 HP · +3.5% velocidad de desplazamiento',
+      speedBonusRatio: 0.035,
+      thrusterStyle: 'CRIMSON_AFTERBURNER',
+      auraStyle: 'CRIMSON_SPARKS',
+      thrusterColorHex: '#fb7185',
+      thrusterColorNumber: 0xfb7185,
+    },
   },
   {
     id: 'SKIN_COBALT_PHANTOM',
     category: 'SKIN',
     name: 'Espectro Cobalto',
-    description: 'Chasis azul zafiro de baja firma térmica con ribetes de plasma gélido.',
+    description: 'Chasis azul zafiro de baja firma térmica con estela de deslizamiento iónico.',
     priceEstelas: 220,
     rarity: 'RARO',
     accentHex: '#60a5fa',
@@ -106,12 +208,22 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0x38bdf8,
       barrelMuzzleColor: 0xbae6fd,
     },
+    skinGameplay: {
+      bonusMaxHp: 7,
+      passiveName: 'Acelerador Cobalto',
+      passiveSummary: '+7 HP · +5% velocidad de proyectil',
+      projectileSpeedBonusRatio: 0.05,
+      thrusterStyle: 'COBALT_SLIPSTREAM',
+      auraStyle: 'COBALT_HEX',
+      thrusterColorHex: '#60a5fa',
+      thrusterColorNumber: 0x60a5fa,
+    },
   },
   {
     id: 'SKIN_EMERALD_CYBER',
     category: 'SKIN',
     name: 'Mamba Esmeralda',
-    description: 'Aleación táctica verde jade con circuitos energéticos de sobrecarga.',
+    description: 'Aleación táctica verde jade con circuitos energéticos de ciclo rápido.',
     priceEstelas: 260,
     rarity: 'ÉPICO',
     accentHex: '#34d399',
@@ -124,12 +236,22 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0x10b981,
       barrelMuzzleColor: 0x6ee7b7,
     },
+    skinGameplay: {
+      bonusMaxHp: 7,
+      passiveName: 'Circuito de Cadencia',
+      passiveSummary: '+7 HP · +3% cadencia de disparo',
+      fireRateBonusRatio: 0.03,
+      thrusterStyle: 'EMERALD_PULSE',
+      auraStyle: 'EMERALD_CIRCUIT',
+      thrusterColorHex: '#34d399',
+      thrusterColorNumber: 0x34d399,
+    },
   },
   {
     id: 'SKIN_AMETHYST_NOVA',
     category: 'SKIN',
     name: 'Nova Amatista',
-    description: 'Cobertura cristalina violeta de reactor cuántico con filamentos magenta.',
+    description: 'Cobertura cristalina violeta de reactor cuántico con halo orbital.',
     priceEstelas: 340,
     rarity: 'ÉPICO',
     accentHex: '#c084fc',
@@ -142,12 +264,23 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0xa855f7,
       barrelMuzzleColor: 0xe879f9,
     },
+    skinGameplay: {
+      bonusMaxHp: 8,
+      passiveName: 'Resonancia Cuántica',
+      passiveSummary: '+8 HP · +6 escudo máximo en PVP / +4% vel. proyectil',
+      shieldBonus: 6,
+      projectileSpeedBonusRatio: 0.04,
+      thrusterStyle: 'AMETHYST_RIFT',
+      auraStyle: 'AMETHYST_ORBIT',
+      thrusterColorHex: '#c084fc',
+      thrusterColorNumber: 0xc084fc,
+    },
   },
   {
     id: 'SKIN_FROST_TITAN',
     category: 'SKIN',
     name: 'Titán Glacial',
-    description: 'Casco platino ártico con acabados criogénicos cian de alta visibilidad.',
+    description: 'Casco platino ártico con refrigeración criogénica y aura cristalina.',
     priceEstelas: 420,
     rarity: 'ÉPICO',
     accentHex: '#67e8f9',
@@ -160,12 +293,22 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0x22d3ee,
       barrelMuzzleColor: 0xcffafe,
     },
+    skinGameplay: {
+      bonusMaxHp: 10,
+      passiveName: 'Núcleo Criogénico',
+      passiveSummary: '+10 HP · -8% calor del cañón',
+      heatReductionRatio: 0.08,
+      thrusterStyle: 'FROST_CRYO',
+      auraStyle: 'FROST_CRYSTAL',
+      thrusterColorHex: '#67e8f9',
+      thrusterColorNumber: 0x67e8f9,
+    },
   },
   {
     id: 'SKIN_OBSIDIAN_CROWN',
     category: 'SKIN',
     name: 'Corona Obsidiana',
-    description: 'Edición legendaria carbono-oro para los comandantes más temidos de la arena.',
+    description: 'Edición legendaria carbono-oro con blindaje reforzado y corona energética.',
     priceEstelas: 600,
     rarity: 'LEGENDARIO',
     accentHex: '#f59e0b',
@@ -178,14 +321,25 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
       barrelStrokeColor: 0xfbbf24,
       barrelMuzzleColor: 0xfde047,
     },
+    skinGameplay: {
+      bonusMaxHp: 10,
+      passiveName: 'Égida de Carbono',
+      passiveSummary: '+10 HP · +8 escudo máximo PVP / +2% velocidad',
+      shieldBonus: 8,
+      speedBonusRatio: 0.02,
+      thrusterStyle: 'OBSIDIAN_APEX',
+      auraStyle: 'OBSIDIAN_CROWN',
+      thrusterColorHex: '#f59e0b',
+      thrusterColorNumber: 0xf59e0b,
+    },
   },
 
-  // --- ESTELAS DE LÁSER Y PROPULSIÓN (ONLINE Y OFFLINE) ---
+  // --- ESTELAS DE LÁSER Y PROPULSIÓN (ONLINE, PVP Y SUPERVIVENCIA) ---
   {
     id: DEFAULT_TRAIL_ID,
     category: 'TRAIL',
     name: 'Pulso Cian Estándar',
-    description: 'Haz láser y destellos cinéticos en espectro cian reglamentario.',
+    description: 'Haz láser y destellos cinéticos en espectro cian reglamentario con equilibrio térmico.',
     priceEstelas: 0,
     rarity: 'ESTÁNDAR',
     accentHex: '#22d3ee',
@@ -193,61 +347,106 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
     trailColorHex: '#22d3ee',
     trailColorNumber: 0x22d3ee,
     isDefaultFree: true,
+    trailGameplay: {
+      damageBonusRatio: 0.03,
+      passiveName: 'Enfoque Reglamentario',
+      passiveSummary: '+3% daño · -4% calor por disparo',
+      heatReductionRatio: 0.04,
+      vfxStyle: 'CYAN_PULSE',
+      impactColorHex: '#67e8f9',
+      impactColorNumber: 0x67e8f9,
+    },
   },
   {
     id: 'TRAIL_PLASMA_GOLD',
     category: 'TRAIL',
     name: 'Filo Solar Dorado',
-    description: 'Tiñe el corte láser y los impulsos de tu nave con energía dorada intensa.',
+    description: 'Haz dorado de plasma con chispas incandescentes y ráfaga ágil.',
     priceEstelas: 150,
     rarity: 'RARO',
     accentHex: '#facc15',
     accentNumber: 0xfacc15,
     trailColorHex: '#facc15',
     trailColorNumber: 0xfacc15,
+    trailGameplay: {
+      damageBonusRatio: 0.035,
+      passiveName: 'Descarga Solar',
+      passiveSummary: '+3.5% daño · +2.5% cadencia de disparo',
+      fireRateDeltaRatio: 0.025,
+      vfxStyle: 'SOLAR_BEAM',
+      impactColorHex: '#fef08a',
+      impactColorNumber: 0xfef08a,
+    },
   },
   {
     id: 'TRAIL_CRIMSON_ARC',
     category: 'TRAIL',
     name: 'Arco Carmesí',
-    description: 'Corte láser rojo plasma y estelas de dash carmesí en todos los modos.',
+    description: 'Plasma de alto calibre con impacto intenso y leve ajuste de cadencia.',
     priceEstelas: 200,
     rarity: 'RARO',
     accentHex: '#f43f5e',
     accentNumber: 0xf43f5e,
     trailColorHex: '#f43f5e',
     trailColorNumber: 0xf43f5e,
+    trailGameplay: {
+      damageBonusRatio: 0.06,
+      passiveName: 'Impacto Pesado',
+      passiveSummary: '+6% daño · -3% cadencia (compensación equilibrada)',
+      fireRateDeltaRatio: -0.03,
+      vfxStyle: 'CRIMSON_PLASMA',
+      impactColorHex: '#fda4af',
+      impactColorNumber: 0xfda4af,
+    },
   },
   {
     id: 'TRAIL_VOID_VIOLET',
     category: 'TRAIL',
     name: 'Rayo del Vacío',
-    description: 'Descarga espectral violeta para láser, desvíos y estelas de impulso.',
+    description: 'Descarga espectral violeta de alta velocidad con trazado de plasma veloz.',
     priceEstelas: 280,
     rarity: 'ÉPICO',
     accentHex: '#c084fc',
     accentNumber: 0xc084fc,
     trailColorHex: '#c084fc',
     trailColorNumber: 0xc084fc,
+    trailGameplay: {
+      damageBonusRatio: 0.04,
+      passiveName: 'Aceleración Espectral',
+      passiveSummary: '+4% daño · +6% velocidad de proyectil',
+      projectileSpeedBonusRatio: 0.06,
+      vfxStyle: 'VOID_LANCE',
+      impactColorHex: '#e9d5ff',
+      impactColorNumber: 0xe9d5ff,
+    },
   },
   {
     id: 'TRAIL_PRISM_EMERALD',
     category: 'TRAIL',
     name: 'Hiper-Esmeralda',
-    description: 'Láser de espectro esmeralda de alta densidad con estela radiante.',
+    description: 'Haz de espectro esmeralda de alta eficiencia térmica y destello prismático.',
     priceEstelas: 360,
     rarity: 'LEGENDARIO',
     accentHex: '#34d399',
     accentNumber: 0x34d399,
     trailColorHex: '#34d399',
     trailColorNumber: 0x34d399,
+    trailGameplay: {
+      damageBonusRatio: 0.035,
+      passiveName: 'Prisma Frío',
+      passiveSummary: '+3.5% daño · -9% calentamiento por disparo',
+      heatReductionRatio: 0.09,
+      vfxStyle: 'PRISM_BEAM',
+      impactColorHex: '#a7f3d0',
+      impactColorNumber: 0xa7f3d0,
+    },
   },
 
   // --- TÍTULOS DE PERFIL Y RANKING ---
   {
     id: DEFAULT_TITLE_ID,
     category: 'TITLE',
-    name: 'Recluta Aegis',
+    name: 'Recluta Estelar',
     description: 'Título inicial asignado a todo piloto de Geometric Arena.',
     priceEstelas: 0,
     rarity: 'ESTÁNDAR',
@@ -363,6 +562,13 @@ export const COSMETIC_SHOP_CATALOG: readonly CosmeticShopItemSpec[] = [
 export const COSMETIC_SHOP_ITEMS_BY_ID: Readonly<Record<string, CosmeticShopItemSpec>> =
   Object.fromEntries(COSMETIC_SHOP_CATALOG.map((item) => [item.id, item]));
 
+export const SHIP_SKINS_BY_ID: Readonly<Record<string, CosmeticShopItemSpec>> =
+  Object.fromEntries(
+    COSMETIC_SHOP_CATALOG.filter((item) => item.category === 'SKIN').map(
+      (item) => [item.id, item]
+    )
+  );
+
 export function getCosmeticShopItem(itemId: string | null | undefined): CosmeticShopItemSpec | null {
   if (!itemId) return null;
   return COSMETIC_SHOP_ITEMS_BY_ID[itemId] ?? null;
@@ -394,11 +600,189 @@ export function getTrailAccentColorHex(trailId: string | null | undefined): stri
   return item.trailColorHex;
 }
 
+export interface ValidatedCosmeticLoadoutBonuses {
+  readonly skinId: string;
+  readonly trailId: string;
+  readonly bonusMaxHp: number;
+  readonly damageMultiplier: number;
+  readonly speedMultiplier: number;
+  readonly heatMultiplier: number;
+  readonly fireRateMultiplier: number;
+  readonly projectileSpeedMultiplier: number;
+  readonly bonusShield: number;
+  readonly thrusterStyle: ShipThrusterStyle;
+  readonly auraStyle: ShipAuraStyle;
+  readonly thrusterColorNumber: number;
+  readonly thrusterColorHex: string;
+  readonly trailVfxStyle: LaserTrailVfxStyle;
+  readonly trailColorNumber: number;
+  readonly trailColorHex: string;
+  readonly impactColorNumber: number;
+  readonly impactColorHex: string;
+  readonly skinPassiveName: string;
+  readonly trailPassiveName: string;
+}
+
+/**
+ * Resuelve y acota de forma determinista y autoritativa (cliente + servidor) las bonificaciones
+ * combinadas de Skin de Nave y Estela Láser, validando propiedad cuando se proveen listas.
+ * Garantiza que jamás se superen los topes competitivos `COSMETIC_LOADOUT_BALANCE_CAPS`.
+ */
+export interface ResolveCosmeticLoadoutRequest {
+  readonly skinId?: string | null;
+  readonly trailId?: string | null;
+  readonly unlockedSkinIds?: readonly string[];
+  readonly unlockedLaserTrailIds?: readonly string[];
+  readonly ownedSkinIds?: readonly string[];
+  readonly ownedTrailIds?: readonly string[];
+}
+
+export function resolveValidatedLoadoutBonuses(
+  request: ResolveCosmeticLoadoutRequest
+): ValidatedCosmeticLoadoutBonuses;
+export function resolveValidatedLoadoutBonuses(
+  requestedSkinId: string | null | undefined,
+  requestedTrailId: string | null | undefined,
+  ownership?: {
+    readonly ownedSkinIds?: readonly string[];
+    readonly ownedTrailIds?: readonly string[];
+  }
+): ValidatedCosmeticLoadoutBonuses;
+export function resolveValidatedLoadoutBonuses(
+  arg1: string | null | undefined | ResolveCosmeticLoadoutRequest,
+  arg2?: string | null,
+  arg3?: {
+    readonly ownedSkinIds?: readonly string[];
+    readonly ownedTrailIds?: readonly string[];
+  }
+): ValidatedCosmeticLoadoutBonuses {
+  let requestedSkinId: string | null | undefined;
+  let requestedTrailId: string | null | undefined;
+  let ownedSkinIds: readonly string[] | undefined;
+  let ownedTrailIds: readonly string[] | undefined;
+
+  if (arg1 && typeof arg1 === 'object') {
+    requestedSkinId = arg1.skinId;
+    requestedTrailId = arg1.trailId;
+    ownedSkinIds = arg1.unlockedSkinIds ?? arg1.ownedSkinIds;
+    ownedTrailIds = arg1.unlockedLaserTrailIds ?? arg1.ownedTrailIds;
+  } else {
+    requestedSkinId = arg1;
+    requestedTrailId = arg2;
+    ownedSkinIds = arg3?.ownedSkinIds;
+    ownedTrailIds = arg3?.ownedTrailIds;
+  }
+
+  const defaultSkin = COSMETIC_SHOP_ITEMS_BY_ID[DEFAULT_SKIN_ID];
+  const defaultTrail = COSMETIC_SHOP_ITEMS_BY_ID[DEFAULT_TRAIL_ID];
+
+  let resolvedSkin = getCosmeticShopItem(requestedSkinId);
+  if (!resolvedSkin || resolvedSkin.category !== 'SKIN') {
+    resolvedSkin = defaultSkin;
+  } else if (
+    ownedSkinIds &&
+    !resolvedSkin.isDefaultFree &&
+    !ownedSkinIds.includes(resolvedSkin.id)
+  ) {
+    resolvedSkin = defaultSkin;
+  }
+
+  let resolvedTrail = getCosmeticShopItem(requestedTrailId);
+  if (!resolvedTrail || resolvedTrail.category !== 'TRAIL') {
+    resolvedTrail = defaultTrail;
+  } else if (
+    ownedTrailIds &&
+    !resolvedTrail.isDefaultFree &&
+    !ownedTrailIds.includes(resolvedTrail.id)
+  ) {
+    resolvedTrail = defaultTrail;
+  }
+
+  const skinSpec = resolvedSkin.skinGameplay ?? defaultSkin.skinGameplay!;
+  const trailSpec = resolvedTrail.trailGameplay ?? defaultTrail.trailGameplay!;
+
+  const bonusMaxHp = Math.max(
+    0,
+    Math.min(COSMETIC_LOADOUT_BALANCE_CAPS.maxBonusHp, Math.round(skinSpec.bonusMaxHp))
+  );
+  const damageBonusRatio = Math.max(
+    COSMETIC_LOADOUT_BALANCE_CAPS.minDamageBonusRatio,
+    Math.min(
+      COSMETIC_LOADOUT_BALANCE_CAPS.maxDamageBonusRatio,
+      trailSpec.damageBonusRatio
+    )
+  );
+  const speedBonusRatio = Math.max(
+    0,
+    Math.min(
+      COSMETIC_LOADOUT_BALANCE_CAPS.maxSpeedBonusRatio,
+      skinSpec.speedBonusRatio ?? 0
+    )
+  );
+  const heatReductionRatio = Math.max(
+    0,
+    Math.min(
+      COSMETIC_LOADOUT_BALANCE_CAPS.maxHeatReductionRatio,
+      (skinSpec.heatReductionRatio ?? 0) + (trailSpec.heatReductionRatio ?? 0)
+    )
+  );
+  const fireRateDeltaRatio = Math.max(
+    COSMETIC_LOADOUT_BALANCE_CAPS.minFireRateBonusRatio,
+    Math.min(
+      COSMETIC_LOADOUT_BALANCE_CAPS.maxFireRateBonusRatio,
+      (skinSpec.fireRateBonusRatio ?? 0) + (trailSpec.fireRateDeltaRatio ?? 0)
+    )
+  );
+  const projectileSpeedBonusRatio = Math.max(
+    0,
+    Math.min(
+      COSMETIC_LOADOUT_BALANCE_CAPS.maxProjectileSpeedBonusRatio,
+      (skinSpec.projectileSpeedBonusRatio ?? 0) +
+        (trailSpec.projectileSpeedBonusRatio ?? 0)
+    )
+  );
+  const bonusShield = Math.max(
+    0,
+    Math.min(
+      COSMETIC_LOADOUT_BALANCE_CAPS.maxShieldBonus,
+      Math.round(skinSpec.shieldBonus ?? 0)
+    )
+  );
+
+  return {
+    skinId: resolvedSkin.id,
+    trailId: resolvedTrail.id,
+    bonusMaxHp,
+    damageMultiplier: Number((1 + damageBonusRatio).toFixed(4)),
+    speedMultiplier: Number((1 + speedBonusRatio).toFixed(4)),
+    heatMultiplier: Number((1 - heatReductionRatio).toFixed(4)),
+    fireRateMultiplier: Number((1 + fireRateDeltaRatio).toFixed(4)),
+    projectileSpeedMultiplier: Number((1 + projectileSpeedBonusRatio).toFixed(4)),
+    bonusShield,
+    thrusterStyle: skinSpec.thrusterStyle,
+    auraStyle: skinSpec.auraStyle,
+    thrusterColorNumber: skinSpec.thrusterColorNumber,
+    thrusterColorHex: skinSpec.thrusterColorHex,
+    trailVfxStyle: trailSpec.vfxStyle,
+    trailColorNumber: resolvedTrail.trailColorNumber ?? 0x22d3ee,
+    trailColorHex: resolvedTrail.trailColorHex ?? '#22d3ee',
+    impactColorNumber: trailSpec.impactColorNumber,
+    impactColorHex: trailSpec.impactColorHex,
+    skinPassiveName: skinSpec.passiveName,
+    trailPassiveName: trailSpec.passiveName,
+  };
+}
+
 // ============================================================================
 // SISTEMA DE LOGROS (ACHIEVEMENTS)
 // ============================================================================
 
-export type AchievementCategory = 'COMBATE' | 'PROGRESO' | 'PVP' | 'COLECCIÓN';
+export type AchievementCategory =
+  | 'COMBATE'
+  | 'SUPERVIVENCIA'
+  | 'PROGRESO'
+  | 'PVP'
+  | 'COLECCIÓN';
 
 export interface AchievementDefinition {
   readonly id: string;
@@ -425,6 +809,14 @@ export interface PlayerProfileMetricsInput {
   readonly pvpMatchesPlayed: number;
   readonly missionsCompleted: number;
   readonly unlockedCosmeticsCount: number;
+  readonly survivalBestWave: number;
+  readonly survivalMaxScore: number;
+  readonly survivalEnemiesDefeated: number;
+  readonly survivalBossesDefeated: number;
+  readonly survivalMatchesPlayed: number;
+  readonly survivalDropsCollected: number;
+  readonly survivalOrbsCollected: number;
+  readonly survivalBestNoDamageWaves: number;
 }
 
 export interface EvaluatedAchievement {
@@ -542,12 +934,103 @@ export const ACHIEVEMENTS_CATALOG: readonly AchievementDefinition[] = [
   },
   {
     id: 'ACHV_AEGIS_DEFENDER',
-    title: 'Defensor de Aegis-Hex',
-    description: 'Derrota 100 enemigos acumulados en defensa de la estación y la arena.',
+    title: 'Defensor de la Arena',
+    description: 'Derrota 100 enemigos acumulados en defensa de la arena espacial.',
     category: 'COMBATE',
     targetValue: 100,
     rewardEstelas: 160,
     getCurrentValue: (m) => m.totalEnemiesDefeated,
+  },
+  // --- LOGROS DE SUPERVIVENCIA (RECOMPENSAS EQUILIBRADAS DE ESTELAS) ---
+  {
+    id: 'ACHV_SURV_FIRST_WAVE',
+    title: 'Primera Oleada',
+    description: 'Completa la oleada 1 en el modo Supervivencia (Offline u Online).',
+    category: 'SUPERVIVENCIA',
+    targetValue: 1,
+    rewardEstelas: 30,
+    getCurrentValue: (m) => m.survivalBestWave,
+  },
+  {
+    id: 'ACHV_SURV_SURVIVOR',
+    title: 'Superviviente',
+    description: 'Supera la oleada 5 en una partida de Supervivencia.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 5,
+    rewardEstelas: 60,
+    getCurrentValue: (m) => m.survivalBestWave,
+  },
+  {
+    id: 'ACHV_SURV_ENDURANCE',
+    title: 'Resistencia',
+    description: 'Alcanza la oleada 10 soportando el escalado progresivo de enemigos.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 10,
+    rewardEstelas: 120,
+    getCurrentValue: (m) => m.survivalBestWave,
+  },
+  {
+    id: 'ACHV_SURV_HUNTER',
+    title: 'Cazador',
+    description: 'Derrota 50 enemigos acumulados en el modo Supervivencia.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 50,
+    rewardEstelas: 55,
+    getCurrentValue: (m) => m.survivalEnemiesDefeated,
+  },
+  {
+    id: 'ACHV_SURV_BOSS_HUNTER',
+    title: 'Cazador de Jefes',
+    description: 'Derrota tu primer Jefe de oleada en Supervivencia.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 1,
+    rewardEstelas: 80,
+    getCurrentValue: (m) => m.survivalBossesDefeated,
+  },
+  {
+    id: 'ACHV_SURV_EXECUTIONER',
+    title: 'Verdugo',
+    description: 'Derrota 200 enemigos acumulados en Supervivencia.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 200,
+    rewardEstelas: 135,
+    getCurrentValue: (m) => m.survivalEnemiesDefeated,
+  },
+  {
+    id: 'ACHV_SURV_COLLECTOR',
+    title: 'Coleccionista',
+    description: 'Recoge 35 drops físicos de enemigos en el campo de batalla.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 35,
+    rewardEstelas: 65,
+    getCurrentValue: (m) => m.survivalDropsCollected,
+  },
+  {
+    id: 'ACHV_SURV_ORB_MASTER',
+    title: 'Dominio de Orbes',
+    description: 'Recoge 15 orbes temporales durante partidas de Supervivencia.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 15,
+    rewardEstelas: 75,
+    getCurrentValue: (m) => m.survivalOrbsCollected,
+  },
+  {
+    id: 'ACHV_SURV_UNTOUCHABLE',
+    title: 'Intocable',
+    description: 'Completa una oleada entera de Supervivencia sin recibir daño.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 1,
+    rewardEstelas: 95,
+    getCurrentValue: (m) => m.survivalBestNoDamageWaves,
+  },
+  {
+    id: 'ACHV_SURV_VETERAN',
+    title: 'Veterano',
+    description: 'Completa 10 partidas registradas en el modo Supervivencia.',
+    category: 'SUPERVIVENCIA',
+    targetValue: 10,
+    rewardEstelas: 150,
+    getCurrentValue: (m) => m.survivalMatchesPlayed,
   },
 ];
 
@@ -579,6 +1062,21 @@ export function extractProfileMetricsFromProgress(
       return Boolean(item && !item.isDefaultFree);
     }).length;
 
+  const survival = progress.survival ?? {
+    maxScore: 0,
+    bestWave: 0,
+    totalWavesCompleted: 0,
+    totalEnemiesDefeated: 0,
+    totalBossesDefeated: 0,
+    matchesPlayed: 0,
+    bestIndividualScore: 0,
+    bestRecordDateMs: 0,
+    totalDropsCollected: 0,
+    totalOrbsCollected: 0,
+    bestNoDamageWaves: 0,
+    recordedMatchIds: [],
+  };
+
   const computedLevel = Math.max(
     1,
     progress.ship.level,
@@ -588,7 +1086,8 @@ export function extractProfileMetricsFromProgress(
         (progress.ship.totalXpAccumulated +
           progress.station.stationXp +
           progress.pvp.wins * 400 +
-          progress.pvp.kills * 45) /
+          progress.pvp.kills * 45 +
+          survival.totalWavesCompleted * 70) /
           500
       )
   );
@@ -597,7 +1096,7 @@ export function extractProfileMetricsFromProgress(
     level: Math.min(100, computedLevel),
     totalXp: progress.ship.totalXpAccumulated + progress.station.stationXp,
     soloBestLevel: Math.max(1, progress.stats.soloBestLevel),
-    soloBestScore: Math.max(0, progress.stats.soloBestScore),
+    soloBestScore: Math.max(0, progress.stats.soloBestScore, survival.maxScore),
     totalPolygonsDestroyed:
       progress.stats.soloPolygonsDestroyed + progress.stats.onlinePolygonsDestroyed,
     totalEnemiesDefeated:
@@ -618,6 +1117,14 @@ export function extractProfileMetricsFromProgress(
       progress.station.completedOperationsCount +
       progress.station.completedContractsCount,
     unlockedCosmeticsCount: paidCosmeticsCount,
+    survivalBestWave: Math.max(0, survival.bestWave),
+    survivalMaxScore: Math.max(0, survival.maxScore),
+    survivalEnemiesDefeated: Math.max(0, survival.totalEnemiesDefeated),
+    survivalBossesDefeated: Math.max(0, survival.totalBossesDefeated),
+    survivalMatchesPlayed: Math.max(0, survival.matchesPlayed),
+    survivalDropsCollected: Math.max(0, survival.totalDropsCollected),
+    survivalOrbsCollected: Math.max(0, survival.totalOrbsCollected),
+    survivalBestNoDamageWaves: Math.max(0, survival.bestNoDamageWaves),
   };
 }
 

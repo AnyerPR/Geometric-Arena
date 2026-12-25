@@ -73,6 +73,16 @@ import { WeaponHeatSystem } from '../systems/WeaponHeatSystem';
 import { WeaponSystem } from '../systems/WeaponSystem';
 import { OnlineVfxSystem } from '../systems/OnlineVfxSystem';
 import { MeteoriteFieldSystem } from '../systems/MeteoriteFieldSystem';
+import { SurvivalWaveDropSystem } from '../systems/SurvivalWaveDropSystem';
+import {
+  resolveValidatedLoadoutBonuses,
+  type ValidatedCosmeticLoadoutBonuses,
+} from '../../../shared/config/CosmeticsAndRankingConfig';
+import {
+  SURVIVAL_ORBS_BY_KIND,
+  type ResolvedSurvivalOrbModifiers,
+  type SurvivalHudSnapshot,
+} from '../../../shared/config/SurvivalConfig';
 import {
   ensureSpaceVfxAnimations,
   playParryHolyVfx,
@@ -280,9 +290,35 @@ export class ArenaScene extends Phaser.Scene {
   private readonly soloEnemyStuns = new Map<string, SoloStunTracker>();
   private soloBossStun: SoloStunTracker | null = null;
 
+  // Renovación Supervivencia: oleadas, drops físicos, 7 orbes temporales y bonificaciones validadas de skin/estela
+  private survivalWaveDropSystem?: SurvivalWaveDropSystem;
+  private skinFxGraphics?: Phaser.GameObjects.Graphics;
+  private activeLoadoutBonuses: ValidatedCosmeticLoadoutBonuses =
+    resolveValidatedLoadoutBonuses(undefined, undefined);
+  private lastKnownPlayerHp: number = 100;
+  private latestOrbModifiers: ResolvedSurvivalOrbModifiers = {
+    heatMultiplier: 1,
+    invulnerable: false,
+    damageMultiplier: 1,
+    projectileRadiusMultiplier: 1,
+    fireRateMultiplier: 1,
+    speedMultiplier: 1,
+    activeOrbs: [],
+  };
+
   constructor(telemetryListener?: TelemetryListener) {
     super({ key: ArenaScene.KEY });
     this.telemetryListener = telemetryListener;
+  }
+
+  public getSurvivalHudSnapshot(): SurvivalHudSnapshot | null {
+    return this.survivalWaveDropSystem
+      ? this.survivalWaveDropSystem.getHudSnapshot(this.currentFrameTimeMs)
+      : null;
+  }
+
+  public getSurvivalMatchId(): string | null {
+    return this.survivalWaveDropSystem?.getMatchId() ?? null;
   }
 
   public setTelemetryListener(listener: TelemetryListener): void {
@@ -496,11 +532,22 @@ export class ArenaScene extends Phaser.Scene {
       initialEvolution.weaponLoadout.mounts
     );
 
-    // 4. Inicializar sistema de salud y escudo del jugador desacoplado de Phaser (100 HP iniciales)
-    this.healthSystem = new HealthSystem(initialEvolution.maxHealth, () => {
+    // 3b. Resolver bonificaciones validadas y acotadas de la Skin + Estela equipadas
+    const cosmeticSnap = playerCosmeticStore.getEquippedSnapshot();
+    this.activeLoadoutBonuses = resolveValidatedLoadoutBonuses(
+      cosmeticSnap.skinId,
+      cosmeticSnap.trailId
+    );
+
+    // 4. Inicializar sistema de salud y escudo del jugador desacoplado de Phaser (+ bono acotado de skin)
+    const initialMaxHp =
+      initialEvolution.maxHealth + this.activeLoadoutBonuses.bonusMaxHp;
+    this.lastKnownPlayerHp = initialMaxHp;
+    this.healthSystem = new HealthSystem(initialMaxHp, () => {
       this.inputController?.resetTouchControls();
       this.mobileTargetLock.clear();
       this.activeLockedTarget = null;
+      this.survivalWaveDropSystem?.clearTemporaryEffects();
       this.player?.setDefeatedVisualState(true);
       this.playGameOverAudio();
       this.emitTelemetry(this.currentFrameTimeMs);
@@ -689,7 +736,7 @@ export class ArenaScene extends Phaser.Scene {
         }
       }
     );
-    this.enemySystem.populateInitialEnemies(spawnPosition, 0);
+    this.enemySystem.setWaveModeEnabled(true);
 
     // 9c. Inicializar sistema avanzado de Jefes por familia (10 bajas del jugador por clase -> Jefe con cola FIFO)
     this.bossSystem = new BossSystem(
@@ -910,6 +957,125 @@ export class ArenaScene extends Phaser.Scene {
       }
     );
 
+    // 14b. Inicializar sistema de Oleadas, Drops Físicos (sin auto-recolección) y 7 Orbes Temporales
+    this.survivalWaveDropSystem = new SurvivalWaveDropSystem(this, {
+      onSpawnWaveEnemy: (archetypeId, hpMult, dmgMult, nowMs) => {
+        if (!this.player) return false;
+        return Boolean(
+          this.enemySystem.spawnWaveEnemy(
+            archetypeId,
+            this.player.getPosition(),
+            nowMs,
+            hpMult,
+            dmgMult
+          )
+        );
+      },
+      onSpawnWaveBoss: (bossArchetypeId, hpMult, dmgMult, nowMs) => {
+        if (!this.player) return false;
+        return this.bossSystem.triggerWaveBoss(
+          bossArchetypeId,
+          this.player.getPosition(),
+          nowMs,
+          hpMult,
+          dmgMult
+        );
+      },
+      getActiveEnemiesCount: () => this.enemySystem.getActiveEnemyCount(),
+      isWaveBossActive: () => this.bossSystem.hasActiveOrIncomingBoss(),
+      onResourceDropCollected: (dropId, parts, modules, label, pos, nowMs) => {
+        this.economySystem.awardMeteoriteResources(
+          dropId,
+          label,
+          modules,
+          parts,
+          pos,
+          nowMs
+        );
+        this.soloVfxSystem?.spawnFloatingLabel(
+          pos.x,
+          pos.y - 22,
+          label,
+          modules > 0 ? '#38bdf8' : '#fbbf24',
+          '12px',
+          26,
+          900,
+          nowMs
+        );
+      },
+      onOrbCollected: (orbKind, pos, nowMs) => {
+        const def = SURVIVAL_ORBS_BY_KIND[orbKind];
+        this.soloVfxSystem?.spawnFloatingLabel(
+          pos.x,
+          pos.y - 26,
+          `${def.polarity === 'POSITIVE' ? '▲' : '▼'} ${def.name.toUpperCase()}`,
+          def.colorHex,
+          '12px',
+          32,
+          1200,
+          nowMs
+        );
+      },
+      onWaveCleared: (waveNumber, bonusParts, bonusModules, bonusXp, noDamage, nowMs) => {
+        const pos = this.player?.getPosition() ?? spawnPosition;
+        this.economySystem.awardMeteoriteResources(
+          `wave-clear-${waveNumber}`,
+          `Oleada ${waveNumber}`,
+          bonusModules,
+          bonusParts,
+          pos,
+          nowMs
+        );
+        this.experienceSystem.awardExperienceFromTarget(
+          `wave-clear-xp-${waveNumber}`,
+          bonusXp,
+          'ENEMY'
+        );
+        this.soloVfxSystem?.spawnFloatingLabel(
+          pos.x,
+          pos.y - 42,
+          `OLEADA ${waveNumber} SUPERADA${noDamage ? ' · INTOCABLE' : ''}`,
+          '#34d399',
+          '13px',
+          34,
+          1400,
+          nowMs
+        );
+      },
+      onBannerSound: (kind) => {
+        if (kind === 'WAVE_CLEAR' || kind === 'ORB_POS') {
+          this.playSoloSafeAudio(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, 0.45);
+        } else if (kind === 'ORB_NEG') {
+          this.playSoloSafeAudio(TANK_AUDIO_ASSETS.PERFECT_PARRY_FAILED.key, 0.42);
+        } else if (kind === 'DROP_PICKUP') {
+          this.playSoloSafeAudio(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, 0.22);
+        }
+      },
+    });
+    this.survivalWaveDropSystem.startNewMatch(0);
+    this.collisionSystem.setPhysicalDropHandlers({
+      onEnemyDrop: (enemyId, archetypeId, displayName, pos, nowMs) => {
+        this.survivalWaveDropSystem?.handleEnemyDefeated(
+          enemyId,
+          archetypeId,
+          displayName,
+          pos,
+          nowMs
+        );
+      },
+      onBossDrop: (bossId, bossArchetypeId, displayName, pos, nowMs) => {
+        this.survivalWaveDropSystem?.handleBossDefeated(
+          bossId,
+          bossArchetypeId,
+          displayName,
+          pos,
+          nowMs
+        );
+      },
+    });
+    this.skinFxGraphics = this.add.graphics();
+    this.skinFxGraphics.setDepth(19);
+
     // 15. Inicializar sistema de cámara superior con zoom alejado (0.75) y límites estrictos dentro de la arena
     this.cameraSystem = new CameraSystem(
       this,
@@ -921,6 +1087,16 @@ export class ArenaScene extends Phaser.Scene {
     // Sincronizar habilidad y perfil térmico iniciales una vez que todos los sistemas están instanciados
     this.abilitySystem.syncWithEvolution(initialEvolution, this.player);
     this.weaponHeatSystem.applyEvolutionThermalProfile(initialEvolution);
+    this.weaponHeatSystem.setHeatGenerationMultiplier(
+      this.activeLoadoutBonuses.heatMultiplier
+    );
+    this.weaponSystem.setExternalFireRateMultiplier(
+      this.activeLoadoutBonuses.fireRateMultiplier
+    );
+    this.movementSystem.setExternalSpeedMultiplier(
+      this.activeLoadoutBonuses.speedMultiplier,
+      this.player
+    );
 
     // Inicializar capa VFX, gráficos tácticos de lanzadores, campo de meteoritos y audio ambiental espacial
     ensureSpaceVfxAnimations(this);
@@ -1369,6 +1545,35 @@ export class ArenaScene extends Phaser.Scene {
     this.collisionSystem.update(this.player, time);
     this.resolveSoloPlayerMeteoriteCollisions(time, this.healthSystem.isDefeated());
     this.projectileSystem.commitPreviousPositions();
+
+    // 11b. Actualizar Oleadas de Supervivencia, Drops Físicos, 7 Orbes Temporales y FX de Skin equipada
+    const curHpAfterStep = this.healthSystem.getCurrentHp();
+    if (curHpAfterStep < this.lastKnownPlayerHp) {
+      this.survivalWaveDropSystem?.notifyPlayerTookDamage();
+    }
+    this.lastKnownPlayerHp = curHpAfterStep;
+
+    if (this.survivalWaveDropSystem) {
+      const orbMods = this.survivalWaveDropSystem.update(
+        this.player.getPosition(),
+        this.player.getHullRadius(),
+        this.healthSystem.isDefeated(),
+        time
+      );
+      this.latestOrbModifiers = orbMods;
+      this.healthSystem.setOrbInvulnerable(orbMods.invulnerable);
+      this.weaponHeatSystem.setHeatGenerationMultiplier(
+        orbMods.heatMultiplier * this.activeLoadoutBonuses.heatMultiplier
+      );
+      this.weaponSystem.setExternalFireRateMultiplier(
+        orbMods.fireRateMultiplier * this.activeLoadoutBonuses.fireRateMultiplier
+      );
+      this.movementSystem.setExternalSpeedMultiplier(
+        orbMods.speedMultiplier * this.activeLoadoutBonuses.speedMultiplier,
+        this.player
+      );
+    }
+    this.renderEquippedSkinThrusterAndAura(time);
 
     // 12. Actualizar seguimiento e interpolación de cámara
     this.cameraSystem.update(this.player, inputSnapshot);
@@ -2811,17 +3016,27 @@ export class ArenaScene extends Phaser.Scene {
     // 2. Reemplazar estadísticas de movimiento en MovementSystem y cuerpo físico Arcade
     this.movementSystem.updateMovementConfig(evolution.movement, this.player);
 
-    // 3. Aplicar nueva vida máxima en HealthSystem y actualizar salud proporcionalmente
-    this.healthSystem.applyEvolutionMaxHealth(evolution.maxHealth);
+    // 3. Aplicar nueva vida máxima en HealthSystem sumando bono único acotado de skin (sin duplicar al evolucionar)
+    this.healthSystem.applyEvolutionMaxHealth(
+      evolution.maxHealth + this.activeLoadoutBonuses.bonusMaxHp
+    );
 
     // 4. Reemplazar por completo los módulos de arma y proyectiles en WeaponSystem
     this.weaponSystem.applyWeaponLoadout(evolution.weaponLoadout);
+    this.weaponSystem.setExternalFireRateMultiplier(
+      this.latestOrbModifiers.fireRateMultiplier *
+        this.activeLoadoutBonuses.fireRateMultiplier
+    );
 
     // 5. Sincronizar la habilidad especial activa y sus mejoras de nivel en AbilitySystem
     this.abilitySystem.syncWithEvolution(evolution, this.player);
 
     // 6. Aplicar el perfil térmico equilibrado correspondiente a la rama y nivel
     this.weaponHeatSystem.applyEvolutionThermalProfile(evolution);
+    this.weaponHeatSystem.setHeatGenerationMultiplier(
+      this.latestOrbModifiers.heatMultiplier *
+        this.activeLoadoutBonuses.heatMultiplier
+    );
 
     // 6b. Desbloquear la Ranura 2 [Tecla 2] de habilidades auxiliares en cuanto el tanque evoluciona
     this.economySystem.setSlot2Unlocked(
@@ -2918,10 +3133,42 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
 
-    // 1. Instanciar proyectil real desde la boca del cañón usando la misma marca de tiempo en milisegundos
+    // 1. Instanciar proyectil real aplicando modificadores de Orbes Temporales (Potencia/Debilitamiento/Megacañón)
+    //    y bonos acotados de Estela Láser + color visual de Estela equipada
+    const orbMods = this.latestOrbModifiers;
+    const loadout = this.activeLoadoutBonuses;
+    const baseSpec = fireResult.projectileSpec;
+    const modifiedFireResult: WeaponFireResult = {
+      ...fireResult,
+      projectileSpec: {
+        ...baseSpec,
+        damage: Math.max(
+          1,
+          Math.round(
+            baseSpec.damage *
+              orbMods.damageMultiplier *
+              loadout.damageMultiplier
+          )
+        ),
+        speed: Math.round(baseSpec.speed * loadout.projectileSpeedMultiplier),
+        radius: Number(
+          Math.min(26, baseSpec.radius * orbMods.projectileRadiusMultiplier).toFixed(1)
+        ),
+        strokeColor:
+          loadout.trailId !== 'TRAIL_DEFAULT'
+            ? loadout.trailColorNumber
+            : baseSpec.strokeColor,
+        primaryColor:
+          orbMods.projectileRadiusMultiplier > 1.05
+            ? 0x34d399
+            : loadout.trailId !== 'TRAIL_DEFAULT'
+              ? loadout.impactColorNumber
+              : baseSpec.primaryColor,
+      },
+    };
     this.projectileSystem.spawnFromWeaponFire(
       this.player.id,
-      fireResult,
+      modifiedFireResult,
       currentTimeMs
     );
 
@@ -3313,7 +3560,68 @@ export class ArenaScene extends Phaser.Scene {
       cameraDefaultZoom: this.cameraSystem.getDefaultZoom(),
       cameraWithinArenaBounds: this.cameraSystem.isWithinArenaBounds(),
       inputDevice: this.inputController.getInputDeviceTelemetry(),
+      survival: this.survivalWaveDropSystem?.getHudSnapshot(currentTimeMs),
+      survivalMatchId: this.survivalWaveDropSystem?.getMatchId(),
     });
+  }
+
+  /**
+   * Renderiza efectos exclusivos de propulsor trasero y aura ligera según la Skin equipada.
+   */
+  private renderEquippedSkinThrusterAndAura(nowMs: number): void {
+    if (!this.skinFxGraphics || !this.player) return;
+    this.skinFxGraphics.clear();
+    if (this.healthSystem.isDefeated()) return;
+
+    const loadout = this.activeLoadoutBonuses;
+    const pos = this.player.getPosition();
+    const hullR = this.player.getHullRadius();
+    const hullAngle = this.player.getHullRotation();
+    const body = this.player.getPhysicsBody();
+    const speed = Math.hypot(body.velocity.x, body.velocity.y);
+
+    // Propulsor animado en la parte trasera del chasis cuando la nave se desplaza
+    if (speed > 24) {
+      const throttle = Math.min(1, speed / 260);
+      const flicker = 0.78 + 0.22 * Math.sin(nowMs * 0.032);
+      const backAngle = hullAngle + Math.PI;
+      const rearX = pos.x + Math.cos(backAngle) * (hullR + 3);
+      const rearY = pos.y + Math.sin(backAngle) * (hullR + 3);
+      const flameLen = (11 + throttle * 16) * flicker;
+      const perpX = -Math.sin(backAngle);
+      const perpY = Math.cos(backAngle);
+
+      this.skinFxGraphics.fillStyle(loadout.thrusterColorNumber, 0.78 * throttle);
+      this.skinFxGraphics.fillTriangle(
+        rearX + perpX * 6,
+        rearY + perpY * 6,
+        rearX - perpX * 6,
+        rearY - perpY * 6,
+        rearX + Math.cos(backAngle) * flameLen,
+        rearY + Math.sin(backAngle) * flameLen
+      );
+      this.skinFxGraphics.fillStyle(0xffffff, 0.85 * throttle);
+      this.skinFxGraphics.fillTriangle(
+        rearX + perpX * 2.8,
+        rearY + perpY * 2.8,
+        rearX - perpX * 2.8,
+        rearY - perpY * 2.8,
+        rearX + Math.cos(backAngle) * (flameLen * 0.55),
+        rearY + Math.sin(backAngle) * (flameLen * 0.55)
+      );
+    }
+
+    // Aura sutil única para skins especiales
+    if (loadout.auraStyle !== 'NONE') {
+      const pulse = 0.55 + 0.45 * Math.sin(nowMs * 0.0045);
+      const orbitA = nowMs * 0.0022;
+      this.skinFxGraphics.lineStyle(1.4, loadout.thrusterColorNumber, 0.32 * pulse);
+      this.skinFxGraphics.strokeCircle(pos.x, pos.y, hullR + 7);
+      const dotX = pos.x + Math.cos(orbitA) * (hullR + 7);
+      const dotY = pos.y + Math.sin(orbitA) * (hullR + 7);
+      this.skinFxGraphics.fillStyle(loadout.thrusterColorNumber, 0.8 * pulse);
+      this.skinFxGraphics.fillCircle(dotX, dotY, 2.4);
+    }
   }
 
   private startSoloSpaceAmbientLoop(): void {
@@ -4269,6 +4577,10 @@ export class ArenaScene extends Phaser.Scene {
     }
     this.soloVfxSystem?.destroy();
     this.soloVfxSystem = undefined;
+    this.survivalWaveDropSystem?.destroy();
+    this.survivalWaveDropSystem = undefined;
+    this.skinFxGraphics?.destroy();
+    this.skinFxGraphics = undefined;
     this.meteoriteFieldSystem?.destroy();
     this.meteoriteFieldSystem = undefined;
     this.soloTacticalGraphics?.destroy();

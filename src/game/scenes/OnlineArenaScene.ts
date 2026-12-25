@@ -8,6 +8,13 @@ import {
 } from '../../../shared/math/PlayerPhysicsMath';
 import { isPointInsideCircle } from '../../../shared/math/GeometryMath';
 import {
+  SHIP_SKINS_BY_ID,
+} from '../../../shared/config/CosmeticsAndRankingConfig';
+import {
+  SURVIVAL_DROP_CONFIG,
+  SURVIVAL_ORBS_BY_KIND,
+} from '../../../shared/config/SurvivalConfig';
+import {
   MobileTargetLockController,
   type LockableEnemyCandidate,
   type LockedTargetResult,
@@ -451,6 +458,7 @@ export class OnlineArenaScene extends Phaser.Scene {
   private stationsGraphics!: Phaser.GameObjects.Graphics;
   private projectilesGraphics!: Phaser.GameObjects.Graphics;
   private worldEffectsGraphics!: Phaser.GameObjects.Graphics;
+  private survivalOverlayGraphics?: Phaser.GameObjects.Graphics;
   private readonly stationLabels: Phaser.GameObjects.Text[] = [];
   private inputController!: InputController;
   private aimSystem!: AimSystem;
@@ -684,6 +692,9 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.worldEffectsGraphics = this.add.graphics();
     this.worldEffectsGraphics.setDepth(28);
 
+    this.survivalOverlayGraphics = this.add.graphics();
+    this.survivalOverlayGraphics.setDepth(29);
+
     this.audioController = new OnlineAudioController(
       this,
       this.initialAudioMuted
@@ -776,6 +787,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     if (!this.stationLayoutActive) {
       this.renderSafeZoneStations(timeMs);
     }
+    this.renderSurvivalDropsAndCosmetics(timeMs);
     this.vfxSystem?.beginFrame();
 
     const shouldEmitOverdriveSparks =
@@ -6082,6 +6094,175 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.onTelemetryUpdate(telemetry, extras);
   }
 
+  private renderSurvivalDropsAndCosmetics(timeMs: number): void {
+    const gfx = this.survivalOverlayGraphics;
+    if (!gfx) return;
+    gfx.clear();
+
+    const snap = this.latestSessionSnapshot;
+    const localPos = this.localPredicted
+      ? { x: this.localPredicted.x, y: this.localPredicted.y }
+      : null;
+
+    // 1. Drops físicos autoritativos de Supervivencia Online (sin recolección automática)
+    if (!this.stationLayoutActive && snap.survivalDrops.length > 0) {
+      const pickupRadius = SURVIVAL_DROP_CONFIG.pickupRadiusPx;
+      const warnMs = SURVIVAL_DROP_CONFIG.despawnWarningMs;
+
+      for (const drop of snap.survivalDrops) {
+        const parsedHex = Number.parseInt(
+          drop.colorHex.replace('#', ''),
+          16
+        );
+        const colorNum = Number.isFinite(parsedHex) ? parsedHex : 0xfbbf24;
+        const bobY = Math.sin(timeMs * 0.005 + drop.x * 0.03) * 4;
+        const drawX = drop.x;
+        const drawY = drop.y + bobY;
+
+        let alpha = 1;
+        if (drop.remainingMs <= warnMs) {
+          const blink = 0.35 + 0.65 * Math.abs(Math.sin(timeMs * 0.018));
+          alpha = blink * Math.max(0.25, drop.remainingMs / Math.max(1, warnMs));
+        }
+
+        // Indicador sutil de radio de recogida cuando el jugador local se acerca
+        if (localPos) {
+          const dist = Math.hypot(localPos.x - drop.x, localPos.y - drop.y);
+          if (dist <= pickupRadius * 2.6) {
+            const proxAlpha = Math.min(0.45, Math.max(0.12, 1 - dist / (pickupRadius * 2.8)));
+            gfx.lineStyle(1.4, colorNum, proxAlpha * alpha);
+            gfx.strokeCircle(drop.x, drop.y, pickupRadius * 0.65);
+          }
+        }
+
+        if (drop.kind === 'ORB' && drop.orbKind) {
+          const orbDef = SURVIVAL_ORBS_BY_KIND[drop.orbKind];
+          const isPositive = (orbDef?.polarity ?? 'POSITIVE') === 'POSITIVE';
+          const pulse = 1 + Math.sin(timeMs * 0.009) * 0.14;
+          gfx.fillStyle(colorNum, 0.2 * alpha);
+          gfx.fillCircle(drawX, drawY, 20 * pulse);
+          gfx.lineStyle(2.2, colorNum, 0.9 * alpha);
+          gfx.strokeCircle(drawX, drawY, 14 * pulse);
+          gfx.fillStyle(colorNum, 0.85 * alpha);
+          gfx.fillCircle(drawX, drawY, 8.5);
+          gfx.fillStyle(0xffffff, 0.85 * alpha);
+          gfx.fillCircle(drawX - 2.5, drawY - 2.5, 2.8);
+          if (!isPositive) {
+            gfx.lineStyle(1.6, 0xffd1d9, 0.85 * alpha);
+            gfx.beginPath();
+            gfx.moveTo(drawX - 4, drawY - 4);
+            gfx.lineTo(drawX + 4, drawY + 4);
+            gfx.moveTo(drawX + 4, drawY - 4);
+            gfx.lineTo(drawX - 4, drawY + 4);
+            gfx.strokePath();
+          }
+        } else if (drop.kind === 'BOSS_CORE') {
+          gfx.fillStyle(colorNum, 0.24 * alpha);
+          gfx.fillCircle(drawX, drawY, 22);
+          gfx.lineStyle(2.5, 0xfef08a, 0.95 * alpha);
+          gfx.strokeCircle(drawX, drawY, 16);
+          gfx.fillStyle(colorNum, 0.95 * alpha);
+          gfx.fillPoints(
+            [
+              new Phaser.Math.Vector2(drawX, drawY - 12),
+              new Phaser.Math.Vector2(drawX + 12, drawY),
+              new Phaser.Math.Vector2(drawX, drawY + 12),
+              new Phaser.Math.Vector2(drawX - 12, drawY),
+            ],
+            true
+          );
+        } else if (drop.kind === 'MODULES' || drop.kind === 'RESOURCE_BUNDLE') {
+          gfx.fillStyle(colorNum, 0.2 * alpha);
+          gfx.fillCircle(drawX, drawY, 16);
+          gfx.fillStyle(colorNum, 0.9 * alpha);
+          gfx.fillPoints(
+            [
+              new Phaser.Math.Vector2(drawX, drawY - 10),
+              new Phaser.Math.Vector2(drawX + 10, drawY),
+              new Phaser.Math.Vector2(drawX, drawY + 10),
+              new Phaser.Math.Vector2(drawX - 10, drawY),
+            ],
+            true
+          );
+          gfx.lineStyle(1.5, 0xe0f2fe, 0.85 * alpha);
+          gfx.strokeCircle(drawX, drawY, 13);
+        } else {
+          // PARTS (hexágono compacto dorado)
+          const pts: Phaser.Math.Vector2[] = [];
+          for (let i = 0; i < 6; i++) {
+            const a = (Math.PI / 3) * i + timeMs * 0.0012;
+            pts.push(
+              new Phaser.Math.Vector2(
+                drawX + Math.cos(a) * 9.5,
+                drawY + Math.sin(a) * 9.5
+              )
+            );
+          }
+          gfx.fillStyle(colorNum, 0.88 * alpha);
+          gfx.fillPoints(pts, true);
+          gfx.lineStyle(1.4, 0xfef3c7, 0.85 * alpha);
+          gfx.strokePoints(pts, true);
+        }
+      }
+    }
+
+    // 2. Auras de Orbes activos y FX de Propulsores/Aura de Skin equipada por jugador
+    this.actors.forEach((actor) => {
+      if (!actor.connected || (this.stationLayoutActive && actor.controlMode === 'PILOT')) {
+        return;
+      }
+      const pos = actor.isLocal && this.localPredicted
+        ? { x: this.localPredicted.x, y: this.localPredicted.y }
+        : actor.entity.getPosition();
+      const rot = actor.isLocal && this.localPredicted
+        ? this.localPredicted.hullRotation
+        : actor.entity.getHullRotation();
+
+      const cosmetic = snap.playerCosmeticsBySession[actor.sessionId];
+      if (cosmetic && cosmetic.skinId && cosmetic.skinId !== 'SKIN_DEFAULT') {
+        const skin = SHIP_SKINS_BY_ID[cosmetic.skinId];
+        if (skin) {
+          const glowColor =
+            skin.skinGameplay?.thrusterColorNumber ?? skin.accentNumber;
+          const thrusterX = pos.x - Math.cos(rot) * 24;
+          const thrusterY = pos.y - Math.sin(rot) * 24;
+          const flameLen = 10 + Math.sin(timeMs * 0.025) * 4;
+          gfx.fillStyle(glowColor, 0.32);
+          gfx.fillCircle(thrusterX, thrusterY, 8);
+          gfx.lineStyle(3.2, glowColor, 0.72);
+          gfx.beginPath();
+          gfx.moveTo(thrusterX, thrusterY);
+          gfx.lineTo(
+            thrusterX - Math.cos(rot) * flameLen,
+            thrusterY - Math.sin(rot) * flameLen
+          );
+          gfx.strokePath();
+
+          if (skin.skinGameplay && skin.skinGameplay.auraStyle !== 'NONE') {
+            const auraPulse = 1 + Math.sin(timeMs * 0.006) * 0.08;
+            gfx.lineStyle(1.4, glowColor, 0.28);
+            gfx.strokeCircle(pos.x, pos.y, 30 * auraPulse);
+          }
+        }
+      }
+
+      const activeOrbs = snap.playerOrbsBySession[actor.sessionId];
+      if (activeOrbs && activeOrbs.length > 0) {
+        activeOrbs.forEach((o, idx) => {
+          const def = SURVIVAL_ORBS_BY_KIND[o.kind];
+          if (!def) return;
+          const ringR = 35 + idx * 5 + Math.sin(timeMs * 0.01 + idx) * 2;
+          gfx.lineStyle(
+            o.kind === 'INVULNERABILITY' ? 2.8 : 1.8,
+            def.colorNumber,
+            o.kind === 'INVULNERABILITY' ? 0.85 : 0.55
+          );
+          gfx.strokeCircle(pos.x, pos.y, ringR);
+        });
+      }
+    });
+  }
+
   private destroyActor(actor: SyncedTankActor): void {
     actor.entity.destroy();
     actor.pilotEntity.destroy();
@@ -6148,6 +6329,8 @@ export class OnlineArenaScene extends Phaser.Scene {
     for (const label of this.stationLabels) {
       label.destroy();
     }
+    this.survivalOverlayGraphics?.destroy();
+    this.survivalOverlayGraphics = undefined;
     this.stationLabels.length = 0;
     this.stationsGraphics?.destroy();
     this.projectilesGraphics?.destroy();

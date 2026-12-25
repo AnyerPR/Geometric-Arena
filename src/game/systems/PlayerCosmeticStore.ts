@@ -8,7 +8,12 @@
  *   en tiempo real tanto en OFFLINE (Aegis-Hex / Supervivencia / CPU) como al entrar a ONLINE.
  */
 
-import type { AccountProgressDocument } from '../../../shared/config/AccountSchemaConfig';
+import {
+  createInitialAccountSurvivalRecords,
+  type AccountProgressDocument,
+  type AccountSurvivalRecords,
+  type SurvivalMatchResultPayload,
+} from '../../../shared/config/AccountSchemaConfig';
 import {
   ACHIEVEMENTS_BY_ID,
   COSMETIC_SHOP_ITEMS_BY_ID,
@@ -50,6 +55,7 @@ export interface LocalPilotProfileData {
   enemiesDefeated: number;
   parriesCount: number;
   matchesPlayed: number;
+  survival: AccountSurvivalRecords;
 }
 
 export interface EquippedCosmeticsSnapshot {
@@ -78,6 +84,7 @@ const DEFAULT_LOCAL_PROFILE: LocalPilotProfileData = {
   enemiesDefeated: 0,
   parriesCount: 0,
   matchesPlayed: 0,
+  survival: createInitialAccountSurvivalRecords(),
 };
 
 function getSafeLocalStorage(): {
@@ -158,6 +165,15 @@ function safeReadLocalProfile(): LocalPilotProfileData {
         typeof parsed.matchesPlayed === 'number' && Number.isFinite(parsed.matchesPlayed)
           ? Math.max(0, Math.floor(parsed.matchesPlayed))
           : 0,
+      survival: {
+        ...createInitialAccountSurvivalRecords(),
+        ...(parsed.survival && typeof parsed.survival === 'object'
+          ? parsed.survival
+          : {}),
+        recordedMatchIds: Array.isArray(parsed.survival?.recordedMatchIds)
+          ? parsed.survival.recordedMatchIds.slice(-64)
+          : [],
+      },
     };
   } catch {
     return { ...DEFAULT_LOCAL_PROFILE };
@@ -393,6 +409,54 @@ class PlayerCosmeticStore {
     };
   }
 
+  public getSurvivalRecords(): AccountSurvivalRecords {
+    if (this.accountProgress?.survival) {
+      return this.accountProgress.survival;
+    }
+    return this.localProfile.survival ?? createInitialAccountSurvivalRecords();
+  }
+
+  public recordLocalSurvivalMatchResult(
+    payload: SurvivalMatchResultPayload
+  ): boolean {
+    const prev = this.localProfile.survival ?? createInitialAccountSurvivalRecords();
+    if (!payload.matchId || prev.recordedMatchIds.includes(payload.matchId)) {
+      return false;
+    }
+    const nowMs = Date.now();
+    const isNewBest =
+      payload.score > prev.maxScore || payload.waveReached > prev.bestWave;
+    this.localProfile.survival = {
+      maxScore: Math.max(prev.maxScore, Math.max(0, Math.round(payload.score))),
+      bestWave: Math.max(prev.bestWave, Math.max(1, Math.round(payload.waveReached))),
+      totalWavesCompleted:
+        prev.totalWavesCompleted + Math.max(0, Math.round(payload.wavesCompleted)),
+      totalEnemiesDefeated:
+        prev.totalEnemiesDefeated + Math.max(0, Math.round(payload.enemiesDefeated)),
+      totalBossesDefeated:
+        prev.totalBossesDefeated + Math.max(0, Math.round(payload.bossesDefeated)),
+      matchesPlayed: prev.matchesPlayed + 1,
+      bestIndividualScore: Math.max(
+        prev.bestIndividualScore,
+        Math.max(0, Math.round(payload.score))
+      ),
+      bestRecordDateMs:
+        isNewBest || prev.bestRecordDateMs === 0 ? nowMs : prev.bestRecordDateMs,
+      totalDropsCollected:
+        prev.totalDropsCollected + Math.max(0, Math.round(payload.dropsCollected)),
+      totalOrbsCollected:
+        prev.totalOrbsCollected + Math.max(0, Math.round(payload.orbsCollected)),
+      bestNoDamageWaves: Math.max(
+        prev.bestNoDamageWaves,
+        Math.max(0, Math.round(payload.noDamageWaves))
+      ),
+      recordedMatchIds: [...prev.recordedMatchIds, payload.matchId].slice(-64),
+    };
+    safeWriteLocalProfile(this.localProfile);
+    this.notify();
+    return true;
+  }
+
   public getActiveMetrics(): PlayerProfileMetricsInput {
     if (this.accountProgress) {
       return extractProfileMetricsFromProgress(this.accountProgress);
@@ -406,22 +470,32 @@ class PlayerCosmeticStore {
       const item = COSMETIC_SHOP_ITEMS_BY_ID[id];
       return Boolean(item && !item.isDefaultFree);
     }).length;
+    const surv = this.localProfile.survival ?? createInitialAccountSurvivalRecords();
 
     return {
       level: Math.max(1, this.localProfile.bestLevel),
       totalXp: this.localProfile.bestScore,
       soloBestLevel: Math.max(1, this.localProfile.bestLevel),
-      soloBestScore: this.localProfile.bestScore,
+      soloBestScore: Math.max(this.localProfile.bestScore, surv.maxScore),
       totalPolygonsDestroyed: this.localProfile.polygonsDestroyed,
-      totalEnemiesDefeated: this.localProfile.enemiesDefeated,
+      totalEnemiesDefeated:
+        this.localProfile.enemiesDefeated + surv.totalEnemiesDefeated,
       totalParries: this.localProfile.parriesCount,
-      totalMatchesPlayed: this.localProfile.matchesPlayed,
+      totalMatchesPlayed: this.localProfile.matchesPlayed + surv.matchesPlayed,
       pvpWins: 0,
       pvpVictoryPoints: 0,
       pvpKills: 0,
       pvpMatchesPlayed: 0,
       missionsCompleted: 0,
       unlockedCosmeticsCount: paidCosmeticsCount,
+      survivalBestWave: surv.bestWave,
+      survivalMaxScore: surv.maxScore,
+      survivalEnemiesDefeated: surv.totalEnemiesDefeated,
+      survivalBossesDefeated: surv.totalBossesDefeated,
+      survivalMatchesPlayed: surv.matchesPlayed,
+      survivalDropsCollected: surv.totalDropsCollected,
+      survivalOrbsCollected: surv.totalOrbsCollected,
+      survivalBestNoDamageWaves: surv.bestNoDamageWaves,
     };
   }
 

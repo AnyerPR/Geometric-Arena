@@ -72,6 +72,7 @@ export class WeaponHeatSystem {
   private thermalActionsRecorded: number = 0;
   private lastThermalActionBarrelCount: number = 0;
   private devastatorThermalActions: number = 0;
+  private heatGenerationMultiplier: number = 1;
 
   private explosions: ThermalExplosionRing[] = [];
   private embers: ThermalEmber[] = [];
@@ -116,6 +117,14 @@ export class WeaponHeatSystem {
     return !this.isOverheated;
   }
 
+  public setHeatGenerationMultiplier(multiplier: number): void {
+    this.heatGenerationMultiplier = Math.max(0, Math.min(2, multiplier));
+  }
+
+  public getHeatGenerationMultiplier(): number {
+    return this.heatGenerationMultiplier;
+  }
+
   /**
    * Registra UNA única acción térmica de disparo principal, sin importar cuántos cañones dispararon en ese tick.
    */
@@ -128,11 +137,11 @@ export class WeaponHeatSystem {
 
     this.thermalActionsRecorded += 1;
     this.lastThermalActionBarrelCount = Math.max(1, barrelsFiredInAction);
-    this.addTemperature(
-      this.config.heatPerShotAction,
-      barrelZonePosition,
-      currentTimeMs
-    );
+    const effectiveHeat =
+      this.config.heatPerShotAction * this.heatGenerationMultiplier;
+    if (effectiveHeat > 0) {
+      this.addTemperature(effectiveHeat, barrelZonePosition, currentTimeMs);
+    }
   }
 
   /**
@@ -149,11 +158,11 @@ export class WeaponHeatSystem {
       return;
     }
 
-    this.addTemperature(
-      this.config.devastatorHeatCost,
-      barrelZonePosition,
-      currentTimeMs
-    );
+    const effectiveHeat =
+      this.config.devastatorHeatCost * this.heatGenerationMultiplier;
+    if (effectiveHeat > 0) {
+      this.addTemperature(effectiveHeat, barrelZonePosition, currentTimeMs);
+    }
   }
 
   /**

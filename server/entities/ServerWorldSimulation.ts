@@ -117,6 +117,8 @@ interface EnemyAIStateRuntime {
   noAutoRespawn?: boolean;
   disableDefaultAI?: boolean;
   dropshipId?: string;
+  damageMultiplier?: number;
+  isWaveBoss?: boolean;
 }
 
 function colorNumToHex(color: number): string {
@@ -290,7 +292,46 @@ export class ServerWorldSimulation {
     this.initialized = true;
     this.spawnInitialPolygons(state);
     this.spawnInitialMeteorites(state);
-    this.spawnInitialEnemies(state);
+    if (state.stationLayoutActive) {
+      this.spawnInitialEnemies(state);
+    }
+  }
+
+  /**
+   * Genera un enemigo autoritativo para una oleada de Supervivencia Online,
+   * escalando únicamente HP y daño según el tier cada 3 oleadas (velocidad sin cambios).
+   */
+  public spawnWaveEnemyForSurvival(
+    state: ArenaRoomState,
+    archetypeId: EnemyArchetypeId,
+    hpMultiplier: number,
+    damageMultiplier: number,
+    isWaveBoss: boolean
+  ): boolean {
+    const spec = ENEMY_ARCHETYPES[archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
+    const { safeRadius } = getWorldDimensions(state);
+    const pos = this.findSafeWorldPosition(
+      state,
+      ENEMY_SPAWNER_CONFIG.mapPaddingPx,
+      safeRadius + SAFE_ZONE_CONFIG.enemySpawnBufferPx + 80,
+      spec.radius + (isWaveBoss ? 14 : 0),
+      STATION_PILOT_CONFIG.enemySpawnExclusionBufferPx
+    );
+    const enemy = this.spawnEnemyForSimulation(state, spec.id, pos.x, pos.y);
+    const scaledMaxHp = Math.max(10, Math.round(spec.maxHealth * Math.max(0.5, hpMultiplier)));
+    enemy.maxHp = scaledMaxHp;
+    enemy.hp = scaledMaxHp;
+
+    const ai = this.enemyAI.get(enemy.id);
+    if (ai) {
+      ai.noAutoRespawn = true;
+      ai.damageMultiplier = Math.max(0.5, damageMultiplier);
+      ai.isWaveBoss = isWaveBoss;
+      if (isWaveBoss) {
+        ai.radius = Math.round(spec.radius * 1.25);
+      }
+    }
+    return true;
   }
 
   /**
@@ -1858,10 +1899,14 @@ export class ServerWorldSimulation {
               player.sessionId,
               enemySpec.contactCooldownMs
             );
+            const scaledContactDmg = Math.max(
+              1,
+              Math.round(enemySpec.contactDamage * (ai?.damageMultiplier ?? 1))
+            );
             progression.applyDamageToPlayer(
               state,
               player,
-              enemySpec.contactDamage,
+              scaledContactDmg,
               enemySpec.displayName
             );
           }
@@ -3347,7 +3392,8 @@ export class ServerWorldSimulation {
         spec,
         spawnX,
         spawnY,
-        shotAngle
+        shotAngle,
+        this.enemyAI.get(enemy.id)?.damageMultiplier ?? 1
       );
       if (id) {
         spawnedCount += 1;
@@ -3539,8 +3585,20 @@ export class ServerWorldSimulation {
       label: spec.displayName,
     });
 
+    const isSurvivalWaveMode = !state.stationLayoutActive;
     if (attacker) {
-      progression.awardEnemyDefeat(attacker, spec.id);
+      progression.awardEnemyDefeat(attacker, spec.id, isSurvivalWaveMode);
+    }
+
+    if (isSurvivalWaveMode) {
+      progression.notifySurvivalEnemyDefeated(
+        state,
+        spec.id,
+        deathX,
+        deathY,
+        Boolean(aiBeforeDelete?.isWaveBoss),
+        attacker?.sessionId
+      );
     }
 
     // Notificar a la campaña cooperativa (Fase 1 espacio exterior + naves de desembarque Fase 3)

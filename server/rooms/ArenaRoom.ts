@@ -47,6 +47,7 @@ import {
   MAX_DISEMBARK_SPEED_PX_PER_SEC,
   ServerPlayerSimulation,
 } from '../entities/ServerPlayerSimulation';
+import { ServerSurvivalEngine } from '../entities/ServerSurvivalEngine';
 import { ServerWorldSimulation } from '../entities/ServerWorldSimulation';
 import {
   ArenaRoomState,
@@ -154,6 +155,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   private readonly simulation = new ServerPlayerSimulation();
   private readonly worldSimulation = new ServerWorldSimulation();
   private readonly progression: ServerPlayerProgression;
+  private readonly survivalEngine: ServerSurvivalEngine;
+  private readonly authenticatedAccountIdBySession = new Map<string, string>();
   private readonly inputRateLimiter = new SlidingWindowRateLimiter(
     this.serverConfig.maxInputMessagesPerSecond,
     1000
@@ -206,6 +209,32 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       },
     });
     this.progression.attachWorldSimulation(this.worldSimulation);
+    this.survivalEngine = new ServerSurvivalEngine({
+      spawnScaledWaveEnemy: (
+        state,
+        archetypeId,
+        hpMultiplier,
+        damageMultiplier,
+        isWaveBoss
+      ) =>
+        this.worldSimulation.spawnWaveEnemyForSurvival(
+          state,
+          archetypeId,
+          hpMultiplier,
+          damageMultiplier,
+          isWaveBoss
+        ),
+      grantResources: (player, modules, parts, sourceLabel) => {
+        this.progression.grantResources(player, modules, parts, sourceLabel);
+      },
+      grantXp: (player, xp) => {
+        this.progression.grantXp(player, xp);
+      },
+      emitCombatEvent: (event) => {
+        this.broadcastCombatEvent(event);
+      },
+    });
+    this.progression.attachSurvivalEngine(this.survivalEngine);
   }
 
   public async onCreate(options?: ArenaRoomCreateOptions): Promise<void> {
@@ -253,6 +282,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
 
     this.worldSimulation.initializeWorldOnce(state);
+    if (!state.stationLayoutActive) {
+      this.survivalEngine.ensureInitialized(state);
+    }
     this.setState(state);
 
     await this.syncRoomMetadata();
@@ -444,8 +476,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.simulation.registerPlayer(client.sessionId, spawn.initialAngle);
     this.progression.registerPlayer(player, this.state);
 
-    // Si el jugador está autenticado, cargar e hidratar su progreso permanente desde el servidor/Firestore
+    // Si el jugador está autenticado, cargar e hidratar su progreso permanente y cosméticos validados
+    let appliedSkinId = 'SKIN_DEFAULT';
+    let appliedTrailId = 'TRAIL_DEFAULT';
     if (verifiedAuth) {
+      this.authenticatedAccountIdBySession.set(
+        client.sessionId,
+        verifiedAuth.account.accountId
+      );
       try {
         const progress = await this.authService.getAccountProgress(
           verifiedAuth.account.accountId
@@ -456,6 +494,17 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           this.progression,
           progress
         );
+        const validatedLoadout = this.progression.setPlayerCosmeticLoadout(
+          player,
+          progress.station.equippedCosmeticId,
+          progress.station.equippedVisualDesignId,
+          {
+            unlockedSkinIds: progress.station.unlockedCosmetics,
+            unlockedLaserTrailIds: progress.station.unlockedVisualDesigns,
+          }
+        );
+        appliedSkinId = validatedLoadout.skinId;
+        appliedTrailId = validatedLoadout.trailId;
         if (this.state.missionsProgression) {
           this.state.missionsProgression.persistenceMode =
             this.authService.storageMode === 'FIRESTORE_ACTIVE'
@@ -468,6 +517,23 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           err instanceof Error ? err.message : String(err)
         );
       }
+    } else {
+      const guestLoadout = this.progression.setPlayerCosmeticLoadout(
+        player,
+        'SKIN_DEFAULT',
+        'TRAIL_DEFAULT'
+      );
+      appliedSkinId = guestLoadout.skinId;
+      appliedTrailId = guestLoadout.trailId;
+    }
+
+    if (!this.state.stationLayoutActive) {
+      this.survivalEngine.registerPlayer(
+        this.state,
+        client.sessionId,
+        appliedSkinId,
+        appliedTrailId
+      );
     }
 
     if (this.state.phase === 'WAITING') {
@@ -510,6 +576,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       this.progression,
       true
     );
+    await this.persistSurvivalRecordForSession(sessionId);
 
     const isConsented = code === CloseCode.CONSENTED;
     const isInWaitingRoom = this.state.phase === 'WAITING';
@@ -560,6 +627,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           )
         );
       }
+      flushPromises.push(this.persistSurvivalRecordForSession(sid));
     });
     if (flushPromises.length > 0) {
       await Promise.allSettled(flushPromises);
@@ -1759,6 +1827,11 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       deltaTimeMs
     );
 
+    // Motor autoritativo de oleadas, drops físicos y orbes en Supervivencia Online
+    if (!this.state.stationLayoutActive) {
+      this.survivalEngine.step(this.state, deltaTimeMs);
+    }
+
     // Deriva continua de bloques espaciales (30 Hz) y pasada final anti-solapamiento tras deriva
     // (sin acumulador de 100 ms: empuje, fricción y deriva se sincronizan suavemente en cada parche)
     this.worldSimulation.stepWorld(this.state, deltaTimeMs);
@@ -1766,6 +1839,40 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       this.state,
       this.progression
     );
+  }
+
+  private async persistSurvivalRecordForSession(sessionId: string): Promise<void> {
+    if (!this.state || this.state.stationLayoutActive) return;
+    const accountId = this.authenticatedAccountIdBySession.get(sessionId);
+    if (!accountId) return;
+    const summary = this.survivalEngine.getPlayerSurvivalMatchSummary(sessionId);
+    if (
+      !summary ||
+      (summary.enemiesDefeated <= 0 &&
+        summary.wavesCompleted <= 0 &&
+        summary.dropsCollected <= 0)
+    ) {
+      return;
+    }
+    try {
+      await this.authService.recordSurvivalMatchResult(accountId, {
+        matchId: summary.matchId,
+        mode: 'ONLINE',
+        waveReached: summary.waveReached,
+        wavesCompleted: summary.wavesCompleted,
+        score: summary.score,
+        enemiesDefeated: summary.enemiesDefeated,
+        bossesDefeated: summary.bossesDefeated,
+        dropsCollected: summary.dropsCollected,
+        orbsCollected: summary.orbsCollected,
+        noDamageWaves: summary.noDamageWaves,
+      });
+    } catch (err) {
+      console.error(
+        `[Survival Online] Error guardando récord de Supervivencia para ${accountId}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }
 
   private removePlayerCompletely(sessionId: string): void {
@@ -1776,6 +1883,10 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
 
     this.accountAutosave.untrackSession(sessionId);
+    this.authenticatedAccountIdBySession.delete(sessionId);
+    if (!this.state.stationLayoutActive) {
+      this.survivalEngine.unregisterPlayer(this.state, sessionId);
+    }
     this.simulation.removePlayer(sessionId);
     this.progression.removePlayer(sessionId, this.state);
     this.inputRateLimiter.remove(sessionId);

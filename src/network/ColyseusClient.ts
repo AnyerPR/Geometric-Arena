@@ -11,6 +11,13 @@ import { calculateRequiredXpForLevel } from '../../shared/config/ExperienceConfi
 import { PLAYER_BASE_CONFIG } from '../../shared/config/PlayerConfig';
 import { SAFE_ZONE_CONFIG } from '../../shared/config/SafeZoneConfig';
 import {
+  SURVIVAL_ORBS_BY_KIND,
+  type SurvivalDropKind,
+  type SurvivalHudSnapshot,
+  type SurvivalOrbKind,
+  type SurvivalWavePhase,
+} from '../../shared/config/SurvivalConfig';
+import {
   DEFAULT_AVAILABLE_LAB_SAMPLE_IDS,
   DEFAULT_UNLOCKED_PILOT_EQUIPMENT_IDS,
   getShipCalibrationProfileById,
@@ -529,6 +536,19 @@ export interface OnlineStationSystemsSnapshot {
   readonly groundBarriers: readonly GroundBarrierRuntimeSnapshot[];
 }
 
+export interface OnlineSurvivalDropSnapshot {
+  readonly id: string;
+  readonly kind: SurvivalDropKind;
+  readonly x: number;
+  readonly y: number;
+  readonly parts: number;
+  readonly modules: number;
+  readonly orbKind: SurvivalOrbKind | null;
+  readonly label: string;
+  readonly colorHex: string;
+  readonly remainingMs: number;
+}
+
 export interface OnlineSessionSnapshot {
   readonly connectionState: OnlineConnectionState;
   readonly roomCode: string;
@@ -548,6 +568,22 @@ export interface OnlineSessionSnapshot {
   readonly invasion: OnlineInvasionSnapshot;
   readonly missionsProgression: OnlineMissionProgressionSnapshot;
   readonly campaign: CampaignHudStateSnapshot;
+  readonly survival: SurvivalHudSnapshot | null;
+  readonly survivalDrops: readonly OnlineSurvivalDropSnapshot[];
+  readonly playerOrbsBySession: Readonly<
+    Record<
+      string,
+      readonly {
+        readonly kind: SurvivalOrbKind;
+        readonly polarity: 'POSITIVE' | 'NEGATIVE';
+        readonly remainingMs: number;
+        readonly durationMs: number;
+      }[]
+    >
+  >;
+  readonly playerCosmeticsBySession: Readonly<
+    Record<string, { readonly skinId: string; readonly trailId: string }>
+  >;
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
   readonly meteorites: readonly OnlineMeteoriteSnapshot[];
@@ -914,6 +950,50 @@ interface RawColyseusArenaState {
   invasion?: RawColyseusInvasionState;
   missionsProgression?: RawColyseusMissionsProgressionState;
   campaign?: RawColyseusCampaignState;
+  survivalWave?: {
+    active?: boolean;
+    matchId?: string;
+    waveNumber?: number;
+    phase?: string;
+    scalingTier?: number;
+    enemyHpMultiplier?: number;
+    enemyDamageMultiplier?: number;
+    enemiesRemaining?: number;
+    totalEnemies?: number;
+    transitionRemainingMs?: number;
+    bossActive?: boolean;
+    wavesCompleted?: number;
+    enemiesDefeated?: number;
+    bossesDefeated?: number;
+    dropsCollected?: number;
+    orbsCollected?: number;
+    score?: number;
+    bannerTitle?: string;
+    bannerSubtitle?: string;
+    bannerTone?: string;
+    playerOrbsJson?: string;
+    playerCosmeticsJson?: string;
+  };
+  survivalDrops?: {
+    forEach: (
+      cb: (
+        value: {
+          id?: string;
+          kind?: string;
+          x?: number;
+          y?: number;
+          parts?: number;
+          modules?: number;
+          orbKind?: string;
+          label?: string;
+          colorHex?: string;
+          remainingMs?: number;
+        },
+        key: string
+      ) => void
+    ) => void;
+    size?: number;
+  };
   players?: {
     forEach: (cb: (value: RawColyseusPlayerState, key: string) => void) => void;
     size?: number;
@@ -1806,6 +1886,10 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     invasion: createInitialInvasionSnapshot(),
     missionsProgression: createInitialMissionProgressionSnapshot(),
     campaign: INITIAL_CAMPAIGN_HUD_STATE,
+    survival: null,
+    survivalDrops: [],
+    playerOrbsBySession: {},
+    playerCosmeticsBySession: {},
     players: [],
     polygons: [],
     meteorites: [],
@@ -1817,6 +1901,148 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     noticeMessage: null,
     isLocalOffline: false,
     serverEndpointLabel: endpoints.label,
+  };
+}
+
+function extractSurvivalState(
+  rawState: RawColyseusArenaState | undefined,
+  localSessionId: string
+): {
+  readonly survival: SurvivalHudSnapshot | null;
+  readonly survivalDrops: OnlineSurvivalDropSnapshot[];
+  readonly playerOrbsBySession: Record<
+    string,
+    Array<{
+      kind: SurvivalOrbKind;
+      polarity: 'POSITIVE' | 'NEGATIVE';
+      remainingMs: number;
+      durationMs: number;
+    }>
+  >;
+  readonly playerCosmeticsBySession: Record<
+    string,
+    { skinId: string; trailId: string }
+  >;
+} {
+  const sw = rawState?.survivalWave;
+  const drops: OnlineSurvivalDropSnapshot[] = [];
+  if (
+    rawState?.survivalDrops &&
+    typeof rawState.survivalDrops.forEach === 'function'
+  ) {
+    rawState.survivalDrops.forEach((d, key) => {
+      drops.push({
+        id: d.id || key,
+        kind: (d.kind as SurvivalDropKind) || 'PARTS',
+        x: typeof d.x === 'number' ? d.x : 0,
+        y: typeof d.y === 'number' ? d.y : 0,
+        parts: typeof d.parts === 'number' ? d.parts : 0,
+        modules: typeof d.modules === 'number' ? d.modules : 0,
+        orbKind: d.orbKind ? (d.orbKind as SurvivalOrbKind) : null,
+        label: d.label || '',
+        colorHex: d.colorHex || '#fbbf24',
+        remainingMs: typeof d.remainingMs === 'number' ? d.remainingMs : 0,
+      });
+    });
+  }
+
+  let playerOrbsBySession: Record<
+    string,
+    Array<{
+      kind: SurvivalOrbKind;
+      polarity: 'POSITIVE' | 'NEGATIVE';
+      remainingMs: number;
+      durationMs: number;
+    }>
+  > = {};
+  let playerCosmeticsBySession: Record<
+    string,
+    { skinId: string; trailId: string }
+  > = {};
+
+  if (sw?.playerOrbsJson) {
+    try {
+      const parsed = JSON.parse(sw.playerOrbsJson);
+      if (parsed && typeof parsed === 'object') {
+        playerOrbsBySession = parsed;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  if (sw?.playerCosmeticsJson) {
+    try {
+      const parsed = JSON.parse(sw.playerCosmeticsJson);
+      if (parsed && typeof parsed === 'object') {
+        playerCosmeticsBySession = parsed;
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+
+  if (!sw || !sw.active) {
+    return {
+      survival: null,
+      survivalDrops: drops,
+      playerOrbsBySession,
+      playerCosmeticsBySession,
+    };
+  }
+
+  const nowMs = Date.now();
+  const localOrbsRaw = playerOrbsBySession[localSessionId] ?? [];
+  const activeOrbs = localOrbsRaw.map((o) => {
+    const def = SURVIVAL_ORBS_BY_KIND[o.kind];
+    const durationMs = Math.max(1, o.durationMs || def?.durationMs || 8000);
+    const remainingMs = Math.max(0, Math.round(o.remainingMs));
+    return {
+      kind: o.kind,
+      polarity: def?.polarity ?? o.polarity,
+      startedAtMs: nowMs - Math.max(0, durationMs - remainingMs),
+      expiresAtMs: nowMs + remainingMs,
+      remainingMs,
+      durationMs,
+    };
+  });
+
+  const bannerTone: 'INFO' | 'SUCCESS' | 'WARNING' | 'BOSS' =
+    sw.bannerTone === 'SUCCESS' ||
+    sw.bannerTone === 'WARNING' ||
+    sw.bannerTone === 'BOSS'
+      ? sw.bannerTone
+      : 'INFO';
+
+  const survival: SurvivalHudSnapshot = {
+    active: true,
+    waveNumber: Math.max(1, Number(sw.waveNumber ?? 1)),
+    phase: (sw.phase as SurvivalWavePhase) || 'PREPARE',
+    scalingTier: Math.max(0, Number(sw.scalingTier ?? 0)),
+    enemyHpMultiplier: Number(sw.enemyHpMultiplier ?? 1) || 1,
+    enemyDamageMultiplier: Number(sw.enemyDamageMultiplier ?? 1) || 1,
+    enemiesRemainingInWave: Math.max(0, Number(sw.enemiesRemaining ?? 0)),
+    totalEnemiesInWave: Math.max(0, Number(sw.totalEnemies ?? 0)),
+    transitionRemainingMs: Math.max(0, Number(sw.transitionRemainingMs ?? 0)),
+    bossActiveInWave: Boolean(sw.bossActive),
+    wavesCompleted: Math.max(0, Number(sw.wavesCompleted ?? 0)),
+    enemiesDefeated: Math.max(0, Number(sw.enemiesDefeated ?? 0)),
+    bossesDefeated: Math.max(0, Number(sw.bossesDefeated ?? 0)),
+    dropsCollected: Math.max(0, Number(sw.dropsCollected ?? 0)),
+    orbsCollected: Math.max(0, Number(sw.orbsCollected ?? 0)),
+    activeDropCount: drops.length,
+    noDamageWaves: 0,
+    score: Math.max(0, Number(sw.score ?? 0)),
+    activeOrbs,
+    bannerTitle: sw.bannerTitle || null,
+    bannerSubtitle: sw.bannerSubtitle || null,
+    bannerTone,
+  };
+
+  return {
+    survival,
+    survivalDrops: drops,
+    playerOrbsBySession,
+    playerCosmeticsBySession,
   };
 }
 
@@ -2813,7 +3039,7 @@ export class OnlineRoomService {
       ? buildColyseusEndpointsFromUrl(options.endpointOverride)
       : resolveColyseusEndpoints();
     const safeName = sanitizePlayerName(playerName, 1);
-    const stationMode = options?.stationMode ?? true;
+    const stationMode = options?.stationMode ?? false;
 
     this.updateSnapshot({
       connectionState: 'CONNECTING',
@@ -3244,6 +3470,7 @@ export class OnlineRoomService {
       const invasion = extractInvasionSnapshot(rawState);
       const missionsProgression = extractMissionProgressionSnapshot(rawState);
       const campaign = extractCampaignSnapshot(rawState);
+      const extractedSurvival = extractSurvivalState(rawState, room.sessionId);
       const hostSessionId = rawState?.hostSessionId || '';
       const phase: OnlineRoomPhase =
         rawState?.phase === 'IN_GAME' ||
@@ -3291,6 +3518,10 @@ export class OnlineRoomService {
         invasion,
         missionsProgression,
         campaign,
+        survival: extractedSurvival.survival,
+        survivalDrops: extractedSurvival.survivalDrops,
+        playerOrbsBySession: extractedSurvival.playerOrbsBySession,
+        playerCosmeticsBySession: extractedSurvival.playerCosmeticsBySession,
         players,
         polygons,
         meteorites,

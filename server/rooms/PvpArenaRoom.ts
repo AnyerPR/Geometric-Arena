@@ -403,12 +403,34 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       ? verifiedAuth.account.username
       : sanitizePlayerName(opts.name, slotIndex + 1);
 
+    let skinId: string | undefined;
+    let trailId: string | undefined;
+    let unlockedSkinIds: readonly string[] | undefined;
+    let unlockedLaserTrailIds: readonly string[] | undefined;
+    if (verifiedAuth) {
+      try {
+        const progress = await this.authService.getAccountProgress(
+          verifiedAuth.account.accountId
+        );
+        skinId = progress.station.equippedCosmeticId;
+        trailId = progress.station.equippedVisualDesignId;
+        unlockedSkinIds = progress.station.unlockedCosmetics;
+        unlockedLaserTrailIds = progress.station.unlockedVisualDesigns;
+      } catch {
+        // Fallback seguro a valores estándar si falla lectura puntual
+      }
+    }
+
     this.engine.addParticipant({
       sessionId: client.sessionId,
       name: displayName,
       slotIndex,
       accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
       isAuthenticated: Boolean(verifiedAuth),
+      skinId,
+      trailId,
+      unlockedSkinIds,
+      unlockedLaserTrailIds,
     });
 
     if (this.engine.ships.size === PVP_MAX_PLAYERS) {

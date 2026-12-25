@@ -1,4 +1,8 @@
 import {
+  resolveValidatedLoadoutBonuses,
+  type ValidatedCosmeticLoadoutBonuses,
+} from '../../shared/config/CosmeticsAndRankingConfig';
+import {
   AUXILIARY_SKILL_CATALOG,
   ENEMY_RESOURCE_REWARDS,
   findAuxiliarySkillById,
@@ -7,6 +11,7 @@ import {
   SAFE_ZONE_STATIONS_CONFIG,
 } from '../../shared/config/EconomyConfig';
 import { ENEMY_ARCHETYPES } from '../../shared/config/EnemyConfig';
+import type { ServerSurvivalEngine } from './ServerSurvivalEngine';
 import {
   EVOLUTION_DEFINITIONS,
   INITIAL_EVOLUTION_ID,
@@ -523,10 +528,75 @@ export class ServerPlayerProgression {
     this.invasionSystem.attachGroundEnemySystem(this.groundEnemySystem);
   }
 
+  private survivalEngine: ServerSurvivalEngine | null = null;
+  private readonly loadoutBonusesBySession = new Map<
+    string,
+    ValidatedCosmeticLoadoutBonuses
+  >();
+
   public attachWorldSimulation(
     worldSim: import('./ServerCampaignSystem').CampaignWorldSimulationBridge
   ): void {
     this.campaignSystem.attachWorldSimulation(worldSim);
+  }
+
+  public attachSurvivalEngine(engine: ServerSurvivalEngine): void {
+    this.survivalEngine = engine;
+  }
+
+  public notifySurvivalEnemyDefeated(
+    state: ArenaRoomState,
+    archetypeId: EnemyArchetypeId,
+    x: number,
+    y: number,
+    isWaveBoss: boolean,
+    attackerSessionId?: string
+  ): void {
+    this.survivalEngine?.onEnemyDefeated(
+      state,
+      archetypeId,
+      x,
+      y,
+      isWaveBoss,
+      attackerSessionId
+    );
+  }
+
+  public setPlayerCosmeticLoadout(
+    player: PlayerSchema,
+    skinId: string | null | undefined,
+    trailId: string | null | undefined,
+    ownership?: {
+      readonly unlockedSkinIds?: readonly string[];
+      readonly unlockedLaserTrailIds?: readonly string[];
+    }
+  ): ValidatedCosmeticLoadoutBonuses {
+    const validated = resolveValidatedLoadoutBonuses({
+      skinId,
+      trailId,
+      unlockedSkinIds: ownership?.unlockedSkinIds,
+      unlockedLaserTrailIds: ownership?.unlockedLaserTrailIds,
+    });
+    const prevBonusHp =
+      this.loadoutBonusesBySession.get(player.sessionId)?.bonusMaxHp ?? 0;
+    this.loadoutBonusesBySession.set(player.sessionId, validated);
+
+    // Recalcular HP máximo de nave desde evolución base + bonus validado (sin apilamiento)
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    const targetShipMaxHp = evo.maxHealth + validated.bonusMaxHp;
+    const hpDelta = Math.max(0, validated.bonusMaxHp - prevBonusHp);
+    player.shipMaxHp = targetShipMaxHp;
+    player.shipCurrentHp = Math.min(
+      targetShipMaxHp,
+      (player.shipCurrentHp || evo.maxHealth) + hpDelta
+    );
+    const rt = this.runtimeBySession.get(player.sessionId);
+    if (rt) {
+      rt.shipHpPrecise = player.shipCurrentHp;
+    }
+    syncActiveHealthToHud(player);
+    this.recalculateActiveAuxBuffs(player);
+    return validated;
   }
 
   public onSpaceEnemyDefeated(
@@ -936,6 +1006,7 @@ export class ServerPlayerProgression {
   public removePlayer(sessionId: string, state?: ArenaRoomState): void {
     const leavingPlayer = state?.players.get(sessionId);
     this.runtimeBySession.delete(sessionId);
+    this.loadoutBonusesBySession.delete(sessionId);
     state?.initialProtectionBySessionId?.delete(sessionId);
     this.stage44Systems.removePlayer(sessionId);
     this.pilotCombatSystem.removePlayer(sessionId);
@@ -1061,14 +1132,15 @@ export class ServerPlayerProgression {
 
   public awardEnemyDefeat(
     player: PlayerSchema,
-    archetypeId: EnemyArchetypeId
+    archetypeId: EnemyArchetypeId,
+    skipAutoResourceReward = false
   ): void {
     const spec =
       ENEMY_ARCHETYPES[archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
     const reward = ENEMY_RESOURCE_REWARDS[archetypeId];
     player.enemiesDefeated += 1;
     this.grantXp(player, spec.xpReward);
-    if (reward) {
+    if (reward && !skipAutoResourceReward) {
       this.grantResources(
         player,
         reward.modules,
@@ -1153,9 +1225,12 @@ export class ServerPlayerProgression {
     unlocked.add(targetDef.id);
     player.unlockedEvolutionIdsCsv = joinCsv(unlocked);
 
-    // Escalar vida máxima de la nave sumando la diferencia positiva (igual que offline)
-    const hpDelta = Math.max(0, targetDef.maxHealth - prevShipMaxHp);
-    player.shipMaxHp = targetDef.maxHealth;
+    // Escalar vida máxima de la nave sumando la diferencia positiva (incluyendo bonus validado de skin sin duplicación)
+    const loadoutBonusHp =
+      this.loadoutBonusesBySession.get(player.sessionId)?.bonusMaxHp ?? 0;
+    const nextMaxHp = targetDef.maxHealth + loadoutBonusHp;
+    const hpDelta = Math.max(0, nextMaxHp - prevShipMaxHp);
+    player.shipMaxHp = nextMaxHp;
     player.shipCurrentHp = Math.min(
       player.shipMaxHp,
       (player.shipCurrentHp || player.currentHp) + hpDelta
@@ -4429,6 +4504,10 @@ export class ServerPlayerProgression {
     }
 
     const damageOrigin = options?.damageOrigin ?? 'EXTERIOR';
+    const orbMods = this.survivalEngine?.getPlayerOrbModifiers(player.sessionId);
+    if (orbMods?.invulnerable && damageOrigin !== 'SELF') {
+      return false;
+    }
     if (
       damageOrigin === 'EXTERIOR' &&
       !options?.bypassSafeZone &&
@@ -4535,6 +4614,8 @@ export class ServerPlayerProgression {
     player.lastDamageSourceName = sourceName;
     player.damageSeq += 1;
 
+    this.survivalEngine?.notifyPlayerTookDamage(player.sessionId);
+
     this.hooks.onCombatEvent({
       kind: 'PLAYER_DAMAGED',
       sessionId: player.sessionId,
@@ -4545,6 +4626,7 @@ export class ServerPlayerProgression {
     });
 
     if (player.shipCurrentHp <= 0) {
+      this.survivalEngine?.clearPlayerTemporaryOrbs(state, player.sessionId);
       player.isDefeated = true;
       player.respawnRemainingMs = ONLINE_COOP_RULES.respawnDelayMs;
       player.vx = 0;
@@ -4857,6 +4939,7 @@ export class ServerPlayerProgression {
       });
     }
 
+    this.recalculateActiveAuxBuffs(player);
     const evo = getEvolutionDefinition(player.currentEvolutionId);
     const thermal = resolveThermalConfigForEvolution(
       evo.branch,
@@ -5215,7 +5298,16 @@ export class ServerPlayerProgression {
       }
     }
 
-    player.economy.activeAuxSpeedMultiplier = speedMult;
+    const orbMods = this.survivalEngine?.getPlayerOrbModifiers(player.sessionId);
+    const loadout = this.loadoutBonusesBySession.get(player.sessionId);
+    const combinedSpeed =
+      speedMult *
+      (orbMods?.speedMultiplier ?? 1) *
+      (loadout?.speedMultiplier ?? 1);
+    player.economy.activeAuxSpeedMultiplier = Math.max(
+      0.55,
+      Math.min(1.85, Math.round(combinedSpeed * 1000) / 1000)
+    );
     player.economy.activeTemporalDamageReductionPct = dmgRedPct;
   }
 
@@ -5226,14 +5318,41 @@ export class ServerPlayerProgression {
     thermal: ReturnType<typeof resolveThermalConfigForEvolution>,
     rt: PlayerCombatRuntime
   ): void {
+    const orbMods = this.survivalEngine?.getPlayerOrbModifiers(player.sessionId);
+    const loadout = this.loadoutBonusesBySession.get(player.sessionId);
     const mounts = evo.weaponLoadout.mounts;
     const baseCooldown = mounts[0]?.cooldownMs ?? 290;
-    const fireRateMult = Math.max(0.5, player.effectiveFireRateMultiplier || 1);
+    const fireRateMult = Math.max(
+      0.45,
+      (player.effectiveFireRateMultiplier || 1) *
+        (orbMods?.fireRateMultiplier ?? 1) *
+        (loadout?.fireRateMultiplier ?? 1)
+    );
     rt.fireCooldownRemainingMs = Math.max(85, Math.round(baseCooldown / fireRateMult));
 
     const projSpec = evo.weaponLoadout.projectileSpec;
     const cosA = Math.cos(player.aimAngle);
     const sinA = Math.sin(player.aimAngle);
+    const damageMult =
+      (orbMods?.damageMultiplier ?? 1) * (loadout?.damageMultiplier ?? 1);
+    const scaledDamage = Math.max(1, Math.round(projSpec.damage * damageMult));
+    const scaledSplashDamage = projSpec.splashDamage
+      ? Math.max(1, Math.round(projSpec.splashDamage * damageMult))
+      : 0;
+    const scaledSpeed = Math.round(
+      projSpec.speed * (loadout?.projectileSpeedMultiplier ?? 1)
+    );
+    const scaledRadius = Math.min(
+      26,
+      Math.round(projSpec.radius * (orbMods?.projectileRadiusMultiplier ?? 1) * 10) /
+        10
+    );
+    const projColorHex =
+      (orbMods?.projectileRadiusMultiplier ?? 1) > 1.05
+        ? '#34d399'
+        : loadout && loadout.trailId !== 'TRAIL_DEFAULT'
+          ? loadout.trailColorHex
+          : colorNumToHex(projSpec.strokeColor);
 
     for (const mount of mounts) {
       const muzzleLocalX = mount.offsetX + mount.length * 0.75;
@@ -5248,14 +5367,14 @@ export class ServerPlayerProgression {
         spawnX,
         spawnY,
         shotAngle,
-        projSpec.speed,
-        projSpec.radius,
-        projSpec.damage,
+        scaledSpeed,
+        scaledRadius,
+        scaledDamage,
         projSpec.lifetimeMs,
-        colorNumToHex(projSpec.strokeColor),
+        projColorHex,
         false,
         projSpec.explosionRadius ?? 0,
-        projSpec.splashDamage ?? 0,
+        scaledSplashDamage,
         projSpec.shape,
         projSpec.trailLength
       );
@@ -5263,10 +5382,12 @@ export class ServerPlayerProgression {
 
     player.shotsFiredCount += 1;
 
-    // 1 acción de disparo = 1 suma de calor (independiente del número de cañones)
+    // 1 acción de disparo = 1 suma de calor (0 con Orbe de Enfriamiento)
+    const heatFactor =
+      (orbMods?.heatMultiplier ?? 1) * (loadout?.heatMultiplier ?? 1);
     const nextTemp = Math.min(
       thermal.maxTemperature,
-      Math.round((player.weaponHeatTemp + thermal.heatPerShotAction) * 100) / 100
+      Math.round((player.weaponHeatTemp + thermal.heatPerShotAction * heatFactor) * 100) / 100
     );
     player.weaponHeatTemp = nextTemp;
 
@@ -5277,7 +5398,7 @@ export class ServerPlayerProgression {
       y: player.y,
       angleRad: player.aimAngle,
       branch: evo.branch,
-      colorHex: colorNumToHex(projSpec.strokeColor),
+      colorHex: projColorHex,
     });
 
     if (nextTemp >= thermal.maxTemperature) {
@@ -5348,7 +5469,8 @@ export class ServerPlayerProgression {
     archetype: EnemyArchetypeConfigSpec,
     x: number,
     y: number,
-    angleRad: number
+    angleRad: number,
+    damageMultiplier = 1
   ): string | null {
     // Tope amplio de proyectiles totales para proteger ancho de banda sin bloquear disparos enemigos
     if (this.projectileRuntime.size >= 220) {
@@ -5360,6 +5482,7 @@ export class ServerPlayerProgression {
     const id = `eproj-${this.projectileCounter}`;
     const vx = Math.cos(angleRad) * spec.speed;
     const vy = Math.sin(angleRad) * spec.speed;
+    const dmgScale = Math.max(0.5, damageMultiplier);
 
     const schemaProj = new ProjectileSchema();
     schemaProj.id = id;
@@ -5381,10 +5504,12 @@ export class ServerPlayerProgression {
       faction: 'ENEMY',
       ownerSessionId: enemyId,
       sourceName: archetype.displayName,
-      damage: spec.damage,
+      damage: Math.max(1, Math.round(spec.damage * dmgScale)),
       radius: spec.radius,
       explosionRadius: spec.explosionRadius ?? 0,
-      splashDamage: spec.splashDamage ?? 0,
+      splashDamage: spec.splashDamage
+        ? Math.max(1, Math.round(spec.splashDamage * dmgScale))
+        : 0,
       remainingLifetimeMs: spec.lifetimeMs,
       consumed: false,
     });

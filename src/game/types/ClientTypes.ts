@@ -10,6 +10,7 @@ import {
   PlayerWeaponHeatState,
   SafeZoneTelemetryState,
 } from '../../../shared/types/SimulationTypes';
+import type { SurvivalHudSnapshot } from '../../../shared/config/SurvivalConfig';
 
 /**
  * Tipos estrictamente dependientes del cliente (controles de entrada, cámara,
@@ -130,4 +131,6 @@ export interface ArenaTelemetryState {
   cameraWithinArenaBounds: boolean;
   inputDevice: GamepadTelemetryState;
   shipCombat?: ShipCombatTelemetryState;
+  survival?: SurvivalHudSnapshot;
+  survivalMatchId?: string;
 }

@@ -654,6 +654,31 @@ export class BossSystem {
     };
   }
 
+  private waveBossScaleByArchetype: Map<
+    BossArchetypeId,
+    { hpMultiplier: number; damageMultiplier: number }
+  > = new Map();
+
+  /**
+   * Activa la aparición de un Jefe de oleada de Supervivencia con escalado controlado
+   * de vida y daño (velocidad intacta).
+   */
+  public triggerWaveBoss(
+    bossArchetypeId: BossArchetypeId,
+    playerPosition: Vector2D,
+    currentTimeMs: number,
+    hpMultiplier: number = 1,
+    damageMultiplier: number = 1
+  ): boolean {
+    if (this.activeBoss || this.spawnWarning) return false;
+    this.waveBossScaleByArchetype.set(bossArchetypeId, {
+      hpMultiplier: Math.max(1, hpMultiplier),
+      damageMultiplier: Math.max(1, damageMultiplier),
+    });
+    this.startBossSpawnWarning(bossArchetypeId, playerPosition, currentTimeMs, 2000);
+    return true;
+  }
+
   /**
    * Utilidad para el panel de pruebas: suma bajas simuladas a una familia concreta
    * utilizando exactamente la misma lógica de activación cada 10 bajas.
@@ -721,7 +746,26 @@ export class BossSystem {
     spawnPosition: Vector2D,
     currentTimeMs: number
   ): BossEntity {
-    const spec = BOSS_ARCHETYPES[bossArchetypeId];
+    const baseSpec = BOSS_ARCHETYPES[bossArchetypeId];
+    const waveScale = this.waveBossScaleByArchetype.get(bossArchetypeId);
+    this.waveBossScaleByArchetype.delete(bossArchetypeId);
+    const hpMult = waveScale?.hpMultiplier ?? 1;
+    const dmgMult = waveScale?.damageMultiplier ?? 1;
+    const spec =
+      hpMult === 1 && dmgMult === 1
+        ? baseSpec
+        : {
+            ...baseSpec,
+            maxHealth: Math.max(1, Math.round(baseSpec.maxHealth * hpMult)),
+            contactDamage: Math.max(
+              1,
+              Math.round(baseSpec.contactDamage * dmgMult)
+            ),
+            attacks: baseSpec.attacks.map((atk) => ({
+              ...atk,
+              damage: Math.max(1, Math.round(atk.damage * dmgMult)),
+            })) as unknown as typeof baseSpec.attacks,
+          };
     this.bossSequence += 1;
     const bossId = `boss-${bossArchetypeId.toLowerCase()}-${this.bossSequence}`;
 

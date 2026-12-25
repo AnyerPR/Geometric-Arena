@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  COSMETIC_LOADOUT_BALANCE_CAPS,
   COSMETIC_SHOP_CATALOG,
+  resolveValidatedLoadoutBonuses,
   type CosmeticShopCategory,
   type CosmeticShopItemSpec,
 } from '../../shared/config/CosmeticsAndRankingConfig';
@@ -403,13 +405,76 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                 </div>
               )}
 
-              <div className="space-y-1.5 pt-1">
+              <div className="space-y-2 pt-1">
                 <h3 className="text-base font-extrabold text-teal-50">
                   {selectedItem.name}
                 </h3>
                 <p className="text-xs text-teal-200/80 leading-relaxed">
                   {selectedItem.description}
                 </p>
+
+                {/* Detalles de impacto visual y ventaja balanceada para Skins */}
+                {selectedItem.category === 'SKIN' && selectedItem.skinGameplay && (
+                  <div className="rounded-xl border border-emerald-400/35 bg-[#03151b]/90 p-2.5 space-y-1.5 font-mono-tabular">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-emerald-300">
+                        +{selectedItem.skinGameplay.bonusMaxHp} HP MÁXIMO
+                      </span>
+                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                        FX: {selectedItem.skinGameplay.thrusterStyle}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-amber-200">
+                      Pasiva: {selectedItem.skinGameplay.passiveName}
+                    </div>
+                    <p className="text-[11px] text-teal-200/85 leading-snug">
+                      {selectedItem.skinGameplay.passiveSummary}
+                    </p>
+                  </div>
+                )}
+
+                {/* Detalles de impacto visual y ventaja balanceada para Estelas Láser */}
+                {selectedItem.category === 'TRAIL' && selectedItem.trailGameplay && (
+                  <div className="rounded-xl border border-cyan-400/35 bg-[#03151b]/90 p-2.5 space-y-1.5 font-mono-tabular">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-cyan-300">
+                        +{Math.round(selectedItem.trailGameplay.damageBonusRatio * 100)}% DAÑO LÁSER
+                      </span>
+                      <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-bold text-violet-200">
+                        VFX: {selectedItem.trailGameplay.vfxStyle}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-amber-200">
+                      Propiedad: {selectedItem.trailGameplay.passiveName}
+                    </div>
+                    <p className="text-[11px] text-teal-200/85 leading-snug">
+                      {selectedItem.trailGameplay.passiveSummary}
+                    </p>
+                  </div>
+                )}
+
+                {/* Resumen de balance activo */}
+                {(selectedItem.category === 'SKIN' ||
+                  selectedItem.category === 'TRAIL') && (() => {
+                  const activeLoadout = resolveValidatedLoadoutBonuses({
+                    skinId: cosmetics.skinId,
+                    trailId: cosmetics.trailId,
+                  });
+                  return (
+                    <div className="rounded-lg border border-teal-500/25 bg-[#020e12]/80 px-2.5 py-1.5 text-[10px] font-mono-tabular text-teal-300/80">
+                      <div className="flex items-center justify-between">
+                        <span>Equipado actual:</span>
+                        <span className="font-bold text-emerald-200">
+                          +{activeLoadout.bonusMaxHp} HP · +
+                          {Math.round((activeLoadout.damageMultiplier - 1) * 100)}% daño
+                        </span>
+                      </div>
+                      <div className="text-[9px] text-teal-400/65 mt-0.5">
+                        Tope competitivo anti-pay-to-win: máx. +{COSMETIC_LOADOUT_BALANCE_CAPS.maxBonusHp} HP y +{Math.round(COSMETIC_LOADOUT_BALANCE_CAPS.maxDamageBonusRatio * 100)}% daño.
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 
@@ -539,6 +604,28 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                       <p className="text-[11px] text-teal-200/70 line-clamp-2 leading-snug">
                         {item.description}
                       </p>
+
+                      {item.category === 'SKIN' && item.skinGameplay && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] font-mono-tabular">
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-bold text-emerald-300">
+                            +{item.skinGameplay.bonusMaxHp} HP
+                          </span>
+                          <span className="truncate text-amber-200/90">
+                            {item.skinGameplay.passiveName}
+                          </span>
+                        </div>
+                      )}
+
+                      {item.category === 'TRAIL' && item.trailGameplay && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] font-mono-tabular">
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-bold text-cyan-300">
+                            +{Math.round(item.trailGameplay.damageBonusRatio * 100)}% Daño
+                          </span>
+                          <span className="truncate text-amber-200/90">
+                            {item.trailGameplay.passiveName}
+                          </span>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between pt-1">
                         {equipped ? (

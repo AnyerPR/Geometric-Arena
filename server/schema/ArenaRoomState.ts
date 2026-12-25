@@ -512,6 +512,62 @@ export const StationCampaignSchema = schema(
 export type StationCampaignSchema = SchemaType<typeof StationCampaignSchema>;
 
 /**
+ * Sub-esquema autoritativo de Drops Físicos de Supervivencia Online (piezas, módulos, orbes).
+ * Creados, validados en recogida y expirados estrictamente en el servidor.
+ */
+export const SurvivalWorldDropSchema = schema(
+  {
+    id: t.string().default(''),
+    kind: t.string().default('PARTS'),
+    x: t.float32().default(0),
+    y: t.float32().default(0),
+    parts: t.uint16().default(0),
+    modules: t.uint16().default(0),
+    orbKind: t.string().default(''),
+    label: t.string().default(''),
+    colorHex: t.string().default('#fbbf24'),
+    remainingMs: t.uint16().default(18000),
+  },
+  'SurvivalWorldDropSchema'
+);
+
+export type SurvivalWorldDropSchema = SchemaType<typeof SurvivalWorldDropSchema>;
+
+/**
+ * Sub-esquema autoritativo del estado de Oleadas, Orbes Activos y Cosméticos de Supervivencia Online.
+ * Mantiene holgado el límite de 63 campos por esquema de Colyseus.
+ */
+export const SurvivalWaveSchema = schema(
+  {
+    active: t.boolean().default(false),
+    matchId: t.string().default(''),
+    waveNumber: t.uint16().default(1),
+    phase: t.string().default('PREPARE'),
+    scalingTier: t.uint16().default(0),
+    enemyHpMultiplier: t.float32().default(1),
+    enemyDamageMultiplier: t.float32().default(1),
+    enemiesRemaining: t.uint16().default(0),
+    totalEnemies: t.uint16().default(0),
+    transitionRemainingMs: t.uint16().default(0),
+    bossActive: t.boolean().default(false),
+    wavesCompleted: t.uint16().default(0),
+    score: t.uint32().default(0),
+    enemiesDefeated: t.uint32().default(0),
+    bossesDefeated: t.uint16().default(0),
+    dropsCollected: t.uint32().default(0),
+    orbsCollected: t.uint32().default(0),
+    bannerTitle: t.string().default(''),
+    bannerSubtitle: t.string().default(''),
+    bannerTone: t.string().default('INFO'),
+    playerOrbsJson: t.string().default('{}'),
+    playerCosmeticsJson: t.string().default('{}'),
+  },
+  'SurvivalWaveSchema'
+);
+
+export type SurvivalWaveSchema = SchemaType<typeof SurvivalWaveSchema>;
+
+/**
  * Estado autoritativo compartido de una sala cooperativa privada.
  */
 export const ArenaRoomState = schema(
@@ -530,6 +586,7 @@ export const ArenaRoomState = schema(
     invasion: StationInvasionSchema,
     missionsProgression: StationMissionsProgressionSchema,
     campaign: StationCampaignSchema,
+    survivalWave: SurvivalWaveSchema,
     players: t.map(PlayerSchema),
     polygons: t.map(PolygonSchema),
     meteorites: t.map(MeteoriteSchema),
@@ -537,6 +594,7 @@ export const ArenaRoomState = schema(
     groundEnemies: t.map(GroundEnemySchema),
     projectiles: t.map(ProjectileSchema),
     tacticalDeployables: t.map(TacticalDeployableSchema),
+    survivalDrops: t.map(SurvivalWorldDropSchema),
     initialProtectionBySessionId: t.map('uint16'),
   },
   'ArenaRoomState'

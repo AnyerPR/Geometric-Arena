@@ -185,8 +185,9 @@ export class EnemySystem {
       : this.spawnerConfig.maxActiveEnemies;
 
     if (
+      !this.waveModeEnabled &&
       currentTimeMs - this.lastSpawnCheckTimeMs >=
-      this.spawnerConfig.respawnIntervalMs
+        this.spawnerConfig.respawnIntervalMs
     ) {
       this.lastSpawnCheckTimeMs = currentTimeMs;
       if (this.activeEnemies.size < effectiveMaxEnemies) {
@@ -196,6 +197,57 @@ export class EnemySystem {
 
     this.renderDestructionBursts(currentTimeMs);
     this.updateFloatingLabels(currentTimeMs);
+  }
+
+  private waveModeEnabled: boolean = false;
+
+  public setWaveModeEnabled(enabled: boolean): void {
+    this.waveModeEnabled = enabled;
+  }
+
+  /**
+   * Genera un enemigo para una oleada de Supervivencia aplicando únicamente
+   * multiplicadores controlados de vida máxima y daño (sin alterar velocidad).
+   */
+  public spawnWaveEnemy(
+    archetypeId: EnemyArchetypeId,
+    playerPosition: Vector2D,
+    currentTimeMs: number,
+    hpMultiplier: number = 1,
+    damageMultiplier: number = 1
+  ): EnemyTankEntity | null {
+    const baseSpec = ENEMY_ARCHETYPES[archetypeId];
+    if (!baseSpec) return null;
+
+    const safeHpMult = Math.max(1, hpMultiplier);
+    const safeDmgMult = Math.max(1, damageMultiplier);
+    const scaledSpec: EnemyArchetypeConfigSpec = {
+      ...baseSpec,
+      maxHealth: Math.max(1, Math.round(baseSpec.maxHealth * safeHpMult)),
+      contactDamage: Math.max(1, Math.round(baseSpec.contactDamage * safeDmgMult)),
+      weapon: {
+        ...baseSpec.weapon,
+        projectileSpec: {
+          ...baseSpec.weapon.projectileSpec,
+          damage: Math.max(
+            1,
+            Math.round(baseSpec.weapon.projectileSpec.damage * safeDmgMult)
+          ),
+        },
+      },
+    };
+
+    const zoneIndex = this.pickLeastPopulatedZoneIndex();
+    const spawnPos = this.findSafeZoneSpawnPosition(
+      playerPosition,
+      scaledSpec.radius,
+      zoneIndex
+    );
+    return this.createEnemyInstance(scaledSpec, spawnPos, currentTimeMs, zoneIndex);
+  }
+
+  public getActiveEnemyCount(): number {
+    return this.activeEnemies.size;
   }
 
   public setBossEncounterActive(active: boolean): void {

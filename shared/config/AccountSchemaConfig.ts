@@ -279,6 +279,35 @@ export interface AccountStationProgression {
   readonly aegisFirestoreDoc: AegisPlayerProgressionFirestoreDoc | null;
 }
 
+export interface AccountSurvivalRecords {
+  readonly maxScore: number;
+  readonly bestWave: number;
+  readonly totalWavesCompleted: number;
+  readonly totalEnemiesDefeated: number;
+  readonly totalBossesDefeated: number;
+  readonly matchesPlayed: number;
+  readonly bestIndividualScore: number;
+  readonly bestRecordDateMs: number;
+  readonly totalDropsCollected: number;
+  readonly totalOrbsCollected: number;
+  readonly bestNoDamageWaves: number;
+  readonly recordedMatchIds: readonly string[];
+}
+
+export interface SurvivalMatchResultPayload {
+  readonly matchId: string;
+  readonly mode: 'OFFLINE' | 'ONLINE';
+  readonly waveReached: number;
+  readonly wavesCompleted: number;
+  readonly score: number;
+  readonly enemiesDefeated: number;
+  readonly bossesDefeated: number;
+  readonly dropsCollected: number;
+  readonly orbsCollected: number;
+  readonly noDamageWaves: number;
+  readonly matchFinished?: boolean;
+}
+
 /**
  * Documento compacto y versionado en Firestore: `/account_progress/{accountId}`.
  * Diseñado para mantenerse muy por debajo del límite de 1 MiB y minimizar escrituras
@@ -295,13 +324,15 @@ export interface AccountProgressDocument {
     | 'SOLO_CHECKPOINT'
     | 'GUEST_MIGRATION'
     | 'PVP_MATCH'
-    | 'MEDIEVAL_MATCH';
+    | 'MEDIEVAL_MATCH'
+    | 'SURVIVAL_MATCH';
   readonly ship: AccountShipProgression;
   readonly resources: AccountResourcesInventory;
   readonly equipment: AccountEquipmentSkills;
   readonly station: AccountStationProgression;
   readonly stats: AccountCombatStats;
   readonly pvp: AccountPvpStats;
+  readonly survival: AccountSurvivalRecords;
   readonly gladiator: AccountGladiatorProfile;
   readonly appliedRewardIds: readonly string[];
   readonly appliedMigrationIds: readonly string[];
@@ -454,6 +485,7 @@ export function createInitialAccountProgress(
       totalPlayTimeSec: 0,
     },
     pvp: createInitialAccountPvpStats(),
+    survival: createInitialAccountSurvivalRecords(),
     gladiator: createInitialGladiatorProfile(),
     appliedRewardIds: [],
     appliedMigrationIds: [],
@@ -470,6 +502,23 @@ export function createInitialAccountPvpStats(): AccountPvpStats {
     deaths: 0,
     matchesPlayed: 0,
     totalEstelasEarned: 0,
+  };
+}
+
+export function createInitialAccountSurvivalRecords(): AccountSurvivalRecords {
+  return {
+    maxScore: 0,
+    bestWave: 0,
+    totalWavesCompleted: 0,
+    totalEnemiesDefeated: 0,
+    totalBossesDefeated: 0,
+    matchesPlayed: 0,
+    bestIndividualScore: 0,
+    bestRecordDateMs: 0,
+    totalDropsCollected: 0,
+    totalOrbsCollected: 0,
+    bestNoDamageWaves: 0,
+    recordedMatchIds: [],
   };
 }
 
@@ -493,6 +542,7 @@ export function normalizeAccountProgressDocument(
 
   const rawResources = (raw.resources ?? {}) as Partial<AccountResourcesInventory>;
   const rawPvp = (raw.pvp ?? {}) as Partial<AccountPvpStats>;
+  const rawSurvival = (raw.survival ?? {}) as Partial<AccountSurvivalRecords>;
 
   return {
     ...base,
@@ -528,6 +578,25 @@ export function normalizeAccountProgressDocument(
       deaths: toSafeNonNegInt(rawPvp.deaths, 0),
       matchesPlayed: toSafeNonNegInt(rawPvp.matchesPlayed, 0),
       totalEstelasEarned: toSafeNonNegInt(rawPvp.totalEstelasEarned, 0),
+    },
+    survival: {
+      maxScore: toSafeNonNegInt(rawSurvival.maxScore, 0),
+      bestWave: toSafeNonNegInt(rawSurvival.bestWave, 0),
+      totalWavesCompleted: toSafeNonNegInt(rawSurvival.totalWavesCompleted, 0),
+      totalEnemiesDefeated: toSafeNonNegInt(rawSurvival.totalEnemiesDefeated, 0),
+      totalBossesDefeated: toSafeNonNegInt(rawSurvival.totalBossesDefeated, 0),
+      matchesPlayed: toSafeNonNegInt(rawSurvival.matchesPlayed, 0),
+      bestIndividualScore: toSafeNonNegInt(
+        rawSurvival.bestIndividualScore ?? rawSurvival.maxScore,
+        0
+      ),
+      bestRecordDateMs: toSafeNonNegInt(rawSurvival.bestRecordDateMs, 0),
+      totalDropsCollected: toSafeNonNegInt(rawSurvival.totalDropsCollected, 0),
+      totalOrbsCollected: toSafeNonNegInt(rawSurvival.totalOrbsCollected, 0),
+      bestNoDamageWaves: toSafeNonNegInt(rawSurvival.bestNoDamageWaves, 0),
+      recordedMatchIds: Array.isArray(rawSurvival.recordedMatchIds)
+        ? rawSurvival.recordedMatchIds.filter((id): id is string => typeof id === 'string').slice(-120)
+        : [],
     },
     gladiator: normalizeGladiatorProfile(raw.gladiator),
     appliedRewardIds: Array.isArray(raw.appliedRewardIds)

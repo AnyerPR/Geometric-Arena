@@ -26,6 +26,7 @@ import {
   type PvpEngineTelemetry,
 } from '../../../shared/pvp/PvpMatchEngine';
 import { PvpCpuAiController } from './PvpCpuAiController';
+import { playerCosmeticStore } from './PlayerCosmeticStore';
 
 export interface LocalPvpSimulationState {
   matchId: string;
@@ -100,12 +101,17 @@ export class LocalPvpCpuSimulation {
       },
     });
 
+    const equipped = playerCosmeticStore.getEquippedSnapshot();
     this.engine.addParticipant({
       sessionId: PVP_LOCAL_HUMAN_SESSION_ID,
       name: options.humanPlayerName.trim() || 'Piloto',
       slotIndex: 0,
       accountId: '',
       isAuthenticated: false,
+      skinId: equipped.skinId,
+      trailId: equipped.trailId,
+      unlockedSkinIds: Array.from(equipped.unlockedIds),
+      unlockedLaserTrailIds: Array.from(equipped.unlockedIds),
     });
     this.engine.addParticipant({
       sessionId: PVP_LOCAL_CPU_SESSION_ID,

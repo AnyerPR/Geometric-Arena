@@ -31,6 +31,7 @@ export class HealthSystem {
   private shieldRemaining: number = 0;
   private totalDamageBlockedByShield: number = 0;
   private safeZoneProtected: boolean = false;
+  private orbInvulnerable: boolean = false;
   private temporalDamageReductionRatio: number = 0;
   private readonly onPlayerDefeated?: () => void;
 
@@ -53,6 +54,17 @@ export class HealthSystem {
 
   public isSafeZoneProtected(): boolean {
     return this.safeZoneProtected;
+  }
+
+  /**
+   * Activa o desactiva la inmunidad temporal concedida por el Orbe de Invulnerabilidad.
+   */
+  public setOrbInvulnerable(active: boolean): void {
+    this.orbInvulnerable = active;
+  }
+
+  public isOrbInvulnerable(): boolean {
+    return this.orbInvulnerable;
   }
 
   /**
@@ -131,6 +143,7 @@ export class HealthSystem {
     if (
       this.isDefeated() ||
       damageAmount <= 0 ||
+      this.orbInvulnerable ||
       (isEnemySource && this.safeZoneProtected)
     ) {
       return {
@@ -246,7 +259,12 @@ export class HealthSystem {
     sourceName: string,
     damageAmount: number
   ): ContactDamageEvent {
-    if (this.isDefeated() || damageAmount <= 0 || this.safeZoneProtected) {
+    if (
+      this.isDefeated() ||
+      damageAmount <= 0 ||
+      this.safeZoneProtected ||
+      this.orbInvulnerable
+    ) {
       return {
         applied: false,
         sourceId,

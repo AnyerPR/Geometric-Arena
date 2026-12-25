@@ -29,6 +29,7 @@ export type ProfileModalTab = 'PILOT' | 'GLADIATOR';
 interface ProfileModalProps {
   readonly isOpen: boolean;
   readonly initialTab?: ProfileModalTab;
+  readonly initialAchievementFilter?: AchievementFilter;
   readonly onClose: () => void;
   readonly accountSnapshot: AccountClientSnapshot;
   readonly onOpenShop: () => void;
@@ -37,11 +38,12 @@ interface ProfileModalProps {
   readonly onOpenAccountModal?: () => void;
 }
 
-type AchievementFilter = 'ALL' | 'UNLOCKED' | 'PENDING';
+export type AchievementFilter = 'ALL' | 'SUPERVIVENCIA' | 'UNLOCKED' | 'PENDING';
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
   isOpen,
   initialTab = 'PILOT',
+  initialAchievementFilter = 'ALL',
   onClose,
   accountSnapshot,
   onOpenShop,
@@ -53,7 +55,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [cosmetics, setCosmetics] = useState<EquippedCosmeticsSnapshot>(() =>
     playerCosmeticStore.getEquippedSnapshot()
   );
-  const [filter, setFilter] = useState<AchievementFilter>('ALL');
+  const [filter, setFilter] = useState<AchievementFilter>(initialAchievementFilter);
   const [myRank, setMyRank] = useState<RankingEntryDto | null>(null);
   const [totalRankedPlayers, setTotalRankedPlayers] = useState<number>(0);
   const [isLoadingRank, setIsLoadingRank] = useState<boolean>(false);
@@ -70,6 +72,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setActiveTab(initialTab);
+    setFilter(initialAchievementFilter);
     setFeedback(null);
     let cancelled = false;
     if (accountSnapshot.isAuthenticated) {
@@ -97,7 +100,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
       cancelled = true;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen, initialTab, accountSnapshot.isAuthenticated, accountSnapshot.progress, onClose]);
+  }, [isOpen, initialTab, initialAchievementFilter, accountSnapshot.isAuthenticated, accountSnapshot.progress, onClose]);
 
   const metrics = useMemo(
     () => playerCosmeticStore.getActiveMetrics(),
@@ -117,14 +120,27 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     [cosmetics, accountSnapshot.progress]
   );
 
+  const survivalRecords = useMemo(
+    () => playerCosmeticStore.getSurvivalRecords(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cosmetics, accountSnapshot.progress]
+  );
+
   if (!isOpen) return null;
 
   const unlockedCount = achievements.filter((a) => a.unlocked).length;
   const claimableCount = achievements.filter(
     (a) => a.unlocked && !a.claimed
   ).length;
+  const survivalAchievements = achievements.filter(
+    (a) => a.category === 'SUPERVIVENCIA'
+  );
+  const survivalUnlockedCount = survivalAchievements.filter(
+    (a) => a.unlocked
+  ).length;
 
   const filteredAchievements = achievements.filter((achv) => {
+    if (filter === 'SUPERVIVENCIA') return achv.category === 'SUPERVIVENCIA';
     if (filter === 'UNLOCKED') return achv.unlocked;
     if (filter === 'PENDING') return !achv.unlocked;
     return true;
@@ -499,6 +515,84 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             ))}
           </div>
 
+          {/* Sección dedicada de Récords de Supervivencia */}
+          <section
+            aria-label="Récords de Supervivencia"
+            data-testid="profile-survival-records"
+            className="rounded-2xl border border-emerald-400/35 bg-gradient-to-br from-[#041820]/95 via-[#031218]/95 to-[#061c1d]/95 p-3.5 sm:p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold uppercase tracking-wider text-emerald-200">
+                  RÉCORDS DE SUPERVIVENCIA
+                </h3>
+                <p className="text-[11px] font-mono-tabular text-teal-300/75">
+                  Progreso histórico en oleadas, jefes y recolección física
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] font-mono-tabular">
+                <span className="rounded-lg border border-emerald-400/40 bg-emerald-950/60 px-2.5 py-1 font-bold text-emerald-200">
+                  Logros Sup.: {survivalUnlockedCount}/{survivalAchievements.length}
+                </span>
+                <span className="text-teal-300/75">
+                  {survivalRecords.bestRecordDateMs > 0
+                    ? `Récord: ${new Date(survivalRecords.bestRecordDateMs).toLocaleDateString('es-ES')}`
+                    : 'Sin récord registrado'}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 font-mono-tabular">
+              {[
+                {
+                  label: 'Mejor Oleada',
+                  value:
+                    survivalRecords.bestWave > 0
+                      ? `Oleada ${survivalRecords.bestWave}`
+                      : '—',
+                  tone: 'text-cyan-200',
+                },
+                {
+                  label: 'Récord Puntos',
+                  value: survivalRecords.maxScore.toLocaleString('es-ES'),
+                  tone: 'text-emerald-200',
+                },
+                {
+                  label: 'Enemigos Sup.',
+                  value: survivalRecords.totalEnemiesDefeated.toLocaleString('es-ES'),
+                  tone: 'text-amber-200',
+                },
+                {
+                  label: 'Jefes Derrotados',
+                  value: String(survivalRecords.totalBossesDefeated),
+                  tone: 'text-rose-200',
+                },
+                {
+                  label: 'Partidas Sup.',
+                  value: String(survivalRecords.matchesPlayed),
+                  tone: 'text-teal-200',
+                },
+                {
+                  label: 'Orbes / Drops',
+                  value: `${survivalRecords.totalOrbsCollected} / ${survivalRecords.totalDropsCollected}`,
+                  tone: 'text-violet-200',
+                },
+              ].map((rec) => (
+                <div
+                  key={rec.label}
+                  className="rounded-xl border border-teal-500/25 bg-[#020d12]/80 px-3 py-2"
+                >
+                  <span className="block text-[10px] uppercase text-teal-300/70 truncate">
+                    {rec.label}
+                  </span>
+                  <span className={`text-sm sm:text-base font-extrabold ${rec.tone}`}>
+                    {rec.value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+
           {/* Sección de Logros */}
           <section className="space-y-3" aria-label="Logros del Piloto">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -511,10 +605,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
                     { id: 'ALL', label: `Todos (${achievements.length})` },
+                    {
+                      id: 'SUPERVIVENCIA',
+                      label: `Supervivencia (${survivalUnlockedCount}/${survivalAchievements.length})`,
+                    },
                     { id: 'UNLOCKED', label: `Completados (${unlockedCount})` },
                     {
                       id: 'PENDING',

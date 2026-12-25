@@ -4,12 +4,14 @@ import {
   GeometricHullSpec,
 } from '../game/types/GameTypes';
 import { applySkinPaletteToHullSpec } from '../game/systems/PlayerCosmeticStore';
+import { SHIP_SKINS_BY_ID } from '../../shared/config/CosmeticsAndRankingConfig';
 
 interface TankPreviewSvgProps {
   readonly evolution: EvolutionDefinitionSpec;
   readonly size?: number;
   readonly className?: string;
   readonly skinId?: string | null;
+  readonly showThrusterFx?: boolean;
 }
 
 export function hexNumberToCss(color: number): string {
@@ -100,7 +102,9 @@ export const TankPreviewSvg: React.FC<TankPreviewSvgProps> = ({
   size = 64,
   className = '',
   skinId,
+  showThrusterFx = true,
 }) => {
+  const skinSpec = skinId ? SHIP_SKINS_BY_ID[skinId] : undefined;
   const hull =
     skinId !== undefined
       ? applySkinPaletteToHullSpec(evolution.hull, skinId)
@@ -176,6 +180,47 @@ export const TankPreviewSvg: React.FC<TankPreviewSvgProps> = ({
     >
       {/* Rotación ligera (-20°) para que la silueta y cañones destaquen con dinamismo */}
       <g transform="rotate(-20)">
+        {/* 0. Aura y estela de propulsor única según skin equipada */}
+        {showThrusterFx && (
+          <g>
+            {skinSpec?.skinGameplay && skinSpec.skinGameplay.auraStyle !== 'NONE' && (
+              <circle
+                cx={0}
+                cy={0}
+                r={r + 16}
+                fill="none"
+                stroke={skinSpec.skinGameplay.thrusterColorHex || coreHex}
+                strokeWidth={
+                  skinSpec.skinGameplay.auraStyle === 'SOLAR_RING' ||
+                  skinSpec.skinGameplay.auraStyle === 'OBSIDIAN_CROWN'
+                    ? 2.4
+                    : 1.5
+                }
+                strokeDasharray={
+                  skinSpec.skinGameplay.auraStyle === 'COBALT_HEX' ||
+                  skinSpec.skinGameplay.auraStyle === 'FROST_CRYSTAL'
+                    ? '8 5'
+                    : skinSpec.skinGameplay.auraStyle === 'CRIMSON_SPARKS' ||
+                        skinSpec.skinGameplay.auraStyle === 'EMERALD_CIRCUIT'
+                      ? '4 4'
+                      : undefined
+                }
+                strokeOpacity={0.42}
+              />
+            )}
+            <polygon
+              points={`${(-r - 2).toFixed(1)},-6 ${(-r - 22).toFixed(1)},0 ${(-r - 2).toFixed(1)},6`}
+              fill={skinSpec?.skinGameplay?.thrusterColorHex || coreHex}
+              fillOpacity={0.62}
+            />
+            <polygon
+              points={`${(-r - 1).toFixed(1)},-3 ${(-r - 13).toFixed(1)},0 ${(-r - 1).toFixed(1)},3`}
+              fill="#ffffff"
+              fillOpacity={0.85}
+            />
+          </g>
+        )}
+
         {/* 1. Cañones / Monturas modulares (renderizados debajo del chasis igual que en Phaser) */}
         {mounts.map((mount) => {
           const deg = (mount.angleOffsetRad * 180) / Math.PI;

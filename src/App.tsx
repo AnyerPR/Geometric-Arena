@@ -64,6 +64,7 @@ import { OnlineMultiplayerModal } from './components/OnlineMultiplayerModal';
 import { PilotCombatHud } from './components/PilotCombatHud';
 import {
   ProfileModal,
+  type AchievementFilter,
   type ProfileModalTab,
 } from './components/ProfileModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -71,6 +72,7 @@ import { PvpCameraSettingsControl } from './components/PvpCameraSettingsControl'
 import { PvpMatchOverlay } from './components/PvpMatchOverlay';
 import { PvpModeSelectorModal } from './components/PvpModeSelectorModal';
 import { RankingModal } from './components/RankingModal';
+import { SurvivalHudOverlay } from './components/SurvivalHudOverlay';
 import { CampaignHudOverlay } from './components/CampaignHudOverlay';
 import { useDeviceProfile } from './game/systems/DeviceProfile';
 import { playerCosmeticStore } from './game/systems/PlayerCosmeticStore';
@@ -185,7 +187,6 @@ import {
   type PvpTrainingSessionSnapshot,
 } from './network/LocalPvpTrainingService';
 import type { PvpCpuDifficulty } from '../shared/config/PvpCpuConfig';
-import { defaultOfflineProgressStore } from './offline/OfflineProgressStore';
 import {
   accountClient,
   type AccountClientSnapshot,
@@ -824,6 +825,8 @@ export default function App() {
   const [showProfileModal, setShowProfileModal] = useState<boolean>(false);
   const [profileInitialTab, setProfileInitialTab] =
     useState<ProfileModalTab>('PILOT');
+  const [profileInitialAchievementFilter, setProfileInitialAchievementFilter] =
+    useState<AchievementFilter>('ALL');
   const [accountSnapshot, setAccountSnapshot] =
     useState<AccountClientSnapshot>(() => accountClient.getSnapshot());
   const localProfileStatsTrackerRef = useRef<{
@@ -1574,6 +1577,29 @@ export default function App() {
         modulesEarnedDelta: modulesDelta,
         matchFinished: forceFinish || telemetry.isDefeated,
       });
+
+      // Guardar récord permanente de Supervivencia Offline (idempotente por survivalMatchId)
+      if ((forceFinish || defeatedNow) && telemetry.survival && telemetry.survivalMatchId) {
+        const s = telemetry.survival;
+        if (s.enemiesDefeated > 0 || s.wavesCompleted > 0 || s.dropsCollected > 0) {
+          const survivalPayload = {
+            matchId: telemetry.survivalMatchId,
+            mode: 'OFFLINE' as const,
+            waveReached: s.waveNumber,
+            wavesCompleted: s.wavesCompleted,
+            score: s.score,
+            enemiesDefeated: s.enemiesDefeated,
+            bossesDefeated: s.bossesDefeated,
+            dropsCollected: s.dropsCollected,
+            orbsCollected: s.orbsCollected,
+            noDamageWaves: s.noDamageWaves,
+          };
+          playerCosmeticStore.recordLocalSurvivalMatchResult(survivalPayload);
+          if (accountClient.getSnapshot().isAuthenticated) {
+            void accountClient.recordSurvivalMatchResult(survivalPayload);
+          }
+        }
+      }
     },
     [sessionMode, isInMainMenu, telemetry]
   );
@@ -1802,27 +1828,6 @@ export default function App() {
     onlineSession.localSessionId,
     onlineSession.missionsProgression.playersByPlayerId,
   ]);
-
-  const handleSelectOfflineAegisFromMainMenu = useCallback(async () => {
-    onlineRoomService.clearFeedback();
-    setShowOnlineModal(false);
-    setShowReturnToMainMenuConfirm(false);
-    setShowOnlineSquadPanel(false);
-    setShowEvolutionTree(false);
-    setShowMobileMenu(false);
-    setShowArchitecturePanel(false);
-    await onlineRoomService.startOfflineStationSession({
-      playerName: 'Piloto Local',
-    });
-    setSessionMode('ONLINE_COOP');
-    setIsInMainMenu(false);
-    if (typeof document !== 'undefined') {
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && typeof activeEl.blur === 'function') {
-        activeEl.blur();
-      }
-    }
-  }, []);
 
   const handleResetOfflineAegisProgress = useCallback(async () => {
     await onlineRoomService.leaveRoom();
@@ -2973,8 +2978,6 @@ export default function App() {
       {/* Menú Principal al abrir la aplicación (no inicia partida hasta elegir modo) */}
       {isInMainMenu && (
         <MainMenuScreen
-          onSelectOfflineAegis={() => void handleSelectOfflineAegisFromMainMenu()}
-          hasOfflineAegisSave={defaultOfflineProgressStore.hasSavedProgress()}
           onSelectSurvival={() => void handleSelectSurvivalFromMainMenu()}
           onSelectOnlineCoop={handleSelectOnlineCoopFromMainMenu}
           onSelectOnlinePvp={() => void handleSelectOnlinePvpFromMainMenu()}
@@ -2989,17 +2992,50 @@ export default function App() {
           isGamepadConnected={inputDevice.connected}
           accountSnapshot={accountSnapshot}
           onOpenAccountModal={() => setShowAccountModal(true)}
+          onLogout={() => void accountClient.logout()}
           onOpenMenuShop={() => {
+            setMenuShopInitialTab('SKIN');
+            setShowMenuShopModal(true);
+          }}
+          onOpenCustomization={() => {
             setMenuShopInitialTab('SKIN');
             setShowMenuShopModal(true);
           }}
           onOpenRanking={() => setShowRankingModal(true)}
           onOpenProfile={() => {
             setProfileInitialTab('PILOT');
+            setProfileInitialAchievementFilter('ALL');
+            setShowProfileModal(true);
+          }}
+          onOpenAchievements={() => {
+            setProfileInitialTab('PILOT');
+            setProfileInitialAchievementFilter('SUPERVIVENCIA');
             setShowProfileModal(true);
           }}
         />
       )}
+
+      {/* HUD de Supervivencia Renovada (Offline y Online Cooperativo) */}
+      {!isInMainMenu &&
+        sessionMode === 'OFFLINE' &&
+        telemetry.survival && (
+          <SurvivalHudOverlay
+            survival={telemetry.survival}
+            isOnline={false}
+            compact={isTouchDevice || deviceProfile.isShortLandscape}
+          />
+        )}
+      {!isInMainMenu &&
+        sessionMode === 'ONLINE_COOP' &&
+        !onlineSession.stationLayoutActive &&
+        onlineSession.phase === 'IN_GAME' &&
+        onlineSession.survival && (
+          <SurvivalHudOverlay
+            survival={onlineSession.survival}
+            isOnline
+            compact={isTouchDevice || deviceProfile.isShortLandscape}
+          />
+        )}
 
       {/* Modo independiente ARENA MEDIEVAL 1 vs 1 (Gladiadores Online) */}
       {!isInMainMenu && sessionMode === 'ONLINE_MEDIEVAL_PVP' && (
@@ -7970,6 +8006,7 @@ export default function App() {
       <ProfileModal
         isOpen={showProfileModal}
         initialTab={profileInitialTab}
+        initialAchievementFilter={profileInitialAchievementFilter}
         onClose={() => setShowProfileModal(false)}
         accountSnapshot={accountSnapshot}
         onOpenShop={() => {

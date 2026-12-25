@@ -18,6 +18,7 @@ import {
 import {
   MAX_APPLIED_REWARD_IDS,
   createInitialAccountProgress,
+  createInitialAccountSurvivalRecords,
   validateEmailAddress,
   validatePasswordStrength,
   validateUsernameInput,
@@ -30,6 +31,7 @@ import {
   type GuestSessionMigrationPayload,
   type PublicAccountProfile,
   type SoloProgressCheckpointPayload,
+  type SurvivalMatchResultPayload,
 } from '../../shared/config/AccountSchemaConfig';
 import {
   PVP_REWARDS,
@@ -1764,6 +1766,137 @@ export class AccountAuthService {
         message: alreadyClaimed
           ? 'La recompensa de este logro ya fue reclamada anteriormente.'
           : `¡Logro "${def.title}" reclamado: +${estelasAwarded} Estelas!`,
+      };
+    } catch (err) {
+      this.mapStoreError(err);
+    }
+  }
+
+  /**
+   * Registra de forma idempotente el resultado de una partida de Supervivencia (Offline u Online),
+   * actualizando récords históricos y métricas acumuladas para perfil y logros sin duplicar partidas.
+   */
+  public async recordSurvivalMatchResult(
+    accountId: string,
+    rawPayload: Partial<SurvivalMatchResultPayload> | Record<string, unknown>
+  ): Promise<{
+    readonly ok: true;
+    readonly duplicate: boolean;
+    readonly isNewBestScore: boolean;
+    readonly isNewBestWave: boolean;
+    readonly progress: AccountProgressDocument;
+  }> {
+    const raw = (rawPayload ?? {}) as Record<string, unknown>;
+    const matchId =
+      typeof raw.matchId === 'string' && raw.matchId.trim().length > 0
+        ? raw.matchId.trim().slice(0, 96)
+        : '';
+    if (!matchId) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_INPUT',
+        'matchId inválido para registrar resultado de Supervivencia.'
+      );
+    }
+
+    const mode: 'OFFLINE' | 'ONLINE' = raw.mode === 'ONLINE' ? 'ONLINE' : 'OFFLINE';
+    const clampInt = (v: unknown, min: number, max: number): number => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return min;
+      return Math.max(min, Math.min(max, Math.round(n)));
+    };
+
+    const waveReached = clampInt(raw.waveReached, 1, 250);
+    const wavesCompleted = clampInt(raw.wavesCompleted, 0, waveReached);
+    const enemiesDefeated = clampInt(raw.enemiesDefeated, 0, 5000);
+    const bossesDefeated = clampInt(raw.bossesDefeated, 0, 200);
+    const dropsCollected = clampInt(raw.dropsCollected, 0, 5000);
+    const orbsCollected = clampInt(raw.orbsCollected, 0, 1000);
+    const noDamageWaves = clampInt(raw.noDamageWaves, 0, wavesCompleted);
+
+    // Calcular cota anti-manipulación de puntuación desde estadísticas validadas
+    const maxPlausibleScore =
+      wavesCompleted * 260 +
+      enemiesDefeated * 40 +
+      bossesDefeated * 450 +
+      dropsCollected * 15 +
+      orbsCollected * 35 +
+      250;
+    const rawScore = clampInt(raw.score, 0, 5_000_000);
+    const validatedScore = Math.min(rawScore, maxPlausibleScore);
+
+    const nowMs = Date.now();
+    let duplicate = false;
+    let isNewBestScore = false;
+    let isNewBestWave = false;
+
+    try {
+      const progress = await this.store.saveProgressTransactional(
+        accountId,
+        (current) => {
+          const prev = current.survival ?? createInitialAccountSurvivalRecords();
+          if (prev.recordedMatchIds.includes(matchId)) {
+            duplicate = true;
+            return current;
+          }
+
+          const nextMaxScore = Math.max(prev.maxScore, validatedScore);
+          const nextBestWave = Math.max(prev.bestWave, waveReached);
+          isNewBestScore = validatedScore > prev.maxScore;
+          isNewBestWave = waveReached > prev.bestWave;
+
+          const nextBestRecordDateMs =
+            isNewBestScore || isNewBestWave || prev.bestRecordDateMs === 0
+              ? nowMs
+              : prev.bestRecordDateMs;
+
+          const nextRecordedIds = [...prev.recordedMatchIds, matchId].slice(-64);
+
+          return {
+            ...current,
+            updatedAtMs: nowMs,
+            lastSavedSource: 'SURVIVAL_MATCH',
+            stats: {
+              ...current.stats,
+              soloBestScore: Math.max(current.stats.soloBestScore, nextMaxScore),
+              soloEnemiesDefeated:
+                current.stats.soloEnemiesDefeated +
+                (mode === 'OFFLINE' ? enemiesDefeated : 0),
+              soloMatchesPlayed:
+                current.stats.soloMatchesPlayed + (mode === 'OFFLINE' ? 1 : 0),
+              onlineEnemiesDefeated:
+                current.stats.onlineEnemiesDefeated +
+                (mode === 'ONLINE' ? enemiesDefeated : 0),
+              onlineMatchesJoined:
+                current.stats.onlineMatchesJoined + (mode === 'ONLINE' ? 1 : 0),
+            },
+            survival: {
+              maxScore: nextMaxScore,
+              bestWave: nextBestWave,
+              totalWavesCompleted: prev.totalWavesCompleted + wavesCompleted,
+              totalEnemiesDefeated: prev.totalEnemiesDefeated + enemiesDefeated,
+              totalBossesDefeated: prev.totalBossesDefeated + bossesDefeated,
+              matchesPlayed: prev.matchesPlayed + 1,
+              bestIndividualScore: Math.max(
+                prev.bestIndividualScore,
+                validatedScore
+              ),
+              bestRecordDateMs: nextBestRecordDateMs,
+              totalDropsCollected: prev.totalDropsCollected + dropsCollected,
+              totalOrbsCollected: prev.totalOrbsCollected + orbsCollected,
+              bestNoDamageWaves: Math.max(prev.bestNoDamageWaves, noDamageWaves),
+              recordedMatchIds: nextRecordedIds,
+            },
+          };
+        }
+      );
+
+      return {
+        ok: true,
+        duplicate,
+        isNewBestScore,
+        isNewBestWave,
+        progress,
       };
     } catch (err) {
       this.mapStoreError(err);

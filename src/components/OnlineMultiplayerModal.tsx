@@ -67,7 +67,6 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
   );
   const [joinCodeInput, setJoinCodeInput] = useState<string>('');
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
-  const [stationMode, setStationMode] = useState<boolean>(true);
 
   useEffect(() => {
     if (!copiedCode) return;
@@ -112,7 +111,7 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
       persistName(playerName);
     }
     await onlineRoomService.createPrivateRoom(effectiveName, {
-      stationMode,
+      stationMode: false,
       accessToken: token,
     });
   };
@@ -199,17 +198,17 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
             <div className="min-w-0">
               <div className="inline-flex items-center gap-2 text-[11px] font-mono-tabular uppercase tracking-wider text-teal-300">
                 <Wifi className="w-3.5 h-3.5 shrink-0" />
-                <span>Cooperativo PvE · Salas Privadas</span>
+                <span>Supervivencia Online · Cooperativo</span>
               </div>
               <h2 className="mt-0.5 text-lg sm:text-xl font-bold tracking-tight text-teal-50">
                 {isInWaitingRoom
-                  ? 'Sala de Espera Online'
-                  : 'Multijugador Online Cooperativo'}
+                  ? 'Sala de Supervivencia Online'
+                  : 'Supervivencia Online Cooperativa'}
               </h2>
               <p className="mt-0.5 text-xs text-teal-200/75">
                 {isInWaitingRoom
-                  ? 'Comparte el código para que otros pilotos aliados se unan antes o durante la partida.'
-                  : 'Todos los jugadores son aliados sin fuego amigo. El modo Supervivencia Offline permanece intacto.'}
+                  ? 'Comparte el código para que otros pilotos aliados se unan a resistir las oleadas.'
+                  : 'Resiste oleadas escaladas, recoge drops físicos y domina los orbes temporales junto a tus aliados.'}
               </p>
             </div>
           </div>
@@ -314,41 +313,13 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
                     Genera un código corto de {ROOM_CODE_LENGTH} caracteres para
                     invitar hasta {session.maxPlayers} aliados.
                   </p>
-                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setStationMode(true)}
-                      className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
-                        stationMode
-                          ? 'border-cyan-400/80 bg-cyan-950/60 text-cyan-100'
-                          : 'border-teal-500/25 bg-[#030e12] text-teal-200/65 hover:border-teal-400/45'
-                      }`}
-                    >
-                      <div className="text-[11px] font-bold leading-tight">
-                        Aegis-Hex
-                      </div>
-                      <div className="text-[9px] font-mono-tabular opacity-80">
-                        6400×6400 · Piloto
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setStationMode(false)}
-                      className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
-                        !stationMode
-                          ? 'border-emerald-400/80 bg-emerald-950/55 text-emerald-100'
-                          : 'border-teal-500/25 bg-[#030e12] text-teal-200/65 hover:border-teal-400/45'
-                      }`}
-                    >
-                      <div className="text-[11px] font-bold leading-tight">
-                        Arena Clásica
-                      </div>
-                      <div className="text-[9px] font-mono-tabular opacity-80">
-                        4200×4200 · Naves
-                      </div>
-                    </button>
+                  <div className="rounded-lg border border-emerald-400/50 bg-emerald-950/35 px-3 py-2 text-left">
+                    <div className="text-[11px] font-bold text-emerald-100 leading-tight">
+                      Supervivencia Clásica · Oleadas
+                    </div>
+                    <div className="text-[10px] font-mono-tabular text-emerald-200/80 mt-0.5">
+                      4200×4200 · Drops Físicos · 7 Orbes · Escalado /3 Oleadas
+                    </div>
                   </div>
                 </div>
 
@@ -447,10 +418,8 @@ export const OnlineMultiplayerModal: React.FC<OnlineMultiplayerModalProps> = ({
               <div>
                 <div className="flex items-center gap-2 text-[11px] font-mono-tabular uppercase tracking-wider text-cyan-300/85">
                   <span>Código de Sala Privada</span>
-                  <span className="px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/40 text-[10px] text-cyan-200">
-                    {session.stationLayoutActive
-                      ? `Aegis-Hex ${session.worldWidth}×${session.worldHeight}`
-                      : `Clásica ${session.worldWidth}×${session.worldHeight}`}
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/40 text-[10px] text-emerald-200">
+                    Supervivencia {session.worldWidth}×{session.worldHeight}
                   </span>
                 </div>
                 <div className="mt-1 font-mono-tabular text-2xl sm:text-3xl font-extrabold tracking-[0.28em] text-cyan-100 select-all">
