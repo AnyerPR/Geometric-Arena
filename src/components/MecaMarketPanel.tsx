@@ -43,6 +43,7 @@ import {
   MecaHudIcon,
   MecaRarityStars,
   MecaSegmentedBar,
+  resolveMecaMarketAssetUrl,
   resolveStatAssetIcon,
   resolveSubsystemAssetIcon,
   type MecaBarTone,
@@ -979,7 +980,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                         {/* Miniatura SVG sobre retícula circular HUD */}
                         <div className="relative shrink-0 w-16 h-16 rounded-lg border border-teal-500/30 bg-[#020b0f] flex items-center justify-center overflow-hidden">
                           <img
-                            src={MECA_MARKET_UI_ASSETS.reticleCircle}
+                            src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.reticleCircle)}
                             alt=""
                             aria-hidden="true"
                             draggable={false}
@@ -1160,7 +1161,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
             >
               {/* Retícula circular HUD sutil centrada detrás del tanque */}
               <img
-                src={MECA_MARKET_UI_ASSETS.reticleCircle}
+                src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.reticleCircle)}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
@@ -1171,7 +1172,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
 
               {/* Corchetes laterales técnicos HUD */}
               <img
-                src={MECA_MARKET_UI_ASSETS.bracketLeft}
+                src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.bracketLeft)}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
@@ -1180,7 +1181,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                 className="pointer-events-none select-none absolute left-2 top-1/2 -translate-y-1/2 h-24 w-auto object-contain opacity-30"
               />
               <img
-                src={MECA_MARKET_UI_ASSETS.bracketRight}
+                src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.bracketRight)}
                 alt=""
                 aria-hidden="true"
                 draggable={false}

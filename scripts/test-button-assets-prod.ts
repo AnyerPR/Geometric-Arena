@@ -9,6 +9,22 @@ import {
   UI_CHROME_ASSETS,
 } from '../src/game/config/UiAssetsConfig';
 
+function extractMecaMarketUiAssetPaths(rootDir: string): string[] {
+  const filePath = path.join(rootDir, 'src', 'components', 'MecaMarketUiAssets.tsx');
+  const src = fs.readFileSync(filePath, 'utf8');
+  const rawMatches = [...src.matchAll(/['"]([^'"]*assets\/aistudio\/[^'"]+\.png)['"]/g)].map(
+    (m) => m[1]
+  );
+  assert.ok(rawMatches.length >= 20, 'Se esperaban al menos 20 assets del Mercado MECA');
+  for (const rel of rawMatches) {
+    assert.ok(
+      !rel.startsWith('/'),
+      `Ruta absoluta con "/" prohibida en MecaMarketUiAssets.tsx (rompe GitHub Pages): ${rel}`
+    );
+  }
+  return Array.from(new Set(rawMatches));
+}
+
 const MIME_MAP: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -217,19 +233,25 @@ async function run(): Promise<void> {
         assert.equal(dims.height, 38, `Alto esperado 38px para ${varName}`);
       }
 
-      // Verificar también otros assets chrome (Card_X3, Switch, Bar)
+      // Verificar también otros assets chrome (Card_X3, Switch, Bar) y TODOS los assets del Mercado MECA
+      const mecaMarketPaths = extractMecaMarketUiAssetPaths(rootDir);
       for (const extraRel of [
         UI_CHROME_ASSETS.CARD_PANEL,
         GREEN_PACK_CHROME_ASSETS.SWITCH_TRACK_ROUND,
         GREEN_PACK_CHROME_ASSETS.BAR_FILL_GREEN,
+        ...mecaMarketPaths,
       ]) {
+        assert.ok(
+          !extraRel.startsWith('/'),
+          `Asset path no debe iniciar con "/": ${extraRel}`
+        );
         const resolved = resolvePublicAssetUrl(extraRel, {
           isProd: true,
           moduleUrl: jsAbsUrl,
           baseUri: sc.pageUrl,
         });
         const resp = await fetch(resolved);
-        assert.equal(resp.status, 200, `Asset chrome falló: ${resolved}`);
+        assert.equal(resp.status, 200, `Asset UI falló: ${resolved}`);
         assert.equal(resp.headers.get('content-type'), 'image/png');
       }
 
@@ -238,7 +260,7 @@ async function run(): Promise<void> {
       );
       console.log(`      Ruta antigua rota : ${brokenOldUrl} -> HTTP ${brokenResp.status}`);
       console.log(
-        `      Ruta nueva válida : ${extractCssUrl(resolvedVars['--scifi-btn-normal'])} -> HTTP 200 (image/png 114x38) x 4 estados`
+        `      Ruta nueva válida : ${extractCssUrl(resolvedVars['--scifi-btn-normal'])} -> HTTP 200 (image/png 114x38) x 4 estados + ${mecaMarketPaths.length} assets Mercado MECA OK`
       );
       step++;
     }

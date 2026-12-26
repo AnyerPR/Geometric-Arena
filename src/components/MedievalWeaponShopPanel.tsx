@@ -4,6 +4,7 @@ import {
   Check,
   Flame,
   Lock,
+  Play,
   Shield,
   Sparkles,
   Swords,
@@ -24,6 +25,7 @@ import {
   DEFAULT_MEDIEVAL_WEAPON_ID,
   getMedievalWeaponSpec,
   getWeaponMasteryEntry,
+  type MedievalAttackKind,
   type MedievalWeaponId,
   type MedievalWeaponSpec,
 } from '../../shared/config/MedievalArenaConfig';
@@ -32,7 +34,7 @@ import {
   accountClient,
   type AccountClientSnapshot,
 } from '../network/AccountClient';
-import { GladiatorPreviewCard } from './GladiatorPreviewCard';
+import { MedievalWeaponAnimationPreview } from './MedievalWeaponAnimationPreview';
 import { GreenBadgeIcon, SciFiButton } from './SciFiUiKit';
 
 export interface MedievalWeaponShopPanelProps {
@@ -89,6 +91,9 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
   const [selectedWeaponId, setSelectedWeaponId] = useState<MedievalWeaponId>(
     gladiator.equippedWeaponId ?? DEFAULT_MEDIEVAL_WEAPON_ID
   );
+  const [selectedAbilityKind, setSelectedAbilityKind] =
+    useState<MedievalAttackKind>('NORMAL');
+  const [previewPlayTrigger, setPreviewPlayTrigger] = useState<number>(0);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmingUpgradeWeaponId, setConfirmingUpgradeWeaponId] =
     useState<MedievalWeaponId | null>(null);
@@ -96,6 +101,11 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
     readonly tone: 'ok' | 'error';
     readonly text: string;
   } | null>(null);
+
+  const handleSelectAbilityPreview = (kind: MedievalAttackKind) => {
+    setSelectedAbilityKind(kind);
+    setPreviewPlayTrigger((n) => n + 1);
+  };
 
   const selectedWeapon = getMedievalWeaponSpec(selectedWeaponId);
   const ownedSet = useMemo(
@@ -230,28 +240,18 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
             </div>
           </div>
 
-          {/* Vista previa + título */}
-          <div className="rounded-xl border border-amber-500/35 bg-[#0e0905]/90 p-3 flex items-center gap-3">
-            <GladiatorPreviewCard
-              colorId={gladiator.colorId}
-              weaponId={selectedWeapon.id}
-              size="md"
-            />
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <h3 className="text-base font-extrabold text-amber-50 truncate">
-                {selectedWeapon.name}
-              </h3>
-              <p className="text-[11px] font-semibold text-amber-300/85">
-                {selectedWeapon.subtitle}
-              </p>
-              <p className="text-[11px] text-stone-300/85 leading-snug">
-                {selectedWeapon.description}
-              </p>
-              <p className="text-[10px] font-mono-tabular text-sky-300/90 pt-0.5">
-                Identidad: {selectedWeapon.growth.identitySummary}
-              </p>
-            </div>
-          </div>
+          {/* Vista previa animada del arma + selector interactivo de habilidades */}
+          <MedievalWeaponAnimationPreview
+            colorId={gladiator.colorId}
+            weaponId={selectedWeapon.id}
+            weaponLevel={selectedMastery.level}
+            selectedAbility={selectedAbilityKind}
+            onSelectAbility={handleSelectAbilityPreview}
+            playTrigger={previewPlayTrigger}
+          />
+          <p className="text-[10px] font-mono-tabular text-sky-300/90 px-1">
+            Identidad: {selectedWeapon.growth.identitySummary}
+          </p>
 
           {/* PROGRESIÓN DE MAESTRÍA DEL ARMA (XP Y MEJORA MANUAL CON ESTELAS) */}
           <div
@@ -473,34 +473,63 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
             )}
           </div>
 
-          {/* 3 ATAQUES ÚNICOS Y HITOS DE MAESTRÍA */}
+          {/* 3 ATAQUES ÚNICOS Y HITOS DE MAESTRÍA (SELECCIONABLES PARA PREVISUALIZAR ANIMACIÓN) */}
           <div className="rounded-xl border border-amber-500/25 bg-black/35 p-3 space-y-2">
-            <div className="text-[10px] font-mono-tabular uppercase tracking-wider text-amber-300/85 font-bold">
-              Técnicas de Combate y Hitos
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-mono-tabular uppercase tracking-wider text-amber-300/85 font-bold">
+                Técnicas de Combate y Hitos
+              </span>
+              <span className="text-[9px] font-mono-tabular text-stone-400">
+                Pulsa para probar animación
+              </span>
             </div>
 
             {/* Ataque Normal (Nv.1) */}
-            <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-2 space-y-0.5">
+            <button
+              type="button"
+              onClick={() => handleSelectAbilityPreview('NORMAL')}
+              data-testid="medieval-technique-card-NORMAL"
+              aria-pressed={selectedAbilityKind === 'NORMAL'}
+              className={`w-full text-left rounded-lg border p-2 space-y-0.5 transition-all cursor-pointer ${
+                selectedAbilityKind === 'NORMAL'
+                  ? 'border-amber-400 bg-amber-950/45 shadow-[0_0_12px_rgba(245,158,11,0.22)]'
+                  : 'border-amber-500/30 bg-amber-950/20 hover:border-amber-400/70'
+              }`}
+            >
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-bold text-amber-100 flex items-center gap-1">
                   <Swords className="w-3 h-3 text-amber-300" />
                   Normal: {selectedWeapon.moves.NORMAL.name}
                 </span>
-                <span className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-400/50 text-emerald-200 font-bold">
-                  Nv.1 · Activo
-                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {selectedAbilityKind === 'NORMAL' && (
+                    <span className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-300/60 text-amber-100 font-bold inline-flex items-center gap-0.5">
+                      <Play className="w-2.5 h-2.5 fill-current" />
+                      Viendo
+                    </span>
+                  )}
+                  <span className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-400/50 text-emerald-200 font-bold">
+                    Nv.1 · Activo
+                  </span>
+                </div>
               </div>
               <p className="text-[10px] text-stone-300 leading-snug">
                 {selectedWeapon.moves.NORMAL.description}
               </p>
-            </div>
+            </button>
 
             {/* Ataque Fuerte (Nv.5) */}
-            <div
-              className={`rounded-lg border p-2 space-y-0.5 ${
-                currentStats.unlockedHeavyAttack
-                  ? 'border-orange-400/45 bg-orange-950/25'
-                  : 'border-stone-700/80 bg-stone-950/60'
+            <button
+              type="button"
+              onClick={() => handleSelectAbilityPreview('HEAVY')}
+              data-testid="medieval-technique-card-HEAVY"
+              aria-pressed={selectedAbilityKind === 'HEAVY'}
+              className={`w-full text-left rounded-lg border p-2 space-y-0.5 transition-all cursor-pointer ${
+                selectedAbilityKind === 'HEAVY'
+                  ? 'border-orange-400 bg-orange-950/45 shadow-[0_0_12px_rgba(251,146,60,0.24)]'
+                  : currentStats.unlockedHeavyAttack
+                    ? 'border-orange-400/45 bg-orange-950/25 hover:border-orange-300'
+                    : 'border-stone-700/80 bg-stone-950/60 hover:border-orange-400/50'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -512,29 +541,43 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                   )}
                   Fuerte (Q): {selectedWeapon.moves.HEAVY.name}
                 </span>
-                <span
-                  className={`text-[9px] font-mono-tabular px-1.5 py-0.5 rounded border font-bold ${
-                    currentStats.unlockedHeavyAttack
-                      ? 'bg-emerald-950 border-emerald-400/50 text-emerald-200'
-                      : 'bg-stone-900 border-stone-600 text-stone-300'
-                  }`}
-                >
-                  {currentStats.unlockedHeavyAttack
-                    ? 'Desbloqueado'
-                    : `Bloqueado · Nv.${MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL}`}
-                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {selectedAbilityKind === 'HEAVY' && (
+                    <span className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-orange-500/25 border border-orange-300/60 text-orange-100 font-bold inline-flex items-center gap-0.5">
+                      <Play className="w-2.5 h-2.5 fill-current" />
+                      Viendo
+                    </span>
+                  )}
+                  <span
+                    className={`text-[9px] font-mono-tabular px-1.5 py-0.5 rounded border font-bold ${
+                      currentStats.unlockedHeavyAttack
+                        ? 'bg-emerald-950 border-emerald-400/50 text-emerald-200'
+                        : 'bg-stone-900 border-stone-600 text-stone-300'
+                    }`}
+                  >
+                    {currentStats.unlockedHeavyAttack
+                      ? 'Desbloqueado'
+                      : `Bloqueado · Nv.${MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL}`}
+                  </span>
+                </div>
               </div>
               <p className="text-[10px] text-stone-300 leading-snug">
                 {selectedWeapon.moves.HEAVY.description}
               </p>
-            </div>
+            </button>
 
             {/* Habilidad Especial (Nv.12) */}
-            <div
-              className={`rounded-lg border p-2 space-y-0.5 ${
-                currentStats.unlockedSpecialSkill
-                  ? 'border-sky-400/50 bg-sky-950/25'
-                  : 'border-stone-700/80 bg-stone-950/60'
+            <button
+              type="button"
+              onClick={() => handleSelectAbilityPreview('SPECIAL')}
+              data-testid="medieval-technique-card-SPECIAL"
+              aria-pressed={selectedAbilityKind === 'SPECIAL'}
+              className={`w-full text-left rounded-lg border p-2 space-y-0.5 transition-all cursor-pointer ${
+                selectedAbilityKind === 'SPECIAL'
+                  ? 'border-sky-400 bg-sky-950/45 shadow-[0_0_12px_rgba(56,189,248,0.26)]'
+                  : currentStats.unlockedSpecialSkill
+                    ? 'border-sky-400/50 bg-sky-950/25 hover:border-sky-300'
+                    : 'border-stone-700/80 bg-stone-950/60 hover:border-sky-400/50'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -546,22 +589,30 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                   )}
                   Especial (R): {selectedWeapon.moves.SPECIAL.name}
                 </span>
-                <span
-                  className={`text-[9px] font-mono-tabular px-1.5 py-0.5 rounded border font-bold ${
-                    currentStats.unlockedSpecialSkill
-                      ? 'bg-emerald-950 border-emerald-400/50 text-emerald-200'
-                      : 'bg-stone-900 border-stone-600 text-stone-300'
-                  }`}
-                >
-                  {currentStats.unlockedSpecialSkill
-                    ? 'Desbloqueado'
-                    : `Bloqueado · Nv.${MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL}`}
-                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {selectedAbilityKind === 'SPECIAL' && (
+                    <span className="text-[9px] font-mono-tabular px-1.5 py-0.5 rounded bg-sky-500/25 border border-sky-300/60 text-sky-100 font-bold inline-flex items-center gap-0.5">
+                      <Play className="w-2.5 h-2.5 fill-current" />
+                      Viendo
+                    </span>
+                  )}
+                  <span
+                    className={`text-[9px] font-mono-tabular px-1.5 py-0.5 rounded border font-bold ${
+                      currentStats.unlockedSpecialSkill
+                        ? 'bg-emerald-950 border-emerald-400/50 text-emerald-200'
+                        : 'bg-stone-900 border-stone-600 text-stone-300'
+                    }`}
+                  >
+                    {currentStats.unlockedSpecialSkill
+                      ? 'Desbloqueado'
+                      : `Bloqueado · Nv.${MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL}`}
+                  </span>
+                </div>
               </div>
               <p className="text-[10px] text-stone-300 leading-snug">
                 {selectedWeapon.moves.SPECIAL.description}
               </p>
-            </div>
+            </button>
 
             {/* Hitos Nv.18 y Nv.25 */}
             <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-[9px] font-mono-tabular">
@@ -690,6 +741,8 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                 type="button"
                 onClick={() => {
                   setSelectedWeaponId(weapon.id);
+                  setSelectedAbilityKind('NORMAL');
+                  setPreviewPlayTrigger((n) => n + 1);
                   setConfirmingUpgradeWeaponId(null);
                   setFeedback(null);
                 }}
