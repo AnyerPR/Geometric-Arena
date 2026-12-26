@@ -382,6 +382,7 @@ export class MedievalTrainingController {
       damageDealt: Math.round(p.damageDealt),
       outcome: resolved.bySessionId[p.sessionId] ?? 'DRAW',
       gladiatorLevelAtStart: p.startingLevel,
+      goldCoinsEarned: 0, // Entrenamiento nunca otorga Monedas de Oro
       estelasEarned: 0, // Entrenamiento nunca otorga Estelas
       xpEarned: 0, // Entrenamiento nunca otorga XP competitiva
       weaponXpEarned: 0, // Entrenamiento nunca otorga XP de arma

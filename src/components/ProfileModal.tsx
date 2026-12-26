@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Coins } from 'lucide-react';
 import {
   getCosmeticShopItem,
   type EvaluatedAchievement,
@@ -38,7 +39,12 @@ interface ProfileModalProps {
   readonly onOpenAccountModal?: () => void;
 }
 
-export type AchievementFilter = 'ALL' | 'SUPERVIVENCIA' | 'UNLOCKED' | 'PENDING';
+export type AchievementFilter =
+  | 'ALL'
+  | 'SUPERVIVENCIA'
+  | 'ARENA MEDIEVAL'
+  | 'UNLOCKED'
+  | 'PENDING';
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({
   isOpen,
@@ -138,9 +144,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const survivalUnlockedCount = survivalAchievements.filter(
     (a) => a.unlocked
   ).length;
+  const medievalAchievements = achievements.filter(
+    (a) => a.category === 'ARENA MEDIEVAL'
+  );
+  const medievalUnlockedCount = medievalAchievements.filter(
+    (a) => a.unlocked
+  ).length;
 
   const filteredAchievements = achievements.filter((achv) => {
     if (filter === 'SUPERVIVENCIA') return achv.category === 'SUPERVIVENCIA';
+    if (filter === 'ARENA MEDIEVAL') return achv.category === 'ARENA MEDIEVAL';
     if (filter === 'UNLOCKED') return achv.unlocked;
     if (filter === 'PENDING') return !achv.unlocked;
     return true;
@@ -214,7 +227,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 PERFIL DE PILOTO
               </h2>
               <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-300/80 truncate">
-                Nivel, posición de ranking, estadísticas y logros con recompensa en Estelas
+                Nivel, posición de ranking, estadísticas y logros con recompensa en Estelas y Monedas de Oro
               </p>
             </div>
           </div>
@@ -437,13 +450,13 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   <GreenBadgeIcon name="STAR" tone="amber" size={20} />
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 font-mono-tabular">
+                <div className="grid grid-cols-3 gap-2 font-mono-tabular">
                   <div>
                     <span className="block text-[10px] uppercase text-teal-300/75">
                       Logros
                     </span>
                     <span
-                      className="text-2xl font-extrabold text-emerald-200"
+                      className="text-xl sm:text-2xl font-extrabold text-emerald-200"
                       data-testid="profile-achievements-count"
                     >
                       {unlockedCount}/{achievements.length}
@@ -454,10 +467,22 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                       Estelas
                     </span>
                     <span
-                      className="text-2xl font-extrabold text-amber-200"
+                      className="text-xl sm:text-2xl font-extrabold text-amber-200"
                       data-testid="profile-estelas-balance"
                     >
                       {cosmetics.estelas.toLocaleString('es-ES')}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="inline-flex items-center gap-1 text-[10px] uppercase text-yellow-300/85">
+                      <Coins className="w-3 h-3 text-yellow-300 shrink-0" />
+                      Oro
+                    </span>
+                    <span
+                      className="block text-xl sm:text-2xl font-extrabold text-yellow-200"
+                      data-testid="profile-gold-balance"
+                    >
+                      {cosmetics.goldCoins.toLocaleString('es-ES')}
                     </span>
                   </div>
                 </div>
@@ -465,7 +490,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 <p className="text-[11px] font-mono-tabular text-teal-200/80">
                   {claimableCount > 0
                     ? `${claimableCount} recompensa(s) lista(s) para reclamar`
-                    : 'Completa logros para ganar Estelas gratis'}
+                    : 'Completa logros para ganar Estelas y Monedas de Oro'}
                 </p>
               </SciFiGlassTile>
             </div>
@@ -601,7 +626,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                   LOGROS Y RECOMPENSAS
                 </h3>
                 <p className="text-[11px] font-mono-tabular text-teal-300/75">
-                  Reclama Estelas por cada objetivo cumplido y úsalas en la Tienda del Menú
+                  Reclama Estelas (y Monedas de Oro en logros de Arena Medieval) por cada objetivo cumplido
                 </p>
               </div>
 
@@ -612,6 +637,10 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                     {
                       id: 'SUPERVIVENCIA',
                       label: `Supervivencia (${survivalUnlockedCount}/${survivalAchievements.length})`,
+                    },
+                    {
+                      id: 'ARENA MEDIEVAL',
+                      label: `Arena Medieval (${medievalUnlockedCount}/${medievalAchievements.length})`,
                     },
                     { id: 'UNLOCKED', label: `Completados (${unlockedCount})` },
                     {
@@ -668,9 +697,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                           {achv.title}
                         </h4>
                       </div>
-                      <span className="px-2 py-0.5 rounded bg-amber-950/65 border border-amber-400/45 text-[11px] font-mono-tabular font-bold text-amber-200 shrink-0">
-                        +{achv.rewardEstelas} Estelas
-                      </span>
+                      {achv.rewardCurrency === 'GOLD_COINS' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-yellow-950/75 border border-yellow-400/55 text-[11px] font-mono-tabular font-bold text-yellow-200 shrink-0">
+                          <Coins className="w-3 h-3 text-yellow-300 shrink-0" />
+                          +{achv.rewardGoldCoins} Oro
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-amber-950/65 border border-amber-400/45 text-[11px] font-mono-tabular font-bold text-amber-200 shrink-0">
+                          +{achv.rewardEstelas} Estelas
+                        </span>
+                      )}
                     </div>
 
                     <p className="text-xs text-teal-200/75 leading-snug">
@@ -719,7 +755,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                           <span>
                             {claimingId === achv.id
                               ? 'Reclamando...'
-                              : `Reclamar +${achv.rewardEstelas} Estelas`}
+                              : achv.rewardCurrency === 'GOLD_COINS'
+                                ? `Reclamar +${achv.rewardGoldCoins} Oro`
+                                : `Reclamar +${achv.rewardEstelas} Estelas`}
                           </span>
                         </SciFiButton>
                       ) : (

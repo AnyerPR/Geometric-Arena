@@ -46,6 +46,10 @@ import {
   type MecaMarketPlayerStateInput,
 } from '../src/game/rendering/MecaMarketPreviewHelper';
 import {
+  getMecaItemAnimationDescriptor,
+  verifyMecaAnimationCatalogCoverage,
+} from '../src/game/rendering/MecaHangarAnimationCatalog';
+import {
   PlayerMecaStore,
   type MecaStorageLike,
 } from '../src/game/systems/PlayerMecaStore';
@@ -843,6 +847,50 @@ async function main(): Promise<void> {
         marketSrc.includes('saveLocalGuestPreset'),
         false,
         'MecaMarketPanel nunca debe guardar borradores en el store'
+      );
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // 12. Cobertura animada del hangar (22/22), limpieza RAF y holografía
+  // -------------------------------------------------------------------------
+  await runTest(
+    '12. Hangar animado: 22/22 ítems con animación, limpieza RAF/visibility/reduced-motion y proyección holográfica',
+    () => {
+      const animCoverage = verifyMecaAnimationCatalogCoverage();
+      assert.equal(animCoverage.totalItems, 22);
+      assert.equal(animCoverage.coveredItems, 22);
+      assert.deepEqual(animCoverage.missingItemIds, []);
+
+      for (const chassis of MECA_CHASSIS_CATALOG) {
+        const desc = getMecaItemAnimationDescriptor('chassis', chassis.id);
+        assert.ok(desc && desc.category === 'CHASSIS', `Falta animación para ${chassis.id}`);
+      }
+      for (const comp of MECA_COMPONENT_CATALOG) {
+        const desc = getMecaItemAnimationDescriptor('component', comp.id);
+        assert.ok(
+          desc && desc.category === comp.slotType,
+          `Falta animación de categoría ${comp.slotType} para ${comp.id}`
+        );
+      }
+
+      const stageSrc = readWorkspaceFile('src/components/MecaHangarPreviewStage.tsx');
+      const marketSrc = readWorkspaceFile('src/components/MecaMarketPanel.tsx');
+
+      assert.ok(stageSrc.includes('cancelAnimationFrame'), 'Debe cancelar RAF al desmontar/pausar');
+      assert.ok(stageSrc.includes('visibilitychange'), 'Debe pausar animación en pestaña oculta');
+      assert.ok(
+        stageSrc.includes('prefers-reduced-motion'),
+        'Debe respetar prefers-reduced-motion'
+      );
+      assert.ok(
+        marketSrc.includes('holographicSlotIds') && marketSrc.includes('isChassisHolographic'),
+        'Debe distinguir holográficamente piezas y chasis no poseídos o no instalados'
+      );
+      assert.ok(
+        marketSrc.includes('data-testid="meca-stage-mode-vehicle"') &&
+          marketSrc.includes('data-testid="meca-stage-mode-part"'),
+        'Debe ofrecer cambio entre vehículo completo y pieza aislada'
       );
     }
   );

@@ -26,6 +26,9 @@ export const PVP_TARGET_KILLS = 10 as const;
 /** Duración máxima de combate de la partida PvP 1v1: 2 minutos y 30 segundos. */
 export const PVP_MATCH_DURATION_MS = 150_000 as const;
 
+/** Duración exacta del lobby de preparación compartida antes del combate (15 s). */
+export const PVP_PREP_LOBBY_DURATION_MS = 15_000 as const;
+
 /** Cuenta atrás breve inicial cuando ambos jugadores están listos. */
 export const PVP_PREMATCH_COUNTDOWN_MS = 3_000 as const;
 
@@ -48,6 +51,7 @@ export const PVP_PATCH_RATE_MS = 33 as const;
 
 export type PvpPhase =
   | 'MATCHMAKING'
+  | 'PREPARING'
   | 'COUNTDOWN'
   | 'IN_GAME'
   | 'ROUND_PAUSE'
@@ -900,6 +904,8 @@ export const PVP_CLIENT_MESSAGES = {
   ABILITY: 'pvp_ability',
   SELECT_AMMO: 'pvp_select_ammo',
   SHOP_BUY: 'pvp_shop_buy',
+  PREP_UPDATE: 'pvp_prep_update',
+  PREP_READY: 'pvp_prep_ready',
   PING: 'pvp_ping',
 } as const;
 
@@ -907,6 +913,7 @@ export const PVP_SERVER_MESSAGES = {
   COMBAT_EVENT: 'pvp_combat_event',
   MATCH_RESULT: 'pvp_match_result',
   SHOP_FEEDBACK: 'pvp_shop_feedback',
+  PREP_LOBBY_STATE: 'pvp_prep_lobby_state',
   PONG: 'pvp_pong',
 } as const;
 

@@ -574,15 +574,29 @@ async function runLiveColyseusNetworkAudit(): Promise<void> {
       combatEvents.push(evt);
     });
     room2.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
+    room1.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+    room2.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
 
     const patchTimestamps: number[] = [];
     room1.onStateChange(() => {
       patchTimestamps.push(performance.now());
     });
 
-    // Avanzar cuenta atrás inicial de 3s para iniciar el duelo inmediatamente
+    // Completar lobby de preparación de 15 s y avanzar cuenta atrás inicial de 3 s
     const serverRoom = PvpArenaRoom.getActiveRoomById(room1.roomId)!;
     const engine = serverRoom.getEngineForServerTest();
+    await waitForCondition(
+      () => engine.phase === 'PREPARING',
+      4000,
+      'PREPARING inicial'
+    );
+    room1.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    room2.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    await waitForCondition(
+      () => engine.phase === 'COUNTDOWN',
+      4000,
+      'COUNTDOWN tras PREP_READY'
+    );
     engine.countdownRemainingMs = 10;
     serverRoom.stepSimulation(PVP_FIXED_TICK_MS);
 

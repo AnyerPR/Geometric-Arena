@@ -6,14 +6,18 @@ import {
   MEDIEVAL_ARENA_WIDTH,
   MEDIEVAL_CLIENT_MESSAGES,
   MEDIEVAL_FIXED_TICK_MS,
+  MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
   MEDIEVAL_MATCH_DURATION_MS,
   MEDIEVAL_MAX_PLAYERS,
   MEDIEVAL_NETWORK_CONFIG,
   MEDIEVAL_PATCH_RATE_MS,
   MEDIEVAL_PREMATCH_COUNTDOWN_MS,
+  MEDIEVAL_PREP_LOBBY_DURATION_MS,
   MEDIEVAL_SERVER_MESSAGES,
+  MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
   MEDIEVAL_TARGET_KILLS,
-  calculateMedievalMatchEstelasReward,
+  MEDIEVAL_WEAPONS_CATALOG,
+  calculateMedievalMatchGoldReward,
   computeMedievalMatchXpReward,
   computeMedievalWeaponXpReward,
   createInitialGladiatorProfile,
@@ -30,7 +34,22 @@ import {
   type MedievalMatchResultPayload,
   type MedievalPlayerMatchResult,
   type MedievalPongMessage,
+  type MedievalWeaponId,
 } from '../../shared/config/MedievalArenaConfig';
+import {
+  CompetitivePrepLobbyController,
+  type PrepLobbyFinalizeResult,
+  type PrepLobbyParticipantInit,
+} from '../../shared/lobby/CompetitivePrepLobby';
+import {
+  computeMedievalPrepStats,
+  validateMedievalPrepLoadout,
+  type MedievalPrepInventory,
+  type MedievalPrepLoadout,
+  type MedievalPrepLobbySnapshot,
+  type MedievalPrepPlayerSlot,
+  type MedievalPrepUpdateMessage,
+} from '../../shared/lobby/PrepLobbyLoadouts';
 import { clamp } from '../../shared/math/GeometryMath';
 import { normalizeAngleRad } from '../../shared/math/PlayerPhysicsMath';
 import {
@@ -166,6 +185,20 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
   private readonly pingRateLimiter = new SlidingWindowRateLimiter(6, 1000);
 
   private engine!: MedievalMatchEngine;
+  private readonly prepLobby = new CompetitivePrepLobbyController<
+    MedievalPrepLoadout,
+    MedievalPrepInventory,
+    MedievalPrepUpdateMessage
+  >({
+    mode: 'MEDIEVAL_ARENA',
+    durationMs: MEDIEVAL_PREP_LOBBY_DURATION_MS,
+    validator: validateMedievalPrepLoadout,
+  });
+  private readonly prepParticipantInitBySession = new Map<
+    string,
+    PrepLobbyParticipantInit<MedievalPrepLoadout, MedievalPrepInventory>
+  >();
+  private prepFinalizedMatchStarted = false;
   private settlementPromise: Promise<MedievalMatchResultPayload> | null = null;
   private finalResultPayload: MedievalMatchResultPayload | null = null;
   private simulationAccumulatorMs = 0;
@@ -215,6 +248,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     state.worldHeight = MEDIEVAL_ARENA_HEIGHT;
     state.matchDurationMs = MEDIEVAL_MATCH_DURATION_MS;
     state.remainingTimeMs = MEDIEVAL_MATCH_DURATION_MS;
+    state.prepRemainingMs = 0;
     state.countdownRemainingMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
     state.outcomeType = 'NONE';
     state.winnerSessionId = '';
@@ -224,6 +258,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     MedievalArenaRoom.activeRoomsById.set(this.roomId, this);
 
     this.onMessage(MEDIEVAL_CLIENT_MESSAGES.INPUT, (client, rawMessage) => {
+      if (this.engine.phase === 'PREPARING') return;
       const parsed = parseMedievalInput(rawMessage);
       if (!parsed) return;
       const isStopPacket =
@@ -240,12 +275,14 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     });
 
     this.onMessage(MEDIEVAL_CLIENT_MESSAGES.ATTACK, (client, rawMessage) => {
+      if (this.engine.phase === 'PREPARING') return;
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
       this.engine.requestAttack(client.sessionId, parseAttackHint(rawMessage));
       this.syncEngineToSchema();
     });
 
     this.onMessage(MEDIEVAL_CLIENT_MESSAGES.DODGE, (client, rawMessage) => {
+      if (this.engine.phase === 'PREPARING') return;
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
       const obj =
         rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
@@ -261,6 +298,65 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
           : undefined;
       this.engine.requestDodge(client.sessionId, dirX, dirY);
       this.syncEngineToSchema();
+    });
+
+    this.onMessage(MEDIEVAL_CLIENT_MESSAGES.PREP_UPDATE, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      if (
+        this.engine.phase !== 'PREPARING' ||
+        this.prepLobby.isLockedOrFinalized()
+      ) {
+        this.sendPrepLobbyStateToClient(client, {
+          notice:
+            'La preparación ya finalizó; no se puede cambiar de arma o habilidades en combate.',
+          noticeTone: 'WARNING',
+        });
+        return;
+      }
+
+      const patch: MedievalPrepUpdateMessage =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as MedievalPrepUpdateMessage)
+          : {};
+
+      const result = this.prepLobby.updateLoadout(client.sessionId, patch);
+      if (result.loadout) {
+        this.engine.applyValidatedPrepLoadout(client.sessionId, {
+          weaponId: result.loadout.weaponId,
+          weaponLevel: result.loadout.weaponLevel,
+          colorId: result.loadout.colorId,
+          enableHeavyAttack: result.loadout.enableHeavyAttack,
+          enableSpecialSkill: result.loadout.enableSpecialSkill,
+        });
+      }
+      this.syncEngineToSchema();
+      this.broadcastPrepLobbyState({
+        targetSessionIdForNotice: client.sessionId,
+        notice: result.ok ? undefined : result.notice,
+        noticeTone: result.ok ? 'INFO' : 'WARNING',
+      });
+    });
+
+    this.onMessage(MEDIEVAL_CLIENT_MESSAGES.PREP_READY, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      if (
+        this.engine.phase !== 'PREPARING' ||
+        this.prepLobby.isLockedOrFinalized()
+      ) {
+        return;
+      }
+      const obj =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as Record<string, unknown>)
+          : {};
+      const ready = obj.ready === true;
+      const result = this.prepLobby.setReady(client.sessionId, ready);
+      if (result.finalized) {
+        this.finalizePrepAndStartMatch(result.finalized);
+        return;
+      }
+      this.syncEngineToSchema();
+      this.broadcastPrepLobbyState();
     });
 
     this.onMessage(MEDIEVAL_CLIENT_MESSAGES.PING, (client, rawMessage) => {
@@ -424,6 +520,40 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
           .level
       : 1;
 
+    const ownedWeaponIds: MedievalWeaponId[] = verifiedAuth
+      ? Array.from(
+          new Set<MedievalWeaponId>([
+            DEFAULT_MEDIEVAL_WEAPON_ID,
+            ...gladiatorProfile.ownedWeaponIds,
+          ])
+        )
+      : [DEFAULT_MEDIEVAL_WEAPON_ID];
+
+    const weaponLevels = Object.fromEntries(
+      MEDIEVAL_WEAPONS_CATALOG.map((w) => [
+        w.id,
+        verifiedAuth ? getWeaponMasteryEntry(gladiatorProfile, w.id).level : 1,
+      ])
+    ) as Record<MedievalWeaponId, number>;
+
+    const prepInventory: MedievalPrepInventory = {
+      gladiatorLevel: gladiatorProfile.level,
+      attributes: { ...gladiatorProfile.attributes },
+      ownedWeaponIds,
+      weaponLevels,
+    };
+
+    const initialLoadout: MedievalPrepLoadout = {
+      weaponId: gladiatorProfile.equippedWeaponId,
+      weaponLevel: authoritativeWeaponLevel,
+      colorId: gladiatorProfile.colorId,
+      enableHeavyAttack:
+        authoritativeWeaponLevel >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL,
+      enableSpecialSkill:
+        authoritativeWeaponLevel >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL,
+      focusAbility: 'NORMAL',
+    };
+
     this.engine.addParticipant({
       sessionId: client.sessionId,
       accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
@@ -437,9 +567,20 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       attributes: gladiatorProfile.attributes,
     });
 
+    this.prepParticipantInitBySession.set(client.sessionId, {
+      sessionId: client.sessionId,
+      accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
+      isAuthenticated: Boolean(verifiedAuth),
+      name: gladiatorProfile.name,
+      slotIndex,
+      inventory: prepInventory,
+      defaultLoadout: initialLoadout,
+      initialLoadout,
+    });
+
     if (this.engine.gladiators.size === MEDIEVAL_MAX_PLAYERS) {
       await this.lock();
-      this.engine.startCountdown();
+      this.openPrepLobby();
     }
 
     this.syncEngineToSchema();
@@ -483,12 +624,35 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     g.connected = false;
 
     if (this.engine.phase === 'MATCHMAKING') {
+      this.prepParticipantInitBySession.delete(client.sessionId);
       this.engine.removeParticipant(client.sessionId);
       this.state.gladiators.delete(client.sessionId);
       return;
     }
 
+    if (this.engine.phase === 'PREPARING') {
+      this.prepLobby.cancelForDisconnect(client.sessionId);
+      this.prepFinalizedMatchStarted = false;
+      this.prepParticipantInitBySession.delete(client.sessionId);
+      this.engine.removeParticipant(client.sessionId);
+      this.state.gladiators.delete(client.sessionId);
+      this.engine.phase = 'MATCHMAKING';
+      this.engine.countdownRemainingMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
+      this.engine.remainingTimeMs = MEDIEVAL_MATCH_DURATION_MS;
+      this.syncEngineToSchema();
+      this.broadcastPrepLobbyState({
+        notice:
+          'Tu rival abandonó durante la preparación. Volviendo a buscar oponente...',
+        noticeTone: 'WARNING',
+      });
+      await this.unlock();
+      return;
+    }
+
     if (this.engine.phase === 'COUNTDOWN' && this.engine.roundNumber <= 1) {
+      this.prepLobby.resetToIdle();
+      this.prepFinalizedMatchStarted = false;
+      this.prepParticipantInitBySession.delete(client.sessionId);
       this.engine.removeParticipant(client.sessionId);
       this.state.gladiators.delete(client.sessionId);
       this.engine.phase = 'MATCHMAKING';
@@ -525,6 +689,17 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       this.tickWindowStartMs = now;
       this.tickWindowCount = 0;
     }
+
+    if (this.engine.phase === 'PREPARING') {
+      const finalized = this.prepLobby.step(deltaMs, now);
+      if (finalized) {
+        this.finalizePrepAndStartMatch(finalized);
+        return;
+      }
+      this.syncEngineToSchema();
+      return;
+    }
+
     this.engine.step(deltaMs);
     this.syncEngineToSchema();
   }
@@ -533,10 +708,26 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     return this.engine;
   }
 
+  public getPrepLobbyForServerTest(): CompetitivePrepLobbyController<
+    MedievalPrepLoadout,
+    MedievalPrepInventory,
+    MedievalPrepUpdateMessage
+  > {
+    return this.prepLobby;
+  }
+
   public fastForwardClockForServerTest(
     advanceMs: number
   ): Promise<MedievalMatchResultPayload | null> {
-    if (this.engine.phase === 'COUNTDOWN') {
+    if (this.engine.phase === 'PREPARING' && advanceMs > 0) {
+      const prepStep = Math.min(
+        advanceMs,
+        this.prepLobby.getRemainingMs() + 50
+      );
+      this.stepSimulation(prepStep);
+      advanceMs = Math.max(0, advanceMs - prepStep);
+    }
+    if (this.engine.phase === 'COUNTDOWN' && advanceMs > 0) {
       const countdownStep = Math.min(
         advanceMs,
         this.engine.countdownRemainingMs + 50
@@ -555,6 +746,114 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
       this.syncEngineToSchema();
     }
     return Promise.resolve(this.finalResultPayload);
+  }
+
+  private openPrepLobby(): void {
+    const entries = Array.from(this.prepParticipantInitBySession.values()).sort(
+      (a, b) => a.slotIndex - b.slotIndex
+    );
+    if (entries.length !== MEDIEVAL_MAX_PLAYERS) {
+      return;
+    }
+    this.prepFinalizedMatchStarted = false;
+    this.engine.phase = 'PREPARING';
+    this.prepLobby.open(entries);
+    this.syncEngineToSchema();
+    this.broadcastPrepLobbyState();
+  }
+
+  private finalizePrepAndStartMatch(
+    finalized: PrepLobbyFinalizeResult<MedievalPrepLoadout>
+  ): void {
+    // Protección estricta anti-duplicado: el duelo medieval solo puede iniciar una única vez.
+    if (this.prepFinalizedMatchStarted) {
+      return;
+    }
+    this.prepFinalizedMatchStarted = true;
+
+    finalized.snapshots.forEach((loadout, sid) => {
+      this.engine.applyValidatedPrepLoadout(sid, {
+        weaponId: loadout.weaponId,
+        weaponLevel: loadout.weaponLevel,
+        colorId: loadout.colorId,
+        enableHeavyAttack: loadout.enableHeavyAttack,
+        enableSpecialSkill: loadout.enableSpecialSkill,
+      });
+    });
+
+    this.broadcastPrepLobbyState({
+      lockedReason: finalized.reason,
+    });
+    this.engine.startCountdown();
+    this.syncEngineToSchema();
+  }
+
+  private buildPrepLobbySnapshotForClient(
+    recipientSessionId: string,
+    opts?: {
+      readonly lockedReason?: 'ALL_READY' | 'TIMEOUT';
+      readonly notice?: string;
+      readonly noticeTone?: 'INFO' | 'WARNING' | 'ERROR';
+    }
+  ): MedievalPrepLobbySnapshot {
+    const participants = this.prepLobby.getParticipants();
+    const players: MedievalPrepPlayerSlot[] = participants.map((p) => ({
+      sessionId: p.sessionId,
+      accountId: p.accountId,
+      isAuthenticated: p.isAuthenticated,
+      name: p.name,
+      slotIndex: p.slotIndex,
+      connected: p.connected,
+      ready: p.ready,
+      loadout: p.loadout,
+      stats: computeMedievalPrepStats(p.loadout, p.inventory),
+    }));
+    const localInit = this.prepParticipantInitBySession.get(recipientSessionId);
+    const finalizedRes = this.prepLobby.getFinalizedResult();
+    return {
+      status: this.prepLobby.getStatus(),
+      durationMs: this.prepLobby.durationMs,
+      remainingMs: Math.max(0, Math.ceil(this.prepLobby.getRemainingMs())),
+      revision: this.prepLobby.getRevision(),
+      lockedReason: opts?.lockedReason ?? finalizedRes?.reason,
+      notice: opts?.notice,
+      noticeTone: opts?.noticeTone,
+      players,
+      localInventory: localInit?.inventory,
+    };
+  }
+
+  private sendPrepLobbyStateToClient(
+    client: Client,
+    opts?: {
+      readonly lockedReason?: 'ALL_READY' | 'TIMEOUT';
+      readonly notice?: string;
+      readonly noticeTone?: 'INFO' | 'WARNING' | 'ERROR';
+    }
+  ): void {
+    const snapshot = this.buildPrepLobbySnapshotForClient(
+      client.sessionId,
+      opts
+    );
+    client.send(MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE, snapshot);
+  }
+
+  private broadcastPrepLobbyState(opts?: {
+    readonly lockedReason?: 'ALL_READY' | 'TIMEOUT';
+    readonly targetSessionIdForNotice?: string;
+    readonly notice?: string;
+    readonly noticeTone?: 'INFO' | 'WARNING' | 'ERROR';
+  }): void {
+    for (const client of this.clients) {
+      const includeNotice =
+        !opts?.targetSessionIdForNotice ||
+        opts.targetSessionIdForNotice === client.sessionId;
+      this.sendPrepLobbyStateToClient(client, {
+        lockedReason: opts?.lockedReason,
+        notice: includeNotice ? opts?.notice : undefined,
+        noticeTone: includeNotice ? opts?.noticeTone : undefined,
+      });
+    }
   }
 
   public getFinalResultPayload(): MedievalMatchResultPayload | null {
@@ -612,7 +911,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     for (const p of participants) {
       const opponent = participants.find((o) => o.sessionId !== p.sessionId);
       const outcome = resolved.bySessionId[p.sessionId] ?? 'DRAW';
-      const defaultEstelas = calculateMedievalMatchEstelasReward(
+      const defaultGoldCoins = calculateMedievalMatchGoldReward(
         outcome,
         p.startingLevel
       );
@@ -630,7 +929,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
         : 0;
 
       let persistedToAccount = false;
-      let estelasEarned = defaultEstelas;
+      let goldCoinsEarned = defaultGoldCoins;
       let xpEarned = defaultXp;
       let weaponXpEarned = defaultWeaponXp;
       let weaponCanUpgradeNow = false;
@@ -658,7 +957,7 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
             }
           );
           persistedToAccount = true;
-          estelasEarned = settled.estelasGranted;
+          goldCoinsEarned = settled.goldCoinsGranted;
           xpEarned = settled.xpGranted;
           weaponXpEarned = settled.weaponXpGranted;
           weaponCanUpgradeNow = settled.weaponCanUpgradeNow;
@@ -690,7 +989,8 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
         damageDealt: Math.round(p.damageDealt),
         outcome,
         gladiatorLevelAtStart: p.startingLevel,
-        estelasEarned,
+        goldCoinsEarned,
+        estelasEarned: 0,
         xpEarned,
         weaponXpEarned,
         weaponCanUpgradeNow,
@@ -726,6 +1026,13 @@ export class MedievalArenaRoom extends Room<{ state: MedievalRoomState }> {
     const rawRem = Math.max(0, Math.ceil(this.engine.remainingTimeMs));
     const quantRem = rawRem > 10_000 ? Math.ceil(rawRem / 100) * 100 : rawRem;
     if (st.remainingTimeMs !== quantRem) st.remainingTimeMs = quantRem;
+
+    const rawPrep =
+      this.engine.phase === 'PREPARING'
+        ? Math.max(0, Math.ceil(this.prepLobby.getRemainingMs()))
+        : 0;
+    const quantPrep = rawPrep > 0 ? Math.ceil(rawPrep / 50) * 50 : 0;
+    if (st.prepRemainingMs !== quantPrep) st.prepRemainingMs = quantPrep;
 
     const rawCd = Math.max(0, Math.ceil(this.engine.countdownRemainingMs));
     const quantCd = rawCd > 0 ? Math.ceil(rawCd / 50) * 50 : 0;

@@ -64,9 +64,9 @@ import {
   MEDIEVAL_WEAPONS_CATALOG,
   addWeaponMasteryXp,
   applyGladiatorXpGain,
-  calculateMedievalMatchEstelasReward,
-  calculateMedievalVictoryEstelas,
-  calculateWeaponUpgradeCostEstelas,
+  calculateMedievalMatchGoldReward,
+  calculateMedievalVictoryGold,
+  calculateWeaponUpgradeCostGold,
   calculateWeaponXpForNextLevel,
   canWeaponUpgradeNow,
   computeGladiatorDerivedStats,
@@ -234,14 +234,14 @@ function testAssetsExistOnDisk(): void {
 }
 
 function testWeaponMasteryFormulasAndRewards(): void {
-  // Exact basic weapon cost sequence: 1->2: 10, 2->3: 30, 3->4: 70, 4->5: 150, ... up to 25
-  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 1), 10);
-  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 2), 30);
-  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 3), 70);
-  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 4), 150);
-  assert.equal(calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', 5), 310);
+  // Exact basic weapon cost sequence in Monedas de Oro: 1->2: 10, 2->3: 30, 3->4: 70, 4->5: 150, ... up to 25
+  assert.equal(calculateWeaponUpgradeCostGold('SPEAR_BASIC', 1), 10);
+  assert.equal(calculateWeaponUpgradeCostGold('SPEAR_BASIC', 2), 30);
+  assert.equal(calculateWeaponUpgradeCostGold('SPEAR_BASIC', 3), 70);
+  assert.equal(calculateWeaponUpgradeCostGold('SPEAR_BASIC', 4), 150);
+  assert.equal(calculateWeaponUpgradeCostGold('SPEAR_BASIC', 5), 310);
   assert.equal(
-    calculateWeaponUpgradeCostEstelas('SPEAR_BASIC', MEDIEVAL_WEAPON_MAX_LEVEL),
+    calculateWeaponUpgradeCostGold('SPEAR_BASIC', MEDIEVAL_WEAPON_MAX_LEVEL),
     0
   );
 
@@ -249,7 +249,7 @@ function testWeaponMasteryFormulasAndRewards(): void {
   for (const weaponId of MEDIEVAL_WEAPON_IDS) {
     let prevCost = 0;
     for (let lvl = 1; lvl < MEDIEVAL_WEAPON_MAX_LEVEL; lvl++) {
-      const c = calculateWeaponUpgradeCostEstelas(weaponId, lvl);
+      const c = calculateWeaponUpgradeCostGold(weaponId, lvl);
       assert.ok(c > prevCost, `${weaponId} coste Nv.${lvl} debe crecer (${c} > ${prevCost})`);
       prevCost = c;
     }
@@ -293,22 +293,22 @@ function testWeaponMasteryFormulasAndRewards(): void {
   assert.equal(loadedMastery.xp, req1 + 500, 'Debe acumular XP sobrante sin perderla');
   assert.equal(canWeaponUpgradeNow(loadedMastery), true);
 
-  // Victory Estelas formula: 20 + floor((level - 1) / 3); LOSS = 0; DRAW = 0
-  assert.equal(calculateMedievalVictoryEstelas(1), 20);
-  assert.equal(calculateMedievalVictoryEstelas(2), 20);
-  assert.equal(calculateMedievalVictoryEstelas(3), 20);
-  assert.equal(calculateMedievalVictoryEstelas(4), 21);
-  assert.equal(calculateMedievalVictoryEstelas(5), 21);
-  assert.equal(calculateMedievalVictoryEstelas(6), 21);
-  assert.equal(calculateMedievalVictoryEstelas(7), 22);
-  assert.equal(calculateMedievalVictoryEstelas(9), 22);
-  assert.equal(calculateMedievalVictoryEstelas(10), 23);
-  assert.equal(calculateMedievalVictoryEstelas(30), 29);
+  // Victory Monedas de Oro formula: 20 + floor((level - 1) / 3); LOSS = 0; DRAW = 0
+  assert.equal(calculateMedievalVictoryGold(1), 20);
+  assert.equal(calculateMedievalVictoryGold(2), 20);
+  assert.equal(calculateMedievalVictoryGold(3), 20);
+  assert.equal(calculateMedievalVictoryGold(4), 21);
+  assert.equal(calculateMedievalVictoryGold(5), 21);
+  assert.equal(calculateMedievalVictoryGold(6), 21);
+  assert.equal(calculateMedievalVictoryGold(7), 22);
+  assert.equal(calculateMedievalVictoryGold(9), 22);
+  assert.equal(calculateMedievalVictoryGold(10), 23);
+  assert.equal(calculateMedievalVictoryGold(30), 29);
 
-  assert.equal(calculateMedievalMatchEstelasReward('WIN', 1), 20);
-  assert.equal(calculateMedievalMatchEstelasReward('WIN', 7), 22);
-  assert.equal(calculateMedievalMatchEstelasReward('LOSS', 10), 0);
-  assert.equal(calculateMedievalMatchEstelasReward('DRAW', 10), 0);
+  assert.equal(calculateMedievalMatchGoldReward('WIN', 1), 20);
+  assert.equal(calculateMedievalMatchGoldReward('WIN', 7), 22);
+  assert.equal(calculateMedievalMatchGoldReward('LOSS', 10), 0);
+  assert.equal(calculateMedievalMatchGoldReward('DRAW', 10), 0);
 
   // Space PVP untouched
   assert.equal(PVP_REWARDS.WIN.estelas, 100);
@@ -594,6 +594,7 @@ function testMedievalTrainingAndCpuDifficulties(): void {
   assert.equal(freeSummary.phase, 'FINISHED');
   assert.ok(freeSummary.matchResult?.isTraining === true);
   for (const p of freeSummary.matchResult?.players ?? []) {
+    assert.equal(p.goldCoinsEarned, 0);
     assert.equal(p.estelasEarned, 0);
     assert.equal(p.xpEarned, 0);
     assert.equal(p.weaponXpEarned, 0);
@@ -764,7 +765,7 @@ async function run(): Promise<void> {
   try {
     // 6. Registrar 2 cuentas independientes (Gladiador A y Gladiador B)
     type ProgressShape = {
-      resources: { estelas: number };
+      resources: { estelas: number; goldCoins: number };
       gladiator: {
         name: string;
         colorId: string;
@@ -884,6 +885,16 @@ async function run(): Promise<void> {
       (ev: MedievalCombatEventPayload) => eventsA.push(ev)
     );
     roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT, () => {});
+    roomA.onMessage(MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+    roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+
+    await waitForCondition(
+      () => (roomA.state as { phase?: string })?.phase === 'PREPARING',
+      5000,
+      'Sala medieval entra en PREPARING'
+    );
+    roomA.send(MEDIEVAL_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    roomB.send(MEDIEVAL_CLIENT_MESSAGES.PREP_READY, { ready: true });
 
     await waitForCondition(
       () => (roomA.state as { phase?: string })?.phase === 'IN_GAME',
@@ -950,7 +961,7 @@ async function run(): Promise<void> {
       'Tras el primer KO en online la sala debe entrar en fase ROUND_CELEBRATION'
     );
 
-    // Retirada de B -> A gana (Nv.1 al inicio => exactamente 20 Estelas; B perdedor => 0 Estelas)
+    // Retirada de B -> A gana (Nv.1 al inicio => exactamente 20 Monedas de Oro; B perdedor => 0 Monedas de Oro; Estelas = 0)
     await roomB.leave(true);
     await waitForCondition(
       () => resultA !== null,
@@ -963,14 +974,19 @@ async function run(): Promise<void> {
 
     assert.equal(winnerRecord.outcome, 'WIN');
     assert.equal(
-      winnerRecord.estelasEarned,
+      winnerRecord.goldCoinsEarned,
       20,
-      'Victoria con Gladiador Nv.1 debe dar exactamente 20 Estelas'
+      'Victoria con Gladiador Nv.1 debe dar exactamente 20 Monedas de Oro'
     );
     assert.equal(
-      loserRecord.estelasEarned,
+      winnerRecord.estelasEarned,
       0,
-      'Derrota en Arena Medieval debe dar exactamente 0 Estelas'
+      'Arena Medieval no debe otorgar Estelas'
+    );
+    assert.equal(
+      loserRecord.goldCoinsEarned,
+      0,
+      'Derrota en Arena Medieval debe dar exactamente 0 Monedas de Oro'
     );
     assert.equal(
       winnerRecord.xpEarned,
@@ -991,7 +1007,12 @@ async function run(): Promise<void> {
       { token: tokenA, ip: '10.0.1.1' }
     );
     assert.equal(meA1.status, 200);
-    assert.equal(meA1.body.progress.resources.estelas, 20);
+    assert.equal(meA1.body.progress.resources.goldCoins, 20);
+    assert.equal(
+      meA1.body.progress.resources.estelas,
+      0,
+      'Las Estelas no deben modificarse por partidas de Arena Medieval'
+    );
     assert.equal(
       meA1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.level,
       1,
@@ -1007,24 +1028,29 @@ async function run(): Promise<void> {
       'Un arma no usada no debe ganar XP'
     );
 
-    // Verificar cuenta B: 0 Estelas en derrota
+    // Verificar cuenta B: 0 Monedas de Oro y 0 Estelas en derrota
     const meB1 = await httpJson<{ ok: boolean; progress: ProgressShape }>(
       srv.baseUrl,
       '/api/account/me',
       { token: tokenB, ip: '10.0.1.2' }
     );
+    assert.equal(meB1.body.progress.resources.goldCoins, 0);
     assert.equal(meB1.body.progress.resources.estelas, 0);
     console.log(
-      '  [PASS] 6. Duelo online real 1v1 (bloqueo SPECIAL Nv.1, ROUND_CELEBRATION, +20 Estelas victoria / 0 derrota, XP de arma independiente sin subida automática).'
+      '  [PASS] 6. Duelo online real 1v1 (bloqueo SPECIAL Nv.1, ROUND_CELEBRATION, +20 Monedas de Oro victoria / 0 derrota / 0 Estelas, XP de arma independiente sin subida automática).'
     );
 
-    // 9. Probar subida manual de arma por Estelas (1->2 cuesta 10, 2->3 cuesta 30, ..., hasta Nv.5 y Nv.12)
-    // Inyectar XP legítima acumulada del servidor en SPEAR_BASIC para subir varios niveles y probar que sin Estelas se bloquea sin perder XP
+    // 9. Probar subida manual de arma por Monedas de Oro (1->2 cuesta 10, 2->3 cuesta 30, ..., hasta Nv.5)
+    // También dejar 777 Estelas en cuenta A para comprobar que NINGUNA operación medieval toca Estelas.
     await authService.applyAuthoritativeRewardOnce(
       regA.body.account.accountId,
       'test_weapon_xp_pack',
       (current) => ({
         ...current,
+        resources: {
+          ...current.resources,
+          estelas: 777,
+        },
         gladiator: {
           ...current.gladiator,
           weaponMastery: {
@@ -1038,9 +1064,10 @@ async function run(): Promise<void> {
       })
     );
 
-    // Subida 1 -> 2 (cuesta exactamente 10 Estelas; saldo actual = 20 -> queda 10)
+    // Subida 1 -> 2 (cuesta exactamente 10 Monedas de Oro; saldo actual = 20 -> queda 10; Estelas sigue en 777)
     const upg1 = await httpJson<{
       ok: boolean;
+      goldCoinsSpent: number;
       estelasSpent: number;
       newLevel: number;
       progress: ProgressShape;
@@ -1051,15 +1078,17 @@ async function run(): Promise<void> {
       body: { weaponId: 'SPEAR_BASIC' },
     });
     assert.equal(upg1.status, 200);
-    assert.equal(upg1.body.estelasSpent, 10);
+    assert.equal(upg1.body.goldCoinsSpent, 10);
+    assert.equal(upg1.body.estelasSpent, 0);
     assert.equal(upg1.body.newLevel, 2);
-    assert.equal(upg1.body.progress.resources.estelas, 10);
+    assert.equal(upg1.body.progress.resources.goldCoins, 10);
+    assert.equal(upg1.body.progress.resources.estelas, 777);
     assert.ok(
       upg1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp > 1000,
       'Debe conservar el excedente de XP tras subir de nivel'
     );
 
-    // Intentar subida 2 -> 3 (cuesta 30 Estelas, pero solo quedan 10) -> rechazo 400 sin perder XP ni Estelas
+    // Intentar subida 2 -> 3 (cuesta 30 Monedas de Oro, pero solo quedan 10; aunque haya 777 Estelas debe rechazar con 400)
     const xpBeforeFail =
       upg1.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp;
     const upgFail = await httpJson(srv.baseUrl, '/api/medieval/weapons/upgrade', {
@@ -1068,7 +1097,7 @@ async function run(): Promise<void> {
       ip: '10.0.1.1',
       body: { weaponId: 'SPEAR_BASIC' },
     });
-    assert.equal(upgFail.status, 400, 'Sin Estelas suficientes debe devolver 400');
+    assert.equal(upgFail.status, 400, 'Sin Monedas de Oro suficientes debe devolver 400');
 
     const afterFail = await httpJson<{ ok: boolean; progress: ProgressShape }>(
       srv.baseUrl,
@@ -1078,42 +1107,43 @@ async function run(): Promise<void> {
     assert.equal(
       afterFail.body.progress.gladiator.weaponMastery.SPEAR_BASIC.xp,
       xpBeforeFail,
-      'Rechazo por falta de Estelas debe conservar intacta la XP acumulada'
+      'Rechazo por falta de Monedas de Oro debe conservar intacta la XP acumulada'
     );
+    assert.equal(afterFail.body.progress.resources.estelas, 777);
 
-    // Dar Estelas legítimas exactas para 2->3 (30), 3->4 (70), 4->5 (150) = 250 Estelas
+    // Dar Monedas de Oro legítimas exactas para 2->3 (30), 3->4 (70), 4->5 (150) + compra de SWORD_IRON (650) = 900 Monedas de Oro
     await authService.applyAuthoritativeRewardOnce(
       regA.body.account.accountId,
-      'test_estelas_for_lv5',
+      'test_gold_for_lv5_and_sword',
       (current) => ({
         ...current,
         resources: {
           ...current.resources,
-          estelas: current.resources.estelas + 250,
+          goldCoins: (current.resources.goldCoins ?? 0) + 900,
         },
       })
     );
 
-    const upg2 = await httpJson<{ estelasSpent: number; newLevel: number }>(
+    const upg2 = await httpJson<{ goldCoinsSpent: number; newLevel: number }>(
       srv.baseUrl,
       '/api/medieval/weapons/upgrade',
       { method: 'POST', token: tokenA, ip: '10.0.1.1', body: { weaponId: 'SPEAR_BASIC' } }
     );
     assert.equal(upg2.status, 200);
-    assert.equal(upg2.body.estelasSpent, 30);
+    assert.equal(upg2.body.goldCoinsSpent, 30);
     assert.equal(upg2.body.newLevel, 3);
 
-    const upg3 = await httpJson<{ estelasSpent: number; newLevel: number }>(
+    const upg3 = await httpJson<{ goldCoinsSpent: number; newLevel: number }>(
       srv.baseUrl,
       '/api/medieval/weapons/upgrade',
       { method: 'POST', token: tokenA, ip: '10.0.1.1', body: { weaponId: 'SPEAR_BASIC' } }
     );
     assert.equal(upg3.status, 200);
-    assert.equal(upg3.body.estelasSpent, 70);
+    assert.equal(upg3.body.goldCoinsSpent, 70);
     assert.equal(upg3.body.newLevel, 4);
 
     const upg4 = await httpJson<{
-      estelasSpent: number;
+      goldCoinsSpent: number;
       newLevel: number;
       unlockedHeavyNow: boolean;
       progress: ProgressShape;
@@ -1124,7 +1154,7 @@ async function run(): Promise<void> {
       body: { weaponId: 'SPEAR_BASIC' },
     });
     assert.equal(upg4.status, 200);
-    assert.equal(upg4.body.estelasSpent, 150);
+    assert.equal(upg4.body.goldCoinsSpent, 150);
     assert.equal(upg4.body.newLevel, 5);
     assert.equal(upg4.body.unlockedHeavyNow, true);
     assert.equal(
@@ -1137,7 +1167,61 @@ async function run(): Promise<void> {
       false,
       'En Nv.5 Especial sigue bloqueado hasta Nv.12'
     );
-    assert.equal(upg4.body.progress.resources.estelas, 10);
+    assert.equal(upg4.body.progress.resources.goldCoins, 660);
+    assert.equal(upg4.body.progress.resources.estelas, 777);
+
+    // Probar compra de arma en Tienda Medieval con Monedas de Oro (SWORD_IRON = 650 Oro -> quedan 10 Oro, Estelas = 777)
+    const buySword = await httpJson<{
+      ok: boolean;
+      weaponId: string;
+      progress: ProgressShape;
+    }>(srv.baseUrl, '/api/medieval/shop/purchase', {
+      method: 'POST',
+      token: tokenA,
+      ip: '10.0.1.1',
+      body: { weaponId: 'SWORD_IRON' },
+    });
+    assert.equal(buySword.status, 200);
+    assert.equal(buySword.body.progress.resources.goldCoins, 10);
+    assert.equal(
+      buySword.body.progress.resources.estelas,
+      777,
+      'Comprar en Tienda Medieval nunca debe tocar las Estelas'
+    );
+    assert.ok(buySword.body.progress.gladiator.ownedWeaponIds.includes('SWORD_IRON'));
+
+    // Reequipar SPEAR_BASIC para verificar carga autoritativa Nv.5 en sala
+    const reequipSpear = await httpJson<{ ok: boolean }>(
+      srv.baseUrl,
+      '/api/medieval/shop/equip',
+      {
+        method: 'POST',
+        token: tokenA,
+        ip: '10.0.1.1',
+        body: { weaponId: 'SPEAR_BASIC' },
+      }
+    );
+    assert.equal(reequipSpear.status, 200);
+
+    // Probar reclamo de logro de Arena Medieval -> debe otorgar Monedas de Oro y NO Estelas
+    const claimMedWin = await httpJson<{
+      ok: boolean;
+      rewardCurrency: string;
+      goldCoinsAwarded: number;
+      estelasAwarded: number;
+      progress: ProgressShape;
+    }>(srv.baseUrl, '/api/profile/claim-achievement', {
+      method: 'POST',
+      token: tokenA,
+      ip: '10.0.1.1',
+      body: { achievementId: 'ACHV_MED_FIRST_WIN' },
+    });
+    assert.equal(claimMedWin.status, 200);
+    assert.equal(claimMedWin.body.rewardCurrency, 'GOLD_COINS');
+    assert.equal(claimMedWin.body.goldCoinsAwarded, 100);
+    assert.equal(claimMedWin.body.estelasAwarded, 0);
+    assert.equal(claimMedWin.body.progress.resources.goldCoins, 110);
+    assert.equal(claimMedWin.body.progress.resources.estelas, 777);
 
     // 10. Verificar persistencia tras relogin + carga autoritativa de weaponLevel=5 en siguiente partida
     const reloginA = await httpJson<{
@@ -1158,8 +1242,10 @@ async function run(): Promise<void> {
       reloginA.body.progress.gladiator.weaponMastery.SPEAR_BASIC.unlockedHeavyAttack,
       true
     );
+    assert.equal(reloginA.body.progress.resources.goldCoins, 110);
+    assert.equal(reloginA.body.progress.resources.estelas, 777);
 
-    // Subir legítimamente al Gladiador A a Nivel 7 para verificar la fórmula 20 + floor((7-1)/3) = 22 Estelas
+    // Subir legítimamente al Gladiador A a Nivel 7 para verificar la fórmula 20 + floor((7-1)/3) = 22 Monedas de Oro
     await authService.applyAuthoritativeRewardOnce(
       regA.body.account.accountId,
       'test_raise_gladiator_lv7',
@@ -1183,12 +1269,15 @@ async function run(): Promise<void> {
         matchDurationMs: 60_000,
         reason: 'TARGET_KILLS_REACHED',
         weaponId: 'SPEAR_BASIC',
-        gladiatorLevelAtStart: 7, // Nv.7 -> exactamente 22 Estelas
+        gladiatorLevelAtStart: 7, // Nv.7 -> exactamente 22 Monedas de Oro
         opponentAccountId: 'other_acc_xyz',
       }
     );
     assert.equal(idemp1.applied, true);
-    assert.equal(idemp1.estelasGranted, 22, 'Victoria en Nv.7 debe dar exactamente 22 Estelas');
+    assert.equal(idemp1.goldCoinsGranted, 22, 'Victoria en Nv.7 debe dar exactamente 22 Monedas de Oro');
+    assert.equal(idemp1.estelasGranted, 0);
+    assert.equal(idemp1.totalGoldCoins, 132);
+    assert.equal(idemp1.totalEstelas, 777);
 
     const idemp2 = await authService.recordMedievalMatchRewardOnce(
       regA.body.account.accountId,

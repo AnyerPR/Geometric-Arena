@@ -4,6 +4,11 @@ import {
   type ArenaConfigSpec,
 } from '../../../shared/config/ArenaConfig';
 import {
+  DEFAULT_SKIN_ID,
+  DEFAULT_TRAIL_ID,
+  getTrailAccentColorNumber,
+} from '../../../shared/config/CosmeticsAndRankingConfig';
+import {
   INITIAL_PVP_UPGRADE_TIERS,
   PVP_AMMO_CONFIGS,
   PVP_ARENA_COVER_BLOCKS,
@@ -130,6 +135,8 @@ interface RenderShipState {
   abilityShieldHp: number;
   abilityShieldMaxHp: number;
   activeTankId: PvpTankId;
+  skinId: string;
+  trailId: string;
   selectedAmmo: PvpAmmoType;
   upgMobility: number;
   upgFireRate: number;
@@ -184,6 +191,8 @@ interface RawServerPlayer {
   abilityShieldHp?: number;
   abilityShieldMaxHp?: number;
   activeTankId?: string;
+  skinId?: string;
+  trailId?: string;
   selectedAmmo?: string;
   lastProcessedInputSeq?: number;
   upgMobility?: number;
@@ -334,6 +343,7 @@ export class PvpArenaScene extends Phaser.Scene {
   private readonly renderShips = new Map<string, RenderShipState>();
   private readonly shipEntities = new Map<string, PlayerEntity>();
   private readonly shipAppliedTank = new Map<string, PvpTankId>();
+  private readonly shipAppliedSkin = new Map<string, string>();
   private readonly shipLabels = new Map<string, Phaser.GameObjects.Text>();
   private readonly meteoriteVisuals = new Map<string, MeteoriteVisualState>();
   private readonly predictedMeteorObstaclePool: Array<{
@@ -1011,6 +1021,7 @@ export class PvpArenaScene extends Phaser.Scene {
     this.shipEntities.forEach((entity) => entity.destroy());
     this.shipEntities.clear();
     this.shipAppliedTank.clear();
+    this.shipAppliedSkin.clear();
     this.shipLabels.forEach((label) => label.destroy());
     this.shipLabels.clear();
     this.meteoriteVisuals.forEach((m) => m.sprite.destroy());
@@ -1361,6 +1372,14 @@ export class PvpArenaScene extends Phaser.Scene {
             abilityShieldHp: Number(srv.abilityShieldHp ?? 0),
             abilityShieldMaxHp: Number(srv.abilityShieldMaxHp ?? 0),
             activeTankId,
+            skinId:
+              typeof srv.skinId === 'string' && srv.skinId
+                ? srv.skinId
+                : DEFAULT_SKIN_ID,
+            trailId:
+              typeof srv.trailId === 'string' && srv.trailId
+                ? srv.trailId
+                : DEFAULT_TRAIL_ID,
             selectedAmmo: parseAmmo(srv.selectedAmmo),
             upgMobility,
             upgFireRate,
@@ -1417,6 +1436,12 @@ export class PvpArenaScene extends Phaser.Scene {
           local.abilityShieldHp = Number(srv.abilityShieldHp ?? 0);
           local.abilityShieldMaxHp = Number(srv.abilityShieldMaxHp ?? 0);
           local.activeTankId = activeTankId;
+          if (typeof srv.skinId === 'string' && srv.skinId) {
+            local.skinId = srv.skinId;
+          }
+          if (typeof srv.trailId === 'string' && srv.trailId) {
+            local.trailId = srv.trailId;
+          }
           local.selectedAmmo = parseAmmo(srv.selectedAmmo);
           local.upgMobility = upgMobility;
           local.upgFireRate = upgFireRate;
@@ -1726,6 +1751,14 @@ export class PvpArenaScene extends Phaser.Scene {
             abilityShieldHp: ship.abilityShieldHp,
             abilityShieldMaxHp: ship.abilityShieldMaxHp,
             activeTankId: ship.activeTankId,
+            skinId:
+              sid === localSessionId
+                ? playerCosmeticStore.getEquippedSkinId()
+                : DEFAULT_SKIN_ID,
+            trailId:
+              sid === localSessionId
+                ? playerCosmeticStore.getEquippedTrailId()
+                : DEFAULT_TRAIL_ID,
             selectedAmmo: ship.selectedAmmo,
             upgMobility: ship.activeUpgrades.mobility,
             upgFireRate: ship.activeUpgrades.fireRate,
@@ -1799,6 +1832,7 @@ export class PvpArenaScene extends Phaser.Scene {
         this.shipEntities.get(sid)?.destroy();
         this.shipEntities.delete(sid);
         this.shipAppliedTank.delete(sid);
+        this.shipAppliedSkin.delete(sid);
         this.shipLabels.get(sid)?.destroy();
         this.shipLabels.delete(sid);
       }
@@ -1907,12 +1941,20 @@ export class PvpArenaScene extends Phaser.Scene {
   ): PlayerEntity {
     let entity = this.shipEntities.get(ship.sessionId);
     const appliedTank = this.shipAppliedTank.get(ship.sessionId);
+    const appliedSkin = this.shipAppliedSkin.get(ship.sessionId);
+    const targetSkin =
+      ship.skinId ||
+      (isLocal ? playerCosmeticStore.getEquippedSkinId() : DEFAULT_SKIN_ID);
 
     if (!entity) {
       const baseSpec = getPvpTankEvolutionSpec(ship.activeTankId, isLocal);
-      const spec = isLocal
-        ? { ...baseSpec, hull: applySkinPaletteToHullSpec(baseSpec.hull) }
-        : baseSpec;
+      const spec =
+        targetSkin !== DEFAULT_SKIN_ID
+          ? {
+              ...baseSpec,
+              hull: applySkinPaletteToHullSpec(baseSpec.hull, targetSkin),
+            }
+          : baseSpec;
       entity = new PlayerEntity(
         this,
         ship.sessionId,
@@ -1922,25 +1964,34 @@ export class PvpArenaScene extends Phaser.Scene {
       );
       this.shipEntities.set(ship.sessionId, entity);
       this.shipAppliedTank.set(ship.sessionId, ship.activeTankId);
-    } else if (appliedTank !== ship.activeTankId) {
+      this.shipAppliedSkin.set(ship.sessionId, targetSkin);
+    } else if (appliedTank !== ship.activeTankId || appliedSkin !== targetSkin) {
+      const tankChanged = appliedTank !== ship.activeTankId;
       const baseSpec = getPvpTankEvolutionSpec(ship.activeTankId, isLocal);
-      const spec = isLocal
-        ? { ...baseSpec, hull: applySkinPaletteToHullSpec(baseSpec.hull) }
-        : baseSpec;
+      const spec =
+        targetSkin !== DEFAULT_SKIN_ID
+          ? {
+              ...baseSpec,
+              hull: applySkinPaletteToHullSpec(baseSpec.hull, targetSkin),
+            }
+          : baseSpec;
       entity.applyEvolutionVisuals(spec, nowMs);
       this.shipAppliedTank.set(ship.sessionId, ship.activeTankId);
-      const tankMeta = PVP_TANK_SPECS[ship.activeTankId];
-      this.vfxSystem.spawnEvolutionBurst(
-        ship.x,
-        ship.y,
-        spec.hull.strokeColor,
-        tankMeta?.name ?? ship.activeTankId,
-        isLocal,
-        nowMs
-      );
-      this.tryPlayAudioKey(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, {
-        volume: isLocal ? 0.56 : 0.3,
-      });
+      this.shipAppliedSkin.set(ship.sessionId, targetSkin);
+      if (tankChanged) {
+        const tankMeta = PVP_TANK_SPECS[ship.activeTankId];
+        this.vfxSystem.spawnEvolutionBurst(
+          ship.x,
+          ship.y,
+          spec.hull.strokeColor,
+          tankMeta?.name ?? ship.activeTankId,
+          isLocal,
+          nowMs
+        );
+        this.tryPlayAudioKey(TANK_AUDIO_ASSETS.UI_LEVEL_UP_CHIME.key, {
+          volume: isLocal ? 0.56 : 0.3,
+        });
+      }
     }
 
     return entity;
@@ -2807,9 +2858,15 @@ export class PvpArenaScene extends Phaser.Scene {
         break;
 
       case 'LASER_SWING': {
-        const slashColor = isLocalActor
-          ? playerCosmeticStore.getEquippedTrailColorNumber()
-          : 0xf43f5e;
+        const syncedTrailId = actorShip?.trailId;
+        const slashColor =
+          syncedTrailId && syncedTrailId !== DEFAULT_TRAIL_ID
+            ? getTrailAccentColorNumber(syncedTrailId)
+            : isLocalActor
+              ? syncedTrailId
+                ? getTrailAccentColorNumber(syncedTrailId)
+                : playerCosmeticStore.getEquippedTrailColorNumber()
+              : 0xf43f5e;
         this.vfxSystem.spawnShipMeleeSlash(
           evt.x,
           evt.y,

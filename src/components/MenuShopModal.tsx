@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Coins } from 'lucide-react';
 import {
   COSMETIC_LOADOUT_BALANCE_CAPS,
   COSMETIC_SHOP_CATALOG,
@@ -203,26 +204,45 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                 TIENDA DEL HANGAR
               </h2>
               <p className="hidden sm:block text-[11px] font-mono-tabular text-teal-300/80 truncate">
-                Skins, estelas láser, títulos y emblemas aplicables en Online y Offline
+                {activeCategory === 'MEDIEVAL'
+                  ? 'Forja y mejora armas de Arena Medieval usando Monedas de Oro'
+                  : 'Skins, estelas láser, títulos y emblemas aplicables en Online y Offline'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            <SciFiGlassTile
-              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1 border border-amber-400/55"
-              data-testid="menu-shop-estelas-balance"
-            >
-              <GreenBadgeIcon name="STAR" tone="amber" size={15} />
-              <div className="leading-tight">
-                <span className="hidden sm:block text-[9px] font-mono-tabular uppercase tracking-wider text-amber-300/80">
-                  Estelas
-                </span>
-                <span className="text-xs sm:text-sm font-mono-tabular font-extrabold text-amber-100">
-                  {cosmetics.estelas.toLocaleString('es-ES')}
-                </span>
-              </div>
-            </SciFiGlassTile>
+            {activeCategory === 'MEDIEVAL' ? (
+              <SciFiGlassTile
+                className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1 border border-yellow-400/65 bg-amber-950/55"
+                data-testid="menu-shop-gold-balance"
+              >
+                <Coins className="w-4 h-4 text-yellow-300 shrink-0" />
+                <div className="leading-tight">
+                  <span className="hidden sm:block text-[9px] font-mono-tabular uppercase tracking-wider text-yellow-300/85">
+                    Monedas de Oro
+                  </span>
+                  <span className="text-xs sm:text-sm font-mono-tabular font-extrabold text-yellow-100">
+                    {cosmetics.goldCoins.toLocaleString('es-ES')}
+                  </span>
+                </div>
+              </SciFiGlassTile>
+            ) : (
+              <SciFiGlassTile
+                className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1 border border-amber-400/55"
+                data-testid="menu-shop-estelas-balance"
+              >
+                <GreenBadgeIcon name="STAR" tone="amber" size={15} />
+                <div className="leading-tight">
+                  <span className="hidden sm:block text-[9px] font-mono-tabular uppercase tracking-wider text-amber-300/80">
+                    Estelas
+                  </span>
+                  <span className="text-xs sm:text-sm font-mono-tabular font-extrabold text-amber-100">
+                    {cosmetics.estelas.toLocaleString('es-ES')}
+                  </span>
+                </div>
+              </SciFiGlassTile>
+            )}
 
             {onOpenProfile && (
               <SciFiButton
@@ -232,7 +252,11 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                 className="hidden md:inline-flex"
               >
                 <GreenBadgeIcon name="EXPERIENCE" tone="cyan" size={16} />
-                <span>Logros (+Estelas)</span>
+                <span>
+                  {activeCategory === 'MEDIEVAL'
+                    ? 'Logros (+Oro)'
+                    : 'Logros (+Estelas)'}
+                </span>
               </SciFiButton>
             )}
 
@@ -298,7 +322,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
           {activeCategory === 'MEDIEVAL' ? (
             <MedievalWeaponShopPanel
               accountSnapshot={accountSnapshot}
-              estelasBalance={cosmetics.estelas}
+              goldCoinsBalance={cosmetics.goldCoins}
             />
           ) : activeCategory === 'MECA' ? (
             <MecaMarketPanel

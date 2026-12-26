@@ -48,8 +48,8 @@ import {
   MEDIEVAL_WEAPON_MAX_LEVEL,
   addWeaponMasteryXp,
   applyGladiatorXpGain,
-  calculateMedievalMatchEstelasReward,
-  calculateWeaponUpgradeCostEstelas,
+  calculateMedievalMatchGoldReward,
+  calculateWeaponUpgradeCostGold,
   calculateWeaponXpForNextLevel,
   canWeaponUpgradeNow,
   computeMedievalMatchXpReward,
@@ -955,6 +955,7 @@ export class AccountAuthService {
       'appliedRewardIds' in body ||
       'emailVerified' in body ||
       'estelas' in body ||
+      'goldCoins' in body ||
       'victoryPoints' in body ||
       'pvp' in body ||
       'gladiator' in body ||
@@ -1077,6 +1078,7 @@ export class AccountAuthService {
       'accountId' in body ||
       'saveRevision' in body ||
       'estelas' in body ||
+      'goldCoins' in body ||
       'victoryPoints' in body ||
       'pvp' in body ||
       'gladiator' in body ||
@@ -1703,7 +1705,8 @@ export class AccountAuthService {
   }
 
   /**
-   * Reclama la recompensa en Estelas de un logro desbloqueado (idempotente por `achv:<id>`).
+   * Reclama la recompensa (Estelas o Monedas de Oro para Arena Medieval) de un logro desbloqueado
+   * de forma estrictamente autoritativa e idempotente por `achv:<id>`.
    */
   public async claimAchievementReward(
     accountId: string,
@@ -1711,7 +1714,9 @@ export class AccountAuthService {
   ): Promise<{
     readonly ok: true;
     readonly achievementId: string;
+    readonly rewardCurrency: 'ESTELAS' | 'GOLD_COINS';
     readonly estelasAwarded: number;
+    readonly goldCoinsAwarded: number;
     readonly alreadyClaimed: boolean;
     readonly progress: AccountProgressDocument;
     readonly message: string;
@@ -1731,10 +1736,13 @@ export class AccountAuthService {
       throw new AuthServiceError(400, 'INVALID_INPUT', 'Logro no válido.');
     }
 
+    const rewardCurrency: 'ESTELAS' | 'GOLD_COINS' =
+      def.rewardCurrency ?? 'ESTELAS';
     const rewardKey = buildAchievementRewardKey(def.id);
     const nowMs = Date.now();
     let alreadyClaimed = false;
     let estelasAwarded = 0;
+    let goldCoinsAwarded = 0;
 
     try {
       const progress = await this.store.saveProgressTransactional(
@@ -1755,32 +1763,54 @@ export class AccountAuthService {
             );
           }
 
-          estelasAwarded = def.rewardEstelas;
           const nextRewards = [...current.appliedRewardIds, rewardKey].slice(
             -MAX_APPLIED_REWARD_IDS
           );
 
+          if (rewardCurrency === 'GOLD_COINS') {
+            goldCoinsAwarded = Math.max(0, def.rewardGoldCoins ?? 0);
+            estelasAwarded = 0;
+            return {
+              ...current,
+              updatedAtMs: nowMs,
+              resources: {
+                ...current.resources,
+                goldCoins: (current.resources.goldCoins ?? 0) + goldCoinsAwarded,
+              },
+              appliedRewardIds: nextRewards,
+            };
+          }
+
+          estelasAwarded = Math.max(0, def.rewardEstelas);
+          goldCoinsAwarded = 0;
           return {
             ...current,
             updatedAtMs: nowMs,
             resources: {
               ...current.resources,
-              estelas: current.resources.estelas + def.rewardEstelas,
+              estelas: current.resources.estelas + estelasAwarded,
             },
             appliedRewardIds: nextRewards,
           };
         }
       );
 
+      const claimedText =
+        rewardCurrency === 'GOLD_COINS'
+          ? `¡Logro "${def.title}" reclamado: +${goldCoinsAwarded} Monedas de Oro!`
+          : `¡Logro "${def.title}" reclamado: +${estelasAwarded} Estelas!`;
+
       return {
         ok: true,
         achievementId: def.id,
+        rewardCurrency,
         estelasAwarded,
+        goldCoinsAwarded,
         alreadyClaimed,
         progress,
         message: alreadyClaimed
           ? 'La recompensa de este logro ya fue reclamada anteriormente.'
-          : `¡Logro "${def.title}" reclamado: +${estelasAwarded} Estelas!`,
+          : claimedText,
       };
     } catch (err) {
       this.mapStoreError(err);
@@ -2103,8 +2133,9 @@ export class AccountAuthService {
   }
 
   /**
-   * Compra autoritativa de un arma medieval usando Estelas existentes de la cuenta.
+   * Compra autoritativa de un arma medieval usando Monedas de Oro de la cuenta.
    * Valida existencia, no duplicación, saldo suficiente y equipa automáticamente el arma.
+   * Nunca modifica el saldo de Estelas.
    */
   public async purchaseMedievalWeapon(
     accountId: string,
@@ -2156,11 +2187,12 @@ export class AccountAuthService {
             };
           }
 
-          if (current.resources.estelas < weapon.priceEstelas) {
+          const currentGold = current.resources.goldCoins ?? 0;
+          if (currentGold < weapon.priceGold) {
             throw new AuthServiceError(
               400,
               'CONFLICT',
-              `Estelas insuficientes (${current.resources.estelas}/${weapon.priceEstelas}). Combate en Arena Medieval o PVP Online para conseguir más Estelas.`
+              `Monedas de Oro insuficientes (${currentGold}/${weapon.priceGold}). Combate en Arena Medieval o reclama logros medievales para conseguir más Monedas de Oro.`
             );
           }
 
@@ -2169,7 +2201,7 @@ export class AccountAuthService {
             updatedAtMs: nowMs,
             resources: {
               ...current.resources,
-              estelas: current.resources.estelas - weapon.priceEstelas,
+              goldCoins: currentGold - weapon.priceGold,
             },
             gladiator: {
               ...glad,
@@ -2187,7 +2219,7 @@ export class AccountAuthService {
         progress,
         message: alreadyOwned
           ? `${weapon.name} ya era de tu propiedad y quedó equipada.`
-          : `¡${weapon.name} adquirida por ${weapon.priceEstelas} Estelas y equipada en tu Gladiador!`,
+          : `¡${weapon.name} adquirida por ${weapon.priceGold} Monedas de Oro y equipada en tu Gladiador!`,
       };
     } catch (err) {
       this.mapStoreError(err);
@@ -2265,8 +2297,8 @@ export class AccountAuthService {
   /**
    * Mejora autoritativa de nivel de un arma medieval (Nv. 1 -> Nv. 25):
    *  - La subida de nivel NUNCA es automática.
-   *  - Exige arma poseída, nivel < 25, XP suficiente acumulada en ESA arma y saldo suficiente de Estelas.
-   *  - Descuenta exactamente `calculateWeaponUpgradeCostEstelas(weaponId, level)` Estelas y
+   *  - Exige arma poseída, nivel < 25, XP suficiente acumulada en ESA arma y saldo suficiente de Monedas de Oro.
+   *  - Descuenta exactamente `calculateWeaponUpgradeCostGold(weaponId, level)` Monedas de Oro (nunca Estelas) y
    *    conserva el excedente de XP acumulada tras restar `calculateWeaponXpForNextLevel(level)`.
    *  - Desbloquea Ataque Fuerte al alcanzar Nv. 5 y Habilidad Especial al alcanzar Nv. 12.
    */
@@ -2278,6 +2310,7 @@ export class AccountAuthService {
     readonly weaponId: MedievalWeaponId;
     readonly previousLevel: number;
     readonly newLevel: number;
+    readonly goldCoinsSpent: number;
     readonly estelasSpent: number;
     readonly unlockedHeavyNow: boolean;
     readonly unlockedSpecialNow: boolean;
@@ -2304,7 +2337,7 @@ export class AccountAuthService {
     const nowMs = Date.now();
     let previousLevel = 1;
     let newLevel = 1;
-    let estelasSpent = 0;
+    let goldCoinsSpent = 0;
     let unlockedHeavyNow = false;
     let unlockedSpecialNow = false;
 
@@ -2341,21 +2374,22 @@ export class AccountAuthService {
             );
           }
 
-          const costEstelas = calculateWeaponUpgradeCostEstelas(
+          const costGold = calculateWeaponUpgradeCostGold(
             weapon.id,
             mastery.level
           );
-          if (current.resources.estelas < costEstelas) {
+          const currentGold = current.resources.goldCoins ?? 0;
+          if (currentGold < costGold) {
             throw new AuthServiceError(
               400,
               'CONFLICT',
-              `Estelas insuficientes (${current.resources.estelas}/${costEstelas}). Tu experiencia de arma se conservará hasta que puedas mejorarla.`
+              `Monedas de Oro insuficientes (${currentGold}/${costGold}). Tu experiencia de arma se conservará hasta que puedas mejorarla.`
             );
           }
 
           previousLevel = mastery.level;
           newLevel = mastery.level + 1;
-          estelasSpent = costEstelas;
+          goldCoinsSpent = costGold;
           unlockedHeavyNow =
             previousLevel < MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL &&
             newLevel >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL;
@@ -2382,7 +2416,7 @@ export class AccountAuthService {
             updatedAtMs: nowMs,
             resources: {
               ...current.resources,
-              estelas: current.resources.estelas - costEstelas,
+              goldCoins: currentGold - costGold,
             },
             gladiator: {
               ...glad,
@@ -2407,11 +2441,12 @@ export class AccountAuthService {
         weaponId: weapon.id,
         previousLevel,
         newLevel,
-        estelasSpent,
+        goldCoinsSpent,
+        estelasSpent: 0,
         unlockedHeavyNow,
         unlockedSpecialNow,
         progress,
-        message: `${weapon.name} mejorada a Nivel ${newLevel} por ${estelasSpent} Estelas.${unlockNote}`,
+        message: `${weapon.name} mejorada a Nivel ${newLevel} por ${goldCoinsSpent} Monedas de Oro.${unlockNote}`,
       };
     } catch (err) {
       this.mapStoreError(err);
@@ -2457,8 +2492,9 @@ export class AccountAuthService {
 
   /**
    * Liquida de forma autoritativa, atómica e idempotente una partida de ARENA MEDIEVAL:
-   *  - Otorga Estelas EXCLUSIVAMENTE en victoria con la fórmula oficial
+   *  - Otorga Monedas de Oro EXCLUSIVAMENTE en victoria con la fórmula oficial
    *    `20 + floor((nivelDelGladiadorAlInicio - 1) / 3)` (0 en derrota o empate).
+   *  - Nunca modifica el saldo de Estelas.
    *  - Otorga XP exclusiva del gladiador, sube niveles y suma +1 punto de atributo por nivel.
    *  - Otorga XP individual al arma usada (validando participación real y anti-farmeo),
    *    SIN subir nunca de nivel el arma automáticamente.
@@ -2482,6 +2518,7 @@ export class AccountAuthService {
     }
   ): Promise<{
     readonly applied: boolean;
+    readonly goldCoinsGranted: number;
     readonly estelasGranted: number;
     readonly xpGranted: number;
     readonly weaponId: MedievalWeaponId;
@@ -2493,6 +2530,7 @@ export class AccountAuthService {
     readonly pointsGained: number;
     readonly newLevel: number;
     readonly availableAttributePoints: number;
+    readonly totalGoldCoins: number;
     readonly totalEstelas: number;
     readonly progress: AccountProgressDocument;
   }> {
@@ -2542,7 +2580,7 @@ export class AccountAuthService {
 
     let levelsGained = 0;
     let pointsGained = 0;
-    let resolvedEstelasGranted = 0;
+    let resolvedGoldGranted = 0;
     let resolvedStartLevel = 1;
     let resolvedWeaponId: MedievalWeaponId = DEFAULT_MEDIEVAL_WEAPON_ID;
     let resolvedWeaponXpGranted = 0;
@@ -2559,7 +2597,7 @@ export class AccountAuthService {
             ? Math.max(1, Math.min(glad.level, Math.floor(stats.gladiatorLevelAtStart)))
             : glad.level;
 
-        resolvedEstelasGranted = calculateMedievalMatchEstelasReward(
+        resolvedGoldGranted = calculateMedievalMatchGoldReward(
           stats.outcome,
           resolvedStartLevel
         );
@@ -2591,7 +2629,7 @@ export class AccountAuthService {
           lastSavedSource: 'MEDIEVAL_MATCH',
           resources: {
             ...current.resources,
-            estelas: current.resources.estelas + resolvedEstelasGranted,
+            goldCoins: (current.resources.goldCoins ?? 0) + resolvedGoldGranted,
           },
           gladiator: {
             ...leveled.profile,
@@ -2626,7 +2664,8 @@ export class AccountAuthService {
     const finalWeaponMastery = getWeaponMasteryEntry(finalGlad, resolvedWeaponId);
     return {
       applied: res.applied,
-      estelasGranted: res.applied ? resolvedEstelasGranted : 0,
+      goldCoinsGranted: res.applied ? resolvedGoldGranted : 0,
+      estelasGranted: 0,
       xpGranted: res.applied ? xpReward : 0,
       weaponId: resolvedWeaponId,
       weaponLevel: finalWeaponMastery.level,
@@ -2637,6 +2676,7 @@ export class AccountAuthService {
       pointsGained: res.applied ? pointsGained : 0,
       newLevel: finalGlad.level,
       availableAttributePoints: finalGlad.availableAttributePoints,
+      totalGoldCoins: res.progress.resources.goldCoins ?? 0,
       totalEstelas: res.progress.resources.estelas,
       progress: res.progress,
     };

@@ -782,7 +782,10 @@ export type AchievementCategory =
   | 'SUPERVIVENCIA'
   | 'PROGRESO'
   | 'PVP'
+  | 'ARENA MEDIEVAL'
   | 'COLECCIÓN';
+
+export type AchievementRewardCurrency = 'ESTELAS' | 'GOLD_COINS';
 
 export interface AchievementDefinition {
   readonly id: string;
@@ -791,6 +794,8 @@ export interface AchievementDefinition {
   readonly category: AchievementCategory;
   readonly targetValue: number;
   readonly rewardEstelas: number;
+  readonly rewardGoldCoins?: number;
+  readonly rewardCurrency?: AchievementRewardCurrency;
   readonly getCurrentValue: (stats: PlayerProfileMetricsInput) => number;
 }
 
@@ -817,6 +822,12 @@ export interface PlayerProfileMetricsInput {
   readonly survivalDropsCollected: number;
   readonly survivalOrbsCollected: number;
   readonly survivalBestNoDamageWaves: number;
+  readonly medievalMatchesPlayed: number;
+  readonly medievalWins: number;
+  readonly medievalKills: number;
+  readonly medievalGladiatorLevel: number;
+  readonly medievalOwnedWeaponsCount: number;
+  readonly medievalMaxWeaponLevel: number;
 }
 
 export interface EvaluatedAchievement {
@@ -829,7 +840,9 @@ export interface EvaluatedAchievement {
   readonly progressPercent: number;
   readonly unlocked: boolean;
   readonly claimed: boolean;
+  readonly rewardCurrency: AchievementRewardCurrency;
   readonly rewardEstelas: number;
+  readonly rewardGoldCoins: number;
 }
 
 export const ACHIEVEMENTS_CATALOG: readonly AchievementDefinition[] = [
@@ -1032,6 +1045,95 @@ export const ACHIEVEMENTS_CATALOG: readonly AchievementDefinition[] = [
     rewardEstelas: 150,
     getCurrentValue: (m) => m.survivalMatchesPlayed,
   },
+  // --- LOGROS DE ARENA MEDIEVAL (RECOMPENSAS EN MONEDAS DE ORO) ---
+  {
+    id: 'ACHV_MED_FIRST_DUEL',
+    title: 'Bautismo del Coliseo',
+    description: 'Completa tu primer combate oficial en Arena Medieval Online.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 1,
+    rewardEstelas: 0,
+    rewardGoldCoins: 50,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalMatchesPlayed,
+  },
+  {
+    id: 'ACHV_MED_FIRST_WIN',
+    title: 'Primera Sangre Imperial',
+    description: 'Consigue tu primera victoria en un duelo 1 vs 1 de Arena Medieval.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 1,
+    rewardEstelas: 0,
+    rewardGoldCoins: 100,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalWins,
+  },
+  {
+    id: 'ACHV_MED_GLADIATOR_VETERAN',
+    title: 'Campeón del Coliseo',
+    description: 'Acumula 5 victorias en combates oficiales de Arena Medieval.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 5,
+    rewardEstelas: 0,
+    rewardGoldCoins: 250,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalWins,
+  },
+  {
+    id: 'ACHV_MED_SLAYER',
+    title: 'Filo Implacable',
+    description: 'Consigue 15 eliminaciones acumuladas en Arena Medieval.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 15,
+    rewardEstelas: 0,
+    rewardGoldCoins: 180,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalKills,
+  },
+  {
+    id: 'ACHV_MED_LEVEL_5',
+    title: 'Gladiador Forjado',
+    description: 'Alcanza el Nivel 5 con tu Gladiador en Arena Medieval.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 5,
+    rewardEstelas: 0,
+    rewardGoldCoins: 150,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalGladiatorLevel,
+  },
+  {
+    id: 'ACHV_MED_ARSENAL',
+    title: 'Maestro de Armería',
+    description: 'Posee 3 armas medievales distintas en tu arsenal de gladiador.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 3,
+    rewardEstelas: 0,
+    rewardGoldCoins: 200,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalOwnedWeaponsCount,
+  },
+  {
+    id: 'ACHV_MED_WEAPON_HEAVY',
+    title: 'Golpe Devastador',
+    description: 'Mejora cualquier arma medieval hasta el Nivel 5 y desbloquea su Ataque Fuerte.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 5,
+    rewardEstelas: 0,
+    rewardGoldCoins: 160,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalMaxWeaponLevel,
+  },
+  {
+    id: 'ACHV_MED_WEAPON_SPECIAL',
+    title: 'Maestría Legendaria',
+    description: 'Eleva cualquier arma medieval al Nivel 12 y domina su Habilidad Especial.',
+    category: 'ARENA MEDIEVAL',
+    targetValue: 12,
+    rewardEstelas: 0,
+    rewardGoldCoins: 350,
+    rewardCurrency: 'GOLD_COINS',
+    getCurrentValue: (m) => m.medievalMaxWeaponLevel,
+  },
 ];
 
 export const ACHIEVEMENTS_BY_ID: Readonly<Record<string, AchievementDefinition>> =
@@ -1092,6 +1194,17 @@ export function extractProfileMetricsFromProgress(
       )
   );
 
+  const gladiator = progress.gladiator;
+  const medievalOwnedWeaponsCount = Array.isArray(gladiator?.ownedWeaponIds)
+    ? gladiator.ownedWeaponIds.length
+    : 1;
+  const medievalMaxWeaponLevel = gladiator?.weaponMastery
+    ? Object.values(gladiator.weaponMastery).reduce(
+        (maxLvl, entry) => Math.max(maxLvl, entry?.level ?? 1),
+        1
+      )
+    : 1;
+
   return {
     level: Math.min(100, computedLevel),
     totalXp: progress.ship.totalXpAccumulated + progress.station.stationXp,
@@ -1125,6 +1238,12 @@ export function extractProfileMetricsFromProgress(
     survivalDropsCollected: Math.max(0, survival.totalDropsCollected),
     survivalOrbsCollected: Math.max(0, survival.totalOrbsCollected),
     survivalBestNoDamageWaves: Math.max(0, survival.bestNoDamageWaves),
+    medievalMatchesPlayed: Math.max(0, gladiator?.matchesPlayed ?? 0),
+    medievalWins: Math.max(0, gladiator?.wins ?? 0),
+    medievalKills: Math.max(0, gladiator?.kills ?? 0),
+    medievalGladiatorLevel: Math.max(1, gladiator?.level ?? 1),
+    medievalOwnedWeaponsCount,
+    medievalMaxWeaponLevel,
   };
 }
 
@@ -1141,6 +1260,12 @@ export function evaluateAchievements(
     );
     const claimed =
       claimedIds.has(def.id) || claimedIds.has(buildAchievementRewardKey(def.id));
+    const rewardCurrency: AchievementRewardCurrency =
+      def.rewardCurrency ?? 'ESTELAS';
+    const rewardGoldCoins =
+      rewardCurrency === 'GOLD_COINS' ? Math.max(0, def.rewardGoldCoins ?? 0) : 0;
+    const rewardEstelas =
+      rewardCurrency === 'ESTELAS' ? Math.max(0, def.rewardEstelas) : 0;
     return {
       id: def.id,
       title: def.title,
@@ -1151,7 +1276,9 @@ export function evaluateAchievements(
       progressPercent,
       unlocked,
       claimed,
-      rewardEstelas: def.rewardEstelas,
+      rewardCurrency,
+      rewardEstelas,
+      rewardGoldCoins,
     };
   });
 }

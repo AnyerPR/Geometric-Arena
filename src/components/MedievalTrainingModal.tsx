@@ -399,9 +399,9 @@ export const MedievalTrainingModal: React.FC<MedievalTrainingModalProps> = ({
         <div className="rounded-xl border border-cyan-500/40 bg-cyan-950/25 px-3.5 py-2.5 text-[11px] text-cyan-100 flex items-center gap-2.5">
           <ShieldOff className="w-4 h-4 text-cyan-300 shrink-0" />
           <span>
-            <strong>Modo exclusivo de práctica:</strong> no otorga Estelas, XP
-            de gladiador, XP de arma, desbloqueos ni altera tus estadísticas
-            competitivas.
+            <strong>Modo exclusivo de práctica:</strong> no otorga Monedas de
+            Oro, XP de gladiador, XP de arma, desbloqueos ni altera tus
+            estadísticas competitivas.
           </span>
         </div>
 

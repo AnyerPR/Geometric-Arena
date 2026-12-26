@@ -223,6 +223,7 @@ export interface AccountResourcesInventory {
   readonly parts: number;
   readonly modules: number;
   readonly estelas: number;
+  readonly goldCoins: number;
   readonly totalPartsEarned: number;
   readonly totalModulesEarned: number;
   readonly totalPartsSpent: number;
@@ -427,6 +428,7 @@ export function createInitialAccountProgress(
       parts: 0,
       modules: 0,
       estelas: 0,
+      goldCoins: 0,
       totalPartsEarned: 0,
       totalModulesEarned: 0,
       totalPartsSpent: 0,
@@ -568,6 +570,7 @@ export function normalizeAccountProgressDocument(
       ...base.resources,
       ...rawResources,
       estelas: toSafeNonNegInt(rawResources.estelas, 0),
+      goldCoins: toSafeNonNegInt(rawResources.goldCoins, 0),
     },
     equipment: {
       ...base.equipment,

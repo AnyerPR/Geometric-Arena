@@ -40,6 +40,7 @@ const LOCAL_PROFILE_STORAGE_KEY = 'geometric_arena_local_profile_v1';
 
 export interface LocalPilotProfileData {
   estelas: number;
+  goldCoins: number;
   unlockedSkins: string[];
   unlockedTrails: string[];
   unlockedTitles: string[];
@@ -64,11 +65,13 @@ export interface EquippedCosmeticsSnapshot {
   readonly titleId: string;
   readonly badgeId: string;
   readonly estelas: number;
+  readonly goldCoins: number;
   readonly unlockedIds: ReadonlySet<string>;
 }
 
 const DEFAULT_LOCAL_PROFILE: LocalPilotProfileData = {
   estelas: 150, // Bono inicial local para probar la Tienda Offline/Invitado y ganar más con logros
+  goldCoins: 0,
   unlockedSkins: [DEFAULT_SKIN_ID],
   unlockedTrails: [DEFAULT_TRAIL_ID],
   unlockedTitles: [DEFAULT_TITLE_ID],
@@ -118,6 +121,10 @@ function safeReadLocalProfile(): LocalPilotProfileData {
         typeof parsed.estelas === 'number' && Number.isFinite(parsed.estelas)
           ? Math.max(0, Math.floor(parsed.estelas))
           : DEFAULT_LOCAL_PROFILE.estelas,
+      goldCoins:
+        typeof parsed.goldCoins === 'number' && Number.isFinite(parsed.goldCoins)
+          ? Math.max(0, Math.floor(parsed.goldCoins))
+          : DEFAULT_LOCAL_PROFILE.goldCoins,
       unlockedSkins: unique(parsed.unlockedSkins, [DEFAULT_SKIN_ID]),
       unlockedTrails: unique(parsed.unlockedTrails, [DEFAULT_TRAIL_ID]),
       unlockedTitles: unique(parsed.unlockedTitles, [DEFAULT_TITLE_ID]),
@@ -260,6 +267,7 @@ class PlayerCosmeticStore {
         titleId,
         badgeId,
         estelas: this.accountProgress.resources.estelas,
+        goldCoins: this.accountProgress.resources.goldCoins ?? 0,
         unlockedIds: unlocked,
       };
     }
@@ -276,6 +284,7 @@ class PlayerCosmeticStore {
       titleId: this.localProfile.equippedTitleId || DEFAULT_TITLE_ID,
       badgeId: this.localProfile.equippedBadgeId || DEFAULT_BADGE_ID,
       estelas: this.localProfile.estelas,
+      goldCoins: this.localProfile.goldCoins,
       unlockedIds: unlocked,
     };
   }
@@ -421,13 +430,28 @@ class PlayerCosmeticStore {
     ok: boolean;
     message: string;
     estelasAwarded: number;
+    goldCoinsAwarded: number;
+    rewardCurrency: 'ESTELAS' | 'GOLD_COINS';
   } {
     const def = ACHIEVEMENTS_BY_ID[achievementId];
     if (!def) {
-      return { ok: false, message: 'Logro no válido.', estelasAwarded: 0 };
+      return {
+        ok: false,
+        message: 'Logro no válido.',
+        estelasAwarded: 0,
+        goldCoinsAwarded: 0,
+        rewardCurrency: 'ESTELAS',
+      };
     }
+    const rewardCurrency = def.rewardCurrency ?? 'ESTELAS';
     if (this.localProfile.claimedAchievementIds.includes(achievementId)) {
-      return { ok: false, message: 'Este logro ya fue reclamado.', estelasAwarded: 0 };
+      return {
+        ok: false,
+        message: 'Este logro ya fue reclamado.',
+        estelasAwarded: 0,
+        goldCoinsAwarded: 0,
+        rewardCurrency,
+      };
     }
     const metrics = this.getActiveMetrics();
     if (def.getCurrentValue(metrics) < def.targetValue) {
@@ -435,9 +459,24 @@ class PlayerCosmeticStore {
         ok: false,
         message: 'Aún no cumples el objetivo de este logro.',
         estelasAwarded: 0,
+        goldCoinsAwarded: 0,
+        rewardCurrency,
       };
     }
     this.localProfile.claimedAchievementIds.push(achievementId);
+    if (rewardCurrency === 'GOLD_COINS') {
+      const goldCoinsAwarded = Math.max(0, def.rewardGoldCoins ?? 0);
+      this.localProfile.goldCoins += goldCoinsAwarded;
+      safeWriteLocalProfile(this.localProfile);
+      this.notify();
+      return {
+        ok: true,
+        message: `¡Recompensa reclamada: +${goldCoinsAwarded} Monedas de Oro!`,
+        estelasAwarded: 0,
+        goldCoinsAwarded,
+        rewardCurrency: 'GOLD_COINS',
+      };
+    }
     this.localProfile.estelas += def.rewardEstelas;
     safeWriteLocalProfile(this.localProfile);
     this.notify();
@@ -445,6 +484,8 @@ class PlayerCosmeticStore {
       ok: true,
       message: `¡Recompensa reclamada: +${def.rewardEstelas} Estelas!`,
       estelasAwarded: def.rewardEstelas,
+      goldCoinsAwarded: 0,
+      rewardCurrency: 'ESTELAS',
     };
   }
 
@@ -535,6 +576,12 @@ class PlayerCosmeticStore {
       survivalDropsCollected: surv.totalDropsCollected,
       survivalOrbsCollected: surv.totalOrbsCollected,
       survivalBestNoDamageWaves: surv.bestNoDamageWaves,
+      medievalMatchesPlayed: 0,
+      medievalWins: 0,
+      medievalKills: 0,
+      medievalGladiatorLevel: 1,
+      medievalOwnedWeaponsCount: 1,
+      medievalMaxWeaponLevel: 1,
     };
   }
 

@@ -26,6 +26,10 @@ import {
   type MedievalTrainingSubMode,
   type MedievalWeaponId,
 } from '../../shared/config/MedievalArenaConfig';
+import type {
+  MedievalPrepLobbySnapshot,
+  MedievalPrepUpdateMessage,
+} from '../../shared/lobby/PrepLobbyLoadouts';
 import { accountClient } from './AccountClient';
 import { resolveColyseusEndpoints } from './ColyseusClient';
 
@@ -113,6 +117,7 @@ export interface MedievalSessionSnapshot {
   readonly targetKills: number;
   readonly matchDurationMs: number;
   readonly remainingTimeMs: number;
+  readonly prepRemainingMs?: number;
   readonly countdownRemainingMs: number;
   readonly roundNumber: number;
   readonly roundCelebrationRemainingMs: number;
@@ -123,6 +128,7 @@ export interface MedievalSessionSnapshot {
   readonly rewardsSettled: boolean;
   readonly gladiators: readonly MedievalGladiatorSnapshot[];
   readonly projectiles: readonly MedievalProjectileSnapshot[];
+  readonly prepLobby?: MedievalPrepLobbySnapshot | null;
   readonly matchResult: MedievalMatchResultPayload | null;
   readonly pingMs: number;
   readonly errorMessage: string | null;
@@ -208,6 +214,7 @@ interface RawMedievalRoomState {
   targetKills?: number;
   matchDurationMs?: number;
   remainingTimeMs?: number;
+  prepRemainingMs?: number;
   countdownRemainingMs?: number;
   roundNumber?: number;
   roundCelebrationRemainingMs?: number;
@@ -234,6 +241,7 @@ export function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
     targetKills: MEDIEVAL_TARGET_KILLS,
     matchDurationMs: MEDIEVAL_MATCH_DURATION_MS,
     remainingTimeMs: MEDIEVAL_MATCH_DURATION_MS,
+    prepRemainingMs: 0,
     countdownRemainingMs: MEDIEVAL_PREMATCH_COUNTDOWN_MS,
     roundNumber: 1,
     roundCelebrationRemainingMs: 0,
@@ -244,6 +252,7 @@ export function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
     rewardsSettled: false,
     gladiators: [],
     projectiles: [],
+    prepLobby: null,
     matchResult: null,
     pingMs: 0,
     errorMessage: null,
@@ -254,6 +263,7 @@ export function createInitialMedievalSnapshot(): MedievalSessionSnapshot {
 function parsePhase(raw: unknown): MedievalPhase {
   if (
     raw === 'MATCHMAKING' ||
+    raw === 'PREPARING' ||
     raw === 'COUNTDOWN' ||
     raw === 'IN_GAME' ||
     raw === 'ROUND_CELEBRATION' ||
@@ -441,6 +451,7 @@ export class MedievalPvpClientService {
       const phase = parsePhase(st.phase);
       const matchId = st.matchId || this.snapshot.matchId;
       const remainingTimeMs = Number(st.remainingTimeMs ?? MEDIEVAL_MATCH_DURATION_MS);
+      const prepRemainingMs = Number(st.prepRemainingMs ?? 0);
       const countdownRemainingMs = Number(
         st.countdownRemainingMs ?? MEDIEVAL_PREMATCH_COUNTDOWN_MS
       );
@@ -453,7 +464,7 @@ export class MedievalPvpClientService {
       const rewardsSettled = Boolean(st.rewardsSettled);
 
       let urgentSig = `${phase}|${roundNumber}|${roundWinnerSessionId}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
-      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 250)}|${Math.ceil(roundCelebrationRemainingMs / 250)}`;
+      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(prepRemainingMs / 100)}|${Math.ceil(countdownRemainingMs / 250)}|${Math.ceil(roundCelebrationRemainingMs / 250)}`;
 
       st.gladiators?.forEach?.((g, sid) => {
         urgentSig += `;${g.sessionId || sid}:${Number(g.kills ?? 0)}:${Number(g.deaths ?? 0)}:${Math.round(Number(g.hp ?? 0))}/${Math.round(Number(g.maxHp ?? MEDIEVAL_BASE_HP))}:${g.alive !== false ? 1 : 0}:${g.knockedOut ? 1 : 0}:${g.celebrating ? 1 : 0}:${g.blocking ? 1 : 0}:${g.bowCharging ? 1 : 0}:${g.bowChargeTier ?? 'QUICK'}:${Number(g.guardBrokenRemainingMs ?? 0) > 0 ? 1 : 0}:${g.weaponId ?? DEFAULT_MEDIEVAL_WEAPON_ID}:${Number(g.weaponLevel ?? 1)}`;
@@ -574,6 +585,7 @@ export class MedievalPvpClientService {
         targetKills: Number(st.targetKills ?? MEDIEVAL_TARGET_KILLS),
         matchDurationMs: Number(st.matchDurationMs ?? MEDIEVAL_MATCH_DURATION_MS),
         remainingTimeMs,
+        prepRemainingMs,
         countdownRemainingMs,
         roundNumber,
         roundCelebrationRemainingMs,
@@ -625,6 +637,20 @@ export class MedievalPvpClientService {
           matchResult: payload,
         });
         this.refreshAccountProfileOnce(payload.matchId);
+      }
+    );
+
+    room.onMessage(
+      MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE,
+      (payload: MedievalPrepLobbySnapshot) => {
+        if (!payload || typeof payload !== 'object') return;
+        this.updateSnapshot({
+          prepLobby: payload,
+          prepRemainingMs:
+            typeof payload.remainingMs === 'number'
+              ? payload.remainingMs
+              : this.snapshot.prepRemainingMs,
+        });
       }
     );
 
@@ -837,6 +863,26 @@ export class MedievalPvpClientService {
       this.activeRoom.send(MEDIEVAL_CLIENT_MESSAGES.DODGE, {
         dirX,
         dirY,
+      });
+    } catch {
+      // Ignorar si cerró
+    }
+  }
+
+  public updatePrepLoadout(patch: MedievalPrepUpdateMessage): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(MEDIEVAL_CLIENT_MESSAGES.PREP_UPDATE, patch);
+    } catch {
+      // Ignorar si cerró
+    }
+  }
+
+  public setPrepReady(ready: boolean): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(MEDIEVAL_CLIENT_MESSAGES.PREP_READY, {
+        ready: Boolean(ready),
       });
     } catch {
       // Ignorar si cerró

@@ -65,6 +65,8 @@ export const PvpPlayerSchema = schema(
     upgLaser: t.uint8().default(0),
     upgCooldown: t.uint8().default(0),
     upgShieldEff: t.uint8().default(0),
+    skinId: t.string().default('SKIN_DEFAULT'),
+    trailId: t.string().default('TRAIL_DEFAULT'),
   },
   'PvpPlayerSchema'
 );
@@ -137,6 +139,7 @@ export const PvpRoomState = schema(
     worldHeight: t.uint16().default(PVP_ARENA_HEIGHT),
     matchDurationMs: t.uint32().default(PVP_MATCH_DURATION_MS),
     remainingTimeMs: t.uint32().default(PVP_MATCH_DURATION_MS),
+    prepRemainingMs: t.uint16().default(0),
     countdownRemainingMs: t.uint16().default(PVP_PREMATCH_COUNTDOWN_MS),
     pauseRemainingMs: t.uint16().default(0),
     lastEliminatedSessionId: t.string().default(''),

@@ -1101,6 +1101,16 @@ async function test13OnlineColyseusBowAntiCheatAndCleanReset(): Promise<void> {
     roomA.onMessage(MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT, () => {});
     roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT, () => {});
     roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT, () => {});
+    roomA.onMessage(MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+    roomB.onMessage(MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+
+    await waitForCondition(
+      () => (roomA?.state as { phase?: string })?.phase === 'PREPARING',
+      5000,
+      'fase PREPARING online'
+    );
+    roomA.send(MEDIEVAL_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    roomB.send(MEDIEVAL_CLIENT_MESSAGES.PREP_READY, { ready: true });
 
     await waitForCondition(
       () => (roomA?.state as { phase?: string })?.phase === 'IN_GAME',

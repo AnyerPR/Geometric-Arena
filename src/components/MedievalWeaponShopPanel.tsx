@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowUpCircle,
   Check,
+  Coins,
   Flame,
   Lock,
   Play,
@@ -17,7 +18,7 @@ import {
   MEDIEVAL_SUPREME_MASTERY_LEVEL,
   MEDIEVAL_WEAPON_MAX_LEVEL,
   MEDIEVAL_WEAPONS_CATALOG,
-  calculateWeaponUpgradeCostEstelas,
+  calculateWeaponUpgradeCostGold,
   calculateWeaponXpForNextLevel,
   canWeaponUpgradeNow,
   computeWeaponStatsAtLevel,
@@ -35,11 +36,11 @@ import {
   type AccountClientSnapshot,
 } from '../network/AccountClient';
 import { MedievalWeaponAnimationPreview } from './MedievalWeaponAnimationPreview';
-import { GreenBadgeIcon, SciFiButton } from './SciFiUiKit';
+import { SciFiButton } from './SciFiUiKit';
 
 export interface MedievalWeaponShopPanelProps {
   readonly accountSnapshot: AccountClientSnapshot;
-  readonly estelasBalance: number;
+  readonly goldCoinsBalance: number;
 }
 
 const MEDIEVAL_RARITY_STYLES: Readonly<
@@ -73,7 +74,7 @@ function renderDeltaStatRow(
 
 export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = ({
   accountSnapshot,
-  estelasBalance,
+  goldCoinsBalance,
 }) => {
   const gladiator = useMemo(() => {
     if (accountSnapshot.isAuthenticated && accountSnapshot.progress?.gladiator) {
@@ -119,12 +120,12 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
   const selectedMastery = getWeaponMasteryEntry(gladiator, selectedWeapon.id);
   const isMaxLevel = selectedMastery.level >= MEDIEVAL_WEAPON_MAX_LEVEL;
   const xpRequired = calculateWeaponXpForNextLevel(selectedMastery.level);
-  const upgradeCostEstelas = calculateWeaponUpgradeCostEstelas(
+  const upgradeCostGold = calculateWeaponUpgradeCostGold(
     selectedWeapon.id,
     selectedMastery.level
   );
   const hasEnoughXpToUpgrade = canWeaponUpgradeNow(selectedMastery);
-  const hasEnoughEstelasToUpgrade = estelasBalance >= upgradeCostEstelas;
+  const hasEnoughGoldToUpgrade = goldCoinsBalance >= upgradeCostGold;
   const xpBarPct = isMaxLevel
     ? 100
     : Math.min(
@@ -155,7 +156,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
     if (!accountSnapshot.isAuthenticated) {
       setFeedback({
         tone: 'error',
-        text: 'Inicia sesión para comprar, equipar y mejorar armas medievales con tus Estelas.',
+        text: 'Inicia sesión para comprar, equipar y mejorar armas medievales con tus Monedas de Oro.',
       });
       return;
     }
@@ -253,7 +254,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
             Identidad: {selectedWeapon.growth.identitySummary}
           </p>
 
-          {/* PROGRESIÓN DE MAESTRÍA DEL ARMA (XP Y MEJORA MANUAL CON ESTELAS) */}
+          {/* PROGRESIÓN DE MAESTRÍA DEL ARMA (XP Y MEJORA MANUAL CON MONEDAS DE ORO) */}
           <div
             className={`rounded-xl border p-3 space-y-2 ${
               hasEnoughXpToUpgrade && selectedOwned
@@ -287,16 +288,17 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
 
             {!isMaxLevel && (
               <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono-tabular">
-                <span className="text-stone-400">
+                <span className="text-stone-400 inline-flex items-center gap-1">
                   Coste subir a Nv.{selectedMastery.level + 1}:{' '}
                   <strong
-                    className={
-                      hasEnoughEstelasToUpgrade
-                        ? 'text-amber-300'
+                    className={`inline-flex items-center gap-1 ${
+                      hasEnoughGoldToUpgrade
+                        ? 'text-yellow-300'
                         : 'text-rose-300'
-                    }
+                    }`}
                   >
-                    {upgradeCostEstelas.toLocaleString('es-ES')} Estelas
+                    <Coins className="w-3 h-3 shrink-0" />
+                    {upgradeCostGold.toLocaleString('es-ES')} Oro
                   </strong>
                 </span>
                 {hasEnoughXpToUpgrade ? (
@@ -324,10 +326,10 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                     </div>
                     <p className="text-[11px] text-stone-300 leading-snug">
                       Se descontarán{' '}
-                      <strong className="text-amber-300">
-                        {upgradeCostEstelas.toLocaleString('es-ES')} Estelas
+                      <strong className="text-yellow-300">
+                        {upgradeCostGold.toLocaleString('es-ES')} Monedas de Oro
                       </strong>{' '}
-                      (saldo actual: {estelasBalance.toLocaleString('es-ES')}) y{' '}
+                      (saldo actual: {goldCoinsBalance.toLocaleString('es-ES')}) y{' '}
                       <strong>{xpRequired} XP</strong> de esta arma. El excedente
                       de XP se conserva.
                     </p>
@@ -340,7 +342,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                       <button
                         type="button"
                         disabled={
-                          busyAction !== null || !hasEnoughEstelasToUpgrade
+                          busyAction !== null || !hasEnoughGoldToUpgrade
                         }
                         onClick={() =>
                           void handleConfirmWeaponUpgrade(selectedWeapon.id)
@@ -369,7 +371,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                     disabled={
                       !accountSnapshot.isAuthenticated ||
                       !hasEnoughXpToUpgrade ||
-                      !hasEnoughEstelasToUpgrade ||
+                      !hasEnoughGoldToUpgrade ||
                       busyAction !== null
                     }
                     onClick={() => {
@@ -380,7 +382,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                     className={`w-full py-2 px-3 rounded-lg border text-xs font-extrabold font-mono-tabular flex items-center justify-center gap-1.5 transition-all ${
                       accountSnapshot.isAuthenticated &&
                       hasEnoughXpToUpgrade &&
-                      hasEnoughEstelasToUpgrade
+                      hasEnoughGoldToUpgrade
                         ? 'border-sky-400 bg-gradient-to-r from-sky-600 to-cyan-500 hover:from-sky-500 hover:to-cyan-400 text-stone-950 cursor-pointer shadow-md'
                         : 'border-stone-700 bg-stone-900/75 text-stone-400 cursor-not-allowed'
                     }`}
@@ -389,9 +391,9 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                     <span>
                       {!hasEnoughXpToUpgrade
                         ? `NECESITAS ${xpRequired} XP PARA NV.${selectedMastery.level + 1}`
-                        : !hasEnoughEstelasToUpgrade
-                          ? `FALTAN ESTELAS (${upgradeCostEstelas.toLocaleString('es-ES')})`
-                          : `SUBIR A NIVEL ${selectedMastery.level + 1} · ${upgradeCostEstelas.toLocaleString('es-ES')} ESTELAS`}
+                        : !hasEnoughGoldToUpgrade
+                          ? `FALTAN MONEDAS DE ORO (${upgradeCostGold.toLocaleString('es-ES')})`
+                          : `SUBIR A NIVEL ${selectedMastery.level + 1} · ${upgradeCostGold.toLocaleString('es-ES')} ORO`}
                     </span>
                   </button>
                 )}
@@ -671,7 +673,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
               busyAction !== null ||
               selectedEquipped ||
               !accountSnapshot.isAuthenticated ||
-              (!selectedOwned && estelasBalance < selectedWeapon.priceEstelas)
+              (!selectedOwned && goldCoinsBalance < selectedWeapon.priceGold)
             }
             onClick={() => void handleBuyOrEquip(selectedWeapon)}
             className="w-full"
@@ -691,10 +693,10 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
               </>
             ) : (
               <>
-                <GreenBadgeIcon name="STAR" tone="amber" size={16} />
+                <Coins className="w-4 h-4 text-yellow-300" />
                 <span>
                   FORJAR ·{' '}
-                  {selectedWeapon.priceEstelas.toLocaleString('es-ES')} ESTELAS
+                  {selectedWeapon.priceGold.toLocaleString('es-ES')} MONEDAS DE ORO
                 </span>
               </>
             )}
@@ -702,15 +704,17 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
         </div>
       </aside>
 
-      {/* PANEL DERECHO: CATÁLOGO DE LAS 7 ARMAS CON NIVEL, XP, DESBLOQUEOS Y ESTADO DE MEJORA */}
+      {/* PANEL DERECHO: CATÁLOGO DE LAS ARMAS CON NIVEL, XP, DESBLOQUEOS Y ESTADO DE MEJORA */}
       <div className="lg:col-span-7 p-3 sm:p-4 lg:overflow-y-auto lg:touch-scroll-y scifi-scroll bg-[#0c0805]/60">
         <div className="mb-3 rounded-xl border border-amber-500/30 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-100/90 flex items-center gap-2">
-          <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
+          <Coins className="w-4 h-4 text-yellow-300 shrink-0" />
           <span>
             Cada arma tiene su propia <strong>Maestría (Nv. 1 a 25)</strong>.
-            Gana XP combatiendo con ella y decide cuándo pagar Estelas para
-            subirla de nivel y desbloquear su <strong>Ataque Fuerte (Nv.5)</strong>{' '}
-            y <strong>Especial (Nv.12)</strong>.
+            Gana XP combatiendo con ella y usa <strong>Monedas de Oro</strong>{' '}
+            (obtenidas en victorias y logros de Arena Medieval) para forjar armas
+            o subirlas de nivel y desbloquear su{' '}
+            <strong>Ataque Fuerte (Nv.5)</strong> y{' '}
+            <strong>Especial (Nv.12)</strong>.
           </span>
         </div>
 
@@ -719,7 +723,7 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
             const owned = weapon.isStarterFree || ownedSet.has(weapon.id);
             const equipped = gladiator.equippedWeaponId === weapon.id;
             const isSelected = selectedWeapon.id === weapon.id;
-            const affordable = estelasBalance >= weapon.priceEstelas;
+            const affordable = goldCoinsBalance >= weapon.priceGold;
             const mastery = getWeaponMasteryEntry(gladiator, weapon.id);
             const reqXp = calculateWeaponXpForNextLevel(mastery.level);
             const readyToUpgrade = owned && canWeaponUpgradeNow(mastery);
@@ -833,11 +837,12 @@ export const MedievalWeaponShopPanel: React.FC<MedievalWeaponShopPanelProps> = (
                       </span>
                     ) : (
                       <span
-                        className={`font-extrabold ${
-                          affordable ? 'text-amber-300' : 'text-rose-300'
+                        className={`inline-flex items-center gap-1 font-extrabold ${
+                          affordable ? 'text-yellow-300' : 'text-rose-300'
                         }`}
                       >
-                        {weapon.priceEstelas.toLocaleString('es-ES')} Estelas
+                        <Coins className="w-3 h-3 shrink-0" />
+                        {weapon.priceGold.toLocaleString('es-ES')} Oro
                       </span>
                     )}
                   </div>

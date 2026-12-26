@@ -1253,7 +1253,13 @@ export class AccountClientService {
 
   public async claimAchievement(
     achievementId: string
-  ): Promise<AccountActionResult & { readonly estelasAwarded?: number }> {
+  ): Promise<
+    AccountActionResult & {
+      readonly estelasAwarded?: number;
+      readonly goldCoinsAwarded?: number;
+      readonly rewardCurrency?: 'ESTELAS' | 'GOLD_COINS';
+    }
+  > {
     if (!this.snapshot.isAuthenticated) {
       return {
         ok: false,
@@ -1265,7 +1271,9 @@ export class AccountClientService {
     const res = await this.requestJson<{
       ok: true;
       achievementId: string;
+      rewardCurrency?: 'ESTELAS' | 'GOLD_COINS';
       estelasAwarded: number;
+      goldCoinsAwarded?: number;
       alreadyClaimed: boolean;
       storageMode: AccountStorageMode;
       progress: AccountProgressDocument;
@@ -1294,6 +1302,8 @@ export class AccountClientService {
       ok: true,
       alreadyApplied: res.data.alreadyClaimed,
       estelasAwarded: res.data.estelasAwarded,
+      goldCoinsAwarded: res.data.goldCoinsAwarded ?? 0,
+      rewardCurrency: res.data.rewardCurrency ?? 'ESTELAS',
       message: res.data.message,
     };
   }
@@ -1387,7 +1397,7 @@ export class AccountClientService {
       return {
         ok: false,
         code: 'UNAUTHORIZED',
-        message: 'Inicia sesión para comprar armas medievales con Estelas.',
+        message: 'Inicia sesión para comprar armas medievales con Monedas de Oro.',
       };
     }
     this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
@@ -1470,6 +1480,7 @@ export class AccountClientService {
   ): Promise<
     AccountActionResult & {
       readonly newLevel?: number;
+      readonly goldCoinsSpent?: number;
       readonly estelasSpent?: number;
       readonly unlockedHeavyNow?: boolean;
       readonly unlockedSpecialNow?: boolean;
@@ -1488,6 +1499,7 @@ export class AccountClientService {
       weaponId: MedievalWeaponId;
       previousLevel: number;
       newLevel: number;
+      goldCoinsSpent?: number;
       estelasSpent: number;
       unlockedHeavyNow: boolean;
       unlockedSpecialNow: boolean;
@@ -1517,6 +1529,7 @@ export class AccountClientService {
     return {
       ok: true,
       newLevel: res.data.newLevel,
+      goldCoinsSpent: res.data.goldCoinsSpent ?? 0,
       estelasSpent: res.data.estelasSpent,
       unlockedHeavyNow: res.data.unlockedHeavyNow,
       unlockedSpecialNow: res.data.unlockedSpecialNow,

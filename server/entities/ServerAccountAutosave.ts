@@ -331,6 +331,7 @@ export class ServerAccountAutosave {
             },
             resources: {
               estelas: current.resources.estelas,
+              goldCoins: current.resources.goldCoins ?? 0,
               parts: eco.parts,
               modules: eco.modules,
               totalPartsEarned: Math.max(

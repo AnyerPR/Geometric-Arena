@@ -24,6 +24,10 @@ import {
   type PvpTankId,
   type PvpUpgradeTiers,
 } from '../../shared/config/PvpConfig';
+import type {
+  SpacePvpPrepLobbySnapshot,
+  SpacePvpPrepUpdateMessage,
+} from '../../shared/lobby/PrepLobbyLoadouts';
 import { accountClient } from './AccountClient';
 import { resolveColyseusEndpoints } from './ColyseusClient';
 
@@ -110,6 +114,8 @@ export interface PvpPlayerSnapshot {
     readonly STICKY: number;
   };
   readonly upgrades: PvpUpgradeTiers;
+  readonly skinId?: string;
+  readonly trailId?: string;
 }
 
 export interface PvpSessionSnapshot {
@@ -122,6 +128,7 @@ export interface PvpSessionSnapshot {
   readonly roundNumber: number;
   readonly matchDurationMs: number;
   readonly remainingTimeMs: number;
+  readonly prepRemainingMs?: number;
   readonly countdownRemainingMs: number;
   readonly pauseRemainingMs: number;
   readonly lastEliminatedSessionId: string;
@@ -130,6 +137,7 @@ export interface PvpSessionSnapshot {
   readonly winnerSessionId: string;
   readonly rewardsSettled: boolean;
   readonly players: readonly PvpPlayerSnapshot[];
+  readonly prepLobby?: SpacePvpPrepLobbySnapshot | null;
   readonly matchResult: PvpMatchResultPayload | null;
   readonly shopFeedback: PvpShopPurchaseResult | null;
   readonly errorMessage: string | null;
@@ -185,6 +193,8 @@ interface RawPvpPlayer {
   upgLaser?: number;
   upgCooldown?: number;
   upgShieldEff?: number;
+  skinId?: string;
+  trailId?: string;
 }
 
 interface RawPvpRoomState {
@@ -194,6 +204,7 @@ interface RawPvpRoomState {
   roundNumber?: number;
   matchDurationMs?: number;
   remainingTimeMs?: number;
+  prepRemainingMs?: number;
   countdownRemainingMs?: number;
   pauseRemainingMs?: number;
   lastEliminatedSessionId?: string;
@@ -217,6 +228,7 @@ function createInitialPvpSnapshot(): PvpSessionSnapshot {
     roundNumber: 1,
     matchDurationMs: PVP_MATCH_DURATION_MS,
     remainingTimeMs: PVP_MATCH_DURATION_MS,
+    prepRemainingMs: 0,
     countdownRemainingMs: PVP_PREMATCH_COUNTDOWN_MS,
     pauseRemainingMs: 0,
     lastEliminatedSessionId: '',
@@ -225,6 +237,7 @@ function createInitialPvpSnapshot(): PvpSessionSnapshot {
     winnerSessionId: '',
     rewardsSettled: false,
     players: [],
+    prepLobby: null,
     matchResult: null,
     shopFeedback: null,
     errorMessage: null,
@@ -269,6 +282,7 @@ function resolveConnectionQuality(
 function parsePhase(raw: unknown): PvpPhase {
   if (
     raw === 'MATCHMAKING' ||
+    raw === 'PREPARING' ||
     raw === 'COUNTDOWN' ||
     raw === 'IN_GAME' ||
     raw === 'ROUND_PAUSE' ||
@@ -630,6 +644,7 @@ export class PvpClientService {
       const matchId = st.matchId || this.snapshot.matchId;
       const roundNumber = Number(st.roundNumber ?? 1);
       const remainingTimeMs = Number(st.remainingTimeMs ?? PVP_MATCH_DURATION_MS);
+      const prepRemainingMs = Number(st.prepRemainingMs ?? 0);
       const countdownRemainingMs = Number(
         st.countdownRemainingMs ?? PVP_PREMATCH_COUNTDOWN_MS
       );
@@ -641,10 +656,10 @@ export class PvpClientService {
       // Construir firmas ligeras antes de clonar objetos para evitar re-renders de React a 30 Hz
       // cuando solo cambian posiciones/velocidades (que PvpArenaScene lee directamente de room.state).
       let urgentSig = `${phase}|${roundNumber}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
-      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
+      let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(prepRemainingMs / 100)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
 
       st.players?.forEach?.((p, sid) => {
-        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
+        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.skinId ?? 'SKIN_DEFAULT'}:${p.trailId ?? 'TRAIL_DEFAULT'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
         periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
       });
 
@@ -724,6 +739,8 @@ export class PvpClientService {
               p.upgShieldEff ?? INITIAL_PVP_UPGRADE_TIERS.shieldEff
             ),
           },
+          skinId: p.skinId || 'SKIN_DEFAULT',
+          trailId: p.trailId || 'TRAIL_DEFAULT',
         });
       });
       players.sort((a, b) => a.slotIndex - b.slotIndex);
@@ -735,6 +752,7 @@ export class PvpClientService {
         roundNumber,
         matchDurationMs: Number(st.matchDurationMs ?? PVP_MATCH_DURATION_MS),
         remainingTimeMs,
+        prepRemainingMs,
         countdownRemainingMs,
         pauseRemainingMs,
         lastEliminatedSessionId: st.lastEliminatedSessionId || '',
@@ -776,6 +794,19 @@ export class PvpClientService {
       PVP_SERVER_MESSAGES.SHOP_FEEDBACK,
       (payload: PvpShopPurchaseResult) => {
         this.updateSnapshot({ shopFeedback: payload });
+      }
+    );
+
+    room.onMessage(
+      PVP_SERVER_MESSAGES.PREP_LOBBY_STATE,
+      (payload: SpacePvpPrepLobbySnapshot) => {
+        this.updateSnapshot({
+          prepLobby: payload,
+          prepRemainingMs:
+            payload.status === 'OPEN'
+              ? payload.remainingMs
+              : this.snapshot.prepRemainingMs ?? 0,
+        });
       }
     );
 
@@ -1049,6 +1080,24 @@ export class PvpClientService {
     if (!this.activeRoom) return;
     try {
       this.activeRoom.send(PVP_CLIENT_MESSAGES.SHOP_BUY, { itemId });
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public updatePrepLoadout(patch: SpacePvpPrepUpdateMessage): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.PREP_UPDATE, patch);
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public setPrepReady(ready: boolean): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready });
     } catch {
       // Ignorar si el socket ya cerró
     }

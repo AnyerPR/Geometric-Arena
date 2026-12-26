@@ -574,10 +574,24 @@ async function testLiveColyseusAbilityDashLaserSync(): Promise<void> {
     });
     room1.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
     room2.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
+    room1.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+    room2.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
 
-    // Avanzar cuenta atrás instantáneamente en el servidor de prueba
+    // Completar lobby de preparación de 15 s y avanzar cuenta atrás instantáneamente
     const serverRoom = PvpArenaRoom.getActiveRoomById(room1.roomId)!;
     const engine = serverRoom.getEngineForServerTest();
+    await waitForCondition(
+      () => engine.phase === 'PREPARING',
+      4000,
+      'PREPARING en ambos clientes'
+    );
+    room1.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    room2.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    await waitForCondition(
+      () => engine.phase === 'COUNTDOWN',
+      4000,
+      'COUNTDOWN tras PREP_READY'
+    );
     engine.countdownRemainingMs = 10;
     serverRoom.stepSimulation(PVP_FIXED_TICK_MS);
 

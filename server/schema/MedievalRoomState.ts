@@ -99,6 +99,7 @@ export const MedievalRoomState = schema(
     worldHeight: t.uint16().default(MEDIEVAL_ARENA_HEIGHT),
     matchDurationMs: t.uint32().default(MEDIEVAL_MATCH_DURATION_MS),
     remainingTimeMs: t.uint32().default(MEDIEVAL_MATCH_DURATION_MS),
+    prepRemainingMs: t.uint16().default(0),
     countdownRemainingMs: t.uint16().default(MEDIEVAL_PREMATCH_COUNTDOWN_MS),
     roundNumber: t.uint8().default(1),
     roundCelebrationRemainingMs: t.uint16().default(0),

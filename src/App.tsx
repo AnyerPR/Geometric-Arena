@@ -1346,9 +1346,12 @@ export default function App() {
     const shouldPlayMenuMusic =
       isInMainMenu ||
       (sessionMode === 'ONLINE_COOP' && onlineSession.phase === 'WAITING') ||
-      (sessionMode === 'ONLINE_PVP' && pvpSession.phase === 'MATCHMAKING') ||
+      (sessionMode === 'ONLINE_PVP' &&
+        (pvpSession.phase === 'MATCHMAKING' ||
+          pvpSession.phase === 'PREPARING')) ||
       (sessionMode === 'ONLINE_MEDIEVAL_PVP' &&
-        medievalSession.phase === 'MATCHMAKING');
+        (medievalSession.phase === 'MATCHMAKING' ||
+          medievalSession.phase === 'PREPARING'));
     uiAudioController.setMenuMusicActive(shouldPlayMenuMusic);
   }, [
     isInMainMenu,
@@ -3061,6 +3064,12 @@ export default function App() {
               void handleOpenGladiatorProfileFromMedieval()
             }
             onOpenMedievalShop={() => void handleOpenMedievalShopFromMatch()}
+            onUpdatePrepLoadout={(patch) =>
+              medievalPvpClientService.updatePrepLoadout(patch)
+            }
+            onSetPrepReady={(ready) =>
+              medievalPvpClientService.setPrepReady(ready)
+            }
             onLeaveMatch={() => void handleLeaveMedievalToMainMenu()}
             combatNotice={medievalCombatNotice}
           />
@@ -3159,6 +3168,10 @@ export default function App() {
             onFindAnotherMatch={handleFindAnotherPvpMatch}
             onSelectAmmo={(ammoType) => pvpClientService.selectAmmo(ammoType)}
             onBuyShopItem={(itemId) => pvpClientService.buyShopItem(itemId)}
+            onUpdatePrepLoadout={(patch) =>
+              pvpClientService.updatePrepLoadout(patch)
+            }
+            onSetPrepReady={(ready) => pvpClientService.setPrepReady(ready)}
             onLeaveToMainMenu={() => void handleLeavePvpToMainMenu()}
             onOpenAccountModal={() => setShowAccountModal(true)}
             onOpenHudEditor={() => setShowHudEditor(true)}

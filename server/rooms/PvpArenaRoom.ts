@@ -12,6 +12,7 @@ import {
   PVP_NETWORK_CONFIG,
   PVP_PATCH_RATE_MS,
   PVP_PREMATCH_COUNTDOWN_MS,
+  PVP_PREP_LOBBY_DURATION_MS,
   PVP_SERVER_MESSAGES,
   PVP_SHOP_ITEMS_BY_ID,
   PVP_TARGET_KILLS,
@@ -25,6 +26,27 @@ import {
   type PvpPongMessage,
   type PvpShopItemId,
 } from '../../shared/config/PvpConfig';
+import {
+  DEFAULT_BADGE_ID,
+  DEFAULT_SKIN_ID,
+  DEFAULT_TITLE_ID,
+  DEFAULT_TRAIL_ID,
+} from '../../shared/config/CosmeticsAndRankingConfig';
+import {
+  CompetitivePrepLobbyController,
+  type PrepLobbyFinalizeResult,
+  type PrepLobbyParticipantInit,
+} from '../../shared/lobby/CompetitivePrepLobby';
+import {
+  buildDefaultSpacePvpInventory,
+  computeSpacePvpPrepStats,
+  validateSpacePvpPrepLoadout,
+  type SpacePvpPrepInventory,
+  type SpacePvpPrepLoadout,
+  type SpacePvpPrepLobbySnapshot,
+  type SpacePvpPrepPlayerSlot,
+  type SpacePvpPrepUpdateMessage,
+} from '../../shared/lobby/PrepLobbyLoadouts';
 import { clamp } from '../../shared/math/GeometryMath';
 import { normalizeAngleRad } from '../../shared/math/PlayerPhysicsMath';
 import { PvpMatchEngine } from '../../shared/pvp/PvpMatchEngine';
@@ -166,6 +188,20 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
   private readonly pingRateLimiter = new SlidingWindowRateLimiter(6, 1000);
 
   private engine!: PvpMatchEngine;
+  private readonly prepLobby = new CompetitivePrepLobbyController<
+    SpacePvpPrepLoadout,
+    SpacePvpPrepInventory,
+    SpacePvpPrepUpdateMessage
+  >({
+    mode: 'SPACE_PVP',
+    durationMs: PVP_PREP_LOBBY_DURATION_MS,
+    validator: validateSpacePvpPrepLoadout,
+  });
+  private readonly prepParticipantInitBySession = new Map<
+    string,
+    PrepLobbyParticipantInit<SpacePvpPrepLoadout, SpacePvpPrepInventory>
+  >();
+  private prepFinalizedMatchStarted = false;
   private settlementPromise: Promise<PvpMatchResultPayload> | null = null;
   private finalResultPayload: PvpMatchResultPayload | null = null;
   private simulationAccumulatorMs = 0;
@@ -273,6 +309,7 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     });
 
     this.onMessage(PVP_CLIENT_MESSAGES.SELECT_AMMO, (client, rawMessage) => {
+      if (this.engine.phase === 'PREPARING') return;
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
       const ammoType = parseAmmoType(rawMessage);
       if (!ammoType) return;
@@ -281,12 +318,75 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     });
 
     this.onMessage(PVP_CLIENT_MESSAGES.SHOP_BUY, (client, rawMessage) => {
+      if (this.engine.phase === 'PREPARING') return;
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
       const itemId = parseShopItemId(rawMessage);
       if (!itemId) return;
       const result = this.engine.purchaseShopItem(client.sessionId, itemId);
       this.syncEngineToSchema();
       client.send(PVP_SERVER_MESSAGES.SHOP_FEEDBACK, result);
+    });
+
+    this.onMessage(PVP_CLIENT_MESSAGES.PREP_UPDATE, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      if (
+        this.engine.phase !== 'PREPARING' ||
+        this.prepLobby.isLockedOrFinalized()
+      ) {
+        this.sendPrepLobbyStateToClient(client, {
+          notice:
+            'La preparación ya finalizó; no se puede modificar el equipamiento en combate.',
+          noticeTone: 'WARNING',
+        });
+        return;
+      }
+
+      const patch: SpacePvpPrepUpdateMessage =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as SpacePvpPrepUpdateMessage)
+          : {};
+
+      const result = this.prepLobby.updateLoadout(client.sessionId, patch);
+      if (result.loadout) {
+        const init = this.prepParticipantInitBySession.get(client.sessionId);
+        if (init) {
+          this.engine.applyValidatedPrepLoadout(client.sessionId, {
+            tankId: result.loadout.tankId,
+            skinId: result.loadout.skinId,
+            trailId: result.loadout.trailId,
+            unlockedSkinIds: init.inventory.unlockedSkinIds,
+            unlockedLaserTrailIds: init.inventory.unlockedTrailIds,
+          });
+        }
+      }
+      this.syncEngineToSchema();
+      this.broadcastPrepLobbyState({
+        targetSessionIdForNotice: client.sessionId,
+        notice: result.ok ? undefined : result.notice,
+        noticeTone: result.ok ? 'INFO' : 'WARNING',
+      });
+    });
+
+    this.onMessage(PVP_CLIENT_MESSAGES.PREP_READY, (client, rawMessage) => {
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      if (
+        this.engine.phase !== 'PREPARING' ||
+        this.prepLobby.isLockedOrFinalized()
+      ) {
+        return;
+      }
+      const obj =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as Record<string, unknown>)
+          : {};
+      const ready = obj.ready === true;
+      const result = this.prepLobby.setReady(client.sessionId, ready);
+      if (result.finalized) {
+        this.finalizePrepAndStartMatch(result.finalized);
+        return;
+      }
+      this.syncEngineToSchema();
+      this.broadcastPrepLobbyState();
     });
 
     this.onMessage(PVP_CLIENT_MESSAGES.PING, (client, rawMessage) => {
@@ -403,23 +503,50 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       ? verifiedAuth.account.username
       : sanitizePlayerName(opts.name, slotIndex + 1);
 
-    let skinId: string | undefined;
-    let trailId: string | undefined;
-    let unlockedSkinIds: readonly string[] | undefined;
-    let unlockedLaserTrailIds: readonly string[] | undefined;
+    let skinId: string = DEFAULT_SKIN_ID;
+    let trailId: string = DEFAULT_TRAIL_ID;
+    let badgeId: string = DEFAULT_BADGE_ID;
+    let titleId: string = DEFAULT_TITLE_ID;
+    let inventory: SpacePvpPrepInventory = buildDefaultSpacePvpInventory();
+
     if (verifiedAuth) {
       try {
         const progress = await this.authService.getAccountProgress(
           verifiedAuth.account.accountId
         );
-        skinId = progress.station.equippedCosmeticId;
-        trailId = progress.station.equippedVisualDesignId;
-        unlockedSkinIds = progress.station.unlockedCosmetics;
-        unlockedLaserTrailIds = progress.station.unlockedVisualDesigns;
+        inventory = buildDefaultSpacePvpInventory({
+          unlockedSkinIds: progress.station.unlockedCosmetics,
+          unlockedTrailIds: progress.station.unlockedVisualDesigns,
+          unlockedBadgeIds: progress.station.unlockedBadges,
+          unlockedTitleIds: progress.station.unlockedTitles,
+        });
+        skinId = progress.station.equippedCosmeticId || DEFAULT_SKIN_ID;
+        trailId = progress.station.equippedVisualDesignId || DEFAULT_TRAIL_ID;
+        badgeId = progress.station.equippedBadgeId || DEFAULT_BADGE_ID;
+        titleId = progress.station.equippedTitleId || DEFAULT_TITLE_ID;
       } catch {
         // Fallback seguro a valores estándar si falla lectura puntual
       }
     }
+
+    const validatedInitial = validateSpacePvpPrepLoadout(
+      { tankId: 'STANDARD', skinId, trailId, badgeId, titleId },
+      inventory,
+      {
+        tankId: 'STANDARD',
+        skinId: DEFAULT_SKIN_ID,
+        trailId: DEFAULT_TRAIL_ID,
+        badgeId: DEFAULT_BADGE_ID,
+        titleId: DEFAULT_TITLE_ID,
+      },
+      {
+        tankId: 'STANDARD',
+        skinId: DEFAULT_SKIN_ID,
+        trailId: DEFAULT_TRAIL_ID,
+        badgeId: DEFAULT_BADGE_ID,
+        titleId: DEFAULT_TITLE_ID,
+      }
+    ).loadout;
 
     this.engine.addParticipant({
       sessionId: client.sessionId,
@@ -427,15 +554,26 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       slotIndex,
       accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
       isAuthenticated: Boolean(verifiedAuth),
-      skinId,
-      trailId,
-      unlockedSkinIds,
-      unlockedLaserTrailIds,
+      skinId: validatedInitial.skinId,
+      trailId: validatedInitial.trailId,
+      unlockedSkinIds: inventory.unlockedSkinIds,
+      unlockedLaserTrailIds: inventory.unlockedTrailIds,
+    });
+
+    this.prepParticipantInitBySession.set(client.sessionId, {
+      sessionId: client.sessionId,
+      accountId: verifiedAuth ? verifiedAuth.account.accountId : '',
+      isAuthenticated: Boolean(verifiedAuth),
+      name: displayName,
+      slotIndex,
+      inventory,
+      defaultLoadout: validatedInitial,
+      initialLoadout: validatedInitial,
     });
 
     if (this.engine.ships.size === PVP_MAX_PLAYERS) {
       await this.lock();
-      this.engine.startCountdown(false);
+      this.openPrepLobby();
     }
 
     this.syncEngineToSchema();
@@ -480,12 +618,35 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     ship.connected = false;
 
     if (this.engine.phase === 'MATCHMAKING') {
+      this.prepParticipantInitBySession.delete(client.sessionId);
       this.engine.removeParticipant(client.sessionId);
       this.state.players.delete(client.sessionId);
       return;
     }
 
+    if (this.engine.phase === 'PREPARING') {
+      this.prepLobby.cancelForDisconnect(client.sessionId);
+      this.prepFinalizedMatchStarted = false;
+      this.prepParticipantInitBySession.delete(client.sessionId);
+      this.engine.removeParticipant(client.sessionId);
+      this.state.players.delete(client.sessionId);
+      this.engine.phase = 'MATCHMAKING';
+      this.engine.countdownRemainingMs = PVP_PREMATCH_COUNTDOWN_MS;
+      this.engine.remainingTimeMs = PVP_MATCH_DURATION_MS;
+      this.syncEngineToSchema();
+      this.broadcastPrepLobbyState({
+        notice:
+          'Tu rival abandonó durante la preparación. Volviendo a buscar oponente...',
+        noticeTone: 'WARNING',
+      });
+      await this.unlock();
+      return;
+    }
+
     if (this.engine.phase === 'COUNTDOWN') {
+      this.prepLobby.resetToIdle();
+      this.prepFinalizedMatchStarted = false;
+      this.prepParticipantInitBySession.delete(client.sessionId);
       this.engine.removeParticipant(client.sessionId);
       this.state.players.delete(client.sessionId);
       this.engine.phase = 'MATCHMAKING';
@@ -524,6 +685,17 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       this.tickWindowStartMs = now;
       this.tickWindowCount = 0;
     }
+
+    if (this.engine.phase === 'PREPARING') {
+      const finalized = this.prepLobby.step(deltaMs, now);
+      if (finalized) {
+        this.finalizePrepAndStartMatch(finalized);
+        return;
+      }
+      this.syncEngineToSchema();
+      return;
+    }
+
     this.engine.step(deltaMs);
     this.syncEngineToSchema();
   }
@@ -532,10 +704,26 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     return this.engine;
   }
 
+  public getPrepLobbyForServerTest(): CompetitivePrepLobbyController<
+    SpacePvpPrepLoadout,
+    SpacePvpPrepInventory,
+    SpacePvpPrepUpdateMessage
+  > {
+    return this.prepLobby;
+  }
+
   public fastForwardClockForServerTest(
     advanceMs: number
   ): Promise<PvpMatchResultPayload | null> {
-    if (this.engine.phase === 'COUNTDOWN') {
+    if (this.engine.phase === 'PREPARING' && advanceMs > 0) {
+      const prepStep = Math.min(
+        advanceMs,
+        this.prepLobby.getRemainingMs() + 50
+      );
+      this.stepSimulation(prepStep);
+      advanceMs = Math.max(0, advanceMs - prepStep);
+    }
+    if (this.engine.phase === 'COUNTDOWN' && advanceMs > 0) {
       const countdownStep = Math.min(
         advanceMs,
         this.engine.countdownRemainingMs + 50
@@ -554,6 +742,117 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       this.syncEngineToSchema();
     }
     return Promise.resolve(this.finalResultPayload);
+  }
+
+  private openPrepLobby(): void {
+    const entries = Array.from(this.prepParticipantInitBySession.values()).sort(
+      (a, b) => a.slotIndex - b.slotIndex
+    );
+    if (entries.length !== PVP_MAX_PLAYERS) {
+      return;
+    }
+    this.prepFinalizedMatchStarted = false;
+    this.engine.phase = 'PREPARING';
+    this.prepLobby.open(entries);
+    this.syncEngineToSchema();
+    this.broadcastPrepLobbyState();
+  }
+
+  private finalizePrepAndStartMatch(
+    finalized: PrepLobbyFinalizeResult<SpacePvpPrepLoadout>
+  ): void {
+    // Protección estricta anti-duplicado: el combate solo puede iniciarse una única vez.
+    if (this.prepFinalizedMatchStarted) {
+      return;
+    }
+    this.prepFinalizedMatchStarted = true;
+
+    finalized.snapshots.forEach((loadout, sid) => {
+      const init = this.prepParticipantInitBySession.get(sid);
+      if (init) {
+        this.engine.applyValidatedPrepLoadout(sid, {
+          tankId: loadout.tankId,
+          skinId: loadout.skinId,
+          trailId: loadout.trailId,
+          unlockedSkinIds: init.inventory.unlockedSkinIds,
+          unlockedLaserTrailIds: init.inventory.unlockedTrailIds,
+        });
+      }
+    });
+
+    this.broadcastPrepLobbyState({
+      lockedReason: finalized.reason,
+    });
+    this.engine.startCountdown(false);
+    this.syncEngineToSchema();
+  }
+
+  private buildPrepLobbySnapshotForClient(
+    recipientSessionId: string,
+    opts?: {
+      readonly lockedReason?: 'ALL_READY' | 'TIMEOUT';
+      readonly notice?: string;
+      readonly noticeTone?: 'INFO' | 'WARNING' | 'ERROR';
+    }
+  ): SpacePvpPrepLobbySnapshot {
+    const participants = this.prepLobby.getParticipants();
+    const players: SpacePvpPrepPlayerSlot[] = participants.map((p) => ({
+      sessionId: p.sessionId,
+      accountId: p.accountId,
+      isAuthenticated: p.isAuthenticated,
+      name: p.name,
+      slotIndex: p.slotIndex,
+      connected: p.connected,
+      ready: p.ready,
+      loadout: p.loadout,
+      stats: computeSpacePvpPrepStats(p.loadout, p.inventory),
+    }));
+    const localInit = this.prepParticipantInitBySession.get(recipientSessionId);
+    const finalizedRes = this.prepLobby.getFinalizedResult();
+    return {
+      status: this.prepLobby.getStatus(),
+      durationMs: this.prepLobby.durationMs,
+      remainingMs: Math.max(0, Math.ceil(this.prepLobby.getRemainingMs())),
+      revision: this.prepLobby.getRevision(),
+      lockedReason: opts?.lockedReason ?? finalizedRes?.reason,
+      notice: opts?.notice,
+      noticeTone: opts?.noticeTone,
+      players,
+      localInventory: localInit?.inventory,
+    };
+  }
+
+  private sendPrepLobbyStateToClient(
+    client: Client,
+    opts?: {
+      readonly lockedReason?: 'ALL_READY' | 'TIMEOUT';
+      readonly notice?: string;
+      readonly noticeTone?: 'INFO' | 'WARNING' | 'ERROR';
+    }
+  ): void {
+    const snapshot = this.buildPrepLobbySnapshotForClient(
+      client.sessionId,
+      opts
+    );
+    client.send(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, snapshot);
+  }
+
+  private broadcastPrepLobbyState(opts?: {
+    readonly lockedReason?: 'ALL_READY' | 'TIMEOUT';
+    readonly targetSessionIdForNotice?: string;
+    readonly notice?: string;
+    readonly noticeTone?: 'INFO' | 'WARNING' | 'ERROR';
+  }): void {
+    for (const client of this.clients) {
+      const includeNotice =
+        !opts?.targetSessionIdForNotice ||
+        opts.targetSessionIdForNotice === client.sessionId;
+      this.sendPrepLobbyStateToClient(client, {
+        lockedReason: opts?.lockedReason,
+        notice: includeNotice ? opts?.notice : undefined,
+        noticeTone: includeNotice ? opts?.noticeTone : undefined,
+      });
+    }
   }
 
   public getFinalResultPayload(): PvpMatchResultPayload | null {
@@ -691,6 +990,13 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
     const quantRem =
       rawRem > 10_000 ? Math.ceil(rawRem / 100) * 100 : rawRem;
     if (st.remainingTimeMs !== quantRem) st.remainingTimeMs = quantRem;
+
+    const rawPrep =
+      this.engine.phase === 'PREPARING'
+        ? Math.max(0, Math.ceil(this.prepLobby.getRemainingMs()))
+        : 0;
+    const quantPrep = rawPrep > 0 ? Math.ceil(rawPrep / 50) * 50 : 0;
+    if (st.prepRemainingMs !== quantPrep) st.prepRemainingMs = quantPrep;
 
     const rawCd = Math.max(0, Math.ceil(this.engine.countdownRemainingMs));
     const quantCd = rawCd > 0 ? Math.ceil(rawCd / 50) * 50 : 0;
@@ -876,6 +1182,12 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       }
       if (schemaPlayer.upgShieldEff !== ship.pendingUpgrades.shieldEff) {
         schemaPlayer.upgShieldEff = ship.pendingUpgrades.shieldEff;
+      }
+      if (schemaPlayer.skinId !== ship.cosmeticLoadout.skinId) {
+        schemaPlayer.skinId = ship.cosmeticLoadout.skinId;
+      }
+      if (schemaPlayer.trailId !== ship.cosmeticLoadout.trailId) {
+        schemaPlayer.trailId = ship.cosmeticLoadout.trailId;
       }
     });
 

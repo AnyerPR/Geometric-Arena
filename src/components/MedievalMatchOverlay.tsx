@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import {
   Award,
   Bot,
+  Coins,
   Crown,
   Flame,
   Lock,
@@ -32,12 +33,14 @@ import {
   getMedievalWeaponSpec,
   type MedievalWeaponId,
 } from '../../shared/config/MedievalArenaConfig';
+import type { MedievalPrepUpdateMessage } from '../../shared/lobby/PrepLobbyLoadouts';
 import {
   adjustPvpCameraZoom,
   getPvpCameraZoom,
 } from '../game/systems/PvpCameraSettings';
 import { resolvePublicAssetUrl } from '../game/config/UiAssetsConfig';
 import type { MedievalSessionSnapshot } from '../network/MedievalPvpClientService';
+import { MedievalPrepLobbyOverlay } from './MedievalPrepLobbyOverlay';
 
 export interface MedievalMatchOverlayProps {
   snapshot: MedievalSessionSnapshot;
@@ -52,6 +55,8 @@ export interface MedievalMatchOverlayProps {
   onPlayAgain: () => void;
   onOpenGladiatorProfile: () => void;
   onOpenMedievalShop?: () => void;
+  onUpdatePrepLoadout?: (patch: MedievalPrepUpdateMessage) => void;
+  onSetPrepReady?: (ready: boolean) => void;
   onLeaveMatch: () => void;
   // Acciones exclusivas de Entrenamiento Medieval
   onOpenTrainingSetup?: () => void;
@@ -85,6 +90,8 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
   onPlayAgain,
   onOpenGladiatorProfile,
   onOpenMedievalShop,
+  onUpdatePrepLoadout,
+  onSetPrepReady,
   onLeaveMatch,
   onOpenTrainingSetup,
   onToggleTrainingPause,
@@ -170,6 +177,24 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
   const bowReloadMs = isBowEquipped
     ? (localGladiator?.attackCooldownRemainingMs ?? 0)
     : 0;
+
+  // Fase dedicada de Armería de Preparación 15s (aislada del HUD de combate activo)
+  if (
+    !isTraining &&
+    snapshot.connectionState === 'CONNECTED' &&
+    snapshot.phase === 'PREPARING'
+  ) {
+    return (
+      <MedievalPrepLobbyOverlay
+        prepLobby={snapshot.prepLobby ?? null}
+        prepRemainingMs={snapshot.prepRemainingMs ?? 0}
+        localSessionId={snapshot.localSessionId}
+        onUpdateLoadout={(patch) => onUpdatePrepLoadout?.(patch)}
+        onSetReady={(ready) => onSetPrepReady?.(ready)}
+        onLeave={onLeaveMatch}
+      />
+    );
+  }
 
   return (
     <div
@@ -526,8 +551,17 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                 Esperando Gladiador Rival...
               </h3>
               <p className="text-xs text-stone-300 mt-1.5">
-                Tu gladiador entra con su nivel, atributos y maestría de arma autoritativos del servidor. El duelo comienza al llegar el segundo jugador.
+                Tu gladiador entra con su nivel, atributos y maestría de arma autoritativos del servidor. Al encontrar rival se abrirá la Armería de preparación de 15 s antes del duelo.
               </p>
+              {snapshot.prepLobby?.status === 'CANCELLED_OPPONENT_LEFT' &&
+                snapshot.prepLobby.notice && (
+                  <div
+                    className="mt-3 rounded-lg border border-amber-400/55 bg-amber-950/50 px-3 py-2 text-xs text-amber-100 text-left"
+                    data-testid="medieval-prep-cancelled-notice"
+                  >
+                    {snapshot.prepLobby.notice}
+                  </div>
+                )}
               {localGladiator && localWeapon && (
                 <div className="mt-3 rounded-xl border border-amber-500/30 bg-black/35 px-3 py-2 flex items-center justify-between text-left">
                   <div>
@@ -714,8 +748,8 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   </div>
                   <p className="text-[11px] text-cyan-100/85 leading-relaxed">
                     Este modo es exclusivamente para practicar técnicas, combos y
-                    armas. No concede Estelas, XP de gladiador, XP de arma ni
-                    modifica tus estadísticas competitivas.
+                    armas. No concede Monedas de Oro, XP de gladiador, XP de arma
+                    ni modifica tus estadísticas competitivas.
                   </p>
                 </div>
               </div>
@@ -728,18 +762,19 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                     Duelo
                   </div>
                   <div className="grid grid-cols-3 gap-2">
-                    <div className="rounded-lg bg-amber-950/45 border border-amber-500/30 p-2 text-center">
+                    <div className="rounded-lg bg-amber-950/45 border border-yellow-500/35 p-2 text-center">
                       <div
-                        className={`text-base sm:text-lg font-black font-mono-tabular ${
-                          localResult.estelasEarned > 0
-                            ? 'text-amber-300'
+                        className={`text-base sm:text-lg font-black font-mono-tabular inline-flex items-center justify-center gap-1 ${
+                          localResult.goldCoinsEarned > 0
+                            ? 'text-yellow-300'
                             : 'text-stone-400'
                         }`}
                       >
-                        +{localResult.estelasEarned}
+                        <Coins className="w-4 h-4 shrink-0" />
+                        <span>+{localResult.goldCoinsEarned}</span>
                       </div>
-                      <div className="text-[9px] uppercase tracking-wider text-amber-200/80">
-                        Estelas
+                      <div className="text-[9px] uppercase tracking-wider text-yellow-200/80">
+                        Monedas de Oro
                       </div>
                     </div>
                     <div className="rounded-lg bg-emerald-950/40 border border-emerald-500/30 p-2 text-center">
@@ -762,7 +797,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
 
                   {localResult.outcome !== 'WIN' && (
                     <div className="mt-2 text-[10px] text-stone-400 text-center">
-                      En Arena Medieval solo la victoria concede Estelas
+                      En Arena Medieval solo la victoria concede Monedas de Oro
                       (20 + 1 cada 3 niveles del gladiador).
                     </div>
                   )}
@@ -772,7 +807,8 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                       <Sparkles className="w-4 h-4 text-sky-300 shrink-0" />
                       <span>
                         <strong>¡Tu arma puede subir de nivel!</strong> Abre la
-                        Forja Medieval para mejorarla con Estelas cuando quieras.
+                        Forja Medieval para mejorarla con Monedas de Oro cuando
+                        quieras.
                       </span>
                     </div>
                   )}
@@ -792,7 +828,7 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
                   {!localResult.persistedToAccount && (
                     <p className="mt-2 text-[11px] text-stone-400 text-center">
                       Inicia sesión con una cuenta para guardar permanentemente
-                      tu XP de gladiador, XP de arma y Estelas.
+                      tu XP de gladiador, XP de arma y Monedas de Oro.
                     </p>
                   )}
                 </div>
@@ -852,7 +888,11 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
       </div>
 
       {/* BARRA INFERIOR: SALUD, RESISTENCIA, COMBO Y HABILIDADES DEL ARMA */}
-      {localGladiator && snapshot.phase !== 'FINISHED' && !isCpuVsCpu && (
+      {localGladiator &&
+        snapshot.phase !== 'FINISHED' &&
+        snapshot.phase !== 'PREPARING' &&
+        snapshot.phase !== 'MATCHMAKING' &&
+        !isCpuVsCpu && (
         <div
           className={`flex flex-col items-center justify-end gap-1.5 w-full ${
             isTouchDevice ? 'pb-1' : 'pb-2'

@@ -4,9 +4,12 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
-  Lock,
+  Crosshair,
   Minus,
-  Wrench,
+  Pause,
+  Play,
+  RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import { EVOLUTION_DEFINITIONS } from '../../shared/config/EvolutionConfig';
 import {
@@ -36,7 +39,11 @@ import {
   type MecaWeaponComparisonBlock,
 } from '../game/rendering/MecaMarketPreviewHelper';
 import { MecaItemThumbnailSvg } from './MecaItemThumbnailSvg';
-import { MecaShipPreviewSvg } from './MecaShipPreviewSvg';
+import {
+  MecaHangarPreviewStage,
+  type MecaHangarStageMode,
+  type MecaPreviewComparisonMode,
+} from './MecaHangarPreviewStage';
 import {
   MECA_MARKET_UI_ASSETS,
   MecaCategoryIcon,
@@ -60,8 +67,7 @@ export interface MecaMarketPanelProps {
 
 type CategoryFilter = 'ALL' | 'CHASSIS' | MecaSlotType;
 type RarityFilter = 'ALL' | MecaRarity;
-type MobileWorkshopTab = 'CATALOG' | 'PREVIEW' | 'STATS';
-type PreviewViewMode = 'PROJECTED' | 'CURRENT';
+type MobileWorkshopTab = 'PREVIEW' | 'CATALOG' | 'STATS';
 type ShowcaseComparisonMode = 'FROM_CLASSIC' | 'MARGINAL_ON_SHOWCASE';
 
 type MarketEntry =
@@ -76,28 +82,30 @@ const ALL_MARKET_ENTRIES: readonly MarketEntry[] = [
 const CATEGORY_FILTER_OPTIONS: readonly {
   readonly id: CategoryFilter;
   readonly label: string;
+  readonly shortLabel: string;
 }[] = [
-  { id: 'ALL', label: 'Todo' },
-  { id: 'CHASSIS', label: 'Chasis' },
-  { id: 'WEAPON', label: 'Cañones' },
-  { id: 'THRUSTER', label: 'Propulsores' },
-  { id: 'ELECTRIC', label: 'Eléctricos' },
-  { id: 'MISSILE', label: 'Misiles' },
-  { id: 'TURRET', label: 'Torretas' },
-  { id: 'DEFENSE', label: 'Defensas' },
-  { id: 'SPECIAL', label: 'Especiales' },
-  { id: 'UNIVERSAL', label: 'Universales' },
+  { id: 'ALL', label: 'Todo', shortLabel: 'Todo' },
+  { id: 'CHASSIS', label: 'Chasis', shortLabel: 'Chasis' },
+  { id: 'WEAPON', label: 'Cañones', shortLabel: 'Cañón' },
+  { id: 'THRUSTER', label: 'Propulsores', shortLabel: 'Prop.' },
+  { id: 'ELECTRIC', label: 'Eléctricos', shortLabel: 'Eléctr.' },
+  { id: 'MISSILE', label: 'Misiles', shortLabel: 'Misil' },
+  { id: 'TURRET', label: 'Torretas', shortLabel: 'Torreta' },
+  { id: 'DEFENSE', label: 'Defensas', shortLabel: 'Def.' },
+  { id: 'SPECIAL', label: 'Especiales', shortLabel: 'Espec.' },
+  { id: 'UNIVERSAL', label: 'Universales', shortLabel: 'Univ.' },
 ];
 
 const RARITY_FILTER_OPTIONS: readonly {
   readonly id: RarityFilter;
   readonly label: string;
+  readonly shortLabel: string;
 }[] = [
-  { id: 'ALL', label: 'Todas' },
-  { id: 'ESTÁNDAR', label: 'Estándar' },
-  { id: 'RARO', label: 'Raro' },
-  { id: 'ÉPICO', label: 'Épico' },
-  { id: 'LEGENDARIO', label: 'Legendario' },
+  { id: 'ALL', label: 'Todas', shortLabel: 'Todas' },
+  { id: 'ESTÁNDAR', label: 'Estándar', shortLabel: 'Est.' },
+  { id: 'RARO', label: 'Raro', shortLabel: 'Raro' },
+  { id: 'ÉPICO', label: 'Épico', shortLabel: 'Épico' },
+  { id: 'LEGENDARIO', label: 'Legendario', shortLabel: 'Leg.' },
 ];
 
 const RARITY_LABELS: Readonly<Record<MecaRarity, string>> = {
@@ -115,10 +123,10 @@ const RARITY_TEXT_COLOR: Readonly<Record<MecaRarity, string>> = {
 };
 
 const RARITY_BORDER_ACCENT: Readonly<Record<MecaRarity, string>> = {
-  'ESTÁNDAR': 'border-slate-500/45',
-  RARO: 'border-sky-400/55',
-  'ÉPICO': 'border-violet-400/60',
-  LEGENDARIO: 'border-amber-400/65',
+  'ESTÁNDAR': 'border-slate-500/40',
+  RARO: 'border-sky-400/50',
+  'ÉPICO': 'border-violet-400/55',
+  LEGENDARIO: 'border-amber-400/60',
 };
 
 const SLOT_LABELS: Readonly<Record<MecaSlotType, string>> = {
@@ -213,11 +221,6 @@ function resolveScalarBarTone(tone: MecaComparisonScalarRow['tone']): MecaBarTon
   }
 }
 
-/**
- * Calcula un porcentaje visual intuitivo (0-100) para la barra segmentada de cada fila escalar.
- * Representa la proporción del valor proyectado frente al máximo entre actual y proyectado,
- * destacando visualmente los aumentos/reducciones sin inventar escalas artificiales.
- */
 function computeScalarBarPercent(row: MecaComparisonScalarRow): number {
   const before = Math.abs(row.before);
   const after = Math.abs(row.after);
@@ -239,23 +242,23 @@ function renderScalarRow(row: MecaComparisonScalarRow): React.ReactNode {
   return (
     <div
       key={row.key}
-      className="py-2 border-b border-teal-500/15 last:border-b-0 space-y-1.5"
+      className="py-1.5 border-b border-teal-500/15 last:border-b-0 space-y-1"
       data-testid={`meca-stat-row-${row.key}`}
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0">
           <MecaHudIcon
             src={resolveStatAssetIcon(row.key)}
-            size={18}
+            size={15}
             className="drop-shadow-[0_0_4px_rgba(34,211,238,0.28)]"
           />
-          <span className="text-xs font-semibold text-slate-100 truncate">
+          <span className="text-[11px] font-semibold text-slate-100 truncate">
             {row.label}
           </span>
         </div>
 
         <span
-          className={`inline-flex items-center gap-1 font-mono tabular-nums text-xs font-bold shrink-0 ${toneTextClass(
+          className={`inline-flex items-center gap-0.5 font-mono tabular-nums text-[11px] font-bold shrink-0 ${toneTextClass(
             row.tone
           )}`}
         >
@@ -264,7 +267,7 @@ function renderScalarRow(row: MecaComparisonScalarRow): React.ReactNode {
         </span>
       </div>
 
-      <div className="flex items-center gap-2.5 pl-6">
+      <div className="flex items-center gap-2 pl-5">
         <div className="flex-1 min-w-0">
           <MecaSegmentedBar
             percent={barPercent}
@@ -274,7 +277,7 @@ function renderScalarRow(row: MecaComparisonScalarRow): React.ReactNode {
             className={hasChange ? 'opacity-100' : 'opacity-60'}
           />
         </div>
-        <span className="shrink-0 font-mono tabular-nums text-[11px] text-slate-300">
+        <span className="shrink-0 font-mono tabular-nums text-[10.5px] text-slate-300">
           <span>{row.formattedBefore}</span>
           <span className="mx-1 text-teal-400/75" aria-hidden="true">
             →
@@ -292,17 +295,17 @@ function renderWeaponComparisonSection(
   if (weaponComparison.mode === 'DIRECT') {
     const afterW = weaponComparison.afterWeapons[0];
     return (
-      <div className="space-y-2" data-testid="meca-weapon-comparison-direct">
+      <div className="space-y-1.5" data-testid="meca-weapon-comparison-direct">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.weapon} size={20} />
+          <div className="flex items-center gap-1.5 min-w-0">
+            <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.weapon} size={17} />
             <span className="text-xs font-bold text-teal-50 truncate">
               Armamento principal
             </span>
           </div>
           {afterW && (
-            <span className="font-mono tabular-nums text-[11px] text-cyan-200/90 shrink-0">
-              {afterW.projectilesPerActivation} proy./act. · {Math.round(afterW.cooldownMs)} ms
+            <span className="font-mono tabular-nums text-[10.5px] text-cyan-200/90 shrink-0">
+              {afterW.projectilesPerActivation}× · {Math.round(afterW.cooldownMs)} ms
             </span>
           )}
         </div>
@@ -312,62 +315,60 @@ function renderWeaponComparisonSection(
   }
 
   return (
-    <div className="space-y-2.5" data-testid="meca-weapon-comparison-breakdown">
-      <div className="flex items-center gap-2">
-        <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.weapon} size={20} />
+    <div className="space-y-2" data-testid="meca-weapon-comparison-breakdown">
+      <div className="flex items-center gap-1.5">
+        <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.weapon} size={17} />
         <span className="text-xs font-bold text-teal-50">
-          Desglose de armamento por arma
+          Desglose de armamento
         </span>
       </div>
       {weaponComparison.reason && (
-        <p className="text-xs leading-relaxed text-amber-100 bg-amber-950/40 border border-amber-400/35 rounded-lg px-3 py-2">
+        <p className="text-[11px] leading-relaxed text-amber-100 bg-amber-950/40 border border-amber-400/35 rounded-lg px-2.5 py-1.5">
           {weaponComparison.reason}
         </p>
       )}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
-        <div className="rounded-lg border border-teal-500/25 bg-[#020d11]/90 p-2.5 space-y-2">
-          <div className="text-xs font-bold text-slate-200">
+      <div className="grid grid-cols-1 gap-2">
+        <div className="rounded-lg border border-teal-500/25 bg-[#020d11]/90 p-2 space-y-1.5">
+          <div className="text-[11px] font-bold text-slate-200">
             Actual ({weaponComparison.beforeWeapons.length})
           </div>
           {weaponComparison.beforeWeapons.map((w) => (
             <div
               key={`bw-${w.slotId}`}
-              className="text-[11px] font-mono tabular-nums text-slate-200 border-t border-teal-500/15 pt-1.5 first:border-t-0 first:pt-0 space-y-0.5"
+              className="text-[10.5px] font-mono tabular-nums text-slate-200 border-t border-teal-500/15 pt-1 first:border-t-0 first:pt-0 space-y-0.5"
             >
-              <div className="font-sans text-xs font-bold text-teal-50 truncate">
+              <div className="font-sans text-[11px] font-bold text-teal-50 truncate">
                 {w.label}
               </div>
               <div>
-                Daño/act.: {formatNumberClean(w.activationDamage, 1)} ({w.projectilesPerActivation} proy.) ·{' '}
-                {formatNumberClean(w.shotsPerSecond, 2)} disp/s
+                {formatNumberClean(w.activationDamage, 1)} daño ({w.projectilesPerActivation} proy.) ·{' '}
+                {formatNumberClean(w.shotsPerSecond, 2)}/s
               </div>
               <div className="text-slate-300">
-                Calor/act.: {formatNumberClean(w.heatPerActivation, 2)} · DPS:{' '}
-                {formatNumberClean(w.baseDps, 1)}
+                Calor {formatNumberClean(w.heatPerActivation, 2)} · DPS {formatNumberClean(w.baseDps, 1)}
               </div>
             </div>
           ))}
         </div>
 
-        <div className="rounded-lg border border-cyan-400/40 bg-cyan-950/30 p-2.5 space-y-2">
-          <div className="text-xs font-bold text-cyan-100">
+        <div className="rounded-lg border border-cyan-400/40 bg-cyan-950/30 p-2 space-y-1.5">
+          <div className="text-[11px] font-bold text-cyan-100">
             Proyectado ({weaponComparison.afterWeapons.length})
           </div>
           {weaponComparison.afterWeapons.map((w) => (
             <div
               key={`aw-${w.slotId}`}
-              className="text-[11px] font-mono tabular-nums text-cyan-50 border-t border-cyan-400/20 pt-1.5 first:border-t-0 first:pt-0 space-y-0.5"
+              className="text-[10.5px] font-mono tabular-nums text-cyan-50 border-t border-cyan-400/20 pt-1 first:border-t-0 first:pt-0 space-y-0.5"
             >
-              <div className="font-sans text-xs font-bold text-white truncate">
+              <div className="font-sans text-[11px] font-bold text-white truncate">
                 {w.label}
               </div>
               <div>
-                Daño/act.: {formatNumberClean(w.activationDamage, 1)} ({w.projectilesPerActivation} proy.) ·{' '}
-                {formatNumberClean(w.shotsPerSecond, 2)} disp/s
+                {formatNumberClean(w.activationDamage, 1)} daño ({w.projectilesPerActivation} proy.) ·{' '}
+                {formatNumberClean(w.shotsPerSecond, 2)}/s
               </div>
               <div className="text-cyan-200">
-                Calor/act.: {formatNumberClean(w.heatPerActivation, 2)} · DPS:{' '}
-                {formatNumberClean(w.baseDps, 1)}
+                Calor {formatNumberClean(w.heatPerActivation, 2)} · DPS {formatNumberClean(w.baseDps, 1)}
               </div>
             </div>
           ))}
@@ -382,14 +383,14 @@ function renderSubsystemsSection(
 ): React.ReactNode {
   if (subsystems.length === 0) {
     return (
-      <div className="text-xs text-slate-300 py-1 leading-relaxed">
-        Sin subsistemas autónomos activos en esta configuración.
+      <div className="text-[11px] text-slate-300 py-0.5 leading-relaxed">
+        Sin subsistemas autónomos activos.
       </div>
     );
   }
 
   return (
-    <div className="space-y-2" data-testid="meca-subsystems-comparison">
+    <div className="space-y-1.5" data-testid="meca-subsystems-comparison">
       {subsystems.map((entry) => {
         const sub = entry.after ?? entry.before;
         if (!sub) return null;
@@ -398,10 +399,10 @@ function renderSubsystemsSection(
           entry.change === 'ADDED'
             ? 'Añadido'
             : entry.change === 'REMOVED'
-            ? 'Reemplazado / fuera'
+            ? 'Reemplazado'
             : entry.change === 'UPDATED'
             ? 'Recalculado'
-            : 'Sin cambios';
+            : 'Activo';
 
         const changeClass =
           entry.change === 'ADDED'
@@ -415,37 +416,34 @@ function renderSubsystemsSection(
         return (
           <div
             key={`${entry.slotId}-${entry.componentId}-${entry.change}`}
-            className="rounded-lg border border-teal-500/25 bg-[#020d11]/90 px-3 py-2.5"
+            className="rounded-lg border border-teal-500/25 bg-[#020d11]/90 px-2.5 py-2"
           >
-            <div className="flex items-start gap-2.5">
+            <div className="flex items-start gap-2">
               <MecaHudIcon
                 src={resolveSubsystemAssetIcon(sub.kind)}
-                size={22}
+                size={18}
                 className="mt-0.5"
               />
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-white truncate">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-bold text-white truncate">
                     {entry.name}
                   </span>
-                  <span className={`text-[11px] font-bold shrink-0 ${changeClass}`}>
+                  <span className={`text-[10.5px] font-bold shrink-0 ${changeClass}`}>
                     {changeLabel}
                   </span>
                 </div>
-                <div className="text-[11px] text-teal-200/90">
+                <div className="text-[10.5px] text-teal-200/85">
                   {SUBSYSTEM_KIND_LABELS[sub.kind] ?? sub.kind}
                 </div>
-                <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono tabular-nums text-[11px] text-slate-200 pt-0.5">
-                  <span>Enfriam.: {formatNumberClean(sub.cooldownMs / 1000, 2)} s</span>
+                <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono tabular-nums text-[10.5px] text-slate-200">
+                  <span>{formatNumberClean(sub.cooldownMs / 1000, 2)} s</span>
                   {sub.baseDamagePerHit > 0 && (
                     <span>
-                      Daño: {formatNumberClean(sub.baseDamagePerHit, 1)} × {sub.hitsPerActivation}
+                      {formatNumberClean(sub.baseDamagePerHit, 1)} × {sub.hitsPerActivation}
                     </span>
                   )}
-                  {sub.rangePx > 0 && <span>Alcance: {Math.round(sub.rangePx)} px</span>}
-                  {sub.maxActiveEntities > 0 && (
-                    <span>Máx. activas: {sub.maxActiveEntities}</span>
-                  )}
+                  {sub.rangePx > 0 && <span>{Math.round(sub.rangePx)} px</span>}
                 </div>
               </div>
             </div>
@@ -473,11 +471,15 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
   const [previewEvolutionId, setPreviewEvolutionId] = useState<string>(
     () => EVOLUTION_DEFINITIONS[0].id
   );
-  const [previewViewMode, setPreviewViewMode] = useState<PreviewViewMode>('PROJECTED');
+  const [previewViewMode, setPreviewViewMode] = useState<MecaPreviewComparisonMode>('PROJECTED');
+  const [stageMode, setStageMode] = useState<MecaHangarStageMode>('VEHICLE');
+  const [isRotating, setIsRotating] = useState<boolean>(true);
+  const [demoTriggerSeq, setDemoTriggerSeq] = useState<number>(0);
+  const [resetAngleSeq, setResetAngleSeq] = useState<number>(0);
   const [showSlotAnchors, setShowSlotAnchors] = useState<boolean>(true);
   const [showcaseCompareMode, setShowcaseCompareMode] =
     useState<ShowcaseComparisonMode>('FROM_CLASSIC');
-  const [mobileTab, setMobileTab] = useState<MobileWorkshopTab>('CATALOG');
+  const [mobileTab, setMobileTab] = useState<MobileWorkshopTab>('PREVIEW');
 
   // Flujo de compra con confirmación explícita y protección anti-doble clic
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
@@ -496,7 +498,6 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
     return unsub;
   }, [accountSnapshot.isAuthenticated, accountSnapshot.progress]);
 
-  // Reiniciar confirmación cuando cambia la selección o los filtros
   useEffect(() => {
     setConfirmingKey(null);
   }, [selectedKey, categoryFilter, rarityFilter]);
@@ -652,6 +653,124 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
       ? simulation.baselineProfile
       : simulation.visualPreviewProfile;
 
+  // Determinar con precisión qué módulos / chasis deben renderizarse como proyección holográfica
+  // (nunca hacer parecer que una pieza o chasis no poseído/no instalado ya está equipado)
+  const holographicSlotIds = useMemo(() => {
+    const set = new Set<string>();
+    if (previewViewMode !== 'PROJECTED') return set;
+    if (selectedEntry.kind === 'component' && simulation.targetSlot) {
+      if (!selectedOwned || !simulation.isAlreadyInstalledInEquipped) {
+        set.add(simulation.targetSlot.slotId);
+      }
+    }
+    return set;
+  }, [
+    previewViewMode,
+    selectedEntry.kind,
+    simulation.targetSlot,
+    simulation.isAlreadyInstalledInEquipped,
+    selectedOwned,
+  ]);
+
+  const isChassisHolographic = useMemo(() => {
+    if (previewViewMode !== 'PROJECTED') return false;
+    if (simulation.usesShowcaseChassis || simulation.visualPreviewIsIsolatedSample) {
+      return true;
+    }
+    if (selectedEntry.kind === 'chassis') {
+      return !selectedOwned || !simulation.isAlreadyInstalledInEquipped;
+    }
+    return false;
+  }, [
+    previewViewMode,
+    simulation.usesShowcaseChassis,
+    simulation.visualPreviewIsIsolatedSample,
+    simulation.isAlreadyInstalledInEquipped,
+    selectedEntry.kind,
+    selectedOwned,
+  ]);
+
+  const stageStatusBanner = useMemo((): {
+    readonly text: string | null;
+    readonly tone: 'holo' | 'warn' | 'installed';
+  } => {
+    if (stageMode === 'PART') {
+      if (selectedOwned) {
+        return {
+          text: simulation.isAlreadyInstalledInEquipped
+            ? 'Módulo en tu inventario y activo en el diseño equipado'
+            : 'Módulo en tu inventario · Vista individual de demostración',
+          tone: 'installed',
+        };
+      }
+      return {
+        text: 'Proyección holográfica individual · Solo vista previa',
+        tone: 'holo',
+      };
+    }
+
+    if (previewViewMode === 'CURRENT') {
+      return {
+        text: equippedPreset
+          ? `Diseño equipado actual: ${equippedPreset.name}`
+          : `Modo Clásico actual (${previewEvolution.name})`,
+        tone: 'installed',
+      };
+    }
+
+    if (simulation.visualPreviewIsIsolatedSample) {
+      return {
+        text:
+          simulation.visualPreviewSampleLabel ??
+          'Muestra aislada: configuración incompatible con tu tanque actual',
+        tone: 'warn',
+      };
+    }
+
+    if (simulation.usesShowcaseChassis && simulation.showcaseChassis) {
+      return {
+        text: `Proyección holográfica sobre chasis de muestra (${simulation.showcaseChassis.name})`,
+        tone: 'holo',
+      };
+    }
+
+    if (simulation.isAlreadyInstalledInEquipped) {
+      return {
+        text: 'Instalado actualmente en tu diseño equipado',
+        tone: 'installed',
+      };
+    }
+
+    return {
+      text: 'Proyección holográfica sobre tu tanque · Sin modificar tu diseño',
+      tone: 'holo',
+    };
+  }, [
+    stageMode,
+    previewViewMode,
+    selectedOwned,
+    equippedPreset,
+    previewEvolution.name,
+    simulation,
+  ]);
+
+  const activeBuildCaption = useMemo(() => {
+    const baseText = equippedPreset
+      ? `Diseño: ${equippedPreset.name}${equippedChassis ? ` (${equippedChassis.name})` : ''}`
+      : `Base: Modo Clásico (${previewEvolution.name})`;
+    if (simulation.targetSlotLabel && previewViewMode === 'PROJECTED' && stageMode === 'VEHICLE') {
+      return `${baseText} · Anclaje: ${simulation.targetSlotLabel}`;
+    }
+    return baseText;
+  }, [
+    equippedPreset,
+    equippedChassis,
+    previewEvolution.name,
+    simulation.targetSlotLabel,
+    previewViewMode,
+    stageMode,
+  ]);
+
   const isEquippedSlotCompatibleWithEntry = (entry: MarketEntry): boolean => {
     if (!equippedChassis) return true;
     if (entry.kind === 'chassis') return true;
@@ -748,29 +867,33 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
       ? 'emerald'
       : 'cyan';
 
+  const reticleAssetUrl = resolveMecaMarketAssetUrl(
+    MECA_MARKET_UI_ASSETS.reticleCircle
+  );
+
   return (
     <div className="flex flex-col flex-1 min-h-0" data-testid="meca-market-panel">
-      {/* Barra móvil de navegación entre las 3 zonas (oculta en escritorio lg+) */}
+      {/* Navegación móvil de 3 zonas (oculta en escritorio lg+) */}
       <div
-        className="lg:hidden shrink-0 flex items-center gap-1.5 px-3 py-2 border-b border-teal-500/25 bg-[#031015]/95"
+        className="lg:hidden shrink-0 flex items-center gap-1.5 px-2.5 py-2 border-b border-teal-500/25 bg-[#031015]/95"
         role="tablist"
         aria-label="Secciones del taller Mercado MECA"
       >
         {(
           [
             {
+              id: 'PREVIEW',
+              label: 'Hangar',
+              icon: MECA_MARKET_UI_ASSETS.stats.target,
+            },
+            {
               id: 'CATALOG',
               label: `Catálogo (${filteredEntries.length})`,
               icon: MECA_MARKET_UI_ASSETS.categories.ALL,
             },
             {
-              id: 'PREVIEW',
-              label: 'Vista previa',
-              icon: MECA_MARKET_UI_ASSETS.stats.target,
-            },
-            {
               id: 'STATS',
-              label: 'Stats y compra',
+              label: 'Info y compra',
               icon: MECA_MARKET_UI_ASSETS.stats.telemetry,
             },
           ] as const
@@ -784,9 +907,9 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
               aria-selected={active}
               data-testid={`meca-mobile-tab-${tab.id}`}
               onClick={() => setMobileTab(tab.id)}
-              className={`flex-1 min-h-[44px] px-2.5 py-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              className={`flex-1 min-h-[44px] px-2 py-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                 active
-                  ? 'bg-amber-500/20 border border-amber-400/70 text-amber-50'
+                  ? 'bg-cyan-500/20 border border-cyan-400/75 text-white'
                   : 'bg-[#04181e] border border-teal-500/25 text-slate-200 hover:text-white'
               }`}
             >
@@ -797,29 +920,33 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
         })}
       </div>
 
-      {/* Contenedor principal de 3 zonas: Izquierda Catálogo · Centro Vista Previa · Derecha Stats y Compra */}
-      <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-12 overflow-hidden">
-        {/* =================================================================== */}
-        {/* ZONA 1 (IZQUIERDA): CATÁLOGO GRÁFICO CON FILTROS DE CATEGORÍA/RAREZA */}
-        {/* =================================================================== */}
+      {/* Layout asimétrico de 3 zonas: Izquierda compacta · Centro dominante · Derecha clara */}
+      <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[268px_minmax(0,1fr)_312px] xl:grid-cols-[284px_minmax(0,1fr)_336px] overflow-hidden">
+        {/* ================================================================= */}
+        {/* ZONA 1 (IZQUIERDA): CATÁLOGO COMPACTO Y ESCANEABLE                */}
+        {/* ================================================================= */}
         <section
           aria-label="Catálogo de componentes MECA"
           data-testid="meca-market-zone-catalog"
           className={`${
             mobileTab === 'CATALOG' ? 'flex' : 'hidden'
-          } lg:flex flex-col lg:col-span-4 min-h-0 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#020e13]/95`}
+          } lg:flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#020d12]/95`}
         >
-          {/* Cabecera y filtros con iconos visuales nítidos */}
-          <div className="shrink-0 p-3.5 space-y-3 border-b border-teal-500/25 bg-[#04151c]/95">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 min-w-0">
-                <MecaHudIcon src={MECA_MARKET_UI_ASSETS.categories.ALL} size={20} />
-                <h3 className="text-sm font-extrabold tracking-wide text-white">
+          {/* Cabecera compacta + filtros concentrados */}
+          <div className="shrink-0 px-2.5 py-2.5 space-y-2 border-b border-teal-500/25 bg-[#04151c]/95">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MecaHudIcon src={MECA_MARKET_UI_ASSETS.categories.ALL} size={16} />
+                <h3 className="text-xs font-extrabold tracking-wide text-white uppercase truncate">
                   Catálogo MECA
                 </h3>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="text-[10.5px] font-mono tabular-nums text-teal-200/85">
+                  {mecaState.ownedChassisIds.length}/{MECA_CHASSIS_CATALOG.length}C ·{' '}
+                  {mecaState.ownedComponentIds.length}/{MECA_COMPONENT_CATALOG.length}P
+                </span>
                 {hasActiveFilters && (
                   <button
                     type="button"
@@ -827,602 +954,478 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                       setCategoryFilter('ALL');
                       setRarityFilter('ALL');
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-teal-400/35 bg-[#031015] text-[11px] font-semibold text-teal-100 hover:border-cyan-300 hover:text-white transition-colors whitespace-nowrap"
+                    title="Limpiar filtros"
+                    className="p-1 rounded border border-teal-400/35 bg-[#031015] text-teal-100 hover:border-cyan-300 hover:text-white transition-colors"
                   >
-                    <MecaHudIcon src={MECA_MARKET_UI_ASSETS.closeMark} size={10} />
-                    <span>Limpiar</span>
+                    <MecaHudIcon src={MECA_MARKET_UI_ASSETS.closeMark} size={9} />
                   </button>
                 )}
               </div>
             </div>
 
-            {/* Inventario resumido en texto limpio sin píldoras */}
-            <div className="text-xs font-mono tabular-nums text-teal-200/90 flex items-center gap-1.5 flex-wrap">
-              <span>
-                Chasis <strong className="text-white">{mecaState.ownedChassisIds.length}/{MECA_CHASSIS_CATALOG.length}</strong>
-              </span>
-              <span aria-hidden="true" className="text-teal-500">·</span>
-              <span>
-                Piezas <strong className="text-white">{mecaState.ownedComponentIds.length}/{MECA_COMPONENT_CATALOG.length}</strong>
-              </span>
-              <span aria-hidden="true" className="text-teal-500">·</span>
-              <span>
-                Diseños <strong className="text-white">{mecaState.presets.length}/{MECA_MAX_PRESETS}</strong>
-              </span>
+            {/* Filtro compacto por categoría (rejilla densa de 5 columnas) */}
+            <div
+              className="grid grid-cols-5 gap-1"
+              role="group"
+              aria-label="Filtrar por categoría"
+            >
+              {CATEGORY_FILTER_OPTIONS.map((opt) => {
+                const active = categoryFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.label}
+                    data-testid={`meca-filter-cat-${opt.id}`}
+                    onClick={() => setCategoryFilter(opt.id)}
+                    className={`min-h-[36px] px-1 py-1 rounded-md text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition-colors leading-none ${
+                      active
+                        ? 'bg-cyan-500/25 border border-cyan-300/80 text-white shadow-[0_0_8px_rgba(34,211,238,0.2)]'
+                        : 'bg-[#031116] border border-teal-500/20 text-slate-300 hover:text-white hover:border-teal-400/45'
+                    }`}
+                  >
+                    <MecaCategoryIcon category={opt.id} size={13} />
+                    <span className="truncate max-w-full">{opt.shortLabel}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Filtro por categoría con iconos dedicados */}
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-bold text-teal-200/90">Categoría</div>
-              <div
-                className="flex flex-wrap gap-1.5"
-                role="group"
-                aria-label="Filtrar por categoría"
-              >
-                {CATEGORY_FILTER_OPTIONS.map((opt) => {
-                  const active = categoryFilter === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`meca-filter-category-${opt.id}`}
-                      onClick={() => setCategoryFilter(opt.id)}
-                      className={`min-h-[30px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 ${
-                        active
-                          ? 'bg-cyan-500/25 border border-cyan-300 text-white shadow-[0_0_10px_rgba(34,211,238,0.18)]'
-                          : 'bg-[#031218] border border-teal-500/25 text-slate-200 hover:border-teal-300/60 hover:text-white'
-                      }`}
-                    >
-                      <MecaCategoryIcon category={opt.id} size={15} />
-                      <span>{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Filtro por rareza */}
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-bold text-teal-200/90">Rareza</div>
-              <div
-                className="flex flex-wrap gap-1.5"
-                role="group"
-                aria-label="Filtrar por rareza"
-              >
-                {RARITY_FILTER_OPTIONS.map((opt) => {
-                  const active = rarityFilter === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`meca-filter-rarity-${opt.id}`}
-                      onClick={() => setRarityFilter(opt.id)}
-                      className={`min-h-[30px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
-                        active
-                          ? 'bg-amber-500/25 border border-amber-300 text-amber-50'
-                          : 'bg-[#031218] border border-teal-500/25 text-slate-200 hover:border-teal-300/60 hover:text-white'
-                      }`}
-                    >
-                      {opt.id !== 'ALL' && (
-                        <MecaHudIcon
-                          src={
-                            opt.id === 'LEGENDARIO'
-                              ? MECA_MARKET_UI_ASSETS.rarityStarHighlight
-                              : MECA_MARKET_UI_ASSETS.rarityStar
-                          }
-                          size={11}
-                        />
-                      )}
-                      <span>{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
+            {/* Filtro compacto de rareza en una sola fila */}
+            <div
+              className="grid grid-cols-5 gap-1"
+              role="group"
+              aria-label="Filtrar por rareza"
+            >
+              {RARITY_FILTER_OPTIONS.map((opt) => {
+                const active = rarityFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.label}
+                    data-testid={`meca-filter-rarity-${opt.id}`}
+                    onClick={() => setRarityFilter(opt.id)}
+                    className={`min-h-[26px] px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors truncate ${
+                      active
+                        ? 'bg-amber-500/20 border border-amber-400/75 text-amber-50'
+                        : 'bg-[#031116] border border-teal-500/20 text-slate-300 hover:text-white hover:border-teal-400/45'
+                    }`}
+                  >
+                    {opt.shortLabel}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Lista / rejilla de tarjetas de alta legibilidad */}
-          <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll p-3">
+          {/* Lista compacta con scroll independiente */}
+          <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
             {filteredEntries.length === 0 ? (
-              <div className="rounded-xl border border-teal-500/25 bg-[#04161d] p-5 text-center space-y-2">
-                <div className="text-xs font-semibold text-slate-100">
-                  No hay piezas que coincidan con la combinación de filtros seleccionada.
-                </div>
+              <div className="rounded-lg border border-teal-500/25 bg-[#031319] p-4 text-center space-y-2.5">
+                <p className="text-xs text-slate-200 leading-relaxed">
+                  Sin piezas con los filtros actuales.
+                </p>
                 <button
                   type="button"
                   onClick={() => {
                     setCategoryFilter('ALL');
                     setRarityFilter('ALL');
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-cyan-400/50 bg-cyan-950/40 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/50 transition-colors"
+                  className="px-2.5 py-1.5 rounded-md border border-cyan-400/50 bg-cyan-500/15 text-xs font-bold text-cyan-100 hover:bg-cyan-500/25 transition-colors"
                 >
-                  <MecaHudIcon src={MECA_MARKET_UI_ASSETS.closeMark} size={11} />
-                  <span>Mostrar todas las piezas</span>
+                  Restablecer filtros
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
-                {filteredEntries.map((entry) => {
-                  const entryKey = makeEntryKey(entry.kind, entry.data.id);
-                  const isSelected = entryKey === selectedEntryKey;
-                  const isOwned =
-                    entry.kind === 'chassis'
-                      ? ownedChassisSet.has(entry.data.id)
-                      : ownedComponentSet.has(entry.data.id);
-                  const isInstalled =
-                    entry.kind === 'chassis'
-                      ? equippedPreset?.chassisId === entry.data.id
-                      : installedComponentIdsInEquipped.has(entry.data.id);
-                  const compatibleWithEquipped = isEquippedSlotCompatibleWithEntry(entry);
+              filteredEntries.map((entry) => {
+                const key = makeEntryKey(entry.kind, entry.data.id);
+                const isSelected = key === selectedEntryKey;
+                const owned =
+                  entry.kind === 'chassis'
+                    ? ownedChassisSet.has(entry.data.id)
+                    : ownedComponentSet.has(entry.data.id);
+                const installed =
+                  entry.kind === 'chassis'
+                    ? equippedPreset?.chassisId === entry.data.id
+                    : installedComponentIdsInEquipped.has(entry.data.id);
+                const slotCompatible = isEquippedSlotCompatibleWithEntry(entry);
 
-                  const categoryLabel =
-                    entry.kind === 'chassis'
-                      ? 'Chasis'
-                      : SLOT_LABELS[entry.data.slotType];
+                const statusText = installed
+                  ? 'Instalado'
+                  : owned
+                  ? 'En inventario'
+                  : !slotCompatible
+                  ? 'Incompatible'
+                  : entry.kind === 'chassis'
+                  ? `${entry.data.energyCapacity} EN`
+                  : `${entry.data.energyCost} EN`;
 
-                  return (
-                    <button
-                      key={entryKey}
-                      type="button"
-                      data-testid={`meca-catalog-item-${entry.data.id}`}
-                      onClick={() => {
-                        setSelectedKey(entryKey);
-                        setPreviewViewMode('PROJECTED');
-                        setFeedback(null);
-                      }}
-                      className={`group text-left rounded-xl border p-3 transition-all flex flex-col gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 ${
-                        isSelected
-                          ? 'border-cyan-300 bg-[#082a36] shadow-[0_0_18px_rgba(34,211,238,0.22)]'
-                          : `${RARITY_BORDER_ACCENT[entry.data.rarity]} bg-[#04171e] hover:bg-[#06222c]`
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        {/* Miniatura SVG sobre retícula circular HUD */}
-                        <div className="relative shrink-0 w-16 h-16 rounded-lg border border-teal-500/30 bg-[#020b0f] flex items-center justify-center overflow-hidden">
-                          <img
-                            src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.reticleCircle)}
-                            alt=""
-                            aria-hidden="true"
-                            draggable={false}
-                            decoding="async"
-                            referrerPolicy="no-referrer"
-                            className={`absolute inset-1 w-[calc(100%-8px)] h-[calc(100%-8px)] object-contain pointer-events-none select-none transition-opacity ${
-                              isSelected ? 'opacity-40' : 'opacity-20 group-hover:opacity-30'
-                            }`}
-                          />
-                          <div className="relative z-10">
-                            <MecaItemThumbnailSvg
-                              itemKind={entry.kind}
-                              itemId={entry.data.id}
-                              skinId={equippedSkinId}
-                              size={56}
-                            />
-                          </div>
-                        </div>
+                const statusClass = installed
+                  ? 'text-cyan-300'
+                  : owned
+                  ? 'text-emerald-300'
+                  : !slotCompatible
+                  ? 'text-rose-300'
+                  : 'text-slate-300';
 
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[13px] font-extrabold text-white leading-snug truncate">
-                              {entry.data.name}
-                            </span>
-                            {isSelected && (
-                              <MecaHudIcon
-                                src={MECA_MARKET_UI_ASSETS.arrowChevron}
-                                size={12}
-                                className="opacity-95"
-                              />
-                            )}
-                          </div>
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    data-testid={`meca-market-item-${entry.data.id}`}
+                    onClick={() => {
+                      setSelectedKey(key);
+                      setPreviewViewMode('PROJECTED');
+                      setFeedback(null);
+                    }}
+                    className={`w-full text-left rounded-lg border px-2 py-2 transition-all flex items-center gap-2.5 ${
+                      isSelected
+                        ? 'bg-[#082430] border-cyan-300/85 shadow-[0_0_12px_rgba(34,211,238,0.18)]'
+                        : `bg-[#031217]/95 ${RARITY_BORDER_ACCENT[entry.data.rarity]} hover:bg-[#061c24] hover:border-teal-300/55`
+                    }`}
+                  >
+                    {/* Miniatura compacta sobre retícula HUD */}
+                    <div className="relative w-11 h-11 rounded-md border border-teal-500/30 bg-[#020a0e] shrink-0 flex items-center justify-center overflow-hidden">
+                      <img
+                        src={reticleAssetUrl}
+                        alt=""
+                        aria-hidden="true"
+                        draggable={false}
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="absolute inset-0 w-full h-full object-contain opacity-25 p-0.5 pointer-events-none select-none"
+                      />
+                      <MecaItemThumbnailSvg
+                        itemKind={entry.kind}
+                        itemId={entry.data.id}
+                        size={38}
+                        className="relative z-10"
+                      />
+                    </div>
 
-                          <div className="text-xs text-slate-200 flex items-center gap-1.5 flex-wrap">
-                            <MecaCategoryIcon
-                              category={getEntryCategoryIconKey(entry)}
-                              size={15}
-                            />
-                            <span className="font-medium">{categoryLabel}</span>
-                            <span aria-hidden="true" className="text-teal-500">·</span>
-                            <span
-                              className={`font-bold ${RARITY_TEXT_COLOR[entry.data.rarity]}`}
-                            >
-                              {RARITY_LABELS[entry.data.rarity]}
-                            </span>
-                            <MecaRarityStars rarity={entry.data.rarity} size={10} />
-                          </div>
-
-                          <div className="text-[11px] font-mono tabular-nums text-teal-200/90 flex items-center gap-1.5">
-                            <MecaHudIcon
-                              src={MECA_MARKET_UI_ASSETS.stats.reactor}
-                              size={13}
-                              className="opacity-85"
-                            />
-                            <span>
-                              {entry.kind === 'chassis'
-                                ? `Cap. ${entry.data.energyCapacity} EN · ${entry.data.slots.length} ranuras`
-                                : `Consumo ${entry.data.energyCost} EN`}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-teal-500/20 text-xs">
-                        <span className="font-mono tabular-nums font-extrabold text-amber-200">
-                          {entry.data.priceEstelas.toLocaleString('es-ES')} Estelas
-                        </span>
-
-                        <span className="inline-flex items-center gap-1.5 text-xs font-bold">
-                          {isInstalled ? (
-                            <span className="text-cyan-300 inline-flex items-center gap-1">
-                              <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
-                              Instalada
-                            </span>
-                          ) : isOwned ? (
-                            <span className="text-emerald-300 inline-flex items-center gap-1">
-                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                              En propiedad
-                            </span>
-                          ) : (
-                            <span className="text-slate-200 inline-flex items-center gap-1">
-                              <Lock className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
-                              Bloqueada
-                            </span>
-                          )}
-                          {!compatibleWithEquipped && (
-                            <span
-                              title="Incompatible con el chasis equipado"
-                              aria-label="Incompatible con el chasis equipado"
-                              className="inline-flex items-center"
-                            >
-                              <MecaHudIcon
-                                src={MECA_MARKET_UI_ASSETS.stats.alert}
-                                size={16}
-                              />
-                            </span>
-                          )}
+                    {/* Datos escaneables en 2 filas limpias */}
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-white truncate">
+                          {entry.data.name}
                         </span>
                       </div>
-                    </button>
-                  );
-                })}
-              </div>
+
+                      <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 min-w-0">
+                          <MecaRarityStars rarity={entry.data.rarity} size={9} />
+                          <span className={`font-semibold truncate ${RARITY_TEXT_COLOR[entry.data.rarity]}`}>
+                            {RARITY_LABELS[entry.data.rarity]}
+                          </span>
+                        </span>
+
+                        {owned ? (
+                          <span className={`font-bold shrink-0 ${statusClass}`}>
+                            {installed ? 'Activo' : 'Tuyo'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-0.5 font-mono tabular-nums font-extrabold text-amber-200 shrink-0">
+                            <GreenBadgeIcon name="STAR" tone="amber" size={11} />
+                            <span>{entry.data.priceEstelas.toLocaleString('es-ES')}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                        <span className="text-teal-200/80 truncate">
+                          {entry.kind === 'chassis'
+                            ? `Chasis · ${entry.data.slots.length} ranuras`
+                            : SLOT_LABELS[entry.data.slotType]}
+                        </span>
+                        <span className={`font-mono tabular-nums font-semibold shrink-0 ${statusClass}`}>
+                          {statusText}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
             )}
           </div>
         </section>
 
-        {/* =================================================================== */}
-        {/* ZONA 2 (CENTRO): VISTA PREVIA GRANDE DEL TANQUE EN TIEMPO REAL      */}
-        {/* =================================================================== */}
+        {/* ================================================================= */}
+        {/* ZONA 2 (CENTRO): PRESENTACIÓN DOMINANTE ANIMADA DEL VEHÍCULO      */}
+        {/* ================================================================= */}
         <section
-          aria-label="Vista previa interactiva del tanque"
+          aria-label="Hangar interactivo y vista previa animada"
           data-testid="meca-market-zone-preview"
           className={`${
             mobileTab === 'PREVIEW' ? 'flex' : 'hidden'
-          } lg:flex flex-col lg:col-span-4 min-h-0 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#031319]/95 overflow-y-auto touch-scroll-y scifi-scroll`}
+          } lg:flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-teal-500/25 bg-[#020a0f]`}
         >
-          <div className="p-3.5 sm:p-4 flex flex-col gap-3.5 flex-1">
-            {/* Barra superior de control Actual / Proyectado */}
-            <div className="flex items-start justify-between gap-2 flex-wrap">
-              <div className="flex items-start gap-2 min-w-0">
-                <MecaHudIcon
-                  src={MECA_MARKET_UI_ASSETS.stats.target}
-                  size={20}
-                  className="mt-0.5"
-                />
-                <div className="min-w-0">
-                  <h3 className="text-sm font-extrabold text-white">
-                    Vista previa del tanque
-                  </h3>
-                  <p className="text-xs text-slate-300 leading-snug">
-                    Simulación local sin alterar tu inventario ni diseño
-                  </p>
-                </div>
-              </div>
-
-              <div
-                className="inline-flex items-center gap-1 rounded-lg border border-teal-500/35 bg-[#020c10] p-1"
-                role="group"
-                aria-label="Modo de vista previa"
+          {/* Barra superior compacta del hangar: Tanque completo / Pieza aislada + Proyectado / Actual */}
+          <div className="shrink-0 px-3 py-2 border-b border-teal-500/25 bg-[#04141b]/95 flex flex-wrap items-center justify-between gap-2">
+            <div
+              className="inline-flex items-center rounded-lg border border-teal-500/35 bg-[#020c10] p-0.5"
+              role="group"
+              aria-label="Modo de presentación del hangar"
+            >
+              <button
+                type="button"
+                data-testid="meca-stage-mode-vehicle"
+                onClick={() => setStageMode('VEHICLE')}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap ${
+                  stageMode === 'VEHICLE'
+                    ? 'bg-cyan-500/25 text-white border border-cyan-300/70'
+                    : 'text-slate-300 hover:text-white border border-transparent'
+                }`}
               >
-                <MecaHudIcon
-                  src={MECA_MARKET_UI_ASSETS.stats.compare}
-                  size={15}
-                  className="ml-1 opacity-80"
-                />
-                <button
-                  type="button"
-                  data-testid="meca-preview-mode-projected"
-                  onClick={() => setPreviewViewMode('PROJECTED')}
-                  className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap ${
-                    previewViewMode === 'PROJECTED'
-                      ? 'bg-cyan-500/30 text-white'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  Proyectado
-                </button>
-                <button
-                  type="button"
-                  data-testid="meca-preview-mode-current"
-                  onClick={() => setPreviewViewMode('CURRENT')}
-                  className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap ${
-                    previewViewMode === 'CURRENT'
-                      ? 'bg-amber-500/30 text-amber-50'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  Actual
-                </button>
-              </div>
+                Tanque completo
+              </button>
+              <button
+                type="button"
+                data-testid="meca-stage-mode-part"
+                onClick={() => setStageMode('PART')}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap ${
+                  stageMode === 'PART'
+                    ? 'bg-violet-500/25 text-white border border-violet-300/70'
+                    : 'text-slate-300 hover:text-white border border-transparent'
+                }`}
+              >
+                Pieza aislada
+              </button>
             </div>
 
-            {/* Escenario principal del tanque con marco HUD y navegación Anterior/Siguiente */}
             <div
-              className="relative flex-1 min-h-[260px] sm:min-h-[290px] rounded-xl border border-teal-400/35 bg-[radial-gradient(circle_at_center,rgba(14,116,144,0.28)_0%,rgba(2,11,16,0.97)_74%)] flex flex-col items-center justify-between p-3.5 overflow-hidden"
-              data-testid="meca-market-tank-stage"
+              className="inline-flex items-center rounded-lg border border-teal-500/35 bg-[#020c10] p-0.5"
+              role="group"
+              aria-label="Alternar vista proyectada o actual"
             >
-              {/* Retícula circular HUD sutil centrada detrás del tanque */}
-              <img
-                src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.reticleCircle)}
-                alt=""
-                aria-hidden="true"
-                draggable={false}
-                decoding="async"
-                referrerPolicy="no-referrer"
-                className="pointer-events-none select-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-56 h-56 object-contain opacity-15"
-              />
+              <button
+                type="button"
+                data-testid="meca-preview-mode-projected"
+                onClick={() => {
+                  setPreviewViewMode('PROJECTED');
+                  setStageMode('VEHICLE');
+                }}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap ${
+                  previewViewMode === 'PROJECTED'
+                    ? 'bg-amber-500/20 text-amber-50 border border-amber-400/70'
+                    : 'text-slate-300 hover:text-white border border-transparent'
+                }`}
+              >
+                Proyectado
+              </button>
+              <button
+                type="button"
+                data-testid="meca-preview-mode-current"
+                onClick={() => {
+                  setPreviewViewMode('CURRENT');
+                  setStageMode('VEHICLE');
+                }}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap ${
+                  previewViewMode === 'CURRENT'
+                    ? 'bg-teal-500/25 text-white border border-teal-300/70'
+                    : 'text-slate-300 hover:text-white border border-transparent'
+                }`}
+              >
+                Actual
+              </button>
+            </div>
+          </div>
 
-              {/* Corchetes laterales técnicos HUD */}
-              <img
-                src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.bracketLeft)}
-                alt=""
-                aria-hidden="true"
-                draggable={false}
-                decoding="async"
-                referrerPolicy="no-referrer"
-                className="pointer-events-none select-none absolute left-2 top-1/2 -translate-y-1/2 h-24 w-auto object-contain opacity-30"
-              />
-              <img
-                src={resolveMecaMarketAssetUrl(MECA_MARKET_UI_ASSETS.bracketRight)}
-                alt=""
-                aria-hidden="true"
-                draggable={false}
-                decoding="async"
-                referrerPolicy="no-referrer"
-                className="pointer-events-none select-none absolute right-2 top-1/2 -translate-y-1/2 h-24 w-auto object-contain opacity-30"
-              />
+          {/* Escenario holográfico animado a pantalla completa de la zona central */}
+          <MecaHangarPreviewStage
+            profile={displayedPreviewProfile}
+            evolution={previewEvolution}
+            skinId={equippedSkinId}
+            selectedItemKind={selectedEntry.kind}
+            selectedItemId={selectedEntry.data.id}
+            selectedItemName={selectedEntry.data.name}
+            selectedSlotId={simulation.targetSlot?.slotId ?? null}
+            selectedSlotLabel={simulation.targetSlotLabel}
+            stageMode={stageMode}
+            previewViewMode={previewViewMode}
+            isRotating={isRotating}
+            demoTriggerSeq={demoTriggerSeq}
+            resetAngleSeq={resetAngleSeq}
+            showSlotAnchors={showSlotAnchors}
+            holographicSlotIds={holographicSlotIds}
+            isChassisHolographic={isChassisHolographic}
+            isSelectedItemOwned={selectedOwned}
+            isSelectedAlreadyInstalled={simulation.isAlreadyInstalledInEquipped}
+            statusBannerText={stageStatusBanner.text}
+            statusBannerTone={stageStatusBanner.tone}
+            canNavigate={filteredEntries.length > 1}
+            onStepItem={handleStepFilteredEntry}
+            filteredPositionLabel={
+              filteredEntries.length > 0 && selectedFilteredIndex >= 0
+                ? `${selectedFilteredIndex + 1}/${filteredEntries.length}`
+                : null
+            }
+          />
 
-              {/* Etiqueta superior de estado visual */}
-              <div className="relative z-10 w-full flex items-center justify-between gap-2 text-xs font-mono text-teal-100 pb-1 border-b border-teal-500/20">
-                <span className="truncate font-semibold">
-                  {previewViewMode === 'CURRENT'
-                    ? equippedPreset
-                      ? `Actual: ${equippedPreset.name}`
-                      : 'Actual: Modo Clásico'
-                    : simulation.visualPreviewIsIsolatedSample
-                    ? 'Vista visual de muestra'
-                    : `Proyectado: ${selectedEntry.data.name}`}
-                </span>
-                <span className="text-cyan-200/90 shrink-0 font-semibold">
-                  {previewEvolution.name}
-                </span>
-              </div>
-
-              {/* Render vectorial oficial flanqueado por botones Anterior / Siguiente */}
-              <div className="relative z-10 w-full my-auto py-2 flex items-center justify-between gap-1">
+          {/* Controles discretos inferiores del hangar */}
+          <div className="shrink-0 px-3 py-2 border-t border-teal-500/25 bg-[#031218]/95 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => handleStepFilteredEntry(-1)}
-                  disabled={filteredEntries.length <= 1}
-                  aria-label="Pieza anterior del catálogo"
-                  title="Pieza anterior"
-                  className="shrink-0 w-9 h-12 rounded-lg border border-teal-500/30 bg-[#020d12]/80 hover:border-cyan-300/70 hover:bg-cyan-950/50 disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+                  data-testid="meca-hangar-toggle-rotation"
+                  onClick={() => setIsRotating((v) => !v)}
+                  className="min-h-[32px] px-2.5 py-1 rounded-md border border-teal-500/35 bg-[#041921] text-[11px] font-bold text-slate-100 hover:border-cyan-300/70 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                 >
-                  <MecaHudIcon src={MECA_MARKET_UI_ASSETS.navPrev} size={18} />
+                  {isRotating ? (
+                    <Pause className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+                  )}
+                  <span>{isRotating ? 'Pausar giro' : 'Rotar'}</span>
                 </button>
-
-                <div className="flex-1 flex items-center justify-center min-w-0">
-                  <MecaShipPreviewSvg
-                    profile={displayedPreviewProfile}
-                    evolution={previewEvolution}
-                    skinId={equippedSkinId}
-                    size={232}
-                    selectedSlotId={
-                      previewViewMode === 'PROJECTED' &&
-                      !simulation.visualPreviewIsIsolatedSample
-                        ? simulation.targetSlot?.slotId ?? null
-                        : null
-                    }
-                    showSlotAnchors={
-                      showSlotAnchors &&
-                      displayedPreviewProfile.renderMode === 'MECA_MODULAR'
-                    }
-                    showCollisionRing={false}
-                  />
-                </div>
 
                 <button
                   type="button"
-                  onClick={() => handleStepFilteredEntry(1)}
-                  disabled={filteredEntries.length <= 1}
-                  aria-label="Siguiente pieza del catálogo"
-                  title="Siguiente pieza"
-                  className="shrink-0 w-9 h-12 rounded-lg border border-teal-500/30 bg-[#020d12]/80 hover:border-cyan-300/70 hover:bg-cyan-950/50 disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+                  data-testid="meca-hangar-trigger-demo"
+                  onClick={() => setDemoTriggerSeq((n) => n + 1)}
+                  className="min-h-[32px] px-2.5 py-1 rounded-md border border-cyan-400/45 bg-cyan-500/15 text-[11px] font-bold text-cyan-100 hover:bg-cyan-500/25 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                 >
-                  <MecaHudIcon src={MECA_MARKET_UI_ASSETS.navNext} size={18} />
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+                  <span>Probar</span>
                 </button>
-              </div>
 
-              {/* Aviso explícito cuando el visor muestra una muestra aislada o chasis de muestra */}
-              {previewViewMode === 'PROJECTED' &&
-                (simulation.visualPreviewIsIsolatedSample ||
-                  simulation.usesShowcaseChassis) && (
-                  <div
-                    data-testid="meca-preview-sample-banner"
-                    className={`relative z-10 w-full mt-1 rounded-lg border px-3 py-2 text-xs leading-snug ${
-                      !simulation.isValidProjection
-                        ? 'border-rose-400/60 bg-rose-950/75 text-rose-50'
-                        : 'border-amber-400/60 bg-amber-950/70 text-amber-50'
+                <button
+                  type="button"
+                  onClick={() => setResetAngleSeq((n) => n + 1)}
+                  title="Centrar orientación"
+                  className="min-h-[32px] px-2 py-1 rounded-md border border-teal-500/30 bg-[#041921] text-[11px] font-bold text-slate-300 hover:text-white hover:border-teal-300/60 inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Centrar</span>
+                </button>
+
+                {stageMode === 'VEHICLE' && (
+                  <button
+                    type="button"
+                    data-testid="meca-preview-anchors-toggle"
+                    onClick={() => setShowSlotAnchors((v) => !v)}
+                    className={`min-h-[32px] px-2.5 py-1 rounded-md border text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      showSlotAnchors
+                        ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-50'
+                        : 'border-teal-500/30 bg-[#041921] text-slate-300 hover:text-white'
                     }`}
                   >
-                    <div className="font-bold flex items-center gap-2">
-                      <MecaHudIcon
-                        src={
-                          !simulation.isValidProjection
-                            ? MECA_MARKET_UI_ASSETS.stats.alert
-                            : MECA_MARKET_UI_ASSETS.stats.mobility
-                        }
-                        size={18}
-                      />
-                      <span>
-                        {simulation.visualPreviewSampleLabel ??
-                          'Vista visual de muestra temporal'}
-                      </span>
-                    </div>
-                  </div>
+                    <Crosshair className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Anclajes</span>
+                  </button>
                 )}
-            </div>
+              </div>
 
-            {/* Controles del taller: selector de evolución y anclajes */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <label className="flex flex-col gap-1 text-xs font-bold text-teal-100">
-                <span>Evolución de referencia</span>
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="meca-preview-evolution-select"
+                  className="text-[11px] font-semibold text-teal-200/85 whitespace-nowrap"
+                >
+                  Evolución:
+                </label>
                 <select
+                  id="meca-preview-evolution-select"
                   data-testid="meca-preview-evolution-select"
                   value={previewEvolutionId}
                   onChange={(e) => setPreviewEvolutionId(e.target.value)}
-                  className="w-full min-h-[40px] rounded-lg border border-teal-500/40 bg-[#020d12] px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-cyan-300"
+                  className="bg-[#020d11] border border-teal-500/40 rounded-md px-2 py-1 text-[11px] font-semibold text-teal-50 focus:outline-none focus:border-cyan-300 max-w-[155px]"
                 >
-                  {EVOLUTION_DEFINITIONS.map((evo) => (
-                    <option key={evo.id} value={evo.id}>
-                      Nv.{evo.requiredLevel} · {evo.name}
+                  {EVOLUTION_DEFINITIONS.map((def) => (
+                    <option key={def.id} value={def.id}>
+                      Nv.{def.requiredLevel} · {def.name}
                     </option>
                   ))}
                 </select>
-              </label>
-
-              <div className="flex flex-col justify-end">
-                <button
-                  type="button"
-                  data-testid="meca-preview-anchors-toggle"
-                  onClick={() => setShowSlotAnchors((v) => !v)}
-                  className={`min-h-[40px] rounded-lg border px-3 py-2 text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
-                    showSlotAnchors
-                      ? 'border-cyan-400/70 bg-cyan-950/55 text-cyan-50'
-                      : 'border-teal-500/30 bg-[#020d12] text-slate-200 hover:text-white'
-                  }`}
-                >
-                  <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.target} size={16} />
-                  <span>{showSlotAnchors ? 'Anclajes visibles' : 'Mostrar anclajes'}</span>
-                </button>
               </div>
             </div>
 
-            {/* Resumen contextual de la pieza en el taller */}
-            <div className="rounded-xl border border-teal-500/25 bg-[#020d12]/90 px-3.5 py-3 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-teal-500/15">
-                <span className="text-slate-300">Diseño activo</span>
-                <span className="font-bold text-white truncate">
-                  {equippedPreset ? equippedPreset.name : 'Modo Clásico (sin chasis)'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-300">Skin aplicada</span>
-                <span className="font-semibold text-teal-100 truncate">
-                  {equippedSkinId ? equippedSkinId : 'Estándar de evolución'}
-                </span>
-              </div>
-              {simulation.targetSlotLabel && (
-                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-teal-500/15">
-                  <span className="text-slate-300">Ranura destino</span>
-                  <span className="font-bold text-cyan-200 truncate">
-                    {simulation.targetSlotLabel}
-                  </span>
-                </div>
-              )}
-              {simulation.replacedComponent && (
-                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-amber-500/20">
-                  <span className="text-amber-200 font-semibold">Reemplazo temporal</span>
-                  <span className="font-bold text-amber-100 truncate">
-                    {simulation.replacedComponent.name}
-                  </span>
-                </div>
-              )}
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 border-t border-teal-500/15 pt-1">
+              <span className="truncate">{activeBuildCaption}</span>
+              <span className="shrink-0 text-teal-300/75 hidden sm:inline">
+                Arrastra para girar · Diseños {mecaState.presets.length}/{MECA_MAX_PRESETS}
+              </span>
             </div>
           </div>
         </section>
 
-        {/* =================================================================== */}
-        {/* ZONA 3 (DERECHA): COMPATIBILIDAD, ESTADÍSTICAS Y COMPRA             */}
-        {/* =================================================================== */}
+        {/* ================================================================= */}
+        {/* ZONA 3 (DERECHA): INFORMACIÓN, ESTADÍSTICAS Y COMPRA              */}
+        {/* ================================================================= */}
         <aside
-          aria-label="Estadísticas, compatibilidad y compra"
+          aria-label="Información, estadísticas y compra del elemento seleccionado"
           data-testid="meca-market-zone-stats"
           className={`${
             mobileTab === 'STATS' ? 'flex' : 'hidden'
-          } lg:flex flex-col lg:col-span-4 min-h-0 bg-[#020d13]/95`}
+          } lg:flex flex-col min-h-0 bg-[#020d12]/95`}
         >
-          {/* Zona desplazable de detalles, compatibilidad y comparación */}
-          <div className="flex-1 min-h-0 overflow-y-auto touch-scroll-y scifi-scroll p-3.5 sm:p-4 space-y-3.5">
-            {/* Cabecera de la pieza seleccionada */}
-            <div className="space-y-1.5 pb-3 border-b border-teal-500/25">
+          {/* Zona scrollable de detalles, compatibilidad y comparativa */}
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
+            {/* Cabecera limpia de la pieza seleccionada */}
+            <div className="space-y-1.5 border-b border-teal-500/20 pb-2.5">
               <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
                   <MecaCategoryIcon
                     category={getEntryCategoryIconKey(selectedEntry)}
-                    size={26}
+                    size={20}
                   />
-                  <h3 className="text-base font-extrabold text-white leading-tight">
+                  <h3 className="text-sm font-extrabold text-white leading-tight truncate">
                     {selectedEntry.data.name}
                   </h3>
                 </div>
-                <div className="flex flex-col items-end gap-0.5 shrink-0">
-                  <span
-                    className={`text-xs font-extrabold ${
-                      RARITY_TEXT_COLOR[selectedEntry.data.rarity]
-                    }`}
-                  >
-                    {RARITY_LABELS[selectedEntry.data.rarity]}
-                  </span>
-                  <MecaRarityStars rarity={selectedEntry.data.rarity} size={11} />
-                </div>
+                <span className="inline-flex items-center gap-1 shrink-0 pt-0.5">
+                  <MecaRarityStars rarity={selectedEntry.data.rarity} size={10} />
+                </span>
               </div>
 
-              <div className="text-xs text-teal-200/95 flex items-center gap-1.5 flex-wrap pl-0.5">
-                <span className="font-semibold">
-                  {selectedEntry.kind === 'chassis'
-                    ? 'Chasis modular'
-                    : `Ranura ${SLOT_LABELS[selectedEntry.data.slotType]}`}
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-teal-100/90">
+                <span className={`font-bold ${RARITY_TEXT_COLOR[selectedEntry.data.rarity]}`}>
+                  {RARITY_LABELS[selectedEntry.data.rarity]}
                 </span>
                 <span aria-hidden="true" className="text-teal-500">·</span>
-                <span>Afinidad {AFFINITY_LABELS[selectedEntry.data.affinity]}</span>
+                <span>
+                  {selectedEntry.kind === 'chassis'
+                    ? `Chasis (${selectedEntry.data.slots.length} ranuras)`
+                    : SLOT_LABELS[selectedEntry.data.slotType]}
+                </span>
+                <span aria-hidden="true" className="text-teal-500">·</span>
+                <span>{AFFINITY_LABELS[selectedEntry.data.affinity]}</span>
+                <span aria-hidden="true" className="text-teal-500">·</span>
+                <span className="font-mono tabular-nums font-bold text-cyan-200">
+                  {selectedEntry.kind === 'chassis'
+                    ? `${selectedEntry.data.energyCapacity} EN máx.`
+                    : `${selectedEntry.data.energyCost} EN`}
+                </span>
                 {selectedEntry.kind === 'component' &&
-                  selectedEntry.data.allowedInUniversalSlot && (
+                  selectedEntry.data.allowedInUniversalSlot &&
+                  selectedEntry.data.slotType !== 'UNIVERSAL' && (
                     <>
                       <span aria-hidden="true" className="text-teal-500">·</span>
                       <span className="text-amber-200 font-semibold">
-                        Apto en Universal
+                        Universal
                       </span>
                     </>
                   )}
               </div>
 
-              <p className="text-xs text-slate-200 leading-relaxed pt-0.5">
+              <p className="text-xs text-slate-200 leading-relaxed">
                 {selectedEntry.data.description}
               </p>
             </div>
 
-            {/* Bloque de compatibilidad y barra energética segmentada */}
+            {/* Compatibilidad y energía proyectada */}
             <div
               data-testid="meca-market-compatibility"
-              className={`rounded-xl border p-3.5 space-y-2.5 ${
+              className={`rounded-lg border p-2.5 space-y-2 ${
                 !simulation.isValidProjection
-                  ? 'border-rose-400/60 bg-rose-950/40'
+                  ? 'border-rose-400/60 bg-rose-950/35'
                   : simulation.usesShowcaseChassis ||
                     simulation.droppedComponentsOnChassisSwap.length > 0
-                  ? 'border-amber-400/55 bg-amber-950/35'
+                  ? 'border-amber-400/50 bg-amber-950/30'
                   : 'border-teal-400/35 bg-[#041820]/90'
               }`}
             >
-              <div className="flex items-start gap-2.5">
+              <div className="flex items-start gap-2">
                 <MecaHudIcon
                   src={
                     !simulation.isValidProjection
@@ -1431,29 +1434,28 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                       ? MECA_MARKET_UI_ASSETS.stats.target
                       : MECA_MARKET_UI_ASSETS.stats.defense
                   }
-                  size={24}
+                  size={20}
                   className="mt-0.5"
                 />
-                <div className="min-w-0 flex-1 space-y-1">
+                <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="text-xs font-extrabold text-white leading-snug">
                     {simulation.statusHeadline}
                   </div>
-                  <p className="text-xs text-slate-200 leading-relaxed">
+                  <p className="text-[11px] text-slate-200 leading-relaxed">
                     {simulation.statusDetail}
                   </p>
                 </div>
               </div>
 
-              {/* Indicador de energía proyectada vs capacidad con barra segmentada PNG */}
               {simulation.projectedEnergyCapacity > 0 && (
-                <div className="space-y-1.5 pt-2 border-t border-white/15">
-                  <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums">
-                    <span className="inline-flex items-center gap-1.5 font-sans font-semibold text-teal-100">
+                <div className="space-y-1 pt-1.5 border-t border-white/15">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                    <span className="inline-flex items-center gap-1 font-sans font-semibold text-teal-100">
                       <MecaHudIcon
                         src={MECA_MARKET_UI_ASSETS.stats.reactor}
-                        size={16}
+                        size={14}
                       />
-                      <span>Energía proyectada</span>
+                      <span>Energía</span>
                     </span>
                     <span
                       className={`font-extrabold ${
@@ -1464,9 +1466,9 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                           : 'text-cyan-200'
                       }`}
                     >
-                      {simulation.projectedEnergyUsed} / {simulation.projectedEnergyCapacity} EN
+                      {simulation.projectedEnergyUsed}/{simulation.projectedEnergyCapacity} EN
                       {simulation.energyOverflowAmount > 0
-                        ? ` (+${simulation.energyOverflowAmount} exceso)`
+                        ? ` (+${simulation.energyOverflowAmount})`
                         : ` (${energyRatioPct}%)`}
                     </span>
                   </div>
@@ -1474,16 +1476,15 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                   <MecaSegmentedBar
                     percent={simulation.energyOverflowAmount > 0 ? 100 : energyRatioPct}
                     tone={energyBarTone}
-                    height="md"
+                    height="sm"
                     label="Uso de energía proyectada"
                   />
                 </div>
               )}
 
-              {/* Listado explícito de errores de validación */}
               {simulation.validationIssues.length > 0 && (
                 <ul
-                  className="space-y-1 pt-2 border-t border-rose-400/30 text-xs text-rose-100 list-disc pl-4 leading-relaxed"
+                  className="space-y-1 pt-1.5 border-t border-rose-400/30 text-[11px] text-rose-100 list-disc pl-4 leading-snug"
                   data-testid="meca-market-validation-issues"
                 >
                   {simulation.validationIssues.map((issue, idx) => (
@@ -1493,56 +1494,55 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
               )}
             </div>
 
-            {/* Bloque de comparación de estadísticas reales resueltas */}
-            <div className="space-y-3" data-testid="meca-market-stats-comparison">
+            {/* Comparativa real de estadísticas */}
+            <div className="space-y-2" data-testid="meca-market-stats-comparison">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.telemetry} size={18} />
-                  <h4 className="text-sm font-extrabold text-white">
-                    Comparativa de estadísticas
+                <div className="flex items-center gap-1.5">
+                  <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.telemetry} size={16} />
+                  <h4 className="text-xs font-extrabold text-white uppercase tracking-wide">
+                    Estadísticas
                   </h4>
                 </div>
-                <span className="text-[11px] font-mono text-teal-200/90 shrink-0">
+                <span className="text-[10.5px] font-mono text-teal-200/85 shrink-0">
                   Actual → Proyectado
                 </span>
               </div>
 
-              {/* Divulgación obligatoria cuando se compara desde Modo Clásico con chasis de muestra */}
               {simulation.comparisonIncludesShowcaseChassis &&
                 simulation.showcaseChassis && (
                   <div
                     data-testid="meca-showcase-comparison-disclosure"
-                    className="rounded-xl border border-amber-400/50 bg-amber-950/40 p-3 space-y-2.5 text-xs text-amber-50"
+                    className="rounded-lg border border-amber-400/45 bg-amber-950/35 p-2.5 space-y-2 text-[11px] text-amber-50"
                   >
-                    <p className="leading-relaxed">
-                      <strong>Nota de comparación:</strong> el salto desde Modo Clásico incluye tanto el chasis de muestra (
-                      <strong>{simulation.showcaseChassis.name}</strong>) como{' '}
-                      <strong>{selectedEntry.data.name}</strong>. Puedes alternar la base:
+                    <p className="leading-snug">
+                      Comparativa desde Modo Clásico usando{' '}
+                      <strong>{simulation.showcaseChassis.name}</strong> +{' '}
+                      <strong>{selectedEntry.data.name}</strong>.
                     </p>
                     <div className="flex gap-1.5">
                       <button
                         type="button"
                         data-testid="meca-compare-base-classic"
                         onClick={() => setShowcaseCompareMode('FROM_CLASSIC')}
-                        className={`flex-1 min-h-[34px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
+                        className={`flex-1 min-h-[30px] px-2 py-1 rounded-md text-[10.5px] font-bold transition-colors ${
                           showcaseCompareMode === 'FROM_CLASSIC'
                             ? 'bg-amber-400/30 border border-amber-300 text-white'
                             : 'bg-[#031015] border border-amber-500/30 text-amber-100/85 hover:text-white'
                         }`}
                       >
-                        Clásico → Chasis + Pieza
+                        Desde Clásico
                       </button>
                       <button
                         type="button"
                         data-testid="meca-compare-base-marginal"
                         onClick={() => setShowcaseCompareMode('MARGINAL_ON_SHOWCASE')}
-                        className={`flex-1 min-h-[34px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
+                        className={`flex-1 min-h-[30px] px-2 py-1 rounded-md text-[10.5px] font-bold transition-colors ${
                           showcaseCompareMode === 'MARGINAL_ON_SHOWCASE'
                             ? 'bg-cyan-500/30 border border-cyan-300 text-white'
                             : 'bg-[#031015] border border-amber-500/30 text-amber-100/85 hover:text-white'
                         }`}
                       >
-                        Solo efecto de la pieza
+                        Solo la pieza
                       </button>
                     </div>
                   </div>
@@ -1551,41 +1551,38 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
               {!simulation.isValidProjection || !simulation.projectedProfile ? (
                 <div
                   data-testid="meca-stats-invalid-notice"
-                  className="rounded-xl border border-rose-400/45 bg-[#16080d]/90 p-3.5 space-y-2 text-xs text-rose-50"
+                  className="rounded-lg border border-rose-400/45 bg-[#16080d]/90 p-3 space-y-1.5 text-[11px] text-rose-50"
                 >
-                  <div className="flex items-center gap-2 font-extrabold text-rose-200">
-                    <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.alert} size={18} />
-                    <span>Comparativa bloqueada por configuración inválida</span>
+                  <div className="flex items-center gap-1.5 font-extrabold text-rose-200">
+                    <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.alert} size={16} />
+                    <span>Comparativa bloqueada por incompatibilidad</span>
                   </div>
                   <p className="text-rose-100/90 leading-relaxed">
-                    No se muestran deltas de combate simulados porque esta pieza no forma una configuración MECA válida sobre tu tanque equipado actual.
+                    Esta pieza no forma una configuración válida sobre tu tanque equipado actual.
                   </p>
                   {selectedEntry.kind === 'component' && (
-                    <div className="pt-2 border-t border-rose-400/25 font-mono tabular-nums text-[11px] text-slate-100 space-y-1">
-                      <div>Ranura requerida: {SLOT_LABELS[selectedEntry.data.slotType]}</div>
-                      <div>Consumo energético: {selectedEntry.data.energyCost} EN</div>
-                      <div>Máximo por chasis: {selectedEntry.data.maxPerChassis}</div>
+                    <div className="pt-1.5 border-t border-rose-400/25 font-mono tabular-nums text-[10.5px] text-slate-100 space-y-0.5">
+                      <div>Ranura: {SLOT_LABELS[selectedEntry.data.slotType]}</div>
+                      <div>Consumo: {selectedEntry.data.energyCost} EN · Máx./chasis: {selectedEntry.data.maxPerChassis}</div>
                     </div>
                   )}
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {/* Armamento: Daño por activación, Cadencia, Calor por activación (directo o desglose) */}
+                <div className="space-y-2.5">
                   {activeComparisonWeapons && (
-                    <div className="rounded-xl border border-teal-500/30 bg-[#04161d]/95 p-3">
+                    <div className="rounded-lg border border-teal-500/30 bg-[#04161d]/95 p-2.5">
                       {renderWeaponComparisonSection(activeComparisonWeapons)}
                     </div>
                   )}
 
-                  {/* Estadísticas escalares resueltas */}
-                  <div className="rounded-xl border border-teal-500/30 bg-[#04161d]/95 p-3">
-                    <div className="flex items-center gap-2 mb-1.5">
+                  <div className="rounded-lg border border-teal-500/30 bg-[#04161d]/95 p-2.5">
+                    <div className="flex items-center gap-1.5 mb-1">
                       <MecaHudIcon
                         src={MECA_MARKET_UI_ASSETS.stats.armorRing}
-                        size={18}
+                        size={16}
                       />
                       <span className="text-xs font-bold text-teal-50">
-                        Combate, movilidad y supervivencia
+                        Combate y movilidad
                       </span>
                     </div>
                     <div>
@@ -1593,12 +1590,11 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Subsistemas activos */}
-                  <div className="rounded-xl border border-teal-500/30 bg-[#04161d]/95 p-3 space-y-2">
-                    <div className="flex items-center gap-2">
-                      <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.radar} size={18} />
+                  <div className="rounded-lg border border-teal-500/30 bg-[#04161d]/95 p-2.5 space-y-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <MecaHudIcon src={MECA_MARKET_UI_ASSETS.stats.radar} size={16} />
                       <span className="text-xs font-bold text-teal-50">
-                        Subsistemas activos
+                        Subsistemas
                       </span>
                     </div>
                     {renderSubsystemsSection(activeComparisonSubsystems)}
@@ -1608,32 +1604,31 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
             </div>
           </div>
 
-          {/* Pie fijo del panel derecho: Saldo, coste y compra con confirmación explícita */}
-          <div className="shrink-0 border-t border-teal-500/35 bg-[#031319] p-3.5 space-y-3">
-            {/* Resumen económico legible */}
-            <div className="grid grid-cols-3 gap-2 text-center font-mono tabular-nums">
-              <div className="rounded-lg border border-teal-500/25 bg-[#020c10] px-2 py-2">
-                <div className="text-[11px] font-sans font-semibold text-teal-200/85">
+          {/* Pie fijo de compra con confirmación explícita */}
+          <div className="shrink-0 border-t border-teal-500/35 bg-[#031319] p-3 space-y-2.5">
+            <div className="grid grid-cols-3 gap-1.5 text-center font-mono tabular-nums">
+              <div className="rounded-md border border-teal-500/25 bg-[#020c10] px-1.5 py-1.5">
+                <div className="text-[10px] font-sans font-semibold text-teal-200/80">
                   Coste
                 </div>
-                <div className="text-sm font-extrabold text-amber-200">
+                <div className="text-xs font-extrabold text-amber-200">
                   {price.toLocaleString('es-ES')}
                 </div>
               </div>
-              <div className="rounded-lg border border-teal-500/25 bg-[#020c10] px-2 py-2">
-                <div className="text-[11px] font-sans font-semibold text-teal-200/85">
+              <div className="rounded-md border border-teal-500/25 bg-[#020c10] px-1.5 py-1.5">
+                <div className="text-[10px] font-sans font-semibold text-teal-200/80">
                   Saldo
                 </div>
-                <div className="text-sm font-extrabold text-white">
+                <div className="text-xs font-extrabold text-white">
                   {estelasBalance.toLocaleString('es-ES')}
                 </div>
               </div>
-              <div className="rounded-lg border border-teal-500/25 bg-[#020c10] px-2 py-2">
-                <div className="text-[11px] font-sans font-semibold text-teal-200/85">
+              <div className="rounded-md border border-teal-500/25 bg-[#020c10] px-1.5 py-1.5">
+                <div className="text-[10px] font-sans font-semibold text-teal-200/80">
                   Restante
                 </div>
                 <div
-                  className={`text-sm font-extrabold ${
+                  className={`text-xs font-extrabold ${
                     canAfford ? 'text-emerald-300' : 'text-rose-300'
                   }`}
                 >
@@ -1647,7 +1642,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
             {feedback && (
               <div
                 data-testid="meca-market-feedback"
-                className={`rounded-lg border px-3 py-2 text-xs font-semibold leading-snug ${
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold leading-snug ${
                   feedback.tone === 'ok'
                     ? 'border-emerald-400/60 bg-emerald-950/60 text-emerald-50'
                     : 'border-rose-400/60 bg-rose-950/60 text-rose-50'
@@ -1657,37 +1652,36 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
               </div>
             )}
 
-            {/* Panel de confirmación explícita antes de ejecutar la compra */}
             {isConfirmingSelected && !selectedOwned ? (
               <div
                 data-testid="meca-market-confirm-panel"
-                className="rounded-xl border border-amber-400/70 bg-amber-950/45 p-3 space-y-2.5"
+                className="rounded-lg border border-amber-400/70 bg-amber-950/45 p-2.5 space-y-2"
               >
                 <div className="text-xs font-extrabold text-amber-100">
-                  Confirmar adquisición para inventario
+                  Confirmar compra para inventario
                 </div>
-                <p className="text-xs text-amber-50 leading-relaxed">
-                  Vas a gastar{' '}
+                <p className="text-[11px] text-amber-50 leading-snug">
+                  Gastarás{' '}
                   <strong className="font-mono tabular-nums text-amber-200">
                     {price.toLocaleString('es-ES')} Estelas
                   </strong>{' '}
-                  por <strong>{selectedEntry.data.name}</strong>. La pieza se añadirá a tu inventario sin equiparse automáticamente.
+                  por <strong>{selectedEntry.data.name}</strong>. No se equipa automáticamente.
                 </p>
 
                 {!simulation.isCompatibleWithEquippedBuild && (
-                  <div className="flex items-start gap-2 text-xs font-semibold text-rose-100 bg-rose-950/65 border border-rose-400/55 rounded-lg px-2.5 py-2 leading-snug">
+                  <div className="flex items-start gap-1.5 text-[11px] font-semibold text-rose-100 bg-rose-950/65 border border-rose-400/55 rounded-md px-2 py-1.5 leading-snug">
                     <MecaHudIcon
                       src={MECA_MARKET_UI_ASSETS.stats.alert}
-                      size={18}
+                      size={15}
                       className="mt-0.5"
                     />
                     <span>
-                      Esta pieza no es compatible o excede la energía de tu diseño equipado actual. Solo quedará guardada en tu inventario para usarla en el Constructor.
+                      Incompatible o excede energía de tu diseño actual; se guardará en tu inventario.
                     </span>
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-2 gap-1.5">
                   <SciFiButton
                     size="sm"
                     tone="rose"
@@ -1695,7 +1689,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                     data-testid="meca-market-confirm-cancel"
                     onClick={handleCancelConfirmation}
                   >
-                    <MecaHudIcon src={MECA_MARKET_UI_ASSETS.closeMark} size={11} />
+                    <MecaHudIcon src={MECA_MARKET_UI_ASSETS.closeMark} size={10} />
                     <span>Cancelar</span>
                   </SciFiButton>
                   <SciFiButton
@@ -1705,7 +1699,7 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                     data-testid="meca-market-confirm-submit"
                     onClick={() => void handleConfirmPurchase()}
                   >
-                    <span>{isPurchasing ? 'Procesando...' : 'Confirmar compra'}</span>
+                    <span>{isPurchasing ? 'Procesando...' : 'Confirmar'}</span>
                   </SciFiButton>
                 </div>
               </div>
@@ -1721,22 +1715,20 @@ export const MecaMarketPanel: React.FC<MecaMarketPanelProps> = ({
                 {selectedOwned ? (
                   <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
                 ) : (
-                  <GreenBadgeIcon name="STAR" tone="amber" size={16} />
+                  <GreenBadgeIcon name="STAR" tone="amber" size={15} />
                 )}
                 <span>
                   {selectedOwned
                     ? 'Ya en tu inventario'
                     : !canAfford
-                    ? `Estelas insuficientes (faltan ${(price - estelasBalance).toLocaleString(
-                        'es-ES'
-                      )})`
-                    : `Comprar para inventario · ${price.toLocaleString('es-ES')} Estelas`}
+                    ? `Faltan ${(price - estelasBalance).toLocaleString('es-ES')} Estelas`
+                    : `Comprar · ${price.toLocaleString('es-ES')} Estelas`}
                 </span>
               </SciFiButton>
             )}
 
-            <p className="text-[11px] text-slate-300 text-center leading-snug">
-              Comprar solo añade la pieza a tu inventario. Equipa y guarda diseños en el Constructor MECA.
+            <p className="text-[10.5px] text-slate-300 text-center leading-snug">
+              Solo añade la pieza al inventario. Equipa diseños en el Constructor MECA.
             </p>
           </div>
         </aside>

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Coins,
   Heart,
   Lock,
   Plus,
@@ -200,6 +201,13 @@ export const GladiatorProfilePanel: React.FC<GladiatorProfilePanelProps> = ({
             />
             <span className="px-2.5 py-0.5 rounded-md bg-amber-950/90 border border-amber-400/50 text-[11px] font-mono-tabular font-extrabold text-amber-200">
               NIVEL {gladiator.level} / {MEDIEVAL_GLADIATOR_MAX_LEVEL}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-yellow-950/80 border border-yellow-400/55 text-[11px] font-mono-tabular font-extrabold text-yellow-200"
+              data-testid="gladiator-gold-balance"
+            >
+              <Coins className="w-3.5 h-3.5 text-yellow-300 shrink-0" />
+              {(accountSnapshot.progress?.resources?.goldCoins ?? 0).toLocaleString('es-ES')} Oro
             </span>
           </div>
 

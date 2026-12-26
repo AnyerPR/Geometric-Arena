@@ -560,6 +560,56 @@ export class MedievalMatchEngine {
     return true;
   }
 
+  /**
+   * Aplica una configuración de equipamiento y habilidades validada por el servidor
+   * durante el lobby de preparación 1v1 (antes de iniciar el combate).
+   */
+  public applyValidatedPrepLoadout(
+    sessionId: string,
+    validated: {
+      readonly weaponId: MedievalWeaponId;
+      readonly weaponLevel: number;
+      readonly colorId: GladiatorColorId;
+      readonly enableHeavyAttack: boolean;
+      readonly enableSpecialSkill: boolean;
+    }
+  ): boolean {
+    if (this.phase !== 'PREPARING' && this.phase !== 'MATCHMAKING') {
+      return false;
+    }
+    const g = this.gladiators.get(sessionId);
+    if (!g) return false;
+
+    const safeLevel = Math.max(1, Math.min(25, Math.floor(validated.weaponLevel)));
+    const canHeavy = safeLevel >= MEDIEVAL_HEAVY_ATTACK_UNLOCK_LEVEL;
+    const canSpecial = safeLevel >= MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL;
+
+    g.weaponId = validated.weaponId;
+    g.weaponLevel = safeLevel;
+    g.colorId = validated.colorId;
+    g.unlockedHeavyAttack = canHeavy && validated.enableHeavyAttack;
+    g.unlockedSpecialSkill = canSpecial && validated.enableSpecialSkill;
+    g.derived = computeGladiatorDerivedStats(
+      g.attributes,
+      g.weaponId,
+      g.weaponLevel
+    );
+    g.maxHp = g.derived.maxHp;
+    g.hp = g.derived.maxHp;
+    g.attackPhase = 'IDLE';
+    g.attackPhaseRemainingMs = 0;
+    g.attackCooldownRemainingMs = 0;
+    g.specialCooldownRemainingMs = 0;
+    g.bowCharging = false;
+    g.bowChargeMs = 0;
+    g.bowChargeTier = 'QUICK';
+    g.pendingShotChargeMs = 0;
+    g.pendingShotChargeTier = 'QUICK';
+    g.comboStep = 0;
+    g.comboWindowRemainingMs = 0;
+    return true;
+  }
+
   public removeParticipant(sessionId: string): void {
     this.gladiators.delete(sessionId);
     this.inputs.delete(sessionId);
@@ -643,6 +693,9 @@ export class MedievalMatchEngine {
     sessionId: string,
     input: MedievalClientInputMessage
   ): boolean {
+    if (this.phase === 'MATCHMAKING' || this.phase === 'PREPARING') {
+      return false;
+    }
     const g = this.gladiators.get(sessionId);
     const track = this.inputs.get(sessionId);
     if (!g || !track) return false;
@@ -916,7 +969,11 @@ export class MedievalMatchEngine {
     if (dtMs <= 0) return;
     this.elapsedMs += dtMs;
 
-    if (this.phase === 'MATCHMAKING' || this.phase === 'FINISHED') {
+    if (
+      this.phase === 'MATCHMAKING' ||
+      this.phase === 'PREPARING' ||
+      this.phase === 'FINISHED'
+    ) {
       return;
     }
 

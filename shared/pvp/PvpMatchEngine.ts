@@ -409,6 +409,46 @@ export class PvpMatchEngine {
     this.inputs.delete(sessionId);
   }
 
+  /**
+   * Aplica de forma autoritativa el snapshot definitivo validado por el servidor
+   * al cerrarse el lobby de preparación de 15 s (antes de iniciar el combate).
+   */
+  public applyValidatedPrepLoadout(
+    sessionId: string,
+    options: {
+      readonly tankId: PvpTankId;
+      readonly skinId: string;
+      readonly trailId: string;
+      readonly unlockedSkinIds: readonly string[];
+      readonly unlockedLaserTrailIds: readonly string[];
+    }
+  ): boolean {
+    const ship = this.ships.get(sessionId);
+    if (!ship) return false;
+    const cosmeticLoadout = resolveValidatedLoadoutBonuses({
+      skinId: options.skinId,
+      trailId: options.trailId,
+      unlockedSkinIds: options.unlockedSkinIds,
+      unlockedLaserTrailIds: options.unlockedLaserTrailIds,
+    });
+    const safeTankId: PvpTankId =
+      options.tankId === 'STANDARD' ? 'STANDARD' : 'STANDARD';
+    ship.activeTankId = safeTankId;
+    ship.pendingTankId = safeTankId;
+    ship.ownedTanks = new Set<PvpTankId>([safeTankId]);
+    ship.cosmeticLoadout = cosmeticLoadout;
+    ship.derived = this.applyCosmeticLoadoutToDerived(
+      computePvpShipDerivedStats(safeTankId, INITIAL_PVP_UPGRADE_TIERS),
+      cosmeticLoadout
+    );
+    ship.maxHp = ship.derived.maxHp;
+    ship.hp = ship.derived.maxHp;
+    ship.maxShield = ship.derived.maxShield;
+    ship.shield = ship.derived.maxShield;
+    ship.abilityKind = ship.derived.abilitySpec.kind;
+    return true;
+  }
+
   public startCountdown(skipCountdown = false): void {
     this.ended = false;
     this.roundNumber = 1;
@@ -469,6 +509,9 @@ export class PvpMatchEngine {
     sessionId: string,
     input: PvpClientInputMessage
   ): boolean {
+    if (this.phase === 'PREPARING' || this.phase === 'MATCHMAKING') {
+      return false;
+    }
     const runtime = this.inputs.get(sessionId);
     if (!runtime) return false;
     const incomingSeq = Number.isFinite(input.seq)
@@ -882,7 +925,11 @@ export class PvpMatchEngine {
     const safeDelta = Math.max(0, Math.min(deltaMs, 100));
     if (safeDelta <= 0) return;
 
-    if (this.phase === 'MATCHMAKING' || this.phase === 'FINISHED') {
+    if (
+      this.phase === 'MATCHMAKING' ||
+      this.phase === 'PREPARING' ||
+      this.phase === 'FINISHED'
+    ) {
       return;
     }
 

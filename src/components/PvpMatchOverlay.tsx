@@ -36,12 +36,14 @@ import {
   type PvpCpuDifficulty,
   type PvpMatchMode,
 } from '../../shared/config/PvpCpuConfig';
+import type { SpacePvpPrepUpdateMessage } from '../../shared/lobby/PrepLobbyLoadouts';
 import { getPvpTankEvolutionSpec } from '../game/config/PvpTankVisuals';
 import { useHudLayout } from '../game/systems/HudLayoutStore';
 import type { AccountClientSnapshot } from '../network/AccountClient';
 import type { PvpSessionSnapshot } from '../network/PvpClientService';
 import { PvpCameraSettingsControl } from './PvpCameraSettingsControl';
 import { PvpNetworkDiagnosticsPanel } from './PvpNetworkDiagnosticsPanel';
+import { PvpPrepLobbyOverlay } from './PvpPrepLobbyOverlay';
 import { PvpShopPanel } from './PvpShopPanel';
 import {
   GreenBadgeIcon,
@@ -65,6 +67,8 @@ interface PvpMatchOverlayProps {
   readonly onSwitchCpuDifficulty?: (difficulty: PvpCpuDifficulty) => void;
   readonly onSelectAmmo?: (ammoType: PvpAmmoType) => void;
   readonly onBuyShopItem?: (itemId: PvpShopItemId) => void;
+  readonly onUpdatePrepLoadout?: (patch: SpacePvpPrepUpdateMessage) => void;
+  readonly onSetPrepReady?: (ready: boolean) => void;
   readonly onLeaveToMainMenu: () => void;
   readonly onOpenAccountModal: () => void;
   readonly onOpenHudEditor?: () => void;
@@ -84,6 +88,8 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     onSwitchCpuDifficulty,
     onSelectAmmo,
     onBuyShopItem,
+    onUpdatePrepLoadout,
+    onSetPrepReady,
     onLeaveToMainMenu,
     onOpenAccountModal,
     onOpenHudEditor,
@@ -157,6 +163,24 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     const localTankSpec = PVP_TANK_SPECS[activeTankId] ?? PVP_TANK_SPECS.STANDARD;
     const localTankEvolution = getPvpTankEvolutionSpec(activeTankId, true);
     const localAbilitySpec = getPvpTankAbilitySpec(activeTankId);
+
+    // Fase dedicada de Lobby de Preparación 15s (Hangar Futurista aislado del HUD de combate)
+    if (
+      !isCpuTraining &&
+      pvpSession.connectionState === 'CONNECTED' &&
+      pvpSession.phase === 'PREPARING'
+    ) {
+      return (
+        <PvpPrepLobbyOverlay
+          prepLobby={pvpSession.prepLobby ?? null}
+          prepRemainingMs={pvpSession.prepRemainingMs ?? 0}
+          localSessionId={pvpSession.localSessionId}
+          onUpdateLoadout={(patch) => onUpdatePrepLoadout?.(patch)}
+          onSetReady={(ready) => onSetPrepReady?.(ready)}
+          onLeave={onLeaveToMainMenu}
+        />
+      );
+    }
 
     return (
       <div
@@ -450,10 +474,20 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
                 </h2>
                 <p className="text-xs sm:text-sm text-teal-200/80">
                   Duelo 1 vs 1 a {pvpSession.targetKills} eliminaciones o 2 min
-                  30 s. Incluye Láser/Parry, 4 municiones y tienda táctica de 7
-                  s tras cada baja.
+                  30 s. Incluye Hangar de preparación (15 s), Láser/Parry, 4
+                  municiones y tienda táctica de 7 s tras cada baja.
                 </p>
               </div>
+
+              {pvpSession.prepLobby?.status === 'CANCELLED_OPPONENT_LEFT' &&
+                pvpSession.prepLobby.notice && (
+                  <div
+                    className="rounded-lg border border-amber-400/50 bg-amber-950/45 px-3 py-2 text-xs text-amber-100 text-left"
+                    data-testid="pvp-prep-cancelled-notice"
+                  >
+                    {pvpSession.prepLobby.notice}
+                  </div>
+                )}
 
               <div className="grid grid-cols-3 gap-2 text-left rounded-xl border border-teal-500/25 bg-[#031015]/85 p-3">
                 <div className="space-y-0.5">

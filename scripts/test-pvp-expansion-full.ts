@@ -1186,9 +1186,25 @@ async function testRealOnlinePvpTwoClientsAndRewards(): Promise<void> {
     });
     roomA.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
     roomB.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
+    roomA.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+    roomB.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+
+    // Completar lobby de preparación de 15 s con ambos jugadores LISTOS
+    const engine1 = serverRoom.getEngineForServerTest();
+    await waitForCondition(
+      () => engine1.phase === 'PREPARING',
+      4000,
+      'fase PREPARING en partida 1'
+    );
+    roomA.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    roomB.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    await waitForCondition(
+      () => engine1.phase === 'COUNTDOWN',
+      4000,
+      'transición a COUNTDOWN tras PREP_READY'
+    );
 
     // Avanzar cuenta atrás en el servidor para entrar en IN_GAME
-    const engine1 = serverRoom.getEngineForServerTest();
     engine1.countdownRemainingMs = 10;
     serverRoom.stepSimulation(PVP_FIXED_TICK_MS);
     await waitForCondition(
@@ -1328,9 +1344,23 @@ async function testRealOnlinePvpTwoClientsAndRewards(): Promise<void> {
     room2A.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
     room2B.onMessage(PVP_SERVER_MESSAGES.COMBAT_EVENT, () => {});
     room2B.onMessage(PVP_SERVER_MESSAGES.MATCH_RESULT, () => {});
+    room2A.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
+    room2B.onMessage(PVP_SERVER_MESSAGES.PREP_LOBBY_STATE, () => {});
 
     const serverRoom2 = PvpArenaRoom.getActiveRoomById(room2A.roomId)!;
     const engine2 = serverRoom2.getEngineForServerTest();
+    await waitForCondition(
+      () => engine2.phase === 'PREPARING',
+      4000,
+      'fase PREPARING en partida 2'
+    );
+    room2A.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    room2B.send(PVP_CLIENT_MESSAGES.PREP_READY, { ready: true });
+    await waitForCondition(
+      () => engine2.phase === 'COUNTDOWN',
+      4000,
+      'transición a COUNTDOWN en partida 2'
+    );
     engine2.countdownRemainingMs = 10;
     serverRoom2.stepSimulation(PVP_FIXED_TICK_MS);
     engine2.ships.get(room2A.sessionId)!.kills = 3;

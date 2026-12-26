@@ -11,6 +11,7 @@ export const MEDIEVAL_ROOM_NAME = 'medieval_arena_pvp' as const;
 export const MEDIEVAL_MAX_PLAYERS = 2;
 export const MEDIEVAL_TARGET_KILLS = 5; // 5 rondas para victoria en duelos con celebración entre rondas
 export const MEDIEVAL_MATCH_DURATION_MS = 210_000; // 03:30 min
+export const MEDIEVAL_PREP_LOBBY_DURATION_MS = 15_000; // 15 s de lobby de preparación 1v1
 export const MEDIEVAL_PREMATCH_COUNTDOWN_MS = 3_000;
 export const MEDIEVAL_ROUND_CELEBRATION_MS = 1_650; // ~1.65s de celebración/KO entre rondas
 export const MEDIEVAL_ROUND_COUNTDOWN_MS = 2_400; // Cuenta regresiva previa a cada nueva ronda
@@ -229,7 +230,9 @@ export const MEDIEVAL_SPECIAL_SKILL_UNLOCK_LEVEL = 12;
 export const MEDIEVAL_EFFICIENCY_MASTERY_LEVEL = 18;
 export const MEDIEVAL_SUPREME_MASTERY_LEVEL = 25;
 
-export const MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_ESTELAS = 10;
+export const MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_GOLD = 10;
+export const MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_ESTELAS =
+  MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_GOLD;
 
 export interface WeaponLevelMilestone {
   readonly level: number;
@@ -266,20 +269,20 @@ export const MEDIEVAL_WEAPON_MILESTONES: readonly WeaponLevelMilestone[] = [
 ];
 
 /**
- * Fórmula centralizada del coste en Estelas para subir un arma del nivel `currentLevel`
+ * Fórmula centralizada del coste en Monedas de Oro para subir un arma del nivel `currentLevel`
  * al nivel `currentLevel + 1`.
  *
  * Para el arma básica (`costMultiplier = 1.0`):
- *  - Nv. 1 -> 2: 10 Estelas  (incremento base 10)
- *  - Nv. 2 -> 3: 30 Estelas  (+20)
- *  - Nv. 3 -> 4: 70 Estelas  (+40)
- *  - Nv. 4 -> 5: 150 Estelas (+80)
+ *  - Nv. 1 -> 2: 10 Monedas de Oro  (incremento base 10)
+ *  - Nv. 2 -> 3: 30 Monedas de Oro  (+20)
+ *  - Nv. 3 -> 4: 70 Monedas de Oro  (+40)
+ *  - Nv. 4 -> 5: 150 Monedas de Oro (+80)
  *  - Nv. L -> L+1: 10 * (2^L - 1)
  *
  * Para otras armas se aplica un multiplicador individual suave (1.00–1.35)
  * para evitar progresiones desproporcionadas.
  */
-export function calculateWeaponUpgradeCostEstelas(
+export function calculateWeaponUpgradeCostGold(
   weaponId: MedievalWeaponId,
   currentLevel: number
 ): number {
@@ -287,13 +290,16 @@ export function calculateWeaponUpgradeCostEstelas(
   if (safeLevel >= MEDIEVAL_WEAPON_MAX_LEVEL) return 0;
   const spec = getMedievalWeaponSpec(weaponId);
   const baseSequenceCost =
-    MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_ESTELAS * (Math.pow(2, safeLevel) - 1);
+    MEDIEVAL_WEAPON_BASE_UPGRADE_STEP_GOLD * (Math.pow(2, safeLevel) - 1);
   return Math.round(baseSequenceCost * spec.upgradeCostMultiplier);
 }
 
+/** Alias de compatibilidad hacia `calculateWeaponUpgradeCostGold`. */
+export const calculateWeaponUpgradeCostEstelas = calculateWeaponUpgradeCostGold;
+
 /**
  * Experiencia de arma necesaria para habilitar la mejora de `currentLevel` -> `currentLevel + 1`.
- * La mejora nunca es automática: la XP se acumula y se conserva hasta pagar Estelas.
+ * La mejora nunca es automática: la XP se acumula y se conserva hasta pagar Monedas de Oro.
  */
 export function calculateWeaponXpForNextLevel(currentLevel: number): number {
   const safeLevel = Math.max(1, Math.floor(currentLevel));
@@ -590,6 +596,7 @@ export interface MedievalWeaponSpec {
   readonly subtitle: string;
   readonly description: string;
   readonly traitLabel: string;
+  readonly priceGold: number;
   readonly priceEstelas: number;
   readonly upgradeCostMultiplier: number;
   readonly isStarterFree: boolean;
@@ -632,6 +639,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Lanza equilibrada de alcance medio-largo y estocada precisa. Competitiva en manos expertas para mantener distancia.',
     traitLabel: 'Estocada precisa · Control de distancia',
+    priceGold: 0,
     priceEstelas: 0,
     upgradeCostMultiplier: 1.0,
     isStarterFree: true,
@@ -739,6 +747,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Tajo horizontal amplio con recuperación ágil. Menor alcance que la lanza, pero excelente para duelos cerrados.',
     traitLabel: 'Tajo amplio 104° · Equilibrio total',
+    priceGold: 650,
     priceEstelas: 650,
     upgradeCostMultiplier: 1.05,
     isStarterFree: false,
@@ -846,6 +855,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Cadencia veloz y movilidad superior para acosar de cerca. Exige entrar en corto alcance y sacrifica daño por golpe.',
     traitLabel: '+7% movilidad · Velocidad y recuperación',
+    priceGold: 850,
     priceEstelas: 850,
     upgradeCostMultiplier: 1.1,
     isStarterFree: false,
@@ -953,6 +963,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Golpe contundente que castiga severamente la guardia enemiga. Su preparación y recuperación dejan ventanas de contraataque.',
     traitLabel: 'Alto daño · Rompe-defensas',
+    priceGold: 1250,
     priceEstelas: 1250,
     upgradeCostMultiplier: 1.15,
     isStarterFree: false,
@@ -1060,6 +1071,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Impacto demoledor con fuerte empuje, gran presión sobre escudos y breve aturdimiento de movimiento al conectar.',
     traitLabel: 'Empuje máximo · Presión sobre escudos',
+    priceGold: 1650,
     priceEstelas: 1650,
     upgradeCostMultiplier: 1.2,
     isStarterFree: false,
@@ -1167,6 +1179,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Hoja monumental de enorme arco y daño por golpe. Su peso reduce la velocidad de desplazamiento y exige precisión en el tiempo.',
     traitLabel: 'Barrido 122° · Potencia máxima',
+    priceGold: 2200,
     priceEstelas: 2200,
     upgradeCostMultiplier: 1.28,
     isStarterFree: false,
@@ -1274,6 +1287,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'El mayor alcance cuerpo a cuerpo de la arena. Controla el espacio desde lejos, pero sufre recuperación pesada si el rival acorta distancia.',
     traitLabel: 'Alcance máximo 122 px · Control del espacio',
+    priceGold: 2600,
     priceEstelas: 2600,
     upgradeCostMultiplier: 1.35,
     isStarterFree: false,
@@ -1381,6 +1395,7 @@ export const MEDIEVAL_WEAPONS_CATALOG: readonly MedievalWeaponSpec[] = [
     description:
       'Arma táctica a distancia con tensión progresiva (carga rápida, media y completa). Letal a media y larga distancia, pero vulnerable al acoso cuerpo a cuerpo.',
     traitLabel: 'Carga progresiva · Perforante Nv.5 · Salva x3 Nv.12',
+    priceGold: 1450,
     priceEstelas: 1450,
     upgradeCostMultiplier: 1.18,
     isStarterFree: false,
@@ -2108,40 +2123,46 @@ export const MEDIEVAL_SPAWN_POINTS: readonly [
 
 export type MedievalMatchOutcome = 'WIN' | 'LOSS' | 'DRAW';
 
-export const MEDIEVAL_VICTORY_BASE_ESTELAS = 20;
+export const MEDIEVAL_VICTORY_BASE_GOLD = 20;
+export const MEDIEVAL_VICTORY_BASE_ESTELAS = MEDIEVAL_VICTORY_BASE_GOLD;
 
 /**
- * Fórmula oficial de Estelas por victoria en Arena Medieval:
+ * Fórmula oficial de Monedas de Oro por victoria en Arena Medieval:
  *  `20 + floor((nivelDelGladiadorAlInicio - 1) / 3)`
- *  - Niveles 1, 2, 3 -> 20 Estelas
- *  - Niveles 4, 5, 6 -> 21 Estelas
- *  - Niveles 7, 8, 9 -> 22 Estelas
- *  - Niveles 10, 11, 12 -> 23 Estelas ...
+ *  - Niveles 1, 2, 3 -> 20 Monedas de Oro
+ *  - Niveles 4, 5, 6 -> 21 Monedas de Oro
+ *  - Niveles 7, 8, 9 -> 22 Monedas de Oro
+ *  - Niveles 10, 11, 12 -> 23 Monedas de Oro ...
  *
- * Jugadores derrotados o empates NO reciben recompensa de victoria en Estelas (0).
+ * Jugadores derrotados o empates NO reciben recompensa de victoria en Monedas de Oro (0).
  */
-export function calculateMedievalVictoryEstelas(
+export function calculateMedievalVictoryGold(
   gladiatorLevelAtMatchStart: number
 ): number {
   const safeLevel = Math.max(
     1,
     Math.min(MEDIEVAL_GLADIATOR_MAX_LEVEL, Math.floor(gladiatorLevelAtMatchStart))
   );
-  return MEDIEVAL_VICTORY_BASE_ESTELAS + Math.floor((safeLevel - 1) / 3);
+  return MEDIEVAL_VICTORY_BASE_GOLD + Math.floor((safeLevel - 1) / 3);
 }
 
-export function calculateMedievalMatchEstelasReward(
+export function calculateMedievalMatchGoldReward(
   outcome: MedievalMatchOutcome,
   gladiatorLevelAtMatchStart: number
 ): number {
   if (outcome !== 'WIN') return 0;
-  return calculateMedievalVictoryEstelas(gladiatorLevelAtMatchStart);
+  return calculateMedievalVictoryGold(gladiatorLevelAtMatchStart);
 }
+
+/** Alias de compatibilidad hacia las funciones de Monedas de Oro de Arena Medieval. */
+export const calculateMedievalVictoryEstelas = calculateMedievalVictoryGold;
+export const calculateMedievalMatchEstelasReward = calculateMedievalMatchGoldReward;
 
 export const MEDIEVAL_MATCH_REWARDS: Readonly<
   Record<
     MedievalMatchOutcome,
     {
+      readonly goldCoins: number;
       readonly estelas: number;
       readonly baseXp: number;
       readonly xpPerKill: number;
@@ -2149,9 +2170,9 @@ export const MEDIEVAL_MATCH_REWARDS: Readonly<
     }
   >
 > = {
-  WIN: { estelas: MEDIEVAL_VICTORY_BASE_ESTELAS, baseXp: 95, xpPerKill: 14, weaponBaseXp: 42 },
-  LOSS: { estelas: 0, baseXp: 55, xpPerKill: 12, weaponBaseXp: 18 },
-  DRAW: { estelas: 0, baseXp: 65, xpPerKill: 12, weaponBaseXp: 26 },
+  WIN: { goldCoins: MEDIEVAL_VICTORY_BASE_GOLD, estelas: 0, baseXp: 95, xpPerKill: 14, weaponBaseXp: 42 },
+  LOSS: { goldCoins: 0, estelas: 0, baseXp: 55, xpPerKill: 12, weaponBaseXp: 18 },
+  DRAW: { goldCoins: 0, estelas: 0, baseXp: 65, xpPerKill: 12, weaponBaseXp: 26 },
 };
 
 export function computeMedievalMatchXpReward(
@@ -2310,6 +2331,7 @@ export interface MedievalTrainingConfig {
 
 export type MedievalPhase =
   | 'MATCHMAKING'
+  | 'PREPARING'
   | 'COUNTDOWN'
   | 'IN_GAME'
   | 'ROUND_CELEBRATION'
@@ -2321,12 +2343,15 @@ export const MEDIEVAL_CLIENT_MESSAGES = {
   INPUT: 'med_input',
   ATTACK: 'med_attack',
   DODGE: 'med_dodge',
+  PREP_UPDATE: 'med_prep_update',
+  PREP_READY: 'med_prep_ready',
   PING: 'med_ping',
 } as const;
 
 export const MEDIEVAL_SERVER_MESSAGES = {
   COMBAT_EVENT: 'med_combat_event',
   MATCH_RESULT: 'med_match_result',
+  PREP_LOBBY_STATE: 'med_prep_lobby_state',
   PONG: 'med_pong',
 } as const;
 
@@ -2398,6 +2423,7 @@ export interface MedievalPlayerMatchResult {
   readonly damageDealt: number;
   readonly outcome: MedievalMatchOutcome;
   readonly gladiatorLevelAtStart: number;
+  readonly goldCoinsEarned: number;
   readonly estelasEarned: number;
   readonly xpEarned: number;
   readonly weaponXpEarned: number;
