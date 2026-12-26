@@ -158,6 +158,19 @@ export const SAFE_ZONE_STATIONS_CONFIG: Readonly<
     accentColor: 0xfef08a,
     glowColor: 0xd97706,
   },
+  MECA_CONSTRUCTOR: {
+    kind: 'MECA_CONSTRUCTOR',
+    displayName: 'Constructor MECA',
+    subtitle: 'Bahía de Ensamblaje Modular de Chasis y Componentes',
+    x: SAFE_ZONE_CONFIG.centerX,
+    y: SAFE_ZONE_CONFIG.centerY - 178,
+    structureRadiusPx: 38,
+    interactionRadiusPx: 88,
+    primaryColor: 0x082f49,
+    strokeColor: 0x22d3ee,
+    accentColor: 0x67e8f9,
+    glowColor: 0x06b6d4,
+  },
 };
 
 /**

@@ -568,6 +568,54 @@ export const SurvivalWaveSchema = schema(
 export type SurvivalWaveSchema = SchemaType<typeof SurvivalWaveSchema>;
 
 /**
+ * MECA UNION (Fase 6) — Estado compacto y autoritativo del diseño MECA equipado por cada jugador.
+ * Separado de `PlayerSchema` (63/63) y `PlayerEconomySchema` (63/63) para no exceder
+ * el límite de 64 campos de Colyseus ni transmitir geometría completa por red.
+ * Cada cliente reconstruye determinísticamente la geometría visual a partir de
+ * `chassisId` + `slotsCsv` + `currentEvolutionId` usando el catálogo compartido.
+ */
+export const PlayerMecaLoadoutSchema = schema(
+  {
+    sessionId: t.string().default(''),
+    active: t.boolean().default(false),
+    presetId: t.string().default(''),
+    presetName: t.string().default(''),
+    chassisId: t.string().default(''),
+    slotsCsv: t.string().default(''),
+    collisionRadiusPx: t.uint8().default(24),
+    auxShieldCurrent: t.uint16().default(0),
+    auxShieldMax: t.uint16().default(0),
+    armorDrPct: t.uint8().default(0),
+    revision: t.uint16().default(0),
+  },
+  'PlayerMecaLoadoutSchema'
+);
+
+export type PlayerMecaLoadoutSchema = SchemaType<typeof PlayerMecaLoadoutSchema>;
+
+/**
+ * MECA UNION (Fase 6) — Entidad autónoma MECA simulada autoritativamente en servidor
+ * (torretas automáticas, drones orbitales y misiles teledirigidos).
+ */
+export const MecaSubsystemEntitySchema = schema(
+  {
+    id: t.string().default(''),
+    ownerSessionId: t.string().default(''),
+    kind: t.string().default('AUTO_TURRET'),
+    componentId: t.string().default(''),
+    x: t.number().default(0),
+    y: t.number().default(0),
+    angleRad: t.number().default(0),
+    colorHex: t.string().default('#34d399'),
+    orbitIndex: t.uint8().default(0),
+    isActive: t.boolean().default(true),
+  },
+  'MecaSubsystemEntitySchema'
+);
+
+export type MecaSubsystemEntitySchema = SchemaType<typeof MecaSubsystemEntitySchema>;
+
+/**
  * Estado autoritativo compartido de una sala cooperativa privada.
  */
 export const ArenaRoomState = schema(
@@ -596,6 +644,8 @@ export const ArenaRoomState = schema(
     tacticalDeployables: t.map(TacticalDeployableSchema),
     survivalDrops: t.map(SurvivalWorldDropSchema),
     initialProtectionBySessionId: t.map('uint16'),
+    playerMecaLoadouts: t.map(PlayerMecaLoadoutSchema),
+    mecaSubsystems: t.map(MecaSubsystemEntitySchema),
   },
   'ArenaRoomState'
 );

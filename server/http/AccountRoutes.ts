@@ -11,6 +11,7 @@ import {
   AuthServiceError,
   type AccountAuthService,
 } from '../auth/AccountAuthService';
+import { MecaAccountService } from './MecaAccountService';
 
 function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
@@ -50,6 +51,7 @@ export function registerAccountRoutes(
   app: Express,
   authService: AccountAuthService
 ): void {
+  const mecaService = new MecaAccountService(authService);
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     setNoStore(res);
     res.json(authService.getStatus());
@@ -480,6 +482,85 @@ export function registerAccountRoutes(
         ...result,
         storageMode: authService.storageMode,
       });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // ============================================================================
+  // MECA UNION (FASE 3) — INVENTARIO, MERCADO MECA Y DISEÑOS GUARDADOS (1..5)
+  // ============================================================================
+
+  app.get('/api/account/meca', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const result = await mecaService.getMecaAccountState(ctx.account.accountId);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/account/meca/purchase', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const result = await mecaService.purchaseMecaItem(
+        ctx.account.accountId,
+        req.body
+      );
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.put('/api/account/meca/presets', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const result = await mecaService.saveMecaPreset(
+        ctx.account.accountId,
+        req.body
+      );
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete(
+    '/api/account/meca/presets/:presetId',
+    async (req: Request, res: Response) => {
+      setNoStore(res);
+      try {
+        const bearer = extractBearerToken(req);
+        const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+        const result = await mecaService.deleteMecaPreset(
+          ctx.account.accountId,
+          req.params.presetId
+        );
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err);
+      }
+    }
+  );
+
+  app.post('/api/account/meca/equip', async (req: Request, res: Response) => {
+    setNoStore(res);
+    try {
+      const bearer = extractBearerToken(req);
+      const ctx = await authService.verifyAccessTokenAndLoadAccount(bearer);
+      const result = await mecaService.equipMecaPreset(
+        ctx.account.accountId,
+        req.body
+      );
+      res.json(result);
     } catch (err) {
       handleRouteError(res, err);
     }

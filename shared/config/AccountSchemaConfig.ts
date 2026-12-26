@@ -15,6 +15,12 @@ import {
   normalizeGladiatorProfile,
   type AccountGladiatorProfile,
 } from './MedievalArenaConfig';
+import { createEmptyAccountMecaState } from './MecaCatalogConfig';
+import {
+  normalizeAccountMecaState,
+  normalizeMecaAppliedOperationIds,
+} from '../meca/MecaPersistence';
+import type { AccountMecaState } from '../meca/MecaTypes';
 import type {
   AegisPlayerProgressionFirestoreDoc,
   AegisRankId,
@@ -325,7 +331,9 @@ export interface AccountProgressDocument {
     | 'GUEST_MIGRATION'
     | 'PVP_MATCH'
     | 'MEDIEVAL_MATCH'
-    | 'SURVIVAL_MATCH';
+    | 'SURVIVAL_MATCH'
+    | 'MECA_MARKET'
+    | 'MECA_PRESET';
   readonly ship: AccountShipProgression;
   readonly resources: AccountResourcesInventory;
   readonly equipment: AccountEquipmentSkills;
@@ -334,6 +342,8 @@ export interface AccountProgressDocument {
   readonly pvp: AccountPvpStats;
   readonly survival: AccountSurvivalRecords;
   readonly gladiator: AccountGladiatorProfile;
+  readonly meca: AccountMecaState;
+  readonly mecaAppliedOperationIds: readonly string[];
   readonly appliedRewardIds: readonly string[];
   readonly appliedMigrationIds: readonly string[];
 }
@@ -487,6 +497,8 @@ export function createInitialAccountProgress(
     pvp: createInitialAccountPvpStats(),
     survival: createInitialAccountSurvivalRecords(),
     gladiator: createInitialGladiatorProfile(),
+    meca: createEmptyAccountMecaState(),
+    mecaAppliedOperationIds: [],
     appliedRewardIds: [],
     appliedMigrationIds: [],
   };
@@ -599,6 +611,10 @@ export function normalizeAccountProgressDocument(
         : [],
     },
     gladiator: normalizeGladiatorProfile(raw.gladiator),
+    meca: normalizeAccountMecaState(raw.meca),
+    mecaAppliedOperationIds: normalizeMecaAppliedOperationIds(
+      raw.mecaAppliedOperationIds
+    ),
     appliedRewardIds: Array.isArray(raw.appliedRewardIds)
       ? raw.appliedRewardIds
       : [],

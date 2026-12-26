@@ -86,7 +86,7 @@ export function createHttpApp(config: ServerConfigSpec): Express {
         }
         callback(null, false);
       },
-      methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: [
         'Content-Type',
         'Accept',

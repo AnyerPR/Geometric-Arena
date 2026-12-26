@@ -47,6 +47,7 @@ import {
   MAX_DISEMBARK_SPEED_PX_PER_SEC,
   ServerPlayerSimulation,
 } from '../entities/ServerPlayerSimulation';
+import { ServerMecaCombatSystem } from '../entities/ServerMecaCombatSystem';
 import { ServerSurvivalEngine } from '../entities/ServerSurvivalEngine';
 import { ServerWorldSimulation } from '../entities/ServerWorldSimulation';
 import {
@@ -68,6 +69,7 @@ import {
   validateInvasionActionPayload,
   validateJoinOptions,
   validateLaboratoryActionPayload,
+  validateMecaEquipPresetPayload,
   validateMissionProgressionActionPayload,
   validateOperationsActionPayload,
   validatePilotCombatActionPayload,
@@ -156,11 +158,13 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   private readonly worldSimulation = new ServerWorldSimulation();
   private readonly progression: ServerPlayerProgression;
   private readonly survivalEngine: ServerSurvivalEngine;
+  private readonly mecaCombatSystem = new ServerMecaCombatSystem();
   private readonly authenticatedAccountIdBySession = new Map<string, string>();
   private readonly inputRateLimiter = new SlidingWindowRateLimiter(
     this.serverConfig.maxInputMessagesPerSecond,
     1000
   );
+  private readonly mecaEquipRateLimiter = new SlidingWindowRateLimiter(4, 5000);
   private readonly pendingDisconnectCleanup = new Map<
     string,
     { clear: () => void }
@@ -169,6 +173,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
   private nextPlayerOrder: number = 0;
   private combatEventCounter: number = 0;
+  private simulationElapsedMs: number = 0;
 
   constructor() {
     super();
@@ -235,6 +240,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       },
     });
     this.progression.attachSurvivalEngine(this.survivalEngine);
+    this.progression.attachMecaCombatSystem(this.mecaCombatSystem);
   }
 
   public async onCreate(options?: ArenaRoomCreateOptions): Promise<void> {
@@ -479,6 +485,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     // Si el jugador está autenticado, cargar e hidratar su progreso permanente y cosméticos validados
     let appliedSkinId = 'SKIN_DEFAULT';
     let appliedTrailId = 'TRAIL_DEFAULT';
+    let authoritativeAccountMeca: import('../../shared/meca/MecaTypes').AccountMecaState | null =
+      null;
     if (verifiedAuth) {
       this.authenticatedAccountIdBySession.set(
         client.sessionId,
@@ -488,6 +496,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         const progress = await this.authService.getAccountProgress(
           verifiedAuth.account.accountId
         );
+        authoritativeAccountMeca = progress.meca ?? null;
         this.accountAutosave.hydratePlayerFromAccountProgress(
           this.state,
           player,
@@ -534,6 +543,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
         appliedSkinId,
         appliedTrailId
       );
+      this.mecaCombatSystem.registerPlayer({
+        state: this.state,
+        player,
+        accountId: verifiedAuth ? verifiedAuth.account.accountId : null,
+        authoritativeMecaState: authoritativeAccountMeca,
+        cosmetics: this.progression.getCosmeticModifiersForMeca(client.sessionId),
+        currentTimeMs: this.simulationElapsedMs,
+      });
     }
 
     if (this.state.phase === 'WAITING') {
@@ -596,6 +613,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     player.combatBlocked = false;
     player.vx = 0;
     player.vy = 0;
+    if (!this.state.stationLayoutActive) {
+      this.mecaCombatSystem.onPlayerDisconnected(this.state, sessionId);
+    }
 
     if (this.state.hostSessionId === sessionId) {
       this.reassignHost();
@@ -637,6 +657,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.pendingDisconnectCleanup.clear();
     this.bayOwnerByIndex.clear();
     this.inputRateLimiter.clear();
+    this.mecaEquipRateLimiter.clear();
+    this.mecaCombatSystem.clear(this.state);
     this.simulation.clear();
     this.progression.clear();
     this.worldSimulation.clear();
@@ -738,9 +760,81 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
 
         const result = this.progression.selectEvolution(
           player,
-          validated.data.evolutionId
+          validated.data.evolutionId,
+          this.state
         );
         client.send(PHASE1_MESSAGE_TYPES.EVOLUTION_RESULT, result);
+      }
+    );
+
+    this.onMessage(
+      PHASE1_MESSAGE_TYPES.MECA_EQUIP_PRESET,
+      async (client: Client, rawMessage: unknown) => {
+        const player = this.state.players.get(client.sessionId);
+        if (!player || !player.connected) return;
+
+        if (!this.mecaEquipRateLimiter.allow(client.sessionId)) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'MECA',
+            accepted: false,
+            message: 'Demasiados cambios de diseño MECA seguidos. Espera unos segundos.',
+          });
+          return;
+        }
+
+        const validated = validateMecaEquipPresetPayload(rawMessage);
+        if (!validated.ok || !validated.data) {
+          this.sendActionFeedback(player.sessionId, {
+            scope: 'MECA',
+            accepted: false,
+            message:
+              validated.reason ?? 'Solicitud de equipamiento MECA rechazada.',
+          });
+          return;
+        }
+
+        const accountId =
+          this.authenticatedAccountIdBySession.get(client.sessionId) ?? null;
+        let freshMecaState:
+          | import('../../shared/meca/MecaTypes').AccountMecaState
+          | null = null;
+        if (accountId) {
+          try {
+            const freshProgress =
+              await this.authService.getAccountProgress(accountId);
+            freshMecaState = freshProgress.meca ?? null;
+          } catch {
+            freshMecaState = null;
+          }
+        }
+
+        const currentPlayer = this.state.players.get(client.sessionId);
+        if (!currentPlayer || !currentPlayer.connected) return;
+
+        const outcome = this.mecaCombatSystem.requestEquipPreset({
+          state: this.state,
+          player: currentPlayer,
+          presetId: validated.data.presetId,
+          freshAccountMecaState: freshMecaState,
+          currentTimeMs: this.simulationElapsedMs,
+        });
+
+        this.sendActionFeedback(currentPlayer.sessionId, {
+          scope: 'MECA',
+          accepted: outcome.accepted,
+          message: outcome.message,
+        });
+
+        if (outcome.accepted) {
+          this.broadcastCombatEvent({
+            kind: 'MECA_LOADOUT_UPDATED',
+            sessionId: currentPlayer.sessionId,
+            x: Math.round(currentPlayer.x),
+            y: Math.round(currentPlayer.y),
+            mecaPresetId: outcome.presetId,
+            mecaChassisId: outcome.chassisId,
+          });
+        }
       }
     );
 
@@ -1704,6 +1798,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       const activeKinetic = this.progression.getActiveKineticImpulse(
         player.sessionId
       );
+      const mecaMovement = !this.state.stationLayoutActive
+        ? this.mecaCombatSystem.getPlayerMovementOverride(player.sessionId)
+        : null;
       const stepResult = this.simulation.stepPlayer(player, deltaTimeMs, {
         worldWidth: this.state.worldWidth,
         worldHeight: this.state.worldHeight,
@@ -1722,6 +1819,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
               dirX: activeKinetic.dirX,
               dirY: activeKinetic.dirY,
               speedPxPerSec: activeKinetic.speedPxPerSec,
+            }
+          : null,
+        mecaMovement: mecaMovement
+          ? {
+              maxSpeed: mecaMovement.maxSpeed,
+              acceleration: mecaMovement.acceleration,
+              hullTurnLerp: mecaMovement.hullTurnLerp,
+              hullRadius: mecaMovement.hullRadius,
             }
           : null,
       });
@@ -1827,8 +1932,25 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       deltaTimeMs
     );
 
-    // Motor autoritativo de oleadas, drops físicos y orbes en Supervivencia Online
+    // Motor autoritativo de oleadas, drops físicos, orbes y subsistemas MECA en Supervivencia Online
     if (!this.state.stationLayoutActive) {
+      this.simulationElapsedMs += Math.max(0, deltaTimeMs);
+      this.mecaCombatSystem.stepAutonomousSubsystems({
+        state: this.state,
+        deltaMs: deltaTimeMs,
+        currentTimeMs: this.simulationElapsedMs,
+        targets: this.worldSimulation.collectMecaTargets(this.state),
+        onDamageHit: (hit) => {
+          this.worldSimulation.applyAuthoritativeMecaSubsystemHit(
+            this.state,
+            hit,
+            this.progression
+          );
+        },
+        emitCombatEvent: (ev) => {
+          this.broadcastCombatEvent(ev);
+        },
+      });
       this.survivalEngine.step(this.state, deltaTimeMs);
     }
 
@@ -1886,10 +2008,12 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.authenticatedAccountIdBySession.delete(sessionId);
     if (!this.state.stationLayoutActive) {
       this.survivalEngine.unregisterPlayer(this.state, sessionId);
+      this.mecaCombatSystem.removePlayer(this.state, sessionId);
     }
     this.simulation.removePlayer(sessionId);
     this.progression.removePlayer(sessionId, this.state);
     this.inputRateLimiter.remove(sessionId);
+    this.mecaEquipRateLimiter.remove(sessionId);
     this.releaseBayForSession(sessionId);
 
     const wasHost = this.state.hostSessionId === sessionId;

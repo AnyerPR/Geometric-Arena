@@ -339,6 +339,45 @@ class PlayerCosmeticStore {
     return { ok: true, message: `${item.name} equipado para Online y Offline.` };
   }
 
+  /**
+   * Descuenta Estelas locales en modo Invitado/Offline de forma atómica.
+   * Nunca se aplica si hay una cuenta autenticada activa (en ese caso el servidor es autoritativo).
+   */
+  public spendLocalEstelas(amount: number): {
+    readonly ok: boolean;
+    readonly remainingEstelas: number;
+    readonly message?: string;
+  } {
+    if (this.accountProgress) {
+      return {
+        ok: false,
+        remainingEstelas: this.accountProgress.resources.estelas,
+        message: 'Las cuentas autenticadas procesan sus compras exclusivamente en el servidor.',
+      };
+    }
+    if (!Number.isInteger(amount) || amount <= 0) {
+      return {
+        ok: false,
+        remainingEstelas: this.localProfile.estelas,
+        message: 'Importe de Estelas inválido.',
+      };
+    }
+    if (this.localProfile.estelas < amount) {
+      return {
+        ok: false,
+        remainingEstelas: this.localProfile.estelas,
+        message: `Estelas insuficientes (${this.localProfile.estelas}/${amount}).`,
+      };
+    }
+    this.localProfile.estelas -= amount;
+    safeWriteLocalProfile(this.localProfile);
+    this.notify();
+    return {
+      ok: true,
+      remainingEstelas: this.localProfile.estelas,
+    };
+  }
+
   public recordLocalGameplayStats(delta: {
     readonly level?: number;
     readonly score?: number;

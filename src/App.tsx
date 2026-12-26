@@ -46,6 +46,7 @@ import { AegisStationTerminalsModal } from './components/AegisStationTerminalsMo
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
 import { HudLayoutEditorModal } from './components/HudLayoutEditorModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
+import { MecaConstructorModal } from './components/MecaConstructorModal';
 import { MedievalMatchOverlay } from './components/MedievalMatchOverlay';
 import { MedievalTrainingModal } from './components/MedievalTrainingModal';
 import {
@@ -76,6 +77,7 @@ import { SurvivalHudOverlay } from './components/SurvivalHudOverlay';
 import { CampaignHudOverlay } from './components/CampaignHudOverlay';
 import { useDeviceProfile } from './game/systems/DeviceProfile';
 import { playerCosmeticStore } from './game/systems/PlayerCosmeticStore';
+import { playerMecaStore } from './game/systems/PlayerMecaStore';
 import { uiAudioController } from './game/systems/UiAudioController';
 import {
   type PilotWeaponSlotId,
@@ -395,6 +397,10 @@ const INITIAL_ECONOMY_STATE: PlayerEconomyTelemetryState = {
   inventoryStationPosition: {
     x: SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION.x,
     y: SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION.y,
+  },
+  mecaConstructorPosition: {
+    x: SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR.x,
+    y: SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR.y,
   },
   stationInteractionRadiusPx:
     SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.interactionRadiusPx,
@@ -1352,11 +1358,13 @@ export default function App() {
     medievalSession.phase,
   ]);
 
-  // Sincronizar cosméticos y saldo de Estelas con la cuenta autenticada (o modo local)
+  // Sincronizar cosméticos, inventario MECA y saldo de Estelas con la cuenta autenticada (o modo local)
   useEffect(() => {
-    playerCosmeticStore.syncFromAccountProgress(
-      accountSnapshot.isAuthenticated ? accountSnapshot.progress : null
-    );
+    const activeProgress = accountSnapshot.isAuthenticated
+      ? accountSnapshot.progress
+      : null;
+    playerCosmeticStore.syncFromAccountProgress(activeProgress);
+    playerMecaStore.syncFromAccountProgress(activeProgress);
   }, [accountSnapshot.isAuthenticated, accountSnapshot.progress]);
 
   // Registrar progreso de partida local en PlayerCosmeticStore para Perfil y Logros Offline/Invitado
@@ -4174,7 +4182,8 @@ export default function App() {
               <SciFiButton
                 size="sm"
                 tone={
-                  economy.nearbyStation === 'REPAIR_STATION'
+                  economy.nearbyStation === 'REPAIR_STATION' ||
+                  economy.nearbyStation === 'MECA_CONSTRUCTOR'
                     ? 'mint'
                     : economy.nearbyStation === 'INVENTORY_STATION'
                       ? 'amber'
@@ -4189,7 +4198,9 @@ export default function App() {
                       ? 'HEART'
                       : economy.nearbyStation === 'INVENTORY_STATION'
                         ? 'STAR'
-                        : 'SHOP'
+                        : economy.nearbyStation === 'MECA_CONSTRUCTOR'
+                          ? 'MODULES'
+                          : 'SHOP'
                   }
                   size={14}
                 />
@@ -5526,6 +5537,30 @@ export default function App() {
               </div>
             </SciFiPanel>
           </section>
+        )}
+
+      {/* Modal de Estación CONSTRUCTOR MECA (exclusivo de Supervivencia Offline y Online Coop) */}
+      {!telemetry.isDefeated &&
+        !isEvolutionModalVisible &&
+        (sessionMode === 'OFFLINE' || sessionMode === 'ONLINE_COOP') &&
+        economy.activeStationModal === 'MECA_CONSTRUCTOR' && (
+          <MecaConstructorModal
+            isOpen={true}
+            onClose={handleCloseStationModal}
+            accountSnapshot={accountSnapshot}
+            currentEvolutionId={telemetry.evolution.currentEvolutionId}
+            equippedSkinId={playerCosmeticStore.getEquippedSkinId()}
+            gameMode={
+              sessionMode === 'ONLINE_COOP'
+                ? 'SURVIVAL_COOP'
+                : 'SURVIVAL_OFFLINE'
+            }
+            onOpenMecaMarket={() => {
+              handleCloseStationModal();
+              setMenuShopInitialTab('MECA');
+              setShowMenuShopModal(true);
+            }}
+          />
         )}
 
       {/* Micro-HUD ultra-discreto de NAVE para móviles (esquina superior izquierda; exclusivo de modo SHIP) */}
@@ -7028,9 +7063,19 @@ export default function App() {
                   telemetry.isDefeated || evolution.isPausedForEvolution
                 }
                 onClick={() => handleTeleportToStation('INVENTORY_STATION')}
-                className="col-span-2 px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-amber-500/60 hover:border-amber-300 text-amber-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-amber-500/60 hover:border-amber-300 text-amber-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
               >
-                Ir a Inventario (Habilidades Únicas de Jefes)
+                Ir a Inventario (Jefes)
+              </button>
+              <button
+                type="button"
+                disabled={
+                  telemetry.isDefeated || evolution.isPausedForEvolution
+                }
+                onClick={() => handleTeleportToStation('MECA_CONSTRUCTOR')}
+                className="px-2 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-950 border border-cyan-500/60 hover:border-cyan-300 text-cyan-200 disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              >
+                Ir a Constructor MECA
               </button>
               <button
                 type="button"

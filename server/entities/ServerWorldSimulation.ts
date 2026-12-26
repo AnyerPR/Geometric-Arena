@@ -596,8 +596,135 @@ export class ServerWorldSimulation {
   ): boolean {
     const enemy = state.enemies.get(enemyId);
     if (!enemy) return false;
+    if (damage <= 0) return true;
     this.damageEnemy(state, enemyId, enemy, damage, attacker, progression);
     return true;
+  }
+
+  /**
+   * MECA UNION Fase 6 — Recopila candidatos de objetivo autoritativos del mundo
+   * (enemigos, jefes de oleada, polígonos y meteoritos) para subsistemas MECA en servidor.
+   */
+  public collectMecaTargets(
+    state: ArenaRoomState
+  ): Array<{
+    readonly id: string;
+    readonly kind: 'ENEMY' | 'BOSS' | 'POLYGON' | 'METEORITE';
+    readonly x: number;
+    readonly y: number;
+    readonly radius: number;
+    readonly isInsideSafeZone: boolean;
+  }> {
+    const targets: Array<{
+      readonly id: string;
+      readonly kind: 'ENEMY' | 'BOSS' | 'POLYGON' | 'METEORITE';
+      readonly x: number;
+      readonly y: number;
+      readonly radius: number;
+      readonly isInsideSafeZone: boolean;
+    }> = [];
+    const safeCx = state.safeZoneCenterX || SAFE_ZONE_CONFIG.centerX;
+    const safeCy = state.safeZoneCenterY || SAFE_ZONE_CONFIG.centerY;
+    const safeR = state.safeZoneRadius || SAFE_ZONE_CONFIG.radiusPx;
+    const safeRSq = safeR * safeR;
+
+    const isInSafe = (x: number, y: number): boolean => {
+      const dx = x - safeCx;
+      const dy = y - safeCy;
+      return dx * dx + dy * dy <= safeRSq;
+    };
+
+    state.enemies.forEach((enemy, enemyId) => {
+      if (enemy.hp <= 0) return;
+      const spec =
+        ENEMY_ARCHETYPES[enemy.archetypeId as EnemyArchetypeId] ??
+        ENEMY_ARCHETYPES.SENTINEL_SCOUT;
+      const ai = this.enemyAI.get(enemyId);
+      const isWaveBoss = Boolean(ai?.isWaveBoss);
+      targets.push({
+        id: enemyId,
+        kind: isWaveBoss ? 'BOSS' : 'ENEMY',
+        x: enemy.x,
+        y: enemy.y,
+        radius: ai?.radius ?? spec.radius,
+        isInsideSafeZone: isInSafe(enemy.x, enemy.y),
+      });
+    });
+
+    state.polygons.forEach((poly, polyId) => {
+      if (poly.hp <= 0) return;
+      const motion = this.polygonMotion.get(polyId);
+      const spec =
+        POLYGON_ARCHETYPES[poly.polygonType as PolygonType] ??
+        POLYGON_ARCHETYPES.SQUARE;
+      targets.push({
+        id: polyId,
+        kind: 'POLYGON',
+        x: poly.x,
+        y: poly.y,
+        radius: motion?.radius ?? spec.radius,
+        isInsideSafeZone: isInSafe(poly.x, poly.y),
+      });
+    });
+
+    state.meteorites.forEach((meteor, meteorId) => {
+      if (meteor.hp <= 0) return;
+      const motion = this.meteoriteMotion.get(meteorId);
+      targets.push({
+        id: meteorId,
+        kind: 'METEORITE',
+        x: meteor.x,
+        y: meteor.y,
+        radius: motion?.radius ?? (meteor.radius || 22),
+        isInsideSafeZone: isInSafe(meteor.x, meteor.y),
+      });
+    });
+
+    return targets;
+  }
+
+  /**
+   * MECA UNION Fase 6 — Aplica un impacto validado de subsistema autónomo MECA
+   * reutilizando exactamente los pipelines de daño, XP, drops y oleadas existentes.
+   */
+  public applyAuthoritativeMecaSubsystemHit(
+    state: ArenaRoomState,
+    hit: {
+      readonly ownerSessionId: string;
+      readonly targetId: string;
+      readonly targetKind: 'ENEMY' | 'BOSS' | 'POLYGON' | 'METEORITE';
+      readonly damage: number;
+    },
+    progression: ServerPlayerProgression
+  ): boolean {
+    if (hit.damage <= 0) return false;
+    const attacker = state.players.get(hit.ownerSessionId);
+    if (!attacker || !attacker.connected || attacker.isDefeated) {
+      return false;
+    }
+
+    if (hit.targetKind === 'ENEMY' || hit.targetKind === 'BOSS') {
+      const enemy = state.enemies.get(hit.targetId);
+      if (!enemy || enemy.hp <= 0) return false;
+      this.damageEnemy(state, hit.targetId, enemy, hit.damage, attacker, progression);
+      return true;
+    }
+
+    if (hit.targetKind === 'POLYGON') {
+      const poly = state.polygons.get(hit.targetId);
+      if (!poly || poly.hp <= 0) return false;
+      this.damagePolygon(state, hit.targetId, poly, hit.damage, attacker, progression);
+      return true;
+    }
+
+    if (hit.targetKind === 'METEORITE') {
+      const meteor = state.meteorites.get(hit.targetId);
+      if (!meteor || meteor.hp <= 0) return false;
+      this.damageMeteorite(state, hit.targetId, meteor, hit.damage, attacker, progression);
+      return true;
+    }
+
+    return false;
   }
 
   /**
@@ -3465,6 +3592,7 @@ export class ServerWorldSimulation {
     attacker: PlayerSchema | undefined,
     progression: ServerPlayerProgression
   ): void {
+    if (damage <= 0) return;
     const nextHp = Math.max(0, poly.hp - Math.max(1, Math.round(damage)));
     poly.hp = nextHp;
     if (nextHp > 0) return;
@@ -3538,6 +3666,7 @@ export class ServerWorldSimulation {
     const spec =
       ENEMY_ARCHETYPES[enemy.archetypeId as EnemyArchetypeId] ??
       ENEMY_ARCHETYPES.SENTINEL_SCOUT;
+    if (damage <= 0) return;
     const reduced = Math.max(
       1,
       Math.round(damage * (1 - (spec.armorDamageReduction ?? 0)))

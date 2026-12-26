@@ -350,7 +350,9 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   ? 'bg-[#051d1a]/92 border-teal-400/80 text-teal-100'
                   : nearbyStation === 'INVENTORY_STATION'
                     ? 'bg-amber-950/90 border-amber-400/80 text-amber-100'
-                    : 'bg-violet-950/90 border-violet-400/80 text-violet-100'
+                    : nearbyStation === 'MECA_CONSTRUCTOR'
+                      ? 'bg-cyan-950/92 border-cyan-400/80 text-cyan-100'
+                      : 'bg-violet-950/90 border-violet-400/80 text-violet-100'
               }`}
             >
               <UiIcon
@@ -359,7 +361,9 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                     ? 'HEART'
                     : nearbyStation === 'INVENTORY_STATION'
                       ? 'STAR'
-                      : 'SHOP'
+                      : nearbyStation === 'MECA_CONSTRUCTOR'
+                        ? 'MODULES'
+                        : 'SHOP'
                 }
                 size={15}
               />

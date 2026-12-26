@@ -227,6 +227,8 @@ export class EconomySystem {
   private readonly skillPromptText: Phaser.GameObjects.Text;
   private readonly inventoryLabelText: Phaser.GameObjects.Text;
   private readonly inventoryPromptText: Phaser.GameObjects.Text;
+  private readonly mecaLabelText: Phaser.GameObjects.Text;
+  private readonly mecaPromptText: Phaser.GameObjects.Text;
 
   private readonly rewardedTargetIds: Set<string> = new Set();
   private readonly purchasedSkillIds: Set<string> = new Set();
@@ -329,6 +331,7 @@ export class EconomySystem {
     const repairSpec = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION;
     const skillSpec = SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE;
     const invSpec = SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION;
+    const mecaSpec = SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR;
 
     this.repairLabelText = this.scene.add.text(
       repairSpec.x,
@@ -429,6 +432,39 @@ export class EconomySystem {
     this.inventoryPromptText.setDepth(30);
     this.inventoryPromptText.setVisible(false);
 
+    this.mecaLabelText = this.scene.add.text(
+      mecaSpec.x,
+      mecaSpec.y - mecaSpec.structureRadiusPx - 16,
+      'CONSTRUCTOR MECA',
+      {
+        fontFamily: '"JetBrains Mono", monospace',
+        fontSize: '10px',
+        fontStyle: 'bold',
+        color: '#67e8f9',
+        stroke: '#020617',
+        strokeThickness: 3,
+      }
+    );
+    this.mecaLabelText.setOrigin(0.5, 0.5);
+    this.mecaLabelText.setDepth(9);
+
+    this.mecaPromptText = this.scene.add.text(
+      mecaSpec.x,
+      mecaSpec.y + mecaSpec.structureRadiusPx + 16,
+      '[F] Constructor MECA',
+      {
+        fontFamily: '"JetBrains Mono", monospace',
+        fontSize: '10px',
+        fontStyle: 'bold',
+        color: '#ecfeff',
+        backgroundColor: '#083344cc',
+        padding: { x: 6, y: 3 },
+      }
+    );
+    this.mecaPromptText.setOrigin(0.5, 0.5);
+    this.mecaPromptText.setDepth(30);
+    this.mecaPromptText.setVisible(false);
+
     this.renderStations(0);
   }
 
@@ -482,6 +518,7 @@ export class EconomySystem {
       SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION,
       SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE,
       SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION,
+      SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR,
     ];
     for (const st of stations) {
       const dist = Math.hypot(
@@ -2100,6 +2137,7 @@ export class EconomySystem {
       this.repairPromptText.setVisible(false);
       this.skillPromptText.setVisible(false);
       this.inventoryPromptText.setVisible(false);
+      this.mecaPromptText.setVisible(false);
       this.renderStations(currentTimeMs);
       this.renderAuxiliarySkillEffects(player, currentTimeMs, deltaMs);
       this.updateFloatingTexts(currentTimeMs);
@@ -2181,6 +2219,7 @@ export class EconomySystem {
     this.inventoryPromptText.setVisible(
       this.nearbyStation === 'INVENTORY_STATION'
     );
+    this.mecaPromptText.setVisible(this.nearbyStation === 'MECA_CONSTRUCTOR');
 
     this.renderStations(currentTimeMs);
     this.renderStationPulses(currentTimeMs);
@@ -2349,6 +2388,7 @@ export class EconomySystem {
     const repairSpec = SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION;
     const skillSpec = SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE;
     const invSpec = SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION;
+    const mecaSpec = SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR;
 
     const recentNotifications: ResourceGainNotificationSnapshot[] =
       this.activeNotifications
@@ -2409,6 +2449,7 @@ export class EconomySystem {
       repairStationPosition: { x: repairSpec.x, y: repairSpec.y },
       skillMachinePosition: { x: skillSpec.x, y: skillSpec.y },
       inventoryStationPosition: { x: invSpec.x, y: invSpec.y },
+      mecaConstructorPosition: { x: mecaSpec.x, y: mecaSpec.y },
       stationInteractionRadiusPx: repairSpec.interactionRadiusPx,
       partialRepairHealAmount: partialHealAmount,
       partialRepairCost: partialCost,
@@ -2752,6 +2793,7 @@ export class EconomySystem {
       'REPAIR_STATION',
       'SKILL_MACHINE',
       'INVENTORY_STATION',
+      'MECA_CONSTRUCTOR',
     ];
     let bestKind: SafeZoneStationKind | null = null;
     let bestDist = Infinity;
@@ -3044,6 +3086,86 @@ export class EconomySystem {
 
     this.stationGraphics.fillStyle(0xffffff, 0.95);
     this.stationGraphics.fillCircle(invSpec.x, invSpec.y, 3.2);
+
+    // =========================================================================
+    // 4. CONSTRUCTOR MECA — Bahía de Ensamblaje Modular Cian con Brazos Giratorios
+    // =========================================================================
+    const mecaSpec = SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR;
+    const isNearMeca = this.nearbyStation === 'MECA_CONSTRUCTOR';
+
+    this.stationGraphics.lineStyle(
+      isNearMeca ? 2.4 : 1.2,
+      mecaSpec.strokeColor,
+      isNearMeca ? 0.62 + pulse * 0.34 : 0.22
+    );
+    this.stationGraphics.strokeCircle(
+      mecaSpec.x,
+      mecaSpec.y,
+      mecaSpec.interactionRadiusPx
+    );
+
+    if (isNearMeca) {
+      this.stationGraphics.fillStyle(mecaSpec.glowColor, 0.08 + pulse * 0.04);
+      this.stationGraphics.fillCircle(
+        mecaSpec.x,
+        mecaSpec.y,
+        mecaSpec.interactionRadiusPx
+      );
+    }
+
+    // Plataforma octogonal de ensamblaje con muescas laterales
+    const mecaR = mecaSpec.structureRadiusPx;
+    const mecaPts: Phaser.Math.Vector2[] = [];
+    for (let i = 0; i < 8; i++) {
+      const angle = (i * Math.PI * 2) / 8 + Math.PI / 8;
+      mecaPts.push(
+        new Phaser.Math.Vector2(
+          mecaSpec.x + Math.cos(angle) * mecaR,
+          mecaSpec.y + Math.sin(angle) * mecaR
+        )
+      );
+    }
+    this.stationGraphics.fillStyle(mecaSpec.primaryColor, 0.94);
+    this.stationGraphics.fillPoints(mecaPts, true);
+    this.stationGraphics.lineStyle(
+      2.6,
+      mecaSpec.strokeColor,
+      isNearMeca ? 0.98 : 0.84
+    );
+    this.stationGraphics.strokePoints(mecaPts, true);
+
+    // Cuatro brazos de pórtico modular en rotación lenta
+    this.stationGraphics.lineStyle(2.2, mecaSpec.accentColor, 0.85);
+    for (let i = 0; i < 4; i++) {
+      const a = rotSlow * 0.9 + (i * Math.PI) / 2;
+      const x1 = mecaSpec.x + Math.cos(a) * (mecaR * 0.44);
+      const y1 = mecaSpec.y + Math.sin(a) * (mecaR * 0.44);
+      const x2 = mecaSpec.x + Math.cos(a) * (mecaR * 0.82);
+      const y2 = mecaSpec.y + Math.sin(a) * (mecaR * 0.82);
+      this.stationGraphics.lineBetween(x1, y1, x2, y2);
+      this.stationGraphics.fillStyle(mecaSpec.strokeColor, 0.92);
+      this.stationGraphics.fillCircle(x2, y2, 2.8);
+    }
+
+    // Núcleo hexagonal holográfico de diseño modular
+    const hexCoreR = 12.5 + pulse * 1.6;
+    const mecaHexPts: Phaser.Math.Vector2[] = [];
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 3 - rotSlow * 0.6;
+      mecaHexPts.push(
+        new Phaser.Math.Vector2(
+          mecaSpec.x + Math.cos(a) * hexCoreR,
+          mecaSpec.y + Math.sin(a) * hexCoreR
+        )
+      );
+    }
+    this.stationGraphics.fillStyle(0x0e7490, 0.65 + pulse * 0.2);
+    this.stationGraphics.fillPoints(mecaHexPts, true);
+    this.stationGraphics.lineStyle(1.8, mecaSpec.accentColor, 0.95);
+    this.stationGraphics.strokePoints(mecaHexPts, true);
+
+    this.stationGraphics.fillStyle(0xffffff, 0.95);
+    this.stationGraphics.fillCircle(mecaSpec.x, mecaSpec.y, 3.2);
   }
 
   private renderStationPulses(currentTimeMs: number): void {
@@ -3111,5 +3233,7 @@ export class EconomySystem {
     this.skillPromptText?.destroy();
     this.inventoryLabelText?.destroy();
     this.inventoryPromptText?.destroy();
+    this.mecaLabelText?.destroy();
+    this.mecaPromptText?.destroy();
   }
 }

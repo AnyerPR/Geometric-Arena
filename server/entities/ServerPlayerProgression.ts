@@ -151,6 +151,9 @@ import {
   getCampaignExteriorShipSpawn,
 } from '../../shared/config/StationCampaignConfig';
 import type { AnyGroundEnemyClassId } from '../../shared/config/StationInvasionConfig';
+import { NEUTRAL_COSMETIC_MODIFIERS } from '../../shared/meca/MecaStatResolver';
+import type { MecaCosmeticModifiersInput } from '../../shared/meca/MecaTypes';
+import type { ServerMecaCombatSystem } from './ServerMecaCombatSystem';
 
 const EVOLUTION_BY_ID = new Map<string, EvolutionDefinitionSpec>(
   EVOLUTION_DEFINITIONS.map((def) => [def.id, def])
@@ -199,6 +202,7 @@ interface PlayerCombatRuntime {
   kineticHitEntityIds: Set<string>;
   hasGrantedInitialEntryProtection: boolean;
   initialProtectionRemainingPreciseMs: number;
+  mecaClockMs: number;
   slot1: PlayerAuxSlotRuntime;
   slot2: PlayerAuxSlotRuntime;
 }
@@ -529,6 +533,7 @@ export class ServerPlayerProgression {
   }
 
   private survivalEngine: ServerSurvivalEngine | null = null;
+  private mecaCombatSystem: ServerMecaCombatSystem | null = null;
   private readonly loadoutBonusesBySession = new Map<
     string,
     ValidatedCosmeticLoadoutBonuses
@@ -542,6 +547,36 @@ export class ServerPlayerProgression {
 
   public attachSurvivalEngine(engine: ServerSurvivalEngine): void {
     this.survivalEngine = engine;
+  }
+
+  public attachMecaCombatSystem(system: ServerMecaCombatSystem): void {
+    this.mecaCombatSystem = system;
+  }
+
+  public getCosmeticModifiersForMeca(
+    sessionId: string
+  ): MecaCosmeticModifiersInput {
+    const loadout = this.loadoutBonusesBySession.get(sessionId);
+    if (!loadout) return NEUTRAL_COSMETIC_MODIFIERS;
+    return {
+      bonusMaxHp: loadout.bonusMaxHp,
+      speedMultiplier: loadout.speedMultiplier,
+      fireRateMultiplier: loadout.fireRateMultiplier,
+      damageMultiplier: loadout.damageMultiplier,
+      heatMultiplier: loadout.heatMultiplier,
+      projectileSpeedMultiplier: loadout.projectileSpeedMultiplier,
+      bonusShield: 0,
+    };
+  }
+
+  public getEffectiveShipCollisionRadiusPx(player: PlayerSchema): number {
+    const evo = getEvolutionDefinition(player.currentEvolutionId);
+    return (
+      this.mecaCombatSystem?.getPlayerCollisionRadiusPx(
+        player.sessionId,
+        evo.hull.radius
+      ) ?? evo.hull.radius
+    );
   }
 
   public notifySurvivalEnemyDefeated(
@@ -692,6 +727,7 @@ export class ServerPlayerProgression {
       kineticHitEntityIds: new Set<string>(),
       hasGrantedInitialEntryProtection: false,
       initialProtectionRemainingPreciseMs: 0,
+      mecaClockMs: 0,
       slot1: {
         activeDurationMs: 0,
         cooldownDurationMs: 0,
@@ -1011,6 +1047,7 @@ export class ServerPlayerProgression {
     this.stage44Systems.removePlayer(sessionId);
     this.pilotCombatSystem.removePlayer(sessionId);
     if (state) {
+      this.mecaCombatSystem?.removePlayer(state, sessionId);
       if (leavingPlayer) {
         this.missionProgressionSystem.onPlayerDisconnected(state, leavingPlayer);
       }
@@ -1037,6 +1074,7 @@ export class ServerPlayerProgression {
     this.groundEnemySystem.clear();
     this.invasionSystem.clear();
     this.missionProgressionSystem.clear();
+    this.mecaCombatSystem?.clear();
     this.projectileCounter = 0;
   }
 
@@ -1180,7 +1218,8 @@ export class ServerPlayerProgression {
    */
   public selectEvolution(
     player: PlayerSchema,
-    evolutionId: string
+    evolutionId: string,
+    state?: ArenaRoomState
   ): EvolutionResultPayload {
     if (player.isDefeated) {
       return { accepted: false, evolutionId, reason: 'DEFEATED' };
@@ -1225,21 +1264,35 @@ export class ServerPlayerProgression {
     unlocked.add(targetDef.id);
     player.unlockedEvolutionIdsCsv = joinCsv(unlocked);
 
-    // Escalar vida máxima de la nave sumando la diferencia positiva (incluyendo bonus validado de skin sin duplicación)
-    const loadoutBonusHp =
-      this.loadoutBonusesBySession.get(player.sessionId)?.bonusMaxHp ?? 0;
-    const nextMaxHp = targetDef.maxHealth + loadoutBonusHp;
-    const hpDelta = Math.max(0, nextMaxHp - prevShipMaxHp);
-    player.shipMaxHp = nextMaxHp;
-    player.shipCurrentHp = Math.min(
-      player.shipMaxHp,
-      (player.shipCurrentHp || player.currentHp) + hpDelta
-    );
-    const evoRt = this.runtimeBySession.get(player.sessionId);
-    if (evoRt) {
-      evoRt.shipHpPrecise = player.shipCurrentHp;
+    if (state && this.mecaCombatSystem?.isPlayerMecaActive(player.sessionId)) {
+      this.mecaCombatSystem.syncPlayerDynamicContext({
+        state,
+        player,
+        cosmetics: this.getCosmeticModifiersForMeca(player.sessionId),
+        grantMaxHpDeltaAsHeal: true,
+      });
+      const evoRtMeca = this.runtimeBySession.get(player.sessionId);
+      if (evoRtMeca) {
+        evoRtMeca.shipHpPrecise = player.shipCurrentHp;
+      }
+      syncActiveHealthToHud(player);
+    } else {
+      // Escalar vida máxima de la nave sumando la diferencia positiva (incluyendo bonus validado de skin sin duplicación)
+      const loadoutBonusHp =
+        this.loadoutBonusesBySession.get(player.sessionId)?.bonusMaxHp ?? 0;
+      const nextMaxHp = targetDef.maxHealth + loadoutBonusHp;
+      const hpDelta = Math.max(0, nextMaxHp - prevShipMaxHp);
+      player.shipMaxHp = nextMaxHp;
+      player.shipCurrentHp = Math.min(
+        player.shipMaxHp,
+        (player.shipCurrentHp || player.currentHp) + hpDelta
+      );
+      const evoRt = this.runtimeBySession.get(player.sessionId);
+      if (evoRt) {
+        evoRt.shipHpPrecise = player.shipCurrentHp;
+      }
+      syncActiveHealthToHud(player);
     }
-    syncActiveHealthToHud(player);
 
     // Actualizar perfil térmico
     const thermal = resolveThermalConfigForEvolution(
@@ -4564,7 +4617,13 @@ export class ServerPlayerProgression {
       return false;
     }
 
+    const isMecaActive =
+      this.mecaCombatSystem?.isPlayerMecaActive(player.sessionId) === true;
+    const hadEnergyShieldActive =
+      player.abilityStatus === 'ACTIVE' && player.abilityShieldCurrent > 0;
+
     if (
+      !isMecaActive &&
       player.economy.activeTemporalDamageReductionPct > 0 &&
       !options?.bypassSafeZone
     ) {
@@ -4604,6 +4663,33 @@ export class ServerPlayerProgression {
       }
     }
 
+    // MECA UNION Fase 6: mitigación autoritativa con tope global DR (0.55 base / 0.28 con Escudo [ESPACIO]) y escudo auxiliar
+    if (isMecaActive && this.mecaCombatSystem && !options?.bypassSafeZone) {
+      const mitigation = this.mecaCombatSystem.applyDefensiveMitigation({
+        state,
+        sessionId: player.sessionId,
+        incomingDamage: effectiveDamage,
+        isEnergyShieldActive: hadEnergyShieldActive,
+        externalTemporalDr:
+          (player.economy.activeTemporalDamageReductionPct || 0) / 100,
+        currentTimeMs: rt?.mecaClockMs ?? 0,
+      });
+      if (mitigation.auxShieldAbsorbed > 0) {
+        this.hooks.onCombatEvent({
+          kind: 'SHIELD_ABSORB',
+          sessionId: player.sessionId,
+          x: player.x,
+          y: player.y,
+          amount: Math.round(mitigation.auxShieldAbsorbed),
+          shieldBroken: mitigation.remainingAuxShield <= 0,
+        });
+      }
+      if (mitigation.hpDamage <= 0) {
+        return false;
+      }
+      effectiveDamage = mitigation.hpDamage;
+    }
+
     const appliedDamage = Math.max(1, Math.round(effectiveDamage));
     player.shipCurrentHp = Math.max(0, player.shipCurrentHp - appliedDamage);
     if (rt) {
@@ -4627,6 +4713,7 @@ export class ServerPlayerProgression {
 
     if (player.shipCurrentHp <= 0) {
       this.survivalEngine?.clearPlayerTemporaryOrbs(state, player.sessionId);
+      this.mecaCombatSystem?.onPlayerDefeated(state, player.sessionId);
       player.isDefeated = true;
       player.respawnRemainingMs = ONLINE_COOP_RULES.respawnDelayMs;
       player.vx = 0;
@@ -4845,6 +4932,7 @@ export class ServerPlayerProgression {
     if (!rt) return;
 
     const dtSec = deltaMs / 1000;
+    rt.mecaClockMs += Math.max(0, deltaMs);
 
     // 0. Protección inicial autoritativa de 3s al entrar por primera vez en la partida Online
     if (rt.initialProtectionRemainingPreciseMs > 0) {
@@ -4903,6 +4991,7 @@ export class ServerPlayerProgression {
         player.shipRotation = spawn.initialAngle;
         player.vx = 0;
         player.vy = 0;
+        this.mecaCombatSystem?.onPlayerRespawned(state, player, rt.mecaClockMs);
         this.hooks.onCombatEvent({
           kind: 'PLAYER_RESPAWNED',
           sessionId: player.sessionId,
@@ -4946,26 +5035,92 @@ export class ServerPlayerProgression {
       evo.requiredLevel
     );
 
+    // 1c. MECA UNION Fase 6 — Sincronizar modificadores temporales (sin duplicar cosméticos) y regenerar escudo auxiliar
+    const isMecaActive =
+      !state.stationLayoutActive &&
+      this.mecaCombatSystem?.isPlayerMecaActive(player.sessionId) === true;
+    if (isMecaActive && this.mecaCombatSystem) {
+      const orbMods = this.survivalEngine?.getPlayerOrbModifiers(player.sessionId);
+      const loadout = this.loadoutBonusesBySession.get(player.sessionId);
+      const cosmeticSpeed = loadout?.speedMultiplier ?? 1;
+      const nonCosmeticAuxSpeed =
+        cosmeticSpeed > 0
+          ? (player.economy?.activeAuxSpeedMultiplier || 1) / cosmeticSpeed
+          : 1;
+      const temporalSpeed = Math.max(
+        0.5,
+        (player.effectiveSpeedMultiplier || 1) * nonCosmeticAuxSpeed
+      );
+      this.mecaCombatSystem.syncPlayerDynamicContext({
+        state,
+        player,
+        cosmetics: this.getCosmeticModifiersForMeca(player.sessionId),
+        temporal: {
+          speedMultiplier: temporalSpeed,
+          fireRateMultiplier:
+            (player.effectiveFireRateMultiplier || 1) *
+            (orbMods?.fireRateMultiplier ?? 1),
+          damageMultiplier: orbMods?.damageMultiplier ?? 1,
+          heatMultiplier: orbMods?.heatMultiplier ?? 1,
+          energyShieldActive:
+            player.abilityStatus === 'ACTIVE' && player.abilityShieldCurrent > 0,
+        },
+        grantMaxHpDeltaAsHeal: false,
+      });
+      this.mecaCombatSystem.stepAuxShieldRegen({
+        state,
+        player,
+        deltaMs,
+        currentTimeMs: rt.mecaClockMs,
+      });
+    }
+
     // 2. Disparo primario autoritativo (solo en modo SHIP, bloqueado en protección inicial / Zona Segura / casco estación / Árbol / sobrecalentado)
     let firedThisTick = false;
+    const isMecaWeaponOverride =
+      isMecaActive &&
+      this.mecaCombatSystem?.isPlayerMecaWeaponOverrideActive(player.sessionId) ===
+        true;
+
     if (
       player.controlMode === 'SHIP' &&
       isPrimaryFirePressed &&
       player.connected &&
       !player.combatBlocked &&
       !isInitiallyProtected &&
-      !player.weaponHeatOverheated &&
-      rt.fireCooldownRemainingMs <= 0
+      !player.weaponHeatOverheated
     ) {
       if (!isPlayerProtectedFromExteriorThreat(state, player)) {
-        firedThisTick = true;
-        this.executePrimaryFire(state, player, evo, thermal, rt);
+        if (isMecaWeaponOverride && this.mecaCombatSystem) {
+          const activations = this.mecaCombatSystem.stepPrimaryMecaWeapons({
+            player,
+            isFirePressed: true,
+            canFireThermally: !player.weaponHeatOverheated,
+            currentTimeMs: rt.mecaClockMs,
+          });
+          if (activations.length > 0) {
+            firedThisTick = true;
+            this.executeMecaPrimaryActivations(
+              state,
+              player,
+              evo,
+              thermal,
+              activations
+            );
+          }
+        } else if (rt.fireCooldownRemainingMs <= 0) {
+          firedThisTick = true;
+          this.executePrimaryFire(state, player, evo, thermal, rt);
+        }
       }
     }
 
     // 3. Enfriamiento continuo del arma y cálculo de estado térmico
     if (!firedThisTick && player.weaponHeatTemp > 0) {
-      const coolAmount = thermal.coolingRatePerSecond * dtSec;
+      const mecaCoolingMult = isMecaActive
+        ? this.mecaCombatSystem?.getPlayerCoolingMultiplier(player.sessionId) ?? 1
+        : 1;
+      const coolAmount = thermal.coolingRatePerSecond * mecaCoolingMult * dtSec;
       player.weaponHeatTemp = Math.max(
         0,
         Math.round((player.weaponHeatTemp - coolAmount) * 100) / 100
@@ -5420,6 +5575,101 @@ export class ServerPlayerProgression {
         amount: thermal.overheatSelfDamage,
         radiusPx: 68,
       });
+    }
+  }
+
+  /**
+   * MECA UNION Fase 6 — Ejecuta activaciones autoritativas de cañones MECA:
+   * - Respeta el daño exacto por proyectil (con acumulador fraccionario 1_000_000 y tope 106 %).
+   * - Suma `heatPerFireEvent` UNA SOLA VEZ por activación de arma (sin multiplicar por proyectiles).
+   */
+  private executeMecaPrimaryActivations(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    evo: EvolutionDefinitionSpec,
+    thermal: ReturnType<typeof resolveThermalConfigForEvolution>,
+    activations: readonly import('./ServerMecaCombatSystem').ServerMecaWeaponActivation[]
+  ): void {
+    const loadout = this.loadoutBonusesBySession.get(player.sessionId);
+    const orbMods = this.survivalEngine?.getPlayerOrbModifiers(player.sessionId);
+
+    for (const activation of activations) {
+      if (player.weaponHeatOverheated || player.isDefeated) break;
+
+      let shotColorHex = '#38bdf8';
+      for (const proj of activation.projectiles) {
+        const spec = proj.projectileSpec;
+        const colorHex =
+          (orbMods?.projectileRadiusMultiplier ?? 1) > 1.05
+            ? '#34d399'
+            : loadout && loadout.trailId !== 'TRAIL_DEFAULT'
+              ? loadout.trailColorHex
+              : colorNumToHex(spec.strokeColor);
+        shotColorHex = colorHex;
+        const splashDamage = spec.splashDamage
+          ? Math.max(0, Math.round(spec.splashDamage))
+          : 0;
+        this.spawnPlayerProjectile(
+          state,
+          player,
+          proj.muzzlePosition.x,
+          proj.muzzlePosition.y,
+          proj.directionAngleRad,
+          spec.speed,
+          spec.radius,
+          proj.damage,
+          spec.lifetimeMs,
+          colorHex,
+          false,
+          spec.explosionRadius ?? 0,
+          splashDamage,
+          spec.shape,
+          spec.trailLength
+        );
+      }
+
+      player.shotsFiredCount += 1;
+
+      // Calor único por activación del arma (ya incluye modificadores cosméticos/orbes en MecaStatResolver)
+      const nextTemp = Math.min(
+        thermal.maxTemperature,
+        Math.round((player.weaponHeatTemp + activation.heatPerFireEvent) * 100) /
+          100
+      );
+      player.weaponHeatTemp = nextTemp;
+
+      this.hooks.onCombatEvent({
+        kind: 'SHOT_FIRED',
+        sessionId: player.sessionId,
+        x: activation.muzzlePosition.x,
+        y: activation.muzzlePosition.y,
+        angleRad: player.aimAngle,
+        branch: evo.branch,
+        colorHex: shotColorHex,
+        mecaComponentId: activation.componentId,
+      });
+
+      if (nextTemp >= thermal.maxTemperature) {
+        player.weaponHeatOverheated = true;
+        player.weaponHeatOverheatCount += 1;
+        player.weaponHeatStatus = 'OVERHEATED';
+        this.applyDamageToPlayer(
+          state,
+          player,
+          thermal.overheatSelfDamage,
+          'Sobrecarga Térmica',
+          { bypassSafeZone: true, bypassParry: true, damageOrigin: 'SELF' }
+        );
+        this.hooks.onCombatEvent({
+          kind: 'OVERHEAT_EXPLOSION',
+          sessionId: player.sessionId,
+          x: player.x + Math.cos(player.aimAngle) * (evo.hull.radius + 14),
+          y: player.y + Math.sin(player.aimAngle) * (evo.hull.radius + 14),
+          amount: thermal.overheatSelfDamage,
+          radiusPx: 68,
+        });
+        break;
+      }
     }
   }
 

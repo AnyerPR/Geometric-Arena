@@ -159,11 +159,22 @@ import {
   SpaceStationRenderer,
   type StationBayVisualStatus,
 } from '../world/SpaceStationRenderer';
+import { resolveMecaCombatProfile } from '../../../shared/meca/MecaStatResolver';
+import { reconstructPresetFromNetworkLoadout } from '../../../shared/protocol/MecaNetworkCodec';
+import {
+  buildMecaRenderPlan,
+  type MecaVisualRenderPlan,
+} from '../rendering/MecaRenderer';
+import {
+  MecaOnlineSubsystemRenderer,
+  type OnlineMecaPlayerVisualEntry,
+} from '../systems/MecaOnlineSubsystemRenderer';
 import {
   onlineRoomService,
   type OnlineEnemySnapshot,
   type OnlineGroundEnemySnapshot,
   type OnlineMeteoriteSnapshot,
+  type OnlinePlayerMecaLoadoutSnapshot,
   type OnlinePlayerSnapshot,
   type OnlinePolygonSnapshot,
   type OnlineProjectileSnapshot,
@@ -299,6 +310,10 @@ interface SyncedTankActor {
   serverAimAngle: number;
   serverLastProcessedSeq: number;
   statusRingHasDrawn: boolean;
+  mecaLoadoutSignature: string;
+  mecaPlan: MecaVisualRenderPlan | null;
+  mecaAuxShieldCurrent: number;
+  mecaAuxShieldMax: number;
 }
 
 export interface GroundEnemyRenderDiagnostics {
@@ -488,6 +503,8 @@ export class OnlineArenaScene extends Phaser.Scene {
   private unsubscribeEmbarkResult: (() => void) | null = null;
   private latestSessionSnapshot: OnlineSessionSnapshot =
     onlineRoomService.getSnapshot();
+  private mecaSubsystemRenderer: MecaOnlineSubsystemRenderer | null = null;
+  private readonly mecaRenderPlayersBuf: OnlineMecaPlayerVisualEntry[] = [];
 
   // Callbacks de UI (teclado / mando)
   private onToggleMinimapFromGamepad?: () => void;
@@ -701,6 +718,7 @@ export class OnlineArenaScene extends Phaser.Scene {
     );
     this.audioController.startAmbientLoop();
     this.vfxSystem = new OnlineVfxSystem(this);
+    this.mecaSubsystemRenderer = new MecaOnlineSubsystemRenderer(this);
 
     // 3. Entrada completa (teclado/ratón + táctil + mando), apuntado y cámara
     this.inputController = new InputController(this);
@@ -1387,6 +1405,48 @@ export class OnlineArenaScene extends Phaser.Scene {
       }
     });
 
+    // 5a. Renderizar subsistemas MECA autoritativos (propulsores, escudo auxiliar, torretas, drones, misiles y arcos)
+    if (!this.stationLayoutActive && this.mecaSubsystemRenderer) {
+      const mecaPlayers = this.mecaRenderPlayersBuf;
+      mecaPlayers.length = 0;
+      this.actors.forEach((actor) => {
+        if (!actor.connected || actor.controlMode !== 'SHIP') return;
+        const pos =
+          actor.isLocal && this.localPredicted
+            ? { x: this.localPredicted.x, y: this.localPredicted.y }
+            : actor.entity.getPosition();
+        const vx =
+          actor.isLocal && this.localPredicted
+            ? this.localPredicted.vx
+            : actor.serverVx;
+        const vy =
+          actor.isLocal && this.localPredicted
+            ? this.localPredicted.vy
+            : actor.serverVy;
+        const hullRot =
+          actor.isLocal && this.localPredicted
+            ? this.localPredicted.hullRotation
+            : actor.entity.getHullRotation();
+        mecaPlayers.push({
+          sessionId: actor.sessionId,
+          x: pos.x,
+          y: pos.y,
+          vx,
+          vy,
+          hullRotationRad: hullRot,
+          isDefeated: actor.isDefeated,
+          auxShieldCurrent: actor.mecaAuxShieldCurrent,
+          auxShieldMax: actor.mecaAuxShieldMax,
+          plan: actor.mecaPlan,
+        });
+      });
+      this.mecaSubsystemRenderer.render({
+        timeMs,
+        players: mecaPlayers,
+        subsystems: this.latestSessionSnapshot.mecaSubsystems,
+      });
+    }
+
     // Rectángulo visible de la cámara principal para frustum culling de entidades y estación
     const camView = this.cameras?.main?.worldView;
     const hasCullView =
@@ -2056,6 +2116,37 @@ export class OnlineArenaScene extends Phaser.Scene {
     const speedMult =
       Math.max(0.25, player.effectiveSpeedMultiplier) *
       Math.max(0.25, player.activeAuxSpeedMultiplier);
+
+    const mecaLoadout =
+      !this.stationLayoutActive
+        ? this.latestSessionSnapshot.playerMecaLoadoutsBySession[player.sessionId]
+        : undefined;
+    if (mecaLoadout && mecaLoadout.active && mecaLoadout.chassisId) {
+      const preset = reconstructPresetFromNetworkLoadout(mecaLoadout);
+      if (preset) {
+        const profile = resolveMecaCombatProfile({
+          evolution: evo,
+          preset,
+          gameMode: 'SURVIVAL_COOP',
+          temporal: { speedMultiplier: speedMult },
+        });
+        if (profile.mecaActive) {
+          return {
+            movement: {
+              maxSpeed: Math.round(profile.effectiveMaxSpeed),
+              acceleration: Math.round(profile.movement.acceleration),
+              drag: profile.movement.drag,
+              hullTurnLerp: profile.movement.hullTurnLerp,
+            },
+            aimTurnLerp: PLAYER_BASE_CONFIG.aimTurnLerp,
+            hullRadius: profile.geometry.collisionRadiusPx,
+            worldWidth: this.worldWidth,
+            worldHeight: this.worldHeight,
+          };
+        }
+      }
+    }
+
     return {
       movement: {
         maxSpeed: evo.movement.maxSpeed * speedMult,
@@ -2450,6 +2541,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION,
       SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE,
       SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION,
+      SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR,
     ];
 
     let closest: SafeZoneStationPlacementSpec | null = null;
@@ -2922,6 +3014,68 @@ export class OnlineArenaScene extends Phaser.Scene {
 
       case 'OVERHEAT_EXPLOSION': {
         this.vfxSystem?.spawnOverheatExplosion(event.x, event.y, isLocal, now);
+        return;
+      }
+
+      case 'MECA_TURRET_BEAM': {
+        if (
+          typeof event.targetX === 'number' &&
+          typeof event.targetY === 'number'
+        ) {
+          this.mecaSubsystemRenderer?.pushTurretBeam({
+            fromX: event.x,
+            fromY: event.y,
+            toX: event.targetX,
+            toY: event.targetY,
+            colorHex: event.colorHex,
+            nowMs: now,
+          });
+        }
+        return;
+      }
+
+      case 'MECA_ELECTRIC_ARC': {
+        if (Array.isArray(event.arcPointsFlat) && event.arcPointsFlat.length >= 4) {
+          this.mecaSubsystemRenderer?.pushElectricArc({
+            pointsFlat: event.arcPointsFlat,
+            colorHex: event.colorHex,
+            nowMs: now,
+          });
+        }
+        return;
+      }
+
+      case 'MECA_MISSILE_IMPACT': {
+        this.mecaSubsystemRenderer?.pushMissileImpact({
+          x: event.x,
+          y: event.y,
+          colorHex: event.colorHex,
+          nowMs: now,
+        });
+        return;
+      }
+
+      case 'MECA_LOADOUT_UPDATED': {
+        this.vfxSystem?.spawnShockwave(
+          event.x,
+          event.y,
+          96,
+          event.mecaChassisId ? 0x22d3ee : 0x94a3b8,
+          420,
+          now
+        );
+        if (isLocal) {
+          this.vfxSystem?.spawnFloatingLabel(
+            event.x,
+            event.y - 44,
+            event.mecaChassisId ? 'MECA EQUIPADO' : 'MODO CLÁSICO',
+            event.mecaChassisId ? '#67e8f9' : '#cbd5e1',
+            '13px',
+            30,
+            950,
+            now
+          );
+        }
         return;
       }
 
@@ -4083,6 +4237,15 @@ export class OnlineArenaScene extends Phaser.Scene {
           this.refreshActorLabel(existing);
         }
       }
+
+      const syncedActor = this.actors.get(player.sessionId);
+      if (syncedActor) {
+        this.syncActorMecaVisuals(
+          syncedActor,
+          player,
+          snapshot.playerMecaLoadoutsBySession[player.sessionId]
+        );
+      }
     }
 
     this.actors.forEach((actor, sessionId) => {
@@ -4090,6 +4253,78 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.destroyActor(actor);
         this.actors.delete(sessionId);
       }
+    });
+  }
+
+  /**
+   * MECA UNION Fase 6 — Reconstruye determinísticamente la geometría modular visual
+   * de cualquier jugador (local o remoto) a partir del estado compacto sincronizado por servidor.
+   */
+  private syncActorMecaVisuals(
+    actor: SyncedTankActor,
+    player: OnlinePlayerSnapshot,
+    loadout: OnlinePlayerMecaLoadoutSnapshot | undefined
+  ): void {
+    actor.mecaAuxShieldCurrent = loadout?.active ? loadout.auxShieldCurrent : 0;
+    actor.mecaAuxShieldMax = loadout?.active ? loadout.auxShieldMax : 0;
+
+    const nextSig = loadout?.active
+      ? `1|${loadout.revision}|${loadout.chassisId}|${loadout.slotsCsv}|${player.currentEvolutionId}`
+      : `0|${player.currentEvolutionId}`;
+    if (nextSig === actor.mecaLoadoutSignature) {
+      return;
+    }
+    actor.mecaLoadoutSignature = nextSig;
+
+    const evoDef = getEvolutionDefOrBase(player.currentEvolutionId);
+    const colorPreset =
+      ONLINE_PLAYER_COLOR_PRESETS[
+        actor.colorIndex % ONLINE_PLAYER_COLOR_PRESETS.length
+      ] ?? ONLINE_PLAYER_COLOR_PRESETS[0];
+    const isBase = evoDef.id === INITIAL_EVOLUTION_ID;
+    const baseHullSpec: GeometricHullSpec = isBase
+      ? {
+          ...evoDef.hull,
+          primaryColor: colorPreset.primaryColor,
+          strokeColor: colorPreset.strokeColor,
+          coreColor: colorPreset.coreColor,
+          barrelStrokeColor: colorPreset.strokeColor,
+          barrelMuzzleColor: colorPreset.strokeColor,
+        }
+      : { ...evoDef.hull };
+    const finalHullSpec = actor.isLocal
+      ? applySkinPaletteToHullSpec(baseHullSpec)
+      : baseHullSpec;
+
+    if (!this.stationLayoutActive && loadout && loadout.active && loadout.chassisId) {
+      const preset = reconstructPresetFromNetworkLoadout(loadout);
+      if (preset) {
+        const profile = resolveMecaCombatProfile({
+          evolution: evoDef,
+          preset,
+          gameMode: 'SURVIVAL_COOP',
+        });
+        if (profile.mecaActive) {
+          const plan = buildMecaRenderPlan(profile, {
+            evolution: {
+              ...evoDef,
+              hull: finalHullSpec,
+            },
+          });
+          actor.mecaPlan = plan;
+          actor.entity.setMecaVisualRenderPlan(plan, {
+            hull: finalHullSpec,
+            mounts: evoDef.weaponLoadout.mounts,
+          });
+          return;
+        }
+      }
+    }
+
+    actor.mecaPlan = null;
+    actor.entity.setMecaVisualRenderPlan(null, {
+      hull: finalHullSpec,
+      mounts: evoDef.weaponLoadout.mounts,
     });
   }
 
@@ -4815,6 +5050,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION,
       SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE,
       SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION,
+      SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR,
     ];
 
     for (const spec of specs) {
@@ -4848,12 +5084,13 @@ export class OnlineArenaScene extends Phaser.Scene {
       SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION,
       SAFE_ZONE_STATIONS_CONFIG.SKILL_MACHINE,
       SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION,
+      SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR,
     ];
 
     for (const spec of specs) {
       const isHighlighted = this.nearbyStation === spec.kind;
       const sides =
-        spec.kind === 'REPAIR_STATION'
+        spec.kind === 'REPAIR_STATION' || spec.kind === 'MECA_CONSTRUCTOR'
           ? 8
           : spec.kind === 'SKILL_MACHINE'
             ? 6
@@ -4900,6 +5137,30 @@ export class OnlineArenaScene extends Phaser.Scene {
         this.stationsGraphics.strokeCircle(spec.x, spec.y, 11);
         this.stationsGraphics.fillStyle(spec.accentColor, 0.9);
         this.stationsGraphics.fillCircle(spec.x, spec.y, 4);
+      } else if (spec.kind === 'MECA_CONSTRUCTOR') {
+        const rot = currentTimeMs * 0.0008;
+        for (let i = 0; i < 4; i++) {
+          const a = rot + (i * Math.PI) / 2;
+          this.stationsGraphics.lineBetween(
+            spec.x + Math.cos(a) * 14,
+            spec.y + Math.sin(a) * 14,
+            spec.x + Math.cos(a) * 26,
+            spec.y + Math.sin(a) * 26
+          );
+        }
+        const hexPts: Phaser.Math.Vector2[] = [];
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3 - rot * 0.6;
+          hexPts.push(
+            new Phaser.Math.Vector2(
+              spec.x + Math.cos(a) * 11,
+              spec.y + Math.sin(a) * 11
+            )
+          );
+        }
+        this.stationsGraphics.strokePoints(hexPts, true);
+        this.stationsGraphics.fillStyle(spec.accentColor, 0.9);
+        this.stationsGraphics.fillCircle(spec.x, spec.y, 3.5);
       } else {
         this.stationsGraphics.strokeRect(spec.x - 9, spec.y - 9, 18, 18);
         this.stationsGraphics.fillStyle(spec.accentColor, 0.85);
@@ -5042,6 +5303,10 @@ export class OnlineArenaScene extends Phaser.Scene {
       serverAimAngle: player.aimAngle,
       serverLastProcessedSeq: player.lastProcessedSeq,
       statusRingHasDrawn: false,
+      mecaLoadoutSignature: '',
+      mecaPlan: null,
+      mecaAuxShieldCurrent: 0,
+      mecaAuxShieldMax: 0,
     };
 
     actor.pilotEntity.setCombatVisualState({
@@ -5599,6 +5864,10 @@ export class OnlineArenaScene extends Phaser.Scene {
       inventoryStationPosition: {
         x: SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION.x,
         y: SAFE_ZONE_STATIONS_CONFIG.INVENTORY_STATION.y,
+      },
+      mecaConstructorPosition: {
+        x: SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR.x,
+        y: SAFE_ZONE_STATIONS_CONFIG.MECA_CONSTRUCTOR.y,
       },
       stationInteractionRadiusPx:
         SAFE_ZONE_STATIONS_CONFIG.REPAIR_STATION.interactionRadiusPx,
@@ -6340,6 +6609,8 @@ export class OnlineArenaScene extends Phaser.Scene {
     this.audioController = undefined;
     this.vfxSystem?.destroy();
     this.vfxSystem = undefined;
+    this.mecaSubsystemRenderer?.destroy();
+    this.mecaSubsystemRenderer = null;
 
     this.pendingInputs.length = 0;
     this.localPredicted = null;

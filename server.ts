@@ -4,11 +4,17 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { loadServerConfig } from './server/config/ServerConfig';
+import { verifyProductionStartupRequirements } from './server/config/ProductionStartupGuard';
 import { createColyseusServer } from './server/colyseus/createColyseusServer';
 import { createHttpApp } from './server/http/createHttpApp';
+import { sanitizeErrorForLog } from './server/persistence/FirebaseAdminStore';
 
 async function bootstrapServer(): Promise<void> {
   const config = loadServerConfig();
+
+  // Validación estricta de producción ANTES de aceptar conexiones HTTP o Colyseus
+  await verifyProductionStartupRequirements({ config });
+
   const app = createHttpApp(config);
   const httpServer = http.createServer(app);
   let viteServer: { close: () => Promise<void> } | null = null;
@@ -88,6 +94,9 @@ async function bootstrapServer(): Promise<void> {
 }
 
 bootstrapServer().catch((err) => {
-  console.error('[HexArena Server] Error fatal al iniciar el servidor:', err);
+  console.error(
+    '[HexArena Server] Error fatal al iniciar el servidor:',
+    sanitizeErrorForLog(err)
+  );
   process.exit(1);
 });

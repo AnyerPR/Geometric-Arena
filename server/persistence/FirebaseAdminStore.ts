@@ -11,6 +11,7 @@
  *   `InMemoryAccountPersistenceStore` declarando honestamente `MEMORY_FALLBACK`.
  */
 
+import crypto from 'node:crypto';
 import {
   cert,
   getApp,
@@ -62,6 +63,47 @@ export interface StoredAuthActionToken {
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
   readonly usedAtMs: number;
+}
+
+export type FirebaseStartupErrorCode =
+  | 'FIREBASE_CONFIG_MISSING'
+  | 'FIREBASE_CONFIG_INVALID'
+  | 'FIREBASE_INIT_FAILED'
+  | 'FIRESTORE_UNREACHABLE'
+  | 'MEMORY_FALLBACK_FORBIDDEN_IN_PRODUCTION';
+
+export class FirebaseStartupError extends Error {
+  public readonly code: FirebaseStartupErrorCode;
+
+  constructor(code: FirebaseStartupErrorCode, message: string) {
+    super(message);
+    this.name = 'FirebaseStartupError';
+    this.code = code;
+  }
+}
+
+/**
+ * Sanitiza cualquier mensaje de error antes de imprimirlo en logs para evitar
+ * la exposición accidental de claves privadas PEM, JSON de cuentas de servicio o tokens.
+ */
+export function sanitizeErrorForLog(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : 'Error desconocido';
+
+  const sanitized = raw
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/"private_key"\s*:\s*"[^"]*"/gi, '"private_key":"[REDACTED]"')
+    .replace(/"privateKey"\s*:\s*"[^"]*"/gi, '"privateKey":"[REDACTED]"')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!sanitized) return 'Error interno sin detalle.';
+  return sanitized.length > 260 ? `${sanitized.slice(0, 257)}...` : sanitized;
 }
 
 export class StoreError extends Error {
@@ -190,6 +232,12 @@ export interface IAccountPersistenceStore {
       readonly progress: AccountProgressDocument;
     }>
   >;
+
+  /**
+   * Comprobación segura de solo lectura contra la capa de persistencia en el arranque.
+   * En Firestore ejecuta una lectura real sin crear, modificar ni eliminar documentos.
+   */
+  verifyConnectivity?(timeoutMs?: number): Promise<void>;
 }
 
 const COLLECTIONS = {
@@ -223,6 +271,15 @@ export class InMemoryAccountPersistenceStore implements IAccountPersistenceStore
   private readonly actionTokens = new Map<string, StoredAuthActionToken>();
 
   public simulateQuotaExceeded: boolean = false;
+
+  public async verifyConnectivity(): Promise<void> {
+    if (process.env.NODE_ENV === 'production') {
+      throw new FirebaseStartupError(
+        'MEMORY_FALLBACK_FORBIDDEN_IN_PRODUCTION',
+        '[Stage6 Accounts] FATAL: MEMORY_FALLBACK está prohibido en producción (NODE_ENV=production).'
+      );
+    }
+  }
 
   private guardQuota(): void {
     if (this.simulateQuotaExceeded) {
@@ -966,70 +1023,270 @@ export class FirestoreAdminPersistenceStore implements IAccountPersistenceStore 
       this.wrapError(err);
     }
   }
-}
 
-function parseServiceAccountFromEnv(): {
-  serviceAccount: ServiceAccount;
-  projectId: string;
-} | null {
-  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (rawJson) {
+  /**
+   * Verifica conectividad real de solo lectura contra Firestore sin crear,
+   * modificar ni eliminar documentos ni exponer datos de usuarios.
+   */
+  public async verifyConnectivity(timeoutMs: number = 10_000): Promise<void> {
+    const safeTimeoutMs = Math.max(500, Math.min(60_000, Math.floor(timeoutMs)));
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const parsed = JSON.parse(rawJson) as {
-        project_id?: string;
-        projectId?: string;
-        client_email?: string;
-        clientEmail?: string;
-        private_key?: string;
-        privateKey?: string;
-      };
-      const projectId = (parsed.project_id ?? parsed.projectId ?? '').trim();
-      const clientEmail = (parsed.client_email ?? parsed.clientEmail ?? '').trim();
-      const privateKey = (parsed.private_key ?? parsed.privateKey ?? '')
-        .replace(/\\n/g, '\n')
-        .trim();
-      if (projectId && clientEmail && privateKey) {
-        return {
-          projectId,
-          serviceAccount: { projectId, clientEmail, privateKey },
-        };
-      }
-    } catch {
-      console.warn(
-        '[Stage6 Firebase] FIREBASE_SERVICE_ACCOUNT_JSON no es un JSON válido.'
+      const readProbe = this.db
+        .collection(COLLECTIONS.ACCOUNTS)
+        .doc('__startup_connectivity_check__')
+        .get();
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Tiempo de espera agotado (${safeTimeoutMs} ms) verificando acceso a Firestore.`
+            )
+          );
+        }, safeTimeoutMs);
+      });
+
+      await Promise.race([readProbe, timeoutPromise]);
+    } catch (err) {
+      const safeDetail = sanitizeErrorForLog(err);
+      throw new FirebaseStartupError(
+        'FIRESTORE_UNREACHABLE',
+        `[Stage6 Accounts] FATAL: Firestore no es accesible durante el arranque (${safeDetail}). Verifica credenciales, permisos IAM, proyecto y base de datos.`
       );
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
   }
+}
 
-  const projectId = process.env.FIREBASE_PROJECT_ID?.trim() ?? '';
-  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() ?? '';
-  const rawKey = process.env.FIREBASE_PRIVATE_KEY?.trim() ?? '';
-  if (projectId && clientEmail && rawKey) {
-    const privateKey = rawKey.replace(/\\n/g, '\n');
+const DEFAULT_FIREBASE_ADMIN_APP_NAME = 'geometric-arena-stage6-admin';
+const configuredFirestoreInstances = new WeakSet<Firestore>();
+
+type ParsedFirebaseEnvResult =
+  | {
+      readonly status: 'OK';
+      readonly projectId: string;
+      readonly databaseId?: string;
+      readonly serviceAccount: ServiceAccount;
+      readonly source: 'FIREBASE_SERVICE_ACCOUNT_JSON' | 'FIREBASE_INDIVIDUAL_VARS';
+    }
+  | {
+      readonly status: 'MISSING';
+      readonly reason: string;
+    }
+  | {
+      readonly status: 'INVALID';
+      readonly reason: string;
+    };
+
+export interface CreatePersistenceStoreOptions {
+  readonly isProduction?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly appName?: string;
+}
+
+const FIREBASE_PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}$/i;
+const FIREBASE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const FIREBASE_DATABASE_ID_PATTERN = /^(\(default\)|[a-z0-9][a-z0-9-]{0,62})$/i;
+
+function validateServiceAccountFields(fields: {
+  readonly projectId: string;
+  readonly clientEmail: string;
+  readonly privateKey: string;
+  readonly databaseId?: string;
+  readonly source: 'FIREBASE_SERVICE_ACCOUNT_JSON' | 'FIREBASE_INDIVIDUAL_VARS';
+}): ParsedFirebaseEnvResult {
+  const { projectId, clientEmail, privateKey, databaseId, source } = fields;
+
+  if (!projectId || !clientEmail || !privateKey) {
     return {
-      projectId,
-      serviceAccount: { projectId, clientEmail, privateKey },
+      status: 'INVALID',
+      reason: `Faltan campos obligatorios (project_id, client_email o private_key) en ${source}.`,
     };
   }
 
-  return null;
+  if (!FIREBASE_PROJECT_ID_PATTERN.test(projectId)) {
+    return {
+      status: 'INVALID',
+      reason: `El formato de project_id en ${source} no es válido.`,
+    };
+  }
+
+  if (!FIREBASE_EMAIL_PATTERN.test(clientEmail)) {
+    return {
+      status: 'INVALID',
+      reason: `El formato de client_email en ${source} no es válido.`,
+    };
+  }
+
+  if (
+    !privateKey.includes('-----BEGIN') ||
+    !privateKey.includes('PRIVATE KEY-----') ||
+    !privateKey.includes('-----END')
+  ) {
+    return {
+      status: 'INVALID',
+      reason: `El formato PEM de private_key en ${source} no es válido.`,
+    };
+  }
+
+  try {
+    crypto.createPrivateKey(privateKey);
+  } catch {
+    return {
+      status: 'INVALID',
+      reason: `La clave privada de ${source} no es una clave criptográfica PEM válida.`,
+    };
+  }
+
+  if (databaseId && !FIREBASE_DATABASE_ID_PATTERN.test(databaseId)) {
+    return {
+      status: 'INVALID',
+      reason: 'El formato de FIREBASE_DATABASE_ID no es válido.',
+    };
+  }
+
+  return {
+    status: 'OK',
+    projectId,
+    databaseId,
+    source,
+    serviceAccount: { projectId, clientEmail, privateKey },
+  };
+}
+
+function parseServiceAccountFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): ParsedFirebaseEnvResult {
+  const databaseId = env.FIREBASE_DATABASE_ID?.trim() || undefined;
+  const rawJson = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+
+  if (rawJson) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      return {
+        status: 'INVALID',
+        reason: 'FIREBASE_SERVICE_ACCOUNT_JSON no contiene un JSON válido.',
+      };
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        status: 'INVALID',
+        reason: 'FIREBASE_SERVICE_ACCOUNT_JSON debe ser un objeto JSON de cuenta de servicio.',
+      };
+    }
+
+    const record = parsed as {
+      project_id?: unknown;
+      projectId?: unknown;
+      client_email?: unknown;
+      clientEmail?: unknown;
+      private_key?: unknown;
+      privateKey?: unknown;
+    };
+
+    const projectId =
+      typeof record.project_id === 'string'
+        ? record.project_id.trim()
+        : typeof record.projectId === 'string'
+          ? record.projectId.trim()
+          : '';
+    const clientEmail =
+      typeof record.client_email === 'string'
+        ? record.client_email.trim()
+        : typeof record.clientEmail === 'string'
+          ? record.clientEmail.trim()
+          : '';
+    const rawPrivateKey =
+      typeof record.private_key === 'string'
+        ? record.private_key
+        : typeof record.privateKey === 'string'
+          ? record.privateKey
+          : '';
+    const privateKey = rawPrivateKey.replace(/\\n/g, '\n').trim();
+
+    return validateServiceAccountFields({
+      projectId,
+      clientEmail,
+      privateKey,
+      databaseId,
+      source: 'FIREBASE_SERVICE_ACCOUNT_JSON',
+    });
+  }
+
+  const projectId = env.FIREBASE_PROJECT_ID?.trim() ?? '';
+  const clientEmail = env.FIREBASE_CLIENT_EMAIL?.trim() ?? '';
+  const rawKey = env.FIREBASE_PRIVATE_KEY?.trim() ?? '';
+  const hasAnyIndividualVar = Boolean(projectId || clientEmail || rawKey);
+
+  if (!hasAnyIndividualVar) {
+    return {
+      status: 'MISSING',
+      reason:
+        'No se configuró FIREBASE_SERVICE_ACCOUNT_JSON ni la terna FIREBASE_PROJECT_ID / FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY.',
+    };
+  }
+
+  const privateKey = rawKey.replace(/\\n/g, '\n').trim();
+  return validateServiceAccountFields({
+    projectId,
+    clientEmail,
+    privateKey,
+    databaseId,
+    source: 'FIREBASE_INDIVIDUAL_VARS',
+  });
 }
 
 /**
  * Inicializa el almacén de persistencia de cuentas a partir de las variables de entorno del servidor.
  * Nunca requiere Firebase Authentication ni credenciales en el frontend.
+ *
+ * En producción (`NODE_ENV === "production"`):
+ *  - Firebase Admin es estrictamente obligatorio.
+ *  - `MEMORY_FALLBACK` está completamente prohibido; cualquier falta o error de
+ *    configuración/inicialización lanza `FirebaseStartupError` para detener el arranque.
  */
-export function createAccountPersistenceStoreFromEnv(): IAccountPersistenceStore {
-  const parsed = parseServiceAccountFromEnv();
-  if (!parsed) {
+export function createAccountPersistenceStoreFromEnv(
+  options?: CreatePersistenceStoreOptions
+): IAccountPersistenceStore {
+  const env = options?.env ?? process.env;
+  const isProduction = options?.isProduction ?? env.NODE_ENV === 'production';
+  const parsed = parseServiceAccountFromEnv(env);
+
+  if (parsed.status === 'MISSING') {
+    if (isProduction) {
+      throw new FirebaseStartupError(
+        'FIREBASE_CONFIG_MISSING',
+        `[Stage6 Accounts] FATAL: Firebase Admin es obligatorio en producción (NODE_ENV=production). ${parsed.reason} MEMORY_FALLBACK está deshabilitado en producción.`
+      );
+    }
     console.log(
-      '[Stage6 Accounts] Credenciales de Firebase Admin no configuradas; iniciando en modo MEMORY_FALLBACK.'
+      '[Stage6 Accounts] Credenciales de Firebase Admin no configuradas; iniciando en modo MEMORY_FALLBACK (solo desarrollo/pruebas).'
+    );
+    return new InMemoryAccountPersistenceStore();
+  }
+
+  if (parsed.status === 'INVALID') {
+    if (isProduction) {
+      throw new FirebaseStartupError(
+        'FIREBASE_CONFIG_INVALID',
+        `[Stage6 Accounts] FATAL: Configuración de Firebase Admin inválida en producción: ${parsed.reason} MEMORY_FALLBACK está deshabilitado en producción.`
+      );
+    }
+    console.warn(
+      `[Stage6 Accounts] Configuración de Firebase Admin inválida (${parsed.reason}); usando MEMORY_FALLBACK en desarrollo.`
     );
     return new InMemoryAccountPersistenceStore();
   }
 
   try {
-    const appName = 'geometric-arena-stage6-admin';
+    const appName = options?.appName ?? DEFAULT_FIREBASE_ADMIN_APP_NAME;
     const existing = getApps().find((a) => a.name === appName);
     const app: FirebaseAdminApp = existing
       ? getApp(appName)
@@ -1041,21 +1298,38 @@ export function createAccountPersistenceStoreFromEnv(): IAccountPersistenceStore
           appName
         );
 
-    const databaseId = process.env.FIREBASE_DATABASE_ID?.trim();
+    const databaseId = parsed.databaseId;
     const db: Firestore =
       databaseId && databaseId !== '(default)'
         ? getFirestore(app, databaseId)
         : getFirestore(app);
 
-    db.settings({ ignoreUndefinedProperties: true });
+    if (!configuredFirestoreInstances.has(db)) {
+      try {
+        db.settings({ ignoreUndefinedProperties: true });
+      } catch (settingsErr) {
+        const msg = sanitizeErrorForLog(settingsErr).toLowerCase();
+        if (!msg.includes('already been initialized')) {
+          throw settingsErr;
+        }
+      }
+      configuredFirestoreInstances.add(db);
+    }
+
     console.log(
       `[Stage6 Accounts] Firebase Admin Firestore inicializado para proyecto "${parsed.projectId}"${databaseId ? ` (DB: ${databaseId})` : ''}.`
     );
     return new FirestoreAdminPersistenceStore(db);
   } catch (err) {
+    const safeMessage = sanitizeErrorForLog(err);
+    if (isProduction) {
+      throw new FirebaseStartupError(
+        'FIREBASE_INIT_FAILED',
+        `[Stage6 Accounts] FATAL: Error al inicializar Firebase Admin SDK en producción (${safeMessage}). MEMORY_FALLBACK está deshabilitado en producción.`
+      );
+    }
     console.error(
-      '[Stage6 Accounts] Error al inicializar Firebase Admin SDK; usando MEMORY_FALLBACK:',
-      err instanceof Error ? err.message : String(err)
+      `[Stage6 Accounts] Error al inicializar Firebase Admin SDK; usando MEMORY_FALLBACK en desarrollo: ${safeMessage}`
     );
     return new InMemoryAccountPersistenceStore();
   }

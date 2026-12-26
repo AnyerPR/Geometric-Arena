@@ -731,7 +731,8 @@ export interface ResourceCostSpec {
 export type SafeZoneStationKind =
   | 'REPAIR_STATION'
   | 'SKILL_MACHINE'
-  | 'INVENTORY_STATION';
+  | 'INVENTORY_STATION'
+  | 'MECA_CONSTRUCTOR';
 
 export type AuxiliarySkillSlotKey = 'SLOT_1' | 'SLOT_2';
 
@@ -882,6 +883,7 @@ export interface PlayerEconomyTelemetryState {
   readonly repairStationPosition: Vector2D;
   readonly skillMachinePosition: Vector2D;
   readonly inventoryStationPosition: Vector2D;
+  readonly mecaConstructorPosition: Vector2D;
   readonly stationInteractionRadiusPx: number;
   readonly partialRepairHealAmount: number;
   readonly partialRepairCost: ResourceCostSpec;

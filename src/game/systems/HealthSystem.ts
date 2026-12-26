@@ -1,5 +1,12 @@
+import {
+  MECA_GLOBAL_MAX_DR_NO_ENERGY_SHIELD,
+  MECA_GLOBAL_MAX_DR_WITH_ENERGY_SHIELD,
+} from '../../../shared/config/MecaCatalogConfig';
 import { PLAYER_BASE_CONFIG } from '../config/PlayerConfig';
 import { PlayerHealthState } from '../types/GameTypes';
+
+const MECA_AUX_SHIELD_REGEN_DELAY_MS = 4200;
+const MECA_AUX_SHIELD_REGEN_RATIO_PER_SEC = 0.22;
 
 export interface ContactDamageEvent {
   readonly applied: boolean;
@@ -15,7 +22,8 @@ export interface ContactDamageEvent {
 /**
  * Sistema modular de salud y escudo del jugador, 100% desacoplado de Phaser.
  * Gestiona el HP actual y máximo (entre 0 y maxHp), el escudo de energía activo
- * (interceptando daño antes de afectar el HP), el estado de derrota y el cooldown individual por atacante.
+ * (interceptando daño antes de afectar el HP), la armadura/escudo auxiliar MECA opcionales,
+ * el estado de derrota y el cooldown individual por atacante.
  */
 export class HealthSystem {
   private readonly lastContactTimestampBySourceId: Map<string, number> =
@@ -33,6 +41,11 @@ export class HealthSystem {
   private safeZoneProtected: boolean = false;
   private orbInvulnerable: boolean = false;
   private temporalDamageReductionRatio: number = 0;
+  private armorDamageReductionRatio: number = 0;
+  private mecaAuxShieldMax: number = 0;
+  private mecaAuxShieldCurrent: number = 0;
+  private mecaAuxShieldRegenDelayRemainingMs: number = 0;
+  private mecaAuxShieldRegenCarry: number = 0;
   private readonly onPlayerDefeated?: () => void;
 
   constructor(
@@ -86,20 +99,153 @@ export class HealthSystem {
     return this.temporalDamageReductionRatio;
   }
 
+  /**
+   * Establece la armadura permanente procedente de MECA UNION (0 en Modo Clásico).
+   * Se combina con Blindaje Temporal respetando estrictamente los topes globales:
+   * 0.55 sin Escudo de Energía y 0.28 cuando el Escudo de Energía [ESPACIO] está activo.
+   */
+  public setArmorDamageReduction(reductionRatio: number): void {
+    const safe = Number.isFinite(reductionRatio) ? reductionRatio : 0;
+    this.armorDamageReductionRatio = Math.max(
+      0,
+      Math.min(MECA_GLOBAL_MAX_DR_NO_ENERGY_SHIELD, safe)
+    );
+  }
+
+  public getArmorDamageReduction(): number {
+    return this.armorDamageReductionRatio;
+  }
+
+  /**
+   * Configura el escudo auxiliar pasivo MECA (0 en Modo Clásico).
+   * Independiente del Escudo de Energía [ESPACIO] de la rama Defensa.
+   */
+  public setMecaAuxShieldMax(
+    maxShield: number,
+    options?: { readonly fillToMax?: boolean }
+  ): void {
+    const sanitized = Number.isFinite(maxShield)
+      ? Math.max(0, Math.round(maxShield))
+      : 0;
+    if (sanitized <= 0) {
+      this.mecaAuxShieldMax = 0;
+      this.mecaAuxShieldCurrent = 0;
+      this.mecaAuxShieldRegenDelayRemainingMs = 0;
+      this.mecaAuxShieldRegenCarry = 0;
+      return;
+    }
+
+    const previousMax = this.mecaAuxShieldMax;
+    this.mecaAuxShieldMax = sanitized;
+    if (options?.fillToMax) {
+      this.mecaAuxShieldCurrent = sanitized;
+      this.mecaAuxShieldRegenDelayRemainingMs = 0;
+      this.mecaAuxShieldRegenCarry = 0;
+    } else if (previousMax === 0) {
+      this.mecaAuxShieldCurrent = sanitized;
+    } else {
+      this.mecaAuxShieldCurrent = Math.min(sanitized, this.mecaAuxShieldCurrent);
+    }
+  }
+
+  public getMecaAuxShieldCurrent(): number {
+    return this.mecaAuxShieldCurrent;
+  }
+
+  public getMecaAuxShieldMax(): number {
+    return this.mecaAuxShieldMax;
+  }
+
+  /**
+   * Regenera gradualmente el escudo auxiliar MECA tras salir de combate.
+   */
+  public stepMecaAuxShieldRegen(deltaMs: number): void {
+    if (
+      this.isDefeated() ||
+      this.mecaAuxShieldMax <= 0 ||
+      this.mecaAuxShieldCurrent >= this.mecaAuxShieldMax ||
+      deltaMs <= 0
+    ) {
+      return;
+    }
+    const safeDelta = Math.min(100, deltaMs);
+    if (this.mecaAuxShieldRegenDelayRemainingMs > 0) {
+      this.mecaAuxShieldRegenDelayRemainingMs = Math.max(
+        0,
+        this.mecaAuxShieldRegenDelayRemainingMs - safeDelta
+      );
+      return;
+    }
+    this.mecaAuxShieldRegenCarry +=
+      this.mecaAuxShieldMax *
+      MECA_AUX_SHIELD_REGEN_RATIO_PER_SEC *
+      (safeDelta / 1000);
+    const whole = Math.floor(this.mecaAuxShieldRegenCarry);
+    if (whole >= 1) {
+      this.mecaAuxShieldRegenCarry -= whole;
+      this.mecaAuxShieldCurrent = Math.min(
+        this.mecaAuxShieldMax,
+        this.mecaAuxShieldCurrent + whole
+      );
+    }
+  }
+
   private computeMitigatedExternalDamage(
     rawDamage: number,
     wasPartiallyAbsorbedByEnergyShield: boolean
   ): number {
     if (rawDamage <= 0) return 0;
-    if (this.temporalDamageReductionRatio <= 0) {
+    if (
+      this.armorDamageReductionRatio <= 0 &&
+      this.temporalDamageReductionRatio <= 0
+    ) {
       return Math.round(rawDamage);
     }
-    // Si el Escudo de Energía [ESPACIO] ya estaba activo simultáneamente, limitar la reducción
-    // adicional sobre el daño restante a un máximo de 28% para evitar combinaciones desequilibradas.
-    const effectiveReduction = wasPartiallyAbsorbedByEnergyShield
-      ? Math.min(0.28, this.temporalDamageReductionRatio)
-      : this.temporalDamageReductionRatio;
+
+    let effectiveReduction: number;
+    if (this.armorDamageReductionRatio > 0) {
+      const drCap = wasPartiallyAbsorbedByEnergyShield
+        ? MECA_GLOBAL_MAX_DR_WITH_ENERGY_SHIELD
+        : MECA_GLOBAL_MAX_DR_NO_ENERGY_SHIELD;
+      effectiveReduction = Math.min(
+        drCap,
+        this.armorDamageReductionRatio + this.temporalDamageReductionRatio
+      );
+    } else {
+      // Modo Clásico intacto
+      effectiveReduction = wasPartiallyAbsorbedByEnergyShield
+        ? Math.min(0.28, this.temporalDamageReductionRatio)
+        : this.temporalDamageReductionRatio;
+    }
     return Math.max(1, Math.round(rawDamage * (1 - effectiveReduction)));
+  }
+
+  private absorbWithMecaAuxShield(incomingAfterMitigation: number): {
+    readonly absorbed: number;
+    readonly remaining: number;
+    readonly broken: boolean;
+  } {
+    if (this.mecaAuxShieldMax > 0) {
+      this.mecaAuxShieldRegenDelayRemainingMs = MECA_AUX_SHIELD_REGEN_DELAY_MS;
+      this.mecaAuxShieldRegenCarry = 0;
+    }
+    if (incomingAfterMitigation <= 0 || this.mecaAuxShieldCurrent <= 0) {
+      return { absorbed: 0, remaining: incomingAfterMitigation, broken: false };
+    }
+    const absorbed = Math.min(
+      this.mecaAuxShieldCurrent,
+      incomingAfterMitigation
+    );
+    this.mecaAuxShieldCurrent = Math.max(
+      0,
+      this.mecaAuxShieldCurrent - absorbed
+    );
+    this.totalDamageBlockedByShield += absorbed;
+    return {
+      absorbed,
+      remaining: incomingAfterMitigation - absorbed,
+      broken: this.mecaAuxShieldCurrent <= 0,
+    };
   }
 
   /**
@@ -211,14 +357,21 @@ export class HealthSystem {
 
     const previousHp = this.currentHp;
     if (remainingIncomingDamage > 0) {
-      const mitigatedHpDamage = this.computeMitigatedExternalDamage(
+      const mitigatedDamage = this.computeMitigatedExternalDamage(
         remainingIncomingDamage,
         hadActiveEnergyShield
       );
-      this.currentHp = Math.max(
-        0,
-        Math.min(this.maxHp, this.currentHp - mitigatedHpDamage)
-      );
+      const auxRes = this.absorbWithMecaAuxShield(mitigatedDamage);
+      absorbedByShield += auxRes.absorbed;
+      if (auxRes.broken && !hadActiveEnergyShield) {
+        shieldBroken = true;
+      }
+      if (auxRes.remaining > 0) {
+        this.currentHp = Math.max(
+          0,
+          Math.min(this.maxHp, this.currentHp - auxRes.remaining)
+        );
+      }
     }
 
     const actualDamageApplied = previousHp - this.currentHp;
@@ -232,6 +385,7 @@ export class HealthSystem {
     if (this.currentHp <= 0) {
       this.deactivateEnergyShield();
       this.temporalDamageReductionRatio = 0;
+      this.mecaAuxShieldCurrent = 0;
     }
     if (justDefeated) {
       this.onPlayerDefeated?.();
@@ -300,14 +454,21 @@ export class HealthSystem {
 
     const previousHp = this.currentHp;
     if (remainingIncomingDamage > 0) {
-      const mitigatedHpDamage = this.computeMitigatedExternalDamage(
+      const mitigatedDamage = this.computeMitigatedExternalDamage(
         remainingIncomingDamage,
         hadActiveEnergyShield
       );
-      this.currentHp = Math.max(
-        0,
-        Math.min(this.maxHp, this.currentHp - mitigatedHpDamage)
-      );
+      const auxRes = this.absorbWithMecaAuxShield(mitigatedDamage);
+      absorbedByShield += auxRes.absorbed;
+      if (auxRes.broken && !hadActiveEnergyShield) {
+        shieldBroken = true;
+      }
+      if (auxRes.remaining > 0) {
+        this.currentHp = Math.max(
+          0,
+          Math.min(this.maxHp, this.currentHp - auxRes.remaining)
+        );
+      }
     }
 
     const actualDamageApplied = previousHp - this.currentHp;
@@ -321,6 +482,7 @@ export class HealthSystem {
     if (this.currentHp <= 0) {
       this.deactivateEnergyShield();
       this.temporalDamageReductionRatio = 0;
+      this.mecaAuxShieldCurrent = 0;
     }
     if (justDefeated) {
       this.onPlayerDefeated?.();
@@ -394,12 +556,27 @@ export class HealthSystem {
    * respetando siempre los límites estrictos [0, maxHp].
    */
   public applyEvolutionMaxHealth(newMaxHp: number): PlayerHealthState {
+    return this.applyResolvedMaxHealth(newMaxHp, { grantIncreaseAsHeal: true });
+  }
+
+  /**
+   * Actualiza la vida máxima con control explícito sobre si el incremento cura al jugador.
+   * - Evoluciones: `grantIncreaseAsHeal: true` (mismo comportamiento clásico).
+   * - Cambio de diseño MECA en vivo: `grantIncreaseAsHeal: false` (ajusta `maxHp` y acota `currentHp <= maxHp`
+   *   para impedir exploits de curación gratuita alternando chasis).
+   */
+  public applyResolvedMaxHealth(
+    newMaxHp: number,
+    options?: { readonly grantIncreaseAsHeal?: boolean }
+  ): PlayerHealthState {
     const sanitizedMaxHp = Math.max(1, Math.floor(newMaxHp));
     const previousMaxHp = this.maxHp;
     this.maxHp = sanitizedMaxHp;
 
     if (this.currentHp > 0) {
-      const bonusHp = Math.max(0, sanitizedMaxHp - previousMaxHp);
+      const bonusHp = options?.grantIncreaseAsHeal
+        ? Math.max(0, sanitizedMaxHp - previousMaxHp)
+        : 0;
       this.currentHp = Math.min(
         this.maxHp,
         Math.max(1, this.currentHp + bonusHp)

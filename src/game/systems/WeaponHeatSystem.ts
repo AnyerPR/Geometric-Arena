@@ -110,6 +110,21 @@ export class WeaponHeatSystem {
   }
 
   /**
+   * Aplica una configuración térmica ya resuelta por `MecaStatResolver` (enfriamiento MECA, etc.).
+   */
+  public applyResolvedThermalConfig(
+    resolvedConfig: WeaponHeatConfigSpec
+  ): void {
+    this.config = { ...resolvedConfig };
+    this.temperature = clamp(
+      this.temperature,
+      0,
+      this.config.maxTemperature
+    );
+    this.callbacks.onStateChanged?.();
+  }
+
+  /**
    * Devuelve true únicamente si el cañón principal puede disparar (bloqueado durante OVERHEATED hasta 0%).
    * La habilidad Sobrecarga Cinética no puede anular este bloqueo.
    */
@@ -141,6 +156,24 @@ export class WeaponHeatSystem {
       this.config.heatPerShotAction * this.heatGenerationMultiplier;
     if (effectiveHeat > 0) {
       this.addTemperature(effectiveHeat, barrelZonePosition, currentTimeMs);
+    }
+  }
+
+  /**
+   * Registra UNA única acción térmica con el calor exacto ya resuelto por `MecaStatResolver`
+   * (sin volver a multiplicar por `heatGenerationMultiplier`, evitando doble escalado).
+   */
+  public registerExactFireHeat(
+    exactHeatAmount: number,
+    barrelZonePosition: Vector2D,
+    barrelsFiredInAction: number,
+    currentTimeMs: number
+  ): void {
+    if (this.isOverheated) return;
+    this.thermalActionsRecorded += 1;
+    this.lastThermalActionBarrelCount = Math.max(1, barrelsFiredInAction);
+    if (Number.isFinite(exactHeatAmount) && exactHeatAmount > 0) {
+      this.addTemperature(exactHeatAmount, barrelZonePosition, currentTimeMs);
     }
   }
 

@@ -1265,6 +1265,129 @@ export class CollisionSystem {
     };
   }
 
+  /**
+   * Aplica un impacto autoritativo único de un subsistema autónomo MECA
+   * (torreta automática, misil teledirigido o arco eléctrico) reutilizando el
+   * flujo oficial de daño, XP, drops físicos y conteo de bajas (sin duplicados).
+   */
+  public applyMecaSubsystemHit(params: {
+    readonly hitKey: string;
+    readonly targetId: string;
+    readonly targetKind: 'ENEMY' | 'BOSS' | 'POLYGON';
+    readonly damage: number;
+    readonly hitAngleRad: number;
+    readonly playerOwnerId: string;
+    readonly playerPosition: Vector2D;
+    readonly currentTimeMs: number;
+  }): {
+    readonly applied: boolean;
+    readonly destroyed: boolean;
+  } {
+    if (
+      params.damage <= 0 ||
+      this.healthSystem.isDefeated() ||
+      this.safeZoneSystem?.isPlayerInside()
+    ) {
+      return { applied: false, destroyed: false };
+    }
+
+    if (params.targetKind === 'BOSS') {
+      const boss = this.bossSystem?.getActiveBoss();
+      if (
+        !boss ||
+        boss.id !== params.targetId ||
+        !boss.isAlive() ||
+        boss.hasBeenHitByProjectile(params.hitKey)
+      ) {
+        return { applied: false, destroyed: false };
+      }
+      boss.registerProjectileHit(params.hitKey);
+      const bPos = boss.getPosition();
+      const dmgRes = boss.applyDamage(
+        params.damage,
+        params.playerOwnerId,
+        params.hitAngleRad,
+        params.currentTimeMs
+      );
+      if (dmgRes.destroyed) {
+        this.handleBossDestroyed(
+          boss.id,
+          boss.config.id,
+          boss.config.displayName,
+          bPos,
+          dmgRes.xpReward,
+          params.currentTimeMs
+        );
+      }
+      return { applied: true, destroyed: dmgRes.destroyed };
+    }
+
+    if (params.targetKind === 'ENEMY') {
+      if (!this.enemySystem) return { applied: false, destroyed: false };
+      const enemy = this.enemySystem
+        .getActiveEnemies()
+        .find((e) => e.id === params.targetId);
+      if (
+        !enemy ||
+        !enemy.isAlive() ||
+        enemy.isDestroyed() ||
+        enemy.hasBeenHitByProjectile(params.hitKey)
+      ) {
+        return { applied: false, destroyed: false };
+      }
+      enemy.registerProjectileHit(params.hitKey);
+      const ePos = enemy.getPosition();
+      const dmgRes = enemy.applyDamage(
+        params.damage,
+        params.playerOwnerId,
+        params.hitAngleRad,
+        params.currentTimeMs
+      );
+      if (dmgRes.destroyed) {
+        this.handleEnemyDestroyed(
+          enemy.id,
+          enemy.config.id,
+          enemy.config.displayName,
+          ePos,
+          dmgRes.xpReward,
+          params.playerPosition,
+          params.currentTimeMs
+        );
+      }
+      return { applied: true, destroyed: dmgRes.destroyed };
+    }
+
+    const polygon = this.polygonSystem
+      .getActivePolygons()
+      .find((p) => p.id === params.targetId);
+    if (
+      !polygon ||
+      !polygon.isAlive() ||
+      polygon.isDestroyed() ||
+      polygon.hasBeenHitByProjectile(params.hitKey)
+    ) {
+      return { applied: false, destroyed: false };
+    }
+    polygon.registerProjectileHit(params.hitKey);
+    const pPos = polygon.getPosition();
+    const dmgRes = polygon.applyDamage(
+      params.damage,
+      params.playerOwnerId,
+      params.hitAngleRad,
+      params.currentTimeMs
+    );
+    if (dmgRes.destroyed) {
+      this.handlePolygonDestroyed(
+        polygon.id,
+        polygon.config.type,
+        pPos,
+        dmgRes.xpReward,
+        params.currentTimeMs
+      );
+    }
+    return { applied: true, destroyed: dmgRes.destroyed };
+  }
+
   private handleBossDestroyed(
     bossId: string,
     bossArchetypeId: BossArchetypeId,

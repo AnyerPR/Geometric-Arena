@@ -37,6 +37,11 @@ import type {
   RankingCategory,
   RankingResponseDto,
 } from '../../shared/config/CosmeticsAndRankingConfig';
+import type { MecaPurchaseItemKind } from '../../shared/meca/MecaPersistence';
+import type {
+  AccountMecaState,
+  MecaPresetRecord,
+} from '../../shared/meca/MecaTypes';
 import { resolveColyseusEndpoints } from './ColyseusClient';
 
 export interface UsernameAvailabilityState {
@@ -329,7 +334,7 @@ export class AccountClientService {
   private async requestJson<T>(
     path: string,
     init: {
-      method?: 'GET' | 'POST' | 'PATCH';
+      method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
       body?: unknown;
       requireAuth?: boolean;
       retryOnUnauthorized?: boolean;
@@ -1515,6 +1520,241 @@ export class AccountClientService {
       estelasSpent: res.data.estelasSpent,
       unlockedHeavyNow: res.data.unlockedHeavyNow,
       unlockedSpecialNow: res.data.unlockedSpecialNow,
+      message: res.data.message,
+    };
+  }
+
+  // ============================================================================
+  // MECA UNION (FASE 3) — INVENTARIO, MERCADO MECA Y DISEÑOS GUARDADOS
+  // ============================================================================
+
+  public async fetchMecaState(): Promise<{
+    readonly ok: boolean;
+    readonly meca: AccountMecaState | null;
+    readonly estelas?: number;
+    readonly message?: string;
+  }> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        meca: null,
+        message: 'Inicia sesión para consultar tu inventario MECA en la nube.',
+      };
+    }
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      estelas: number;
+      meca: AccountMecaState;
+    }>('/api/account/meca', {
+      method: 'GET',
+      requireAuth: true,
+      allowSafeRetry: true,
+    });
+    if (!res.ok) {
+      return { ok: false, meca: null, message: res.error.message };
+    }
+    return {
+      ok: true,
+      meca: res.data.meca,
+      estelas: res.data.estelas,
+    };
+  }
+
+  public async purchaseMecaItem(
+    itemKind: MecaPurchaseItemKind,
+    itemId: string,
+    operationId?: string
+  ): Promise<
+    AccountActionResult & {
+      readonly estelasCharged?: number;
+      readonly meca?: AccountMecaState;
+    }
+  > {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para guardar compras MECA en tu cuenta.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      itemKind: MecaPurchaseItemKind;
+      itemId: string;
+      itemName: string;
+      priceEstelas: number;
+      estelasCharged: number;
+      alreadyApplied: boolean;
+      estelas: number;
+      meca: AccountMecaState;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/account/meca/purchase', {
+      method: 'POST',
+      body: {
+        itemKind,
+        itemId,
+        ...(operationId ? { operationId } : {}),
+      },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      alreadyApplied: res.data.alreadyApplied,
+      estelasCharged: res.data.estelasCharged,
+      meca: res.data.meca,
+      message: res.data.message,
+    };
+  }
+
+  public async saveMecaPreset(
+    preset: Omit<MecaPresetRecord, 'updatedAt'> & { readonly updatedAt?: number }
+  ): Promise<AccountActionResult & { readonly meca?: AccountMecaState }> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para guardar diseños MECA en tu cuenta.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      preset: MecaPresetRecord;
+      meca: AccountMecaState;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/account/meca/presets', {
+      method: 'PUT',
+      body: preset,
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      meca: res.data.meca,
+      message: res.data.message,
+    };
+  }
+
+  public async deleteMecaPreset(
+    presetId: string
+  ): Promise<AccountActionResult & { readonly meca?: AccountMecaState }> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para eliminar diseños MECA de tu cuenta.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      deletedPresetId: string;
+      meca: AccountMecaState;
+      progress: AccountProgressDocument;
+      message: string;
+    }>(`/api/account/meca/presets/${encodeURIComponent(presetId)}`, {
+      method: 'DELETE',
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      meca: res.data.meca,
+      message: res.data.message,
+    };
+  }
+
+  public async equipMecaPreset(
+    presetId: string | null
+  ): Promise<AccountActionResult & { readonly meca?: AccountMecaState }> {
+    if (!this.snapshot.isAuthenticated) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Inicia sesión para equipar diseños MECA en tu cuenta.',
+      };
+    }
+    this.updateSnapshot({ isBusy: true, syncState: 'SYNCING' });
+    const res = await this.requestJson<{
+      ok: true;
+      storageMode: AccountStorageMode;
+      equippedPresetId: string | null;
+      meca: AccountMecaState;
+      progress: AccountProgressDocument;
+      message: string;
+    }>('/api/account/meca/equip', {
+      method: 'POST',
+      body: { presetId },
+      requireAuth: true,
+    });
+    if (!res.ok) {
+      this.updateSnapshot({ isBusy: false, syncState: 'ERROR' });
+      return { ok: false, code: res.error.code, message: res.error.message };
+    }
+    const isFirestore = res.data.storageMode === 'FIRESTORE_ACTIVE';
+    this.updateSnapshot({
+      isBusy: false,
+      progress: normalizeAccountProgressDocument(
+        res.data.progress,
+        this.snapshot.account?.accountId ?? res.data.progress.accountId
+      ),
+      syncState: isFirestore ? 'SAVED' : 'LOCAL_ONLY',
+      lastSavedAtMs: res.data.progress.updatedAtMs,
+      lastSyncMessage: res.data.message,
+    });
+    return {
+      ok: true,
+      meca: res.data.meca,
       message: res.data.message,
     };
   }

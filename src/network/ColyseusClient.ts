@@ -549,6 +549,33 @@ export interface OnlineSurvivalDropSnapshot {
   readonly remainingMs: number;
 }
 
+export interface OnlinePlayerMecaLoadoutSnapshot {
+  readonly sessionId: string;
+  readonly active: boolean;
+  readonly presetId: string;
+  readonly presetName: string;
+  readonly chassisId: string;
+  readonly slotsCsv: string;
+  readonly collisionRadiusPx: number;
+  readonly auxShieldCurrent: number;
+  readonly auxShieldMax: number;
+  readonly armorDrPct: number;
+  readonly revision: number;
+}
+
+export interface OnlineMecaSubsystemSnapshot {
+  readonly id: string;
+  readonly ownerSessionId: string;
+  readonly kind: 'AUTO_TURRET' | 'ORBITAL_DRONE' | 'HOMING_MISSILE';
+  readonly componentId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly angleRad: number;
+  readonly colorHex: string;
+  readonly orbitIndex: number;
+  readonly isActive: boolean;
+}
+
 export interface OnlineSessionSnapshot {
   readonly connectionState: OnlineConnectionState;
   readonly roomCode: string;
@@ -584,6 +611,10 @@ export interface OnlineSessionSnapshot {
   readonly playerCosmeticsBySession: Readonly<
     Record<string, { readonly skinId: string; readonly trailId: string }>
   >;
+  readonly playerMecaLoadoutsBySession: Readonly<
+    Record<string, OnlinePlayerMecaLoadoutSnapshot>
+  >;
+  readonly mecaSubsystems: readonly OnlineMecaSubsystemSnapshot[];
   readonly players: readonly OnlinePlayerSnapshot[];
   readonly polygons: readonly OnlinePolygonSnapshot[];
   readonly meteorites: readonly OnlineMeteoriteSnapshot[];
@@ -1030,6 +1061,47 @@ interface RawColyseusArenaState {
   };
   initialProtectionBySessionId?: {
     get?: (key: string) => number | undefined;
+  };
+  playerMecaLoadouts?: {
+    forEach: (
+      cb: (
+        value: {
+          sessionId?: string;
+          active?: boolean;
+          presetId?: string;
+          presetName?: string;
+          chassisId?: string;
+          slotsCsv?: string;
+          collisionRadiusPx?: number;
+          auxShieldCurrent?: number;
+          auxShieldMax?: number;
+          armorDrPct?: number;
+          revision?: number;
+        },
+        key: string
+      ) => void
+    ) => void;
+    size?: number;
+  };
+  mecaSubsystems?: {
+    forEach: (
+      cb: (
+        value: {
+          id?: string;
+          ownerSessionId?: string;
+          kind?: string;
+          componentId?: string;
+          x?: number;
+          y?: number;
+          angleRad?: number;
+          colorHex?: string;
+          orbitIndex?: number;
+          isActive?: boolean;
+        },
+        key: string
+      ) => void
+    ) => void;
+    size?: number;
   };
 }
 
@@ -1890,6 +1962,8 @@ function createInitialSnapshot(): OnlineSessionSnapshot {
     survivalDrops: [],
     playerOrbsBySession: {},
     playerCosmeticsBySession: {},
+    playerMecaLoadoutsBySession: {},
+    mecaSubsystems: [],
     players: [],
     polygons: [],
     meteorites: [],
@@ -2796,6 +2870,80 @@ function extractTacticalDeployablesList(
   return list;
 }
 
+function extractPlayerMecaLoadoutsMap(
+  rawState: RawColyseusArenaState | undefined
+): Record<string, OnlinePlayerMecaLoadoutSnapshot> {
+  const map: Record<string, OnlinePlayerMecaLoadoutSnapshot> = {};
+  if (
+    !rawState?.playerMecaLoadouts ||
+    typeof rawState.playerMecaLoadouts.forEach !== 'function'
+  ) {
+    return map;
+  }
+  rawState.playerMecaLoadouts.forEach((entry, key) => {
+    const sid = entry.sessionId || key;
+    map[sid] = {
+      sessionId: sid,
+      active: Boolean(entry.active),
+      presetId: entry.presetId || '',
+      presetName: entry.presetName || '',
+      chassisId: entry.chassisId || '',
+      slotsCsv: entry.slotsCsv || '',
+      collisionRadiusPx:
+        typeof entry.collisionRadiusPx === 'number' && entry.collisionRadiusPx > 0
+          ? entry.collisionRadiusPx
+          : 24,
+      auxShieldCurrent:
+        typeof entry.auxShieldCurrent === 'number'
+          ? Math.max(0, entry.auxShieldCurrent)
+          : 0,
+      auxShieldMax:
+        typeof entry.auxShieldMax === 'number'
+          ? Math.max(0, entry.auxShieldMax)
+          : 0,
+      armorDrPct:
+        typeof entry.armorDrPct === 'number'
+          ? Math.max(0, Math.min(100, entry.armorDrPct))
+          : 0,
+      revision: typeof entry.revision === 'number' ? entry.revision : 0,
+    };
+  });
+  return map;
+}
+
+function extractMecaSubsystemsList(
+  rawState: RawColyseusArenaState | undefined
+): OnlineMecaSubsystemSnapshot[] {
+  const list: OnlineMecaSubsystemSnapshot[] = [];
+  if (
+    !rawState?.mecaSubsystems ||
+    typeof rawState.mecaSubsystems.forEach !== 'function'
+  ) {
+    return list;
+  }
+  rawState.mecaSubsystems.forEach((item, key) => {
+    const kind: OnlineMecaSubsystemSnapshot['kind'] =
+      item.kind === 'HOMING_MISSILE'
+        ? 'HOMING_MISSILE'
+        : item.kind === 'ORBITAL_DRONE'
+          ? 'ORBITAL_DRONE'
+          : 'AUTO_TURRET';
+    list.push({
+      id: item.id || key,
+      ownerSessionId: item.ownerSessionId || '',
+      kind,
+      componentId: item.componentId || '',
+      x: typeof item.x === 'number' ? item.x : 0,
+      y: typeof item.y === 'number' ? item.y : 0,
+      angleRad: typeof item.angleRad === 'number' ? item.angleRad : 0,
+      colorHex: item.colorHex || '#34d399',
+      orbitIndex: typeof item.orbitIndex === 'number' ? item.orbitIndex : 0,
+      isActive: item.isActive !== false,
+    });
+  });
+  return list;
+}
+
 function extractProjectilesList(
   rawState: RawColyseusArenaState | undefined
 ): OnlineProjectileSnapshot[] {
@@ -3412,6 +3560,25 @@ export class OnlineRoomService {
     this.requestCampaignAction(payload);
   }
 
+  /**
+   * MECA UNION Fase 6 — Envía al servidor autoritativo la intención de equipar
+   * un diseño guardado (`presetId`) o regresar a Modo Clásico (`null`).
+   * Funciona tanto en Sala de Espera (`WAITING`) como en partida activa (`IN_GAME`).
+   */
+  public requestEquipMecaPreset(presetId: string | null): boolean {
+    if (!this.room) {
+      return false;
+    }
+    try {
+      this.room.send(PHASE1_MESSAGE_TYPES.MECA_EQUIP_PRESET, {
+        presetId: presetId ?? null,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async leaveRoom(): Promise<void> {
     await this.leaveRoomInternal(true);
     this.updateSnapshot({
@@ -3466,6 +3633,8 @@ export class OnlineRoomService {
       const groundEnemies = extractGroundEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
       const tacticalDeployables = extractTacticalDeployablesList(rawState);
+      const playerMecaLoadoutsBySession = extractPlayerMecaLoadoutsMap(rawState);
+      const mecaSubsystems = extractMecaSubsystemsList(rawState);
       const stationSystems = extractStationSystemsSnapshot(rawState);
       const invasion = extractInvasionSnapshot(rawState);
       const missionsProgression = extractMissionProgressionSnapshot(rawState);
@@ -3522,6 +3691,8 @@ export class OnlineRoomService {
         survivalDrops: extractedSurvival.survivalDrops,
         playerOrbsBySession: extractedSurvival.playerOrbsBySession,
         playerCosmeticsBySession: extractedSurvival.playerCosmeticsBySession,
+        playerMecaLoadoutsBySession,
+        mecaSubsystems,
         players,
         polygons,
         meteorites,

@@ -42,22 +42,89 @@ export function generateActionCodeToken(): string {
   return crypto.randomBytes(18).toString('base64url');
 }
 
+export const PRODUCTION_AUTH_TOKEN_SECRET_MIN_LENGTH = 32;
+export const DEV_AUTH_TOKEN_SECRET_MIN_LENGTH = 16;
+
+export type AuthTokenConfigErrorCode =
+  | 'AUTH_TOKEN_SECRET_MISSING'
+  | 'AUTH_TOKEN_SECRET_TOO_SHORT';
+
+export class AuthTokenConfigError extends Error {
+  public readonly code: AuthTokenConfigErrorCode;
+
+  constructor(code: AuthTokenConfigErrorCode, message: string) {
+    super(message);
+    this.name = 'AuthTokenConfigError';
+    this.code = code;
+  }
+}
+
+export interface ServerTokenServiceOptions {
+  readonly secretOverride?: string;
+  readonly isProduction?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Valida la configuración de `AUTH_TOKEN_SECRET`.
+ * En producción (`NODE_ENV === "production"`):
+ *  - Exige secreto presente y con un mínimo de 32 caracteres.
+ *  - Nunca sustituye por un secreto aleatorio efímero.
+ *  - Nunca incluye el valor del secreto en mensajes de error ni logs.
+ */
+export function validateAuthTokenSecretConfig(options?: {
+  readonly secret?: string;
+  readonly isProduction?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+}): { readonly rawSecret: string; readonly isEphemeralFallback: boolean } {
+  const env = options?.env ?? process.env;
+  const isProduction = options?.isProduction ?? env.NODE_ENV === 'production';
+  const rawSecret = (options?.secret ?? env.AUTH_TOKEN_SECRET ?? '').trim();
+
+  if (isProduction) {
+    if (!rawSecret) {
+      throw new AuthTokenConfigError(
+        'AUTH_TOKEN_SECRET_MISSING',
+        `[Stage6 Auth] FATAL: AUTH_TOKEN_SECRET es obligatorio en producción (mínimo ${PRODUCTION_AUTH_TOKEN_SECRET_MIN_LENGTH} caracteres). No se permite secreto efímero en producción.`
+      );
+    }
+    if (rawSecret.length < PRODUCTION_AUTH_TOKEN_SECRET_MIN_LENGTH) {
+      throw new AuthTokenConfigError(
+        'AUTH_TOKEN_SECRET_TOO_SHORT',
+        `[Stage6 Auth] FATAL: AUTH_TOKEN_SECRET en producción debe tener al menos ${PRODUCTION_AUTH_TOKEN_SECRET_MIN_LENGTH} caracteres (longitud recibida: ${rawSecret.length}).`
+      );
+    }
+    return { rawSecret, isEphemeralFallback: false };
+  }
+
+  if (rawSecret.length >= DEV_AUTH_TOKEN_SECRET_MIN_LENGTH) {
+    return { rawSecret, isEphemeralFallback: false };
+  }
+
+  return { rawSecret: '', isEphemeralFallback: true };
+}
+
 export class ServerTokenService {
   private readonly signingSecret: Buffer;
 
-  constructor(secretOverride?: string) {
-    const rawSecret = (secretOverride ?? process.env.AUTH_TOKEN_SECRET ?? '').trim();
-    if (rawSecret.length >= 16) {
+  constructor(secretOrOptions?: string | ServerTokenServiceOptions) {
+    const resolvedOptions: ServerTokenServiceOptions =
+      typeof secretOrOptions === 'string'
+        ? { secretOverride: secretOrOptions }
+        : (secretOrOptions ?? {});
+
+    const validated = validateAuthTokenSecretConfig({
+      secret: resolvedOptions.secretOverride,
+      isProduction: resolvedOptions.isProduction,
+      env: resolvedOptions.env,
+    });
+
+    if (!validated.isEphemeralFallback) {
       this.signingSecret = crypto
         .createHash('sha256')
-        .update(rawSecret, 'utf8')
+        .update(validated.rawSecret, 'utf8')
         .digest();
     } else {
-      if (process.env.NODE_ENV === 'production') {
-        console.warn(
-          '[Stage6 Auth] AUTH_TOKEN_SECRET no está definido o es corto (<16 chars). Se usará una clave efímera en memoria; configura AUTH_TOKEN_SECRET en Render para persistir sesiones entre reinicios.'
-        );
-      }
       this.signingSecret = crypto.randomBytes(32);
     }
   }

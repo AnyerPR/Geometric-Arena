@@ -26,9 +26,10 @@ import {
   SciFiPanel,
 } from './SciFiUiKit';
 import { MedievalWeaponShopPanel } from './MedievalWeaponShopPanel';
+import { MecaMarketPanel } from './MecaMarketPanel';
 import { TankPreviewSvg } from './TankPreviewSvg';
 
-export type MenuShopTabId = CosmeticShopCategory | 'MEDIEVAL';
+export type MenuShopTabId = CosmeticShopCategory | 'MEDIEVAL' | 'MECA';
 
 interface MenuShopModalProps {
   readonly isOpen: boolean;
@@ -47,6 +48,7 @@ const SHOP_TABS: readonly {
   { id: 'TITLE', label: 'Títulos' },
   { id: 'BADGE', label: 'Emblemas' },
   { id: 'MEDIEVAL', label: 'Tienda Medieval' },
+  { id: 'MECA', label: 'Mercado MECA' },
 ];
 
 const PREVIEW_HULL_IDS = [
@@ -106,7 +108,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
 
   const itemsInCategory = useMemo(
     () =>
-      activeCategory === 'MEDIEVAL'
+      activeCategory === 'MEDIEVAL' || activeCategory === 'MECA'
         ? []
         : COSMETIC_SHOP_CATALOG.filter(
             (item) => item.category === activeCategory
@@ -188,7 +190,9 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
     >
       <SciFiPanel
         variant="modal-header-line"
-        className="w-full max-w-5xl max-h-[95dvh] sm:max-h-[92dvh] flex flex-col overflow-hidden"
+        className={`w-full ${
+          activeCategory === 'MECA' ? 'max-w-7xl' : 'max-w-5xl'
+        } max-h-[95dvh] sm:max-h-[92dvh] flex flex-col overflow-hidden transition-[max-width] duration-200`}
       >
         {/* Encabezado compacto de una sola fila en móvil */}
         <SciFiHeaderStrip className="shrink-0 flex items-center justify-between gap-2 px-3 sm:px-6 py-2 sm:py-3.5 border-b border-teal-500/30">
@@ -260,7 +264,7 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
                     data-testid={`shop-tab-${tab.id}`}
                     onClick={() => {
                       setActiveCategory(tab.id);
-                      if (tab.id !== 'MEDIEVAL') {
+                      if (tab.id !== 'MEDIEVAL' && tab.id !== 'MECA') {
                         const first = COSMETIC_SHOP_CATALOG.find(
                           (i) => i.category === tab.id
                         );
@@ -295,6 +299,13 @@ export const MenuShopModal: React.FC<MenuShopModalProps> = ({
             <MedievalWeaponShopPanel
               accountSnapshot={accountSnapshot}
               estelasBalance={cosmetics.estelas}
+            />
+          ) : activeCategory === 'MECA' ? (
+            <MecaMarketPanel
+              accountSnapshot={accountSnapshot}
+              estelasBalance={cosmetics.estelas}
+              equippedSkinId={cosmetics.skinId}
+              equippedTrailId={cosmetics.trailId}
             />
           ) : (
           <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:grid lg:grid-cols-12">

@@ -83,6 +83,7 @@ import {
 } from '../../shared/config/CosmeticsAndRankingConfig';
 import { resolveAegisRankForReputation } from '../../shared/config/StationMissionProgressionConfig';
 import {
+  FirebaseStartupError,
   StoreError,
   createAccountPersistenceStoreFromEnv,
   toPublicAccountProfile,
@@ -194,6 +195,16 @@ export class AccountAuthService {
     readonly emailDispatcher?: EmailDispatchService;
   }) {
     this.store = options?.store ?? createAccountPersistenceStoreFromEnv();
+    if (
+      process.env.NODE_ENV === 'production' &&
+      (this.store.storageMode !== 'FIRESTORE_ACTIVE' ||
+        !this.store.firestoreConfigured)
+    ) {
+      throw new FirebaseStartupError(
+        'MEMORY_FALLBACK_FORBIDDEN_IN_PRODUCTION',
+        '[Stage6 Accounts] FATAL: MEMORY_FALLBACK está prohibido en producción (NODE_ENV=production). Se requiere Firebase Admin Firestore activo.'
+      );
+    }
     this.tokens = options?.tokens ?? new ServerTokenService();
     this.emailDispatcher =
       options?.emailDispatcher ?? new EmailDispatchService();
@@ -948,7 +959,9 @@ export class AccountAuthService {
       'pvp' in body ||
       'gladiator' in body ||
       'medieval' in body ||
-      'weaponMastery' in body
+      'weaponMastery' in body ||
+      'meca' in body ||
+      'mecaAppliedOperationIds' in body
     ) {
       throw new AuthServiceError(
         403,
@@ -1068,7 +1081,9 @@ export class AccountAuthService {
       'pvp' in body ||
       'gladiator' in body ||
       'medieval' in body ||
-      'weaponMastery' in body
+      'weaponMastery' in body ||
+      'meca' in body ||
+      'mecaAppliedOperationIds' in body
     ) {
       throw new AuthServiceError(
         403,

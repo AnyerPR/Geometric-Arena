@@ -54,6 +54,7 @@ import {
   type InvasionActionKind,
   type InvasionActionPayload,
   type LaboratoryActionPayload,
+  type MecaEquipPresetPayload,
   type MissionProgressionActionKind,
   type MissionProgressionActionPayload,
   type OperationsActionPayload,
@@ -1691,6 +1692,58 @@ export function validateCampaignActionPayload(
       accessPointId: record.accessPointId,
     },
   };
+}
+
+const MECA_PRESET_ID_REGEX = /^[a-zA-Z0-9_-]{1,48}$/;
+
+/**
+ * MECA UNION Fase 6 — Valida estrictamente la intención del cliente de equipar
+ * un preset guardado o regresar a Modo Clásico (`presetId: null`).
+ * Rechaza cualquier campo adicional (estadísticas, ranuras, propiedad, precios, daño).
+ */
+export function validateMecaEquipPresetPayload(
+  rawPayload: unknown
+): ValidationResult<MecaEquipPresetPayload> {
+  if (
+    typeof rawPayload !== 'object' ||
+    rawPayload === null ||
+    Array.isArray(rawPayload)
+  ) {
+    return { ok: false, reason: 'Payload MECA inválido' };
+  }
+
+  const record = rawPayload as Record<string, unknown>;
+  if (hasForbiddenTamperKeys(record)) {
+    return { ok: false, reason: 'Campos manipulados no autorizados en solicitud MECA' };
+  }
+
+  const keys = Object.keys(record);
+  if (keys.length !== 1 || keys[0] !== 'presetId') {
+    return {
+      ok: false,
+      reason: 'Solo se permite el campo presetId en solicitudes de equipamiento MECA',
+    };
+  }
+
+  const rawPresetId = record.presetId;
+  if (rawPresetId === null) {
+    return { ok: true, data: { presetId: null } };
+  }
+
+  if (typeof rawPresetId !== 'string') {
+    return { ok: false, reason: 'Identificador de diseño MECA inválido' };
+  }
+
+  const trimmed = rawPresetId.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, data: { presetId: null } };
+  }
+
+  if (!MECA_PRESET_ID_REGEX.test(trimmed)) {
+    return { ok: false, reason: 'Formato de identificador de diseño MECA inválido' };
+  }
+
+  return { ok: true, data: { presetId: trimmed } };
 }
 
 /**

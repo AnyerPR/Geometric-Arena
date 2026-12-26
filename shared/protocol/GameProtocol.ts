@@ -93,6 +93,7 @@ export const PHASE1_MESSAGE_TYPES = {
   INVASION_ACTION: 'invasion_action',
   MISSION_PROGRESSION_ACTION: 'mission_progression_action',
   CAMPAIGN_ACTION: 'campaign_action',
+  MECA_EQUIP_PRESET: 'meca_equip_preset',
   ACTION_FEEDBACK: 'action_feedback',
   COMBAT_EVENT: 'combat_event',
 } as const;
@@ -186,6 +187,10 @@ export interface SetCombatBlockedPayload {
 
 export interface PlayerToggleEmbarkPayload {
   readonly action?: 'TOGGLE' | 'DISEMBARK' | 'EMBARK';
+}
+
+export interface MecaEquipPresetPayload {
+  readonly presetId: string | null;
 }
 
 export interface HangarRealignShipPayload {
@@ -374,7 +379,7 @@ export interface EmbarkResultPayload {
 }
 
 export interface OnlineActionFeedbackPayload {
-  readonly scope: 'STATION' | 'AUX_SKILL' | 'ABILITY' | 'PARRY' | 'RESOURCE';
+  readonly scope: 'STATION' | 'AUX_SKILL' | 'ABILITY' | 'PARRY' | 'RESOURCE' | 'MECA';
   readonly accepted: boolean;
   readonly message: string;
   readonly modulesAdded?: number;
@@ -459,7 +464,11 @@ export type OnlineCombatEventKind =
   | 'STUN_MINE_DEPLOYED'
   | 'STUN_MINE_DETONATED'
   | 'ENEMY_STUNNED'
-  | 'METEORITE_DESTROYED';
+  | 'METEORITE_DESTROYED'
+  | 'MECA_TURRET_BEAM'
+  | 'MECA_ELECTRIC_ARC'
+  | 'MECA_MISSILE_IMPACT'
+  | 'MECA_LOADOUT_UPDATED';
 
 export interface OnlineCombatEventPayload {
   readonly eventId: string;
@@ -468,6 +477,9 @@ export interface OnlineCombatEventPayload {
   readonly enemyId?: string;
   readonly x: number;
   readonly y: number;
+  readonly targetX?: number;
+  readonly targetY?: number;
+  readonly arcPointsFlat?: readonly number[];
   readonly angleRad?: number;
   readonly radiusPx?: number;
   readonly amount?: number;
@@ -494,6 +506,9 @@ export interface OnlineCombatEventPayload {
   readonly isMeleeHit?: boolean;
   readonly stunDurationMs?: number;
   readonly meteoriteColor?: 'BROWN' | 'GREY';
+  readonly mecaPresetId?: string | null;
+  readonly mecaChassisId?: string | null;
+  readonly mecaComponentId?: string;
 }
 
 export type OnlineCombatEventInput = Omit<OnlineCombatEventPayload, 'eventId'>;

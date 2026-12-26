@@ -60,6 +60,12 @@ export interface ServerPlayerStepContext {
     readonly dirY: number;
     readonly speedPxPerSec: number;
   } | null;
+  readonly mecaMovement?: {
+    readonly maxSpeed: number;
+    readonly acceleration: number;
+    readonly hullTurnLerp: number;
+    readonly hullRadius: number;
+  } | null;
 }
 
 export interface ServerPlayerStepResult {
@@ -401,15 +407,25 @@ export class ServerPlayerSimulation {
     );
     const worldWidth = context?.worldWidth || ARENA_CONFIG.worldWidth;
     const worldHeight = context?.worldHeight || ARENA_CONFIG.worldHeight;
+    const effectiveHullRadius = context?.mecaMovement
+      ? context.mecaMovement.hullRadius
+      : evo.hull.radius;
     const physicsParams: TankPhysicsWorldParams = {
-      movement: {
-        maxSpeed: Math.round(evo.movement.maxSpeed * speedMultiplier),
-        acceleration: Math.round(evo.movement.acceleration * speedMultiplier),
-        drag: evo.movement.drag,
-        hullTurnLerp: evo.movement.hullTurnLerp,
-      },
+      movement: context?.mecaMovement
+        ? {
+            maxSpeed: Math.round(context.mecaMovement.maxSpeed),
+            acceleration: Math.round(context.mecaMovement.acceleration),
+            drag: evo.movement.drag,
+            hullTurnLerp: context.mecaMovement.hullTurnLerp,
+          }
+        : {
+            maxSpeed: Math.round(evo.movement.maxSpeed * speedMultiplier),
+            acceleration: Math.round(evo.movement.acceleration * speedMultiplier),
+            drag: evo.movement.drag,
+            hullTurnLerp: evo.movement.hullTurnLerp,
+          },
       aimTurnLerp: PLAYER_BASE_CONFIG.aimTurnLerp,
-      hullRadius: evo.hull.radius,
+      hullRadius: effectiveHullRadius,
       worldWidth,
       worldHeight,
     };

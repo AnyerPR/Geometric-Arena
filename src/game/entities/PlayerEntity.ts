@@ -10,6 +10,17 @@ import {
   getShipDamageOverlayTextureKey,
   playEvolutionBuffUpVfx,
 } from '../config/SpaceVfxAndMeteorAssets';
+import type {
+  MecaRenderedSlotModule,
+  MecaRenderedWeaponVisual,
+  MecaVisualRenderPlan,
+} from '../rendering/MecaRenderer';
+
+function cssHexToPhaserColor(hex: string, fallback: number): number {
+  if (!hex || typeof hex !== 'string') return fallback;
+  const parsed = Number.parseInt(hex.replace('#', ''), 16);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
 
 /**
  * PlayerEntity encapsula la representación visual y el contenedor físico del jugador.
@@ -43,6 +54,9 @@ export class PlayerEntity {
   private evolutionPulseStartMs: number = -Infinity;
   private readonly evolutionPulseDurationMs: number = 420;
   private evolutionPulseColor: number = 0x38bdf8;
+  private mecaRenderPlan: MecaVisualRenderPlan | null = null;
+  private mecaWeaponVisualBySlotId: Map<string, MecaRenderedWeaponVisual> =
+    new Map();
 
   constructor(
     scene: Phaser.Scene,
@@ -151,6 +165,67 @@ export class PlayerEntity {
 
   public getMountCount(): number {
     return this.mounts.length;
+  }
+
+  /**
+   * Aplica o desactiva el plan de renderizado modular MECA UNION (exclusivo Supervivencia Offline).
+   * - Cuando `plan === null` o `plan.renderMode === 'CLASSIC_EVOLUTION'`, restaura exactamente
+   *   el casco y cañones clásicos de la evolución actual.
+   * - Cuando `plan.renderMode === 'MECA_MODULAR'`, sincroniza 1:1 el radio físico Arcade con
+   *   `plan.collisionRadiusPx` (`=== plan.hullRadiusPx`) y dibuja capas `UNDER -> HULL -> MID -> OVER`.
+   */
+  public setMecaVisualRenderPlan(
+    plan: MecaVisualRenderPlan | null,
+    classicFallback?: {
+      readonly hull: GeometricHullSpec;
+      readonly mounts: readonly WeaponMountSpec[];
+    }
+  ): void {
+    if (!plan || plan.renderMode !== 'MECA_MODULAR') {
+      this.mecaRenderPlan = null;
+      this.mecaWeaponVisualBySlotId.clear();
+      if (classicFallback) {
+        this.updateHullSpec(classicFallback.hull);
+        this.rebuildMounts(classicFallback.mounts);
+      } else {
+        this.renderHull(
+          this.hullSpec,
+          this.isCurrentlyFlashingDamage,
+          this.isDefeatedVisual
+        );
+      }
+      return;
+    }
+
+    this.mecaRenderPlan = plan;
+    this.mecaWeaponVisualBySlotId.clear();
+    for (const wv of plan.weaponVisuals) {
+      this.mecaWeaponVisualBySlotId.set(wv.slotId, wv);
+    }
+
+    // Sincronizar radio maestro 1:1 (visual === colisión Arcade)
+    const nextHull: GeometricHullSpec = {
+      ...this.hullSpec,
+      radius: plan.collisionRadiusPx,
+      primaryColor: cssHexToPhaserColor(
+        plan.palette.fillHex,
+        this.hullSpec.primaryColor
+      ),
+      strokeColor: cssHexToPhaserColor(
+        plan.palette.strokeHex,
+        this.hullSpec.strokeColor
+      ),
+      coreColor: cssHexToPhaserColor(
+        plan.palette.innerCoreHex,
+        this.hullSpec.coreColor
+      ),
+    };
+    this.updateHullSpec(nextHull);
+    this.rebuildMounts(plan.weaponVisuals.map((wv) => wv.mount));
+  }
+
+  public getActiveMecaRenderPlan(): MecaVisualRenderPlan | null {
+    return this.mecaRenderPlan;
   }
 
   /**
@@ -393,6 +468,71 @@ export class PlayerEntity {
     const startX = mount.offsetX - recoilOffset;
     const startY = mount.offsetY - mount.width / 2;
 
+    const mecaWeaponVisual = this.mecaWeaponVisualBySlotId.get(mount.slotId);
+    if (mecaWeaponVisual && mecaWeaponVisual.source === 'MECA_COMPONENT') {
+      const primary = cssHexToPhaserColor(mecaWeaponVisual.primaryHex, 0x0ea5e9);
+      const secondary = cssHexToPhaserColor(
+        mecaWeaponVisual.secondaryHex,
+        0x7dd3fc
+      );
+      const glow = cssHexToPhaserColor(mecaWeaponVisual.glowHex, 0xe0f2fe);
+      const vmod = mecaWeaponVisual.visualModuleId;
+
+      if (vmod === 'vmod_weapon_twin_pulse') {
+        const subH = Math.max(4, mount.width * 0.38);
+        gfx.fillStyle(primary, 1);
+        gfx.lineStyle(1.6, secondary, 0.95);
+        gfx.fillRect(startX, mount.offsetY - subH - 1.5, mount.length, subH);
+        gfx.strokeRect(startX, mount.offsetY - subH - 1.5, mount.length, subH);
+        gfx.fillRect(startX, mount.offsetY + 1.5, mount.length, subH);
+        gfx.strokeRect(startX, mount.offsetY + 1.5, mount.length, subH);
+        gfx.fillStyle(glow, 0.95);
+        gfx.fillRect(startX + mount.length - 4, mount.offsetY - subH - 0.5, 4, subH - 2);
+        gfx.fillRect(startX + mount.length - 4, mount.offsetY + 2.5, 4, subH - 2);
+        return;
+      }
+
+      if (vmod === 'vmod_weapon_heavy_rail') {
+        gfx.fillStyle(0x1e1b4b, 1);
+        gfx.lineStyle(2, secondary, 0.98);
+        gfx.fillRect(startX, startY, mount.length, mount.width);
+        gfx.strokeRect(startX, startY, mount.length, mount.width);
+        gfx.fillStyle(primary, 0.95);
+        gfx.fillRect(startX, startY - 2, Math.min(13, mount.length * 0.34), mount.width + 4);
+        gfx.lineStyle(2.2, glow, 0.92);
+        gfx.beginPath();
+        gfx.moveTo(startX + 4, mount.offsetY);
+        gfx.lineTo(startX + mount.length - 2, mount.offsetY);
+        gfx.strokePath();
+        return;
+      }
+
+      if (vmod === 'vmod_weapon_kinetic_scatter') {
+        const pts = [
+          new Phaser.Math.Vector2(startX, startY + 1.5),
+          new Phaser.Math.Vector2(startX + mount.length, startY - 2.5),
+          new Phaser.Math.Vector2(startX + mount.length, startY + mount.width + 2.5),
+          new Phaser.Math.Vector2(startX, startY + mount.width - 1.5),
+        ];
+        gfx.fillStyle(primary, 1);
+        gfx.lineStyle(1.8, secondary, 0.95);
+        gfx.fillPoints(pts, true);
+        gfx.strokePoints(pts, true);
+        gfx.fillStyle(glow, 0.95);
+        gfx.fillRect(startX + mount.length - 4, startY - 1, 4, mount.width + 2);
+        return;
+      }
+
+      // vmod_weapon_plasma_stream y respaldo MECA
+      gfx.fillStyle(primary, 1);
+      gfx.lineStyle(1.8, secondary, 0.95);
+      gfx.fillRect(startX, startY, mount.length, mount.width);
+      gfx.strokeRect(startX, startY, mount.length, mount.width);
+      gfx.fillStyle(glow, 0.92);
+      gfx.fillCircle(startX + mount.length - 3, mount.offsetY, Math.max(3, mount.width * 0.34));
+      return;
+    }
+
     const fillColor = this.hullSpec.barrelFillColor ?? 0x1e293b;
     const strokeColor =
       this.hullSpec.barrelStrokeColor ?? this.hullSpec.strokeColor;
@@ -454,6 +594,19 @@ export class PlayerEntity {
     isDefeated: boolean
   ): void {
     this.hullGraphics.clear();
+
+    if (
+      this.mecaRenderPlan &&
+      this.mecaRenderPlan.renderMode === 'MECA_MODULAR' &&
+      this.mecaRenderPlan.hullPolygonPx
+    ) {
+      this.renderMecaModularHull(
+        this.mecaRenderPlan,
+        isDamageFlashing,
+        isDefeated
+      );
+      return;
+    }
 
     const sides =
       spec.shape === 'HEXAGON'
@@ -762,6 +915,216 @@ export class PlayerEntity {
       );
     }
     return points;
+  }
+
+  private renderMecaModularHull(
+    plan: MecaVisualRenderPlan,
+    isDamageFlashing: boolean,
+    isDefeated: boolean
+  ): void {
+    const gfx = this.hullGraphics;
+    const activePrimary = isDefeated
+      ? 0x1e293b
+      : isDamageFlashing
+        ? 0x881337
+        : cssHexToPhaserColor(plan.palette.fillHex, this.hullSpec.primaryColor);
+    const activeStroke = isDefeated
+      ? 0x64748b
+      : isDamageFlashing
+        ? 0xf43f5e
+        : cssHexToPhaserColor(plan.palette.strokeHex, this.hullSpec.strokeColor);
+    const activeCore = isDefeated
+      ? 0x475569
+      : isDamageFlashing
+        ? 0xffe4e6
+        : cssHexToPhaserColor(plan.palette.innerCoreHex, this.hullSpec.coreColor);
+    const trimColor = isDefeated
+      ? 0x475569
+      : isDamageFlashing
+        ? 0xfda4af
+        : cssHexToPhaserColor(plan.palette.chassisTrimHex, activeStroke);
+
+    // 1. Capa UNDER (propulsores y módulos inferiores)
+    for (const mod of plan.underModules) {
+      this.drawMecaSlotModuleOnHull(mod, isDefeated);
+    }
+
+    // 2. Halo perimetral 1:1 del chasis MECA
+    if (plan.hullPolygonPx && plan.hullPolygonPx.length >= 3) {
+      const hullPts = plan.hullPolygonPx.map(
+        (pt) => new Phaser.Math.Vector2(pt.x, pt.y)
+      );
+      gfx.lineStyle(
+        4 + (isDamageFlashing ? 4 : 1.5),
+        activeStroke,
+        isDamageFlashing ? 0.55 : isDefeated ? 0.12 : 0.24
+      );
+      gfx.strokePoints(hullPts, true);
+
+      // Cuerpo principal del chasis
+      gfx.fillStyle(activePrimary, isDefeated ? 0.72 : 1);
+      gfx.lineStyle(2.4, activeStroke, 1);
+      gfx.fillPoints(hullPts, true);
+      gfx.strokePoints(hullPts, true);
+
+      // Placas blindadas estructurales del chasis
+      for (const plate of plan.armorPlatePolygonsPx) {
+        if (plate.length < 3) continue;
+        const platePts = plate.map((pt) => new Phaser.Math.Vector2(pt.x, pt.y));
+        gfx.fillStyle(
+          cssHexToPhaserColor(plan.palette.chassisPlateFillHex, 0x1e293b),
+          isDefeated ? 0.45 : plan.chassisStyle?.plateOpacity ?? 0.85
+        );
+        gfx.lineStyle(1.4, trimColor, isDefeated ? 0.35 : 0.85);
+        gfx.fillPoints(platePts, true);
+        gfx.strokePoints(platePts, true);
+      }
+
+      // Costuras estructurales y remaches del chasis
+      if (plan.chassisStyle) {
+        gfx.lineStyle(1.1, trimColor, isDefeated ? 0.2 : 0.52);
+        for (const [a, b] of plan.chassisStyle.seamLinesNorm) {
+          gfx.beginPath();
+          gfx.moveTo(a.x * plan.hullRadiusPx, a.y * plan.hullRadiusPx);
+          gfx.lineTo(b.x * plan.hullRadiusPx, b.y * plan.hullRadiusPx);
+          gfx.strokePath();
+        }
+        gfx.fillStyle(trimColor, isDefeated ? 0.25 : 0.75);
+        for (const r of plan.chassisStyle.rivetPointsNorm) {
+          gfx.fillCircle(
+            r.x * plan.hullRadiusPx,
+            r.y * plan.hullRadiusPx,
+            1.4
+          );
+        }
+      }
+
+      // Núcleo interno del chasis
+      if (plan.innerCorePolygonPx && plan.innerCorePolygonPx.length >= 3) {
+        const corePts = plan.innerCorePolygonPx.map(
+          (pt) => new Phaser.Math.Vector2(pt.x, pt.y)
+        );
+        gfx.fillStyle(
+          activeCore,
+          isDamageFlashing ? 0.78 : isDefeated ? 0.16 : 0.34
+        );
+        gfx.lineStyle(1.5, isDamageFlashing ? 0xffffff : activeStroke, 0.92);
+        gfx.fillPoints(corePts, true);
+        gfx.strokePoints(corePts, true);
+      }
+    }
+
+    // 3. Capa MID (módulos integrados al casco)
+    for (const mod of plan.midModules) {
+      if (!mod.isWeaponMount) {
+        this.drawMecaSlotModuleOnHull(mod, isDefeated);
+      }
+    }
+
+    // 4. Capa OVER (torretas, arcos eléctricos, lanzadores de misiles, núcleos)
+    for (const mod of plan.overModules) {
+      if (!mod.isWeaponMount) {
+        this.drawMecaSlotModuleOnHull(mod, isDefeated);
+      }
+    }
+  }
+
+  private drawMecaSlotModuleOnHull(
+    mod: MecaRenderedSlotModule,
+    isDefeated: boolean
+  ): void {
+    if (!mod.componentId || !mod.spec) return;
+    const gfx = this.hullGraphics;
+    const primary = isDefeated
+      ? 0x334155
+      : cssHexToPhaserColor(mod.spec.primaryHex, 0x38bdf8);
+    const secondary = isDefeated
+      ? 0x64748b
+      : cssHexToPhaserColor(mod.spec.secondaryHex, 0xbae6fd);
+    const glow = isDefeated
+      ? 0x475569
+      : cssHexToPhaserColor(mod.spec.glowHex, 0xffffff);
+    const x = mod.offsetX;
+    const y = mod.offsetY;
+    const s = mod.spec.scaleFactor;
+
+    switch (mod.spec.silhouetteKind) {
+      case 'THRUSTER_VECTOR':
+      case 'THRUSTER_OVERDRIVE': {
+        gfx.fillStyle(primary, 0.96);
+        gfx.lineStyle(1.5, secondary, 0.95);
+        gfx.fillRect(x - 8 * s, y - 5 * s, 10 * s, 10 * s);
+        gfx.strokeRect(x - 8 * s, y - 5 * s, 10 * s, 10 * s);
+        gfx.fillStyle(glow, isDefeated ? 0.15 : 0.85);
+        gfx.fillCircle(x - 8 * s, y, 3.2 * s);
+        break;
+      }
+      case 'ELECTRIC_TESLA_ARC':
+      case 'ELECTRIC_CHAIN_CAPACITOR': {
+        gfx.fillStyle(primary, 0.95);
+        gfx.lineStyle(1.6, secondary, 0.95);
+        gfx.fillCircle(x, y, 5.2 * s);
+        gfx.strokeCircle(x, y, 5.2 * s);
+        gfx.fillStyle(glow, isDefeated ? 0.2 : 0.95);
+        gfx.fillCircle(x, y, 2.3 * s);
+        break;
+      }
+      case 'MISSILE_MICRO_HOMING':
+      case 'MISSILE_TACTICAL_SALVO': {
+        gfx.fillStyle(0x1e293b, 0.96);
+        gfx.lineStyle(1.6, primary, 0.95);
+        gfx.fillRect(x - 6 * s, y - 5.5 * s, 12 * s, 11 * s);
+        gfx.strokeRect(x - 6 * s, y - 5.5 * s, 12 * s, 11 * s);
+        gfx.fillStyle(secondary, 0.95);
+        gfx.fillCircle(x + 2 * s, y - 2.3 * s, 1.8 * s);
+        gfx.fillCircle(x + 2 * s, y + 2.3 * s, 1.8 * s);
+        break;
+      }
+      case 'TURRET_LASER_SENTINEL':
+      case 'TURRET_ORBITAL_DRONE': {
+        gfx.fillStyle(0x0f172a, 0.95);
+        gfx.lineStyle(1.8, primary, 0.95);
+        gfx.fillCircle(x, y, 5.6 * s);
+        gfx.strokeCircle(x, y, 5.6 * s);
+        gfx.fillStyle(glow, isDefeated ? 0.2 : 0.92);
+        gfx.fillCircle(x, y, 2.2 * s);
+        break;
+      }
+      case 'DEFENSE_REACTIVE_PLATES': {
+        gfx.fillStyle(primary, 0.95);
+        gfx.lineStyle(1.8, secondary, 0.95);
+        gfx.fillRect(x - 6 * s, y - 4.5 * s, 12 * s, 9 * s);
+        gfx.strokeRect(x - 6 * s, y - 4.5 * s, 12 * s, 9 * s);
+        break;
+      }
+      case 'DEFENSE_AUX_SHIELD': {
+        gfx.fillStyle(primary, 0.92);
+        gfx.lineStyle(1.6, glow, 0.92);
+        gfx.fillCircle(x, y, 5.2 * s);
+        gfx.strokeCircle(x, y, 5.2 * s);
+        break;
+      }
+      case 'SPECIAL_CRYO_SINK':
+      case 'SPECIAL_CADENCE_AMP':
+      case 'UNIVERSAL_CAPACITOR_CORE':
+      case 'UNIVERSAL_STABILIZER_MATRIX': {
+        const diamond = [
+          new Phaser.Math.Vector2(x + 6 * s, y),
+          new Phaser.Math.Vector2(x, y + 5 * s),
+          new Phaser.Math.Vector2(x - 6 * s, y),
+          new Phaser.Math.Vector2(x, y - 5 * s),
+        ];
+        gfx.fillStyle(primary, 0.94);
+        gfx.lineStyle(1.5, secondary, 0.95);
+        gfx.fillPoints(diamond, true);
+        gfx.strokePoints(diamond, true);
+        gfx.fillStyle(glow, isDefeated ? 0.2 : 0.9);
+        gfx.fillCircle(x, y, 1.8 * s);
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   public destroy(): void {

@@ -103,6 +103,19 @@ import {
 } from '../types/GameTypes';
 import { SAFE_ZONE_STATIONS_CONFIG } from '../config/EconomyConfig';
 import { ArenaMapBuilder } from '../world/ArenaMapBuilder';
+import { resolveThermalConfigForEvolution } from '../../../shared/config/WeaponHeatConfig';
+import type {
+  MecaCosmeticModifiersInput,
+  MecaTemporalModifiers,
+} from '../../../shared/meca/MecaTypes';
+import { buildMecaRenderPlan } from '../rendering/MecaRenderer';
+import { playerMecaStore } from '../systems/PlayerMecaStore';
+import {
+  MecaOfflineCombatEngine,
+  resolveEquippedPresetFromAccountState,
+  type MecaCombatTargetCandidate,
+} from '../systems/MecaOfflineCombatEngine';
+import { MecaOfflineSubsystemRenderer } from '../systems/MecaOfflineSubsystemRenderer';
 
 interface SoloTacticalDeployable {
   id: string;
@@ -305,6 +318,11 @@ export class ArenaScene extends Phaser.Scene {
     speedMultiplier: 1,
     activeOrbs: [],
   };
+
+  // MECA UNION (Fase 5 — exclusivo Supervivencia Offline)
+  private mecaCombatEngine!: MecaOfflineCombatEngine;
+  private mecaSubsystemRenderer?: MecaOfflineSubsystemRenderer;
+  private unsubscribeMecaStore?: () => void;
 
   constructor(telemetryListener?: TelemetryListener) {
     super({ key: ArenaScene.KEY });
@@ -548,6 +566,8 @@ export class ArenaScene extends Phaser.Scene {
       this.mobileTargetLock.clear();
       this.activeLockedTarget = null;
       this.survivalWaveDropSystem?.clearTemporaryEffects();
+      this.mecaCombatEngine?.clearTransientCombatEntities();
+      this.mecaSubsystemRenderer?.clearAll();
       this.player?.setDefeatedVisualState(true);
       this.playGameOverAudio();
       this.emitTelemetry(this.currentFrameTimeMs);
@@ -1098,6 +1118,26 @@ export class ArenaScene extends Phaser.Scene {
       this.player
     );
 
+    // Inicializar integración de combate MECA UNION (exclusivo Supervivencia Offline)
+    this.mecaCombatEngine = new MecaOfflineCombatEngine(
+      initialEvolution,
+      this.buildMecaCosmeticModifiersInput()
+    );
+    this.mecaSubsystemRenderer = new MecaOfflineSubsystemRenderer(this);
+    let initialMecaSyncDone = false;
+    this.unsubscribeMecaStore = playerMecaStore.subscribe(() => {
+      if (this.isSystemsCleanedUp || !this.player || !this.evolutionSystem) {
+        return;
+      }
+      const isInitial = !initialMecaSyncDone;
+      initialMecaSyncDone = true;
+      this.syncMecaLoadoutToOfflineSystems({
+        grantIncreaseAsHeal: isInitial,
+        fillAuxShieldToMax:
+          isInitial || Boolean(this.safeZoneSystem?.isPlayerInside()),
+      });
+    });
+
     // Inicializar capa VFX, gráficos tácticos de lanzadores, campo de meteoritos y audio ambiental espacial
     ensureSpaceVfxAnimations(this);
     this.soloVfxSystem = new OnlineVfxSystem(this);
@@ -1359,20 +1399,30 @@ export class ArenaScene extends Phaser.Scene {
         this.tryDeploySoloStunMine(time);
       }
 
-      // 5. Actualizar sistema modular de armas (Clic Derecho / RT / joystick táctil = cañones convencionales)
+      // 5. Actualizar sistema modular de armas (Clic Derecho / RT / joystick táctil = cañones convencionales o armas MECA)
       const isShipRangedFiring = Boolean(
         effectiveInputSnapshot.isShipRangedFirePressed
       );
-      const rangedWeaponInput = {
-        ...effectiveInputSnapshot,
-        isPrimaryFirePressed: isShipRangedFiring,
-      };
-      this.weaponSystem.update(
-        this.player,
-        rangedWeaponInput,
-        time,
-        delta
+      this.mecaCombatEngine.updateTemporalModifiers(
+        this.buildCurrentMecaTemporalModifiers()
       );
+      if (this.mecaCombatEngine.isMecaWeaponOverrideActive()) {
+        this.stepMecaPrimaryWeapons(isShipRangedFiring, time);
+      } else {
+        const rangedWeaponInput = {
+          ...effectiveInputSnapshot,
+          isPrimaryFirePressed: isShipRangedFiring,
+        };
+        this.weaponSystem.update(
+          this.player,
+          rangedWeaponInput,
+          time,
+          delta
+        );
+      }
+
+      // 5b. Regeneración pasiva del escudo auxiliar MECA tras salir de combate
+      this.healthSystem.stepMecaAuxShieldRegen(delta);
 
       // 6. Actualizar enfriamiento y medidor térmico junto al cañón (desaparece en 0%)
       this.weaponHeatSystem.update(
@@ -1538,6 +1588,9 @@ export class ArenaScene extends Phaser.Scene {
     // 10d. Actualizar temporizadores tácticos, proyectiles/minas aturdidoras, estados de aturdimiento y VFX
     this.stepSoloShipCombatAndTacticalEffects(time, delta);
 
+    // 10d-bis. Actualizar subsistemas autónomos MECA (torretas, drones orbitales, misiles teledirigidos, arcos eléctricos)
+    this.stepMecaAutonomousSubsystems(time, delta, isPlayerDefeated);
+
     // 10e. Colisiones continuas proyectil-meteorito (proyectiles aliados, enemigos y de jefes) antes de impactar al jugador
     this.resolveSoloProjectileMeteoriteCollisions(time);
 
@@ -1562,16 +1615,7 @@ export class ArenaScene extends Phaser.Scene {
       );
       this.latestOrbModifiers = orbMods;
       this.healthSystem.setOrbInvulnerable(orbMods.invulnerable);
-      this.weaponHeatSystem.setHeatGenerationMultiplier(
-        orbMods.heatMultiplier * this.activeLoadoutBonuses.heatMultiplier
-      );
-      this.weaponSystem.setExternalFireRateMultiplier(
-        orbMods.fireRateMultiplier * this.activeLoadoutBonuses.fireRateMultiplier
-      );
-      this.movementSystem.setExternalSpeedMultiplier(
-        orbMods.speedMultiplier * this.activeLoadoutBonuses.speedMultiplier,
-        this.player
-      );
+      this.applyLiveExternalMultipliers();
     }
     this.renderEquippedSkinThrusterAndAura(time);
 
@@ -3013,39 +3057,21 @@ export class ArenaScene extends Phaser.Scene {
       this.currentFrameTimeMs
     );
 
-    // 2. Reemplazar estadísticas de movimiento en MovementSystem y cuerpo físico Arcade
-    this.movementSystem.updateMovementConfig(evolution.movement, this.player);
-
-    // 3. Aplicar nueva vida máxima en HealthSystem sumando bono único acotado de skin (sin duplicar al evolucionar)
-    this.healthSystem.applyEvolutionMaxHealth(
-      evolution.maxHealth + this.activeLoadoutBonuses.bonusMaxHp
-    );
-
-    // 4. Reemplazar por completo los módulos de arma y proyectiles en WeaponSystem
-    this.weaponSystem.applyWeaponLoadout(evolution.weaponLoadout);
-    this.weaponSystem.setExternalFireRateMultiplier(
-      this.latestOrbModifiers.fireRateMultiplier *
-        this.activeLoadoutBonuses.fireRateMultiplier
-    );
-
-    // 5. Sincronizar la habilidad especial activa y sus mejoras de nivel en AbilitySystem
+    // 2. Sincronizar la habilidad especial activa y sus mejoras de nivel en AbilitySystem (intacta con MECA)
     this.abilitySystem.syncWithEvolution(evolution, this.player);
 
-    // 6. Aplicar el perfil térmico equilibrado correspondiente a la rama y nivel
-    this.weaponHeatSystem.applyEvolutionThermalProfile(evolution);
-    this.weaponHeatSystem.setHeatGenerationMultiplier(
-      this.latestOrbModifiers.heatMultiplier *
-        this.activeLoadoutBonuses.heatMultiplier
-    );
-
-    // 6b. Desbloquear la Ranura 2 [Tecla 2] de habilidades auxiliares en cuanto el tanque evoluciona
+    // 3. Desbloquear la Ranura 2 [Tecla 2] de habilidades auxiliares en cuanto el tanque evoluciona
     this.economySystem.setSlot2Unlocked(
       evolution.branch !== 'BASE',
       this.player
     );
 
-    // 7. Emitir telemetría inmediata para reflejar vida, cañones, specs, calor, ranura 2 y habilidad en el HUD
-    this.emitTelemetry(this.currentFrameTimeMs);
+    // 4. Sincronizar estadísticas, movimiento, vida, armas, calor y visual (Modo Clásico o MECA UNION)
+    //    garantizando cero duplicación de multiplicadores y preservando el pulso de evolución.
+    this.syncMecaLoadoutToOfflineSystems({
+      grantIncreaseAsHeal: true,
+      fillAuxShieldToMax: false,
+    });
   }
 
   private handleWeaponOverheatSelfDamage(
@@ -3133,10 +3159,15 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
 
-    // 1. Instanciar proyectil real aplicando modificadores de Orbes Temporales (Potencia/Debilitamiento/Megacañón)
-    //    y bonos acotados de Estela Láser + color visual de Estela equipada
+    // 1. Instanciar proyectil real aplicando modificadores de Orbes Temporales (Potencia/Debilitamiento/Megacañón),
+    //    bonos acotados de Estela Láser y (si aplica) delta de daño MECA en arma clásica (1 sola vez)
     const orbMods = this.latestOrbModifiers;
     const loadout = this.activeLoadoutBonuses;
+    const mecaProfile = this.mecaCombatEngine?.getProfile();
+    const mecaClassicDamageFactor =
+      mecaProfile && mecaProfile.mecaActive
+        ? 1 + mecaProfile.appliedDeltas.damagePct
+        : 1;
     const baseSpec = fireResult.projectileSpec;
     const modifiedFireResult: WeaponFireResult = {
       ...fireResult,
@@ -3146,6 +3177,7 @@ export class ArenaScene extends Phaser.Scene {
           1,
           Math.round(
             baseSpec.damage *
+              mecaClassicDamageFactor *
               orbMods.damageMultiplier *
               loadout.damageMultiplier
           )
@@ -3468,6 +3500,16 @@ export class ArenaScene extends Phaser.Scene {
     const movementConfig = this.movementSystem.getMovementConfig();
     const currentEvolutionDef = this.evolutionSystem.getCurrentEvolution();
 
+    const mecaProfile = this.mecaCombatEngine?.getProfile();
+    const isMecaOverride = Boolean(
+      this.mecaCombatEngine?.isMecaWeaponOverrideActive() &&
+        mecaProfile &&
+        mecaProfile.mecaWeapons.length > 0
+    );
+    const primaryMecaWeapon = isMecaOverride
+      ? mecaProfile!.mecaWeapons[0]
+      : null;
+
     this.telemetryListener({
       positionX: Math.round(transform.position.x),
       positionY: Math.round(transform.position.y),
@@ -3477,9 +3519,15 @@ export class ArenaScene extends Phaser.Scene {
       aimAngleDeg: angleDeg,
       worldWidth: ARENA_CONFIG.worldWidth,
       worldHeight: ARENA_CONFIG.worldHeight,
-      activeWeaponName: this.weaponSystem.getPrimaryWeaponName(),
-      weaponReady: this.weaponSystem.isPrimaryWeaponReady(currentTimeMs),
-      shotsTriggered: this.weaponSystem.getShotsTriggeredCount(),
+      activeWeaponName: primaryMecaWeapon
+        ? primaryMecaWeapon.name
+        : this.weaponSystem.getPrimaryWeaponName(),
+      weaponReady: isMecaOverride
+        ? this.mecaCombatEngine.isAnyMecaWeaponReady(currentTimeMs)
+        : this.weaponSystem.isPrimaryWeaponReady(currentTimeMs),
+      shotsTriggered:
+        this.weaponSystem.getShotsTriggeredCount() +
+        (this.mecaCombatEngine?.getMecaShotsTriggeredCount() ?? 0),
       activeProjectiles: this.projectileSystem.getActiveCount(),
       enemyProjectilesActive: this.projectileSystem.getActiveEnemyProjectileCount(),
       activePolygons: this.polygonSystem.getActiveCount(),
@@ -3549,11 +3597,21 @@ export class ArenaScene extends Phaser.Scene {
         baseMaxSpeed: movementConfig.maxSpeed,
         maxSpeed: this.movementSystem.getEffectiveMaxSpeed(),
         acceleration: movementConfig.acceleration,
-        mountCount: this.weaponSystem.getEquippedMountCount(),
-        projectileDamage: this.weaponSystem.getPrimaryProjectileDamage(),
-        projectileSpeed: this.weaponSystem.getPrimaryProjectileSpeed(),
-        baseWeaponCooldownMs: this.weaponSystem.getPrimaryCooldownMs(),
-        weaponCooldownMs: this.weaponSystem.getEffectivePrimaryCooldownMs(),
+        mountCount: isMecaOverride
+          ? mecaProfile!.mecaWeapons.length
+          : this.weaponSystem.getEquippedMountCount(),
+        projectileDamage: primaryMecaWeapon
+          ? primaryMecaWeapon.previewActivationDamage
+          : this.weaponSystem.getPrimaryProjectileDamage(),
+        projectileSpeed: primaryMecaWeapon
+          ? primaryMecaWeapon.projectileSpec.speed
+          : this.weaponSystem.getPrimaryProjectileSpeed(),
+        baseWeaponCooldownMs: primaryMecaWeapon
+          ? primaryMecaWeapon.baseCooldownMs
+          : this.weaponSystem.getPrimaryCooldownMs(),
+        weaponCooldownMs: primaryMecaWeapon
+          ? primaryMecaWeapon.finalCooldownMs
+          : this.weaponSystem.getEffectivePrimaryCooldownMs(),
         specialAbilities: currentEvolutionDef.specialAbilities,
       },
       cameraZoom: Number(this.cameraSystem.getZoom().toFixed(2)),
@@ -4560,9 +4618,403 @@ export class ArenaScene extends Phaser.Scene {
     this.soloVfxSystem?.finishFrame(timeMs, deltaMs);
   }
 
+  // =========================================================================
+  // MECA UNION (FASE 5) — INTEGRACIÓN DE COMBATE EXCLUSIVA SUPERVIVENCIA OFFLINE
+  // =========================================================================
+
+  private buildMecaCosmeticModifiersInput(): MecaCosmeticModifiersInput {
+    return {
+      bonusMaxHp: this.activeLoadoutBonuses.bonusMaxHp,
+      damageMultiplier: this.activeLoadoutBonuses.damageMultiplier,
+      speedMultiplier: this.activeLoadoutBonuses.speedMultiplier,
+      heatMultiplier: this.activeLoadoutBonuses.heatMultiplier,
+      fireRateMultiplier: this.activeLoadoutBonuses.fireRateMultiplier,
+      projectileSpeedMultiplier:
+        this.activeLoadoutBonuses.projectileSpeedMultiplier,
+      bonusShield: 0,
+    };
+  }
+
+  private buildCurrentMecaTemporalModifiers(): MecaTemporalModifiers {
+    const orbMods = this.latestOrbModifiers;
+    const abilityFireRateMult = this.weaponSystem?.getFireRateMultiplier() ?? 1;
+    const abilitySpeedMult = this.movementSystem?.getSpeedMultiplier() ?? 1;
+    const auxSpeedMult =
+      this.movementSystem?.getAuxiliarySpeedMultiplier() ?? 1;
+    return {
+      damageMultiplier: orbMods.damageMultiplier,
+      fireRateMultiplier: abilityFireRateMult * orbMods.fireRateMultiplier,
+      speedMultiplier:
+        abilitySpeedMult * auxSpeedMult * orbMods.speedMultiplier,
+      heatMultiplier: orbMods.heatMultiplier,
+      coolingMultiplier: 1,
+      temporalDamageReduction:
+        this.healthSystem?.getTemporalDamageReduction() ?? 0,
+      energyShieldActive: this.healthSystem?.isShieldActive() ?? false,
+    };
+  }
+
+  private applyLiveExternalMultipliers(): void {
+    const orbMods = this.latestOrbModifiers;
+    const loadout = this.activeLoadoutBonuses;
+    const profile = this.mecaCombatEngine?.getProfile();
+
+    const mecaFireRateFactor =
+      profile && profile.mecaActive && profile.weaponMode === 'CLASSIC_EVOLUTION'
+        ? 1 + profile.appliedDeltas.fireRatePct
+        : 1;
+    const mecaHeatFactor =
+      profile && profile.mecaActive && profile.weaponMode === 'CLASSIC_EVOLUTION'
+        ? 1 + profile.appliedDeltas.heatPct
+        : 1;
+
+    this.weaponHeatSystem.setHeatGenerationMultiplier(
+      mecaHeatFactor * orbMods.heatMultiplier * loadout.heatMultiplier
+    );
+    this.weaponSystem.setExternalFireRateMultiplier(
+      mecaFireRateFactor *
+        orbMods.fireRateMultiplier *
+        loadout.fireRateMultiplier
+    );
+    this.movementSystem.setExternalSpeedMultiplier(
+      orbMods.speedMultiplier * loadout.speedMultiplier,
+      this.player
+    );
+  }
+
+  private syncMecaLoadoutToOfflineSystems(options: {
+    readonly grantIncreaseAsHeal: boolean;
+    readonly fillAuxShieldToMax: boolean;
+  }): void {
+    if (!this.player || !this.mecaCombatEngine || !this.evolutionSystem) {
+      return;
+    }
+
+    const evolution = this.evolutionSystem.getCurrentEvolution();
+    const mecaState = playerMecaStore.getState();
+    const equippedPreset = resolveEquippedPresetFromAccountState(mecaState);
+
+    const { profile, presetChanged } = this.mecaCombatEngine.applyConfiguration(
+      {
+        evolution,
+        preset: equippedPreset,
+        cosmetics: this.buildMecaCosmeticModifiersInput(),
+        temporal: this.buildCurrentMecaTemporalModifiers(),
+        ownedChassisIds: mecaState.ownedChassisIds,
+        ownedComponentIds: mecaState.ownedComponentIds,
+        enforceOwnership: true,
+      },
+      this.player.getPosition(),
+      this.currentFrameTimeMs
+    );
+
+    if (presetChanged) {
+      this.mecaSubsystemRenderer?.clearAll();
+    }
+
+    // 1. Salud máxima, armadura MECA y escudo auxiliar pasivo MECA
+    this.healthSystem.applyResolvedMaxHealth(profile.maxHealth, {
+      grantIncreaseAsHeal: options.grantIncreaseAsHeal,
+    });
+    this.healthSystem.setArmorDamageReduction(profile.armorDamageReduction);
+    this.healthSystem.setMecaAuxShieldMax(profile.baseShield, {
+      fillToMax: options.fillAuxShieldToMax,
+    });
+
+    // 2. Movimiento base (sin duplicar speedMultiplier cosmético; MovementSystem lo aplica una sola vez)
+    if (profile.mecaActive) {
+      this.movementSystem.updateMovementConfig(
+        {
+          maxSpeed:
+            evolution.movement.maxSpeed * (1 + profile.appliedDeltas.speedPct),
+          acceleration: profile.movement.acceleration,
+          drag: profile.movement.drag,
+          hullTurnLerp: profile.movement.hullTurnLerp,
+        },
+        this.player
+      );
+    } else {
+      this.movementSystem.updateMovementConfig(evolution.movement, this.player);
+    }
+
+    // 3. Armamento y perfil térmico
+    if (!profile.mecaActive) {
+      this.weaponSystem.applyWeaponLoadout(evolution.weaponLoadout);
+      this.weaponHeatSystem.applyEvolutionThermalProfile(evolution);
+    } else if (profile.weaponMode === 'CLASSIC_EVOLUTION') {
+      this.weaponSystem.applyWeaponLoadout({
+        ...evolution.weaponLoadout,
+        mounts: profile.geometry.weaponMounts,
+      });
+      const baseThermal = resolveThermalConfigForEvolution(
+        evolution.branch,
+        evolution.requiredLevel
+      );
+      this.weaponHeatSystem.applyResolvedThermalConfig({
+        ...baseThermal,
+        coolingRatePerSecond: profile.thermal.coolingRatePerSecond,
+      });
+    } else {
+      this.weaponHeatSystem.applyResolvedThermalConfig(profile.thermal);
+    }
+    this.applyLiveExternalMultipliers();
+
+    // 4. Representación visual modular y radio de colisión 1:1 (restaura Clásico si !mecaActive)
+    const skinId = playerCosmeticStore.getEquippedSnapshot().skinId;
+    const renderPlan = buildMecaRenderPlan(profile, {
+      skinId,
+      evolution,
+    });
+    this.player.setMecaVisualRenderPlan(
+      profile.mecaActive ? renderPlan : null,
+      {
+        hull: applySkinPaletteToHullSpec(evolution.hull),
+        mounts: evolution.weaponLoadout.mounts,
+      }
+    );
+
+    this.emitTelemetry(this.currentFrameTimeMs);
+  }
+
+  private stepMecaPrimaryWeapons(
+    isFirePressed: boolean,
+    currentTimeMs: number
+  ): void {
+    const activations = this.mecaCombatEngine.stepPrimaryMecaWeapons({
+      isFirePressed,
+      canFireThermally: this.weaponHeatSystem.canFirePrimary(),
+      playerPosition: this.player.getPosition(),
+      aimAngleRad: this.player.getAimAngle(),
+      currentTimeMs,
+    });
+    if (activations.length === 0) return;
+
+    const orbMods = this.latestOrbModifiers;
+    const loadout = this.activeLoadoutBonuses;
+
+    for (const cmd of activations) {
+      // 1. Instanciar proyectiles con el daño entero determinista exacto del acumulador (sin re-multiplicar)
+      for (const proj of cmd.projectiles) {
+        const finalSpec = {
+          ...proj.projectileSpec,
+          radius: Number(
+            Math.min(
+              26,
+              proj.projectileSpec.radius * orbMods.projectileRadiusMultiplier
+            ).toFixed(1)
+          ),
+          strokeColor:
+            loadout.trailId !== 'TRAIL_DEFAULT'
+              ? loadout.trailColorNumber
+              : proj.projectileSpec.strokeColor,
+          primaryColor:
+            orbMods.projectileRadiusMultiplier > 1.05
+              ? 0x34d399
+              : loadout.trailId !== 'TRAIL_DEFAULT'
+                ? loadout.impactColorNumber
+                : proj.projectileSpec.primaryColor,
+        };
+        this.projectileSystem.spawnFromWeaponFire(
+          this.player.id,
+          {
+            fired: true,
+            slotId: proj.slotId,
+            muzzlePosition: proj.muzzlePosition,
+            directionAngleRad: proj.directionAngleRad,
+            projectileSpec: finalSpec,
+            recoilImpulse: 0,
+          },
+          currentTimeMs
+        );
+      }
+
+      // 2. Registrar calor UNA SOLA VEZ por activación del arma (nunca por proyectil)
+      this.weaponHeatSystem.registerExactFireHeat(
+        cmd.heatPerFireEvent,
+        cmd.muzzlePosition,
+        cmd.projectiles.length,
+        currentTimeMs
+      );
+
+      // 3. Retroceso visual del cañón y empuje físico
+      this.player.applyVisualBarrelRecoil(cmd.slotId, cmd.barrelRecoilPx);
+      if (cmd.recoilImpulse > 0) {
+        const aimAngle = this.player.getAimAngle();
+        this.movementSystem.applyImpulse(this.player, {
+          x: -Math.cos(aimAngle) * cmd.recoilImpulse,
+          y: -Math.sin(aimAngle) * cmd.recoilImpulse,
+        });
+      }
+
+      // 4. Audio de disparo
+      if (currentTimeMs - this.lastPlayerShotSoundAtMs >= 35) {
+        this.lastPlayerShotSoundAtMs = currentTimeMs;
+        const currentEvolution = this.evolutionSystem.getCurrentEvolution();
+        const audioProfile = resolveTankAudioProfile(currentEvolution.branch);
+        if (this.cache.audio.exists(audioProfile.basicShotKey)) {
+          this.sound.play(audioProfile.basicShotKey, {
+            volume: audioProfile.basicShotVolume,
+            detune: audioProfile.basicShotBaseDetune,
+          });
+        } else if (this.cache.audio.exists(ArenaScene.SHOT_SOUND_KEY)) {
+          this.sound.play(ArenaScene.SHOT_SOUND_KEY, { volume: 0.45 });
+        }
+      }
+    }
+
+    this.emitTelemetry(currentTimeMs);
+  }
+
+  private collectMecaCombatTargets(): MecaCombatTargetCandidate[] {
+    const targets: MecaCombatTargetCandidate[] = [];
+    const checkSafe = (pt: { x: number; y: number }) =>
+      Boolean(this.safeZoneSystem?.isPointInside(pt, 0));
+
+    const activeBoss = this.bossSystem?.getActiveBoss();
+    if (activeBoss && activeBoss.isAlive()) {
+      const pos = activeBoss.getPosition();
+      targets.push({
+        id: activeBoss.id,
+        kind: 'BOSS',
+        x: pos.x,
+        y: pos.y,
+        radius: activeBoss.getRadius(),
+        isInsideSafeZone: checkSafe(pos),
+      });
+    }
+
+    if (this.enemySystem) {
+      const enemies = this.enemySystem.getActiveEnemies();
+      for (let i = 0; i < enemies.length; i += 1) {
+        const enemy = enemies[i];
+        if (!enemy.isAlive() || enemy.isDestroyed()) continue;
+        const pos = enemy.getPosition();
+        targets.push({
+          id: enemy.id,
+          kind: 'ENEMY',
+          x: pos.x,
+          y: pos.y,
+          radius: enemy.getRadius(),
+          isInsideSafeZone: checkSafe(pos),
+        });
+      }
+    }
+
+    if (this.polygonSystem) {
+      const polygons = this.polygonSystem.getActivePolygons();
+      for (let i = 0; i < polygons.length; i += 1) {
+        const poly = polygons[i];
+        if (!poly.isAlive() || poly.isDestroyed()) continue;
+        const pos = poly.getPosition();
+        targets.push({
+          id: poly.id,
+          kind: 'POLYGON',
+          x: pos.x,
+          y: pos.y,
+          radius: poly.getRadius(),
+          isInsideSafeZone: checkSafe(pos),
+        });
+      }
+    }
+
+    return targets;
+  }
+
+  private stepMecaAutonomousSubsystems(
+    currentTimeMs: number,
+    deltaMs: number,
+    isPlayerDefeated: boolean
+  ): void {
+    if (!this.mecaCombatEngine || !this.player) return;
+
+    const playerPos = this.player.getPosition();
+    const isInsideSafeZone = this.safeZoneSystem?.isPlayerInside() ?? false;
+    const targets =
+      this.mecaCombatEngine.isMecaActive() &&
+      !isPlayerDefeated &&
+      !isInsideSafeZone
+        ? this.collectMecaCombatTargets()
+        : [];
+
+    const stepOut = this.mecaCombatEngine.stepAutonomousSubsystems({
+      deltaMs,
+      currentTimeMs,
+      playerPosition: playerPos,
+      hullRotationRad: this.player.getHullRotation(),
+      isPlayerDefeated,
+      isPlayerInsideSafeZone: isInsideSafeZone,
+      isPaused: this.evolutionSystem.isPausedForEvolution(),
+      targets,
+      arenaWidth: ARENA_CONFIG.worldWidth,
+      arenaHeight: ARENA_CONFIG.worldHeight,
+      isPointInsideSafeZone: (pt) =>
+        Boolean(this.safeZoneSystem?.isPointInside(pt, 0)),
+    });
+
+    for (const hit of stepOut.damageHits) {
+      const applied = this.collisionSystem.applyMecaSubsystemHit({
+        hitKey: hit.hitKey,
+        targetId: hit.targetId,
+        targetKind: hit.targetKind,
+        damage: hit.damage,
+        hitAngleRad: hit.hitAngleRad,
+        playerOwnerId: this.player.id,
+        playerPosition: playerPos,
+        currentTimeMs,
+      });
+      if (applied.applied) {
+        this.soloVfxSystem?.spawnProjectileImpact(
+          hit.impactPosition.x,
+          hit.impactPosition.y,
+          hit.sourceKind === 'HOMING_MISSILE' ? 12 : 8,
+          hit.colorHex,
+          currentTimeMs
+        );
+      }
+    }
+
+    for (const exp of stepOut.missilesExplodedPositions) {
+      this.soloVfxSystem?.spawnShockwave(
+        exp.x,
+        exp.y,
+        36,
+        exp.colorHex,
+        200,
+        currentTimeMs
+      );
+    }
+
+    if (this.mecaSubsystemRenderer) {
+      if (stepOut.turretBeams.length > 0) {
+        this.mecaSubsystemRenderer.pushTurretBeams(stepOut.turretBeams);
+      }
+      if (stepOut.electricArcs.length > 0) {
+        this.mecaSubsystemRenderer.pushElectricArcs(stepOut.electricArcs);
+      }
+      this.mecaSubsystemRenderer.render({
+        currentTimeMs,
+        profile: this.mecaCombatEngine.getProfile(),
+        playerPosition: playerPos,
+        hullRotationRad: this.player.getHullRotation(),
+        playerVelocity: this.player.getVelocity(),
+        isPlayerDefeated,
+        mecaAuxShieldCurrent: this.healthSystem.getMecaAuxShieldCurrent(),
+        mecaAuxShieldMax: this.healthSystem.getMecaAuxShieldMax(),
+        turrets: this.mecaCombatEngine.getActiveTurrets(),
+        missiles: this.mecaCombatEngine.getActiveMissiles(),
+      });
+    }
+  }
+
   private cleanupSystems(): void {
     if (this.isSystemsCleanedUp) return;
     this.isSystemsCleanedUp = true;
+
+    this.unsubscribeMecaStore?.();
+    this.unsubscribeMecaStore = undefined;
+    this.mecaCombatEngine?.resetForNewMatchOrCleanup();
+    this.mecaSubsystemRenderer?.destroy();
+    this.mecaSubsystemRenderer = undefined;
 
     if (this.soloAmbientSound) {
       try {
