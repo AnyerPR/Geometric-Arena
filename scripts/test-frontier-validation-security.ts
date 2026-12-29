@@ -1727,22 +1727,42 @@ const TESTS: TestCase[] = [
         assert.match(adcBlockedPlan.stderr, /EXPLICIT_ADC is prohibited/i);
 
         if (uid !== 0) {
-          const validPlan = await runBoundedChildProcess({
-            command: 'bash',
-            args: ['scripts/validate-frontier-512mib.sh', '--print-plan-only'],
-            env: {
-              ...buildValidStagingEnv({
-                FIREBASE_SERVICE_ACCOUNT_JSON: undefined,
-                GOOGLE_APPLICATION_CREDENTIALS: validSa,
-              }),
-              PATH: process.env.PATH,
-              FRONTIER_NODE_IMAGE: VALID_DIGEST_IMAGE,
-              FRONTIER_CONTAINER_UID: String(uid),
-              FRONTIER_CONTAINER_GID: String(gid),
-              FRONTIER_RUN_REAL_INFRA: '1',
-            },
-            timeoutMs: 10_000,
-          });
+          // Read raw CLI output directly (runBoundedChildProcess runs sanitizeDiagnosticText, which redacts /run/secrets/*)
+          const validPlan = await new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
+            (res, rej) => {
+              const child = spawn('bash', ['scripts/validate-frontier-512mib.sh', '--print-plan-only'], {
+                env: {
+                  ...buildValidStagingEnv({
+                    FIREBASE_SERVICE_ACCOUNT_JSON: undefined,
+                    GOOGLE_APPLICATION_CREDENTIALS: validSa,
+                  }),
+                  PATH: process.env.PATH,
+                  FRONTIER_NODE_IMAGE: VALID_DIGEST_IMAGE,
+                  FRONTIER_CONTAINER_UID: String(uid),
+                  FRONTIER_CONTAINER_GID: String(gid),
+                  FRONTIER_RUN_REAL_INFRA: '1',
+                },
+                stdio: ['ignore', 'pipe', 'pipe'],
+              });
+              let stdout = '';
+              let stderr = '';
+              const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+              child.stdout?.on('data', (c) => {
+                stdout += c.toString('utf8');
+              });
+              child.stderr?.on('data', (c) => {
+                stderr += c.toString('utf8');
+              });
+              child.on('error', (err) => {
+                clearTimeout(timer);
+                rej(err);
+              });
+              child.on('close', (exitCode) => {
+                clearTimeout(timer);
+                res({ exitCode, stdout, stderr });
+              });
+            }
+          );
           assert.equal(validPlan.exitCode, 0, validPlan.stderr);
           assert.match(validPlan.stdout, /REAL_INFRA_ENABLED=1/);
           assert.match(validPlan.stdout, /<ephemeral-0700-tmpfs-secrets-dir>:\/run\/secrets\/frontier:ro/);
