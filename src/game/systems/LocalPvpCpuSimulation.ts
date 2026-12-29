@@ -1,4 +1,5 @@
 import {
+  PVP_KILL_PAUSE_DURATION_MS,
   PVP_MATCH_DURATION_MS,
   type PvpActionHintMessage,
   type PvpAmmoType,
@@ -67,7 +68,7 @@ export interface LocalPvpTrainingTelemetry {
  * Simulación local 100% offline para PVP CONTRA CPU (1 vs 1) basada en `PvpMatchEngine`.
  *
  * Comparte exactamente el mismo motor de reglas que `PvpArenaRoom` (10 eliminaciones,
- * pausa de 7 s en zonas seguras, tienda con créditos temporales, láser cuerpo a cuerpo,
+ * pausa de 15 s en zonas seguras con botón LISTO, tienda con créditos temporales, láser cuerpo a cuerpo,
  * parry con desvío y los 4 tipos de munición), con garantía absoluta de 0 recompensas
  * competitivas y cero llamadas de red.
  */
@@ -209,6 +210,39 @@ export class LocalPvpCpuSimulation {
     return res;
   }
 
+  public setHumanPauseReady(ready: boolean): {
+    readonly ok: boolean;
+    readonly ready: boolean;
+    readonly resumed: boolean;
+  } {
+    if (ready && this.engine.phase === 'ROUND_PAUSE') {
+      const cpu = this.getCpuShip();
+      const human = this.getHumanShip();
+      // Permitir que la CPU concluya compras asequibles pendientes antes de reanudar
+      for (let i = 0; i < 6; i += 1) {
+        const buyId = this.aiController.pickShopPurchaseDuringPause(
+          2_000,
+          cpu,
+          human
+        );
+        if (!buyId) break;
+        const purchase = this.engine.purchaseShopItem(
+          PVP_LOCAL_CPU_SESSION_ID,
+          buyId
+        );
+        if (!purchase.ok) break;
+      }
+      this.engine.setRoundPauseReady(PVP_LOCAL_CPU_SESSION_ID, true);
+    }
+
+    const res = this.engine.setRoundPauseReady(
+      PVP_LOCAL_HUMAN_SESSION_ID,
+      ready
+    );
+    this.syncPublicState();
+    return res;
+  }
+
   public step(deltaMs: number): void {
     const safeDelta = Math.max(0, Math.min(deltaMs, 100));
     if (safeDelta <= 0) return;
@@ -265,7 +299,7 @@ export class LocalPvpCpuSimulation {
         });
       }
     } else if (this.engine.phase === 'ROUND_PAUSE') {
-      // La CPU también compra mejoras y munición en la pausa de 7 s con sus propios créditos
+      // La CPU también compra mejoras y munición en la pausa de 15 s con sus propios créditos
       const buyId = this.aiController.pickShopPurchaseDuringPause(
         safeDelta,
         cpu,
@@ -273,6 +307,12 @@ export class LocalPvpCpuSimulation {
       );
       if (buyId) {
         this.engine.purchaseShopItem(PVP_LOCAL_CPU_SESSION_ID, buyId);
+      } else if (
+        !cpu.pauseReady &&
+        this.engine.pauseRemainingMs <= PVP_KILL_PAUSE_DURATION_MS - 1_500
+      ) {
+        // Una vez abastecida, la CPU indica LISTO (esperando al jugador o al límite de 15 s)
+        this.engine.setRoundPauseReady(PVP_LOCAL_CPU_SESSION_ID, true);
       }
 
       // Movimiento tranquilo dentro de su zona segura sin disparar

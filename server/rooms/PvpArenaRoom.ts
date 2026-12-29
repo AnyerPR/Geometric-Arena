@@ -327,6 +327,18 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       client.send(PVP_SERVER_MESSAGES.SHOP_FEEDBACK, result);
     });
 
+    this.onMessage(PVP_CLIENT_MESSAGES.PAUSE_READY, (client, rawMessage) => {
+      if (this.engine.phase !== 'ROUND_PAUSE') return;
+      if (!this.actionRateLimiter.allow(client.sessionId)) return;
+      const obj =
+        rawMessage && typeof rawMessage === 'object' && !Array.isArray(rawMessage)
+          ? (rawMessage as Record<string, unknown>)
+          : {};
+      const ready = obj.ready === true;
+      this.engine.setRoundPauseReady(client.sessionId, ready);
+      this.syncEngineToSchema();
+    });
+
     this.onMessage(PVP_CLIENT_MESSAGES.PREP_UPDATE, (client, rawMessage) => {
       if (!this.actionRateLimiter.allow(client.sessionId)) return;
       if (
@@ -1188,6 +1200,9 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
       }
       if (schemaPlayer.trailId !== ship.cosmeticLoadout.trailId) {
         schemaPlayer.trailId = ship.cosmeticLoadout.trailId;
+      }
+      if (schemaPlayer.pauseReady !== ship.pauseReady) {
+        schemaPlayer.pauseReady = ship.pauseReady;
       }
     });
 

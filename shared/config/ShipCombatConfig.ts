@@ -56,21 +56,21 @@ export const SHIP_MELEE_CONFIG: ShipMeleeConfigSpec = {
   id: 'SHIP_LASER_MELEE',
   displayName: 'Corte Láser',
   shortLabel: 'Láser',
-  rangePx: 148,
-  arcHalfAngleRad: Math.PI * 0.44,
+  rangePx: 96,
+  arcHalfAngleRad: Math.PI * 0.30,
   damage: 28,
   polygonDamageMultiplier: 1.35,
   bossDamageMultiplier: 0.9,
   cooldownMs: 420,
   recoveryMs: 220,
   knockbackSpeedPxPerSec: 290,
-  hitRadiusPaddingPx: 20,
+  hitRadiusPaddingPx: 6,
   vfxDurationMs: 240,
   colorHex: '#22d3ee',
   colorNumber: 0x22d3ee,
   deflectWindowMs: 165,
-  deflectRangePx: 142,
-  deflectArcHalfAngleRad: Math.PI * 0.42,
+  deflectRangePx: 96,
+  deflectArcHalfAngleRad: Math.PI * 0.32,
   deflectSpeedMultiplier: 1.35,
   deflectDamageMultiplier: 1.45,
 };
@@ -99,7 +99,7 @@ export function canLaserDeflectIncomingProjectile(params: {
   }
 
   // Verificar orientación frontal (salvo impacto a quemarropa inminente)
-  if (dist > params.shipRadius + params.projRadius + 20) {
+  if (dist > params.shipRadius + params.projRadius + 10) {
     const angleToProj = Math.atan2(dy, dx);
     let diff = angleToProj - params.aimAngleRad;
     while (diff > Math.PI) diff -= Math.PI * 2;

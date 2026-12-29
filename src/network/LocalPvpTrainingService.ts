@@ -255,7 +255,7 @@ export class LocalPvpTrainingService {
       this.lastShopFeedback = null;
     }
 
-    const urgentSig = `${st.phase}|${st.roundNumber}|${human.kills}:${cpu.kills}|${Math.round(human.hp)}/${Math.round(human.shield)}/${Math.round(human.abilityShieldHp)}|${human.credits}|${human.selectedAmmo}:${human.ammoReserves.RICOCHET}:${human.ammoReserves.AREA}:${human.ammoReserves.STICKY}|${human.activeTankId}:${human.pendingTankId}:${human.abilityKind}:${human.abilityActiveRemainingMs > 0 ? 1 : 0}|${human.alive ? 1 : 0}`;
+    const urgentSig = `${st.phase}|${st.roundNumber}|${human.kills}:${cpu.kills}|${Math.round(human.hp)}/${Math.round(human.shield)}/${Math.round(human.abilityShieldHp)}|${human.credits}|${human.selectedAmmo}:${human.ammoReserves.RICOCHET}:${human.ammoReserves.AREA}:${human.ammoReserves.STICKY}|${human.activeTankId}:${human.pendingTankId}:${human.abilityKind}:${human.abilityActiveRemainingMs > 0 ? 1 : 0}|${human.alive ? 1 : 0}|${human.pauseReady ? 1 : 0}:${cpu.pauseReady ? 1 : 0}`;
     const hudSig = `${urgentSig}|${Math.ceil(st.remainingTimeMs / 1000)}|${Math.ceil(st.countdownRemainingMs / 1000)}|${Math.ceil(st.pauseRemainingMs / 100)}|${Math.ceil(human.laserCooldownRemainingMs / 100)}|${Math.ceil(human.dashCooldownRemainingMs / 100)}|${Math.ceil(human.abilityActiveRemainingMs / 100)}|${Math.ceil(human.abilityCooldownRemainingMs / 100)}|${Math.round(cpu.hp)}`;
 
     this.hudEmitAccumulatorMs += clampedDelta;
@@ -304,6 +304,12 @@ export class LocalPvpTrainingService {
     this.lastShopFeedback = result;
     this.emitSnapshotFromSimulation(this.simulation.getFinalResult());
     return result;
+  }
+
+  public setPauseReady(ready: boolean): void {
+    if (!this.simulation) return;
+    this.simulation.setHumanPauseReady(ready);
+    this.emitSnapshotFromSimulation(this.simulation.getFinalResult());
   }
 
   public stopTrainingMatch(): void {
@@ -365,6 +371,7 @@ export class LocalPvpTrainingService {
         selectedAmmo: p.selectedAmmo,
         ammoReserves: { ...p.ammoReserves },
         upgrades: { ...p.pendingUpgrades },
+        pauseReady: Boolean(p.pauseReady),
       });
     });
     players.sort((a, b) => a.slotIndex - b.slotIndex);

@@ -3168,6 +3168,7 @@ export default function App() {
             onFindAnotherMatch={handleFindAnotherPvpMatch}
             onSelectAmmo={(ammoType) => pvpClientService.selectAmmo(ammoType)}
             onBuyShopItem={(itemId) => pvpClientService.buyShopItem(itemId)}
+            onSetPauseReady={(ready) => pvpClientService.setPauseReady(ready)}
             onUpdatePrepLoadout={(patch) =>
               pvpClientService.updatePrepLoadout(patch)
             }
@@ -3216,6 +3217,9 @@ export default function App() {
             }
             onBuyShopItem={(itemId) =>
               localPvpTrainingService.buyShopItem(itemId)
+            }
+            onSetPauseReady={(ready) =>
+              localPvpTrainingService.setPauseReady(ready)
             }
             onLeaveToMainMenu={handleLeavePvpCpuToMainMenu}
             onOpenAccountModal={() => setShowAccountModal(true)}

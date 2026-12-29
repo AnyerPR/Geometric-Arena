@@ -67,6 +67,7 @@ export const PvpPlayerSchema = schema(
     upgShieldEff: t.uint8().default(0),
     skinId: t.string().default('SKIN_DEFAULT'),
     trailId: t.string().default('TRAIL_DEFAULT'),
+    pauseReady: t.boolean().default(false),
   },
   'PvpPlayerSchema'
 );

@@ -322,6 +322,19 @@ function testLaserMeleeAndObstacleOcclusion(): void {
   engine.step(PVP_FIXED_TICK_MS);
   assert.equal(p2.hp, hpAfterFirstHit, 'Un mismo tajo láser no debe duplicar el daño');
 
+  // Verificar que a media distancia (fuera del rango reducido) el láser NO impacta
+  p1.laserCooldownRemainingMs = 0;
+  p1.laserActiveRemainingMs = 0;
+  p2.x = 500 + PVP_LASER_PARRY_CONFIG.baseReachPx + PVP_PLAYER_RADIUS + 14;
+  p2.y = 260;
+  const hpOutOfRange = p2.hp;
+  assert.equal(engine.requestLaser('p1'), true);
+  assert.equal(
+    p2.hp,
+    hpOutOfRange,
+    'El láser cuerpo a cuerpo no debe golpear objetivos fuera de su alcance reducido'
+  );
+
   // Verificar que un bloque sólido intermedio bloquea el láser cuerpo a cuerpo
   const block = PVP_ARENA_COVER_BLOCKS[0];
   p1.laserCooldownRemainingMs = 0;
@@ -731,8 +744,9 @@ function testSevenSecondPauseSafeZonesShopAndUpgradeCommit(): void {
   assert.equal(
     engine.pauseRemainingMs,
     PVP_KILL_PAUSE_DURATION_MS,
-    'La pausa debe arrancar exactamente en 7000 ms'
+    'La pausa debe arrancar exactamente en 15000 ms'
   );
+  assert.equal(PVP_KILL_PAUSE_DURATION_MS, 15_000, 'La tienda táctica debe durar 15 s');
   assert.equal(p1.inSafeZone, true);
   assert.equal(p2.inSafeZone, true);
   assert.ok(
@@ -818,8 +832,19 @@ function testSevenSecondPauseSafeZonesShopAndUpgradeCommit(): void {
   assert.equal(engine.requestLaser('p1'), false, 'Láser bloqueado durante pausa');
   assert.equal(engine.requestDash('p1'), false, 'Dash bloqueado durante pausa');
 
-  // Avanzar exactamente 209 ticks (6966.7 ms) -> aún en pausa, cronómetro de partida congelado
-  for (let i = 0; i < 209; i += 1) {
+  // 4f-bis. Confirmación parcial LISTO: si solo 1 jugador presiona LISTO, sigue en ROUND_PAUSE;
+  // si luego compra otro artículo, su estado LISTO se reinicia.
+  const readyOnlyP1 = engine.setRoundPauseReady('p1', true);
+  assert.equal(readyOnlyP1.ok, true);
+  assert.equal(readyOnlyP1.resumed, false, 'Con un solo jugador LISTO no debe reanudar aún');
+  assert.equal(p1.pauseReady, true);
+  assert.equal(engine.phase, 'ROUND_PAUSE');
+  const buyAfterReady = engine.purchaseShopItem('p1', 'AMMO_RICOCHET');
+  assert.equal(buyAfterReady.ok, true);
+  assert.equal(p1.pauseReady, false, 'Comprar tras marcar LISTO debe exigir nueva confirmación');
+
+  // Avanzar exactamente 449 ticks (14966.7 ms) -> aún en pausa, cronómetro de partida congelado
+  for (let i = 0; i < 449; i += 1) {
     engine.setParticipantInput('p1', {
       seq: i + 1,
       moveX: 1, // intentar salir hacia el centro de la arena
@@ -839,7 +864,7 @@ function testSevenSecondPauseSafeZonesShopAndUpgradeCommit(): void {
   assert.equal(
     engine.remainingTimeMs,
     matchClockBeforeKill,
-    'El cronómetro principal de 2:30 debe permanecer pausado durante los 7 s'
+    'El cronómetro principal de 2:30 debe permanecer pausado durante los 15 s'
   );
   assert.equal(
     p1.activeTankId,
@@ -848,9 +873,9 @@ function testSevenSecondPauseSafeZonesShopAndUpgradeCommit(): void {
   );
   assert.equal(p1.maxHp, maxHpBeforeResume);
 
-  // Tick 210 (exactamente 7000 ms) -> reanudación simultánea con mejoras aplicadas
+  // Tick 450 (exactamente 15000 ms) -> reanudación simultánea con mejoras aplicadas
   engine.step(PVP_FIXED_TICK_MS);
-  assert.equal(engine.phase, 'IN_GAME', 'La ronda debe reanudarse exactamente a los 7.0 s');
+  assert.equal(engine.phase, 'IN_GAME', 'La ronda debe reanudarse exactamente a los 15.0 s');
   assert.equal(engine.roundNumber, 2);
   assert.equal(p1.activeTankId, 'VANGUARD', 'El tanque comprado debe aplicarse al terminar la pausa');
   assert.ok(
@@ -867,8 +892,34 @@ function testSevenSecondPauseSafeZonesShopAndUpgradeCommit(): void {
     'Debe emitirse evento ROUND_RESUME'
   );
 
+  // 4g. Segunda pausa: ambos jugadores presionan LISTO antes de los 15 s -> combate inmediato
+  p1.spawnShieldRemainingMs = 0;
+  p2.spawnShieldRemainingMs = 0;
+  p1.laserCooldownRemainingMs = 0;
+  p1.x = 400;
+  p1.y = 300;
+  p1.aimAngle = 0;
+  p2.x = 460;
+  p2.y = 300;
+  p2.shield = 0;
+  p2.hp = 10;
+  engine.requestLaser('p1');
+  assert.equal(engine.phase, 'ROUND_PAUSE', 'Segunda baja debe abrir pausa de 15 s');
+  p1.credits = 500;
+  assert.equal(engine.purchaseShopItem('p1', 'TANK_STRIKER').ok, true);
+  assert.equal(engine.setRoundPauseReady('p1', true).resumed, false);
+  assert.equal(engine.phase, 'ROUND_PAUSE');
+  const bothReady = engine.setRoundPauseReady('p2', true);
+  assert.equal(bothReady.ok, true);
+  assert.equal(bothReady.resumed, true, 'Cuando ambos presionan LISTO debe reanudar de inmediato');
+  assert.equal(engine.phase, 'IN_GAME');
+  assert.equal(engine.pauseRemainingMs, 0);
+  assert.equal(p1.activeTankId, 'STRIKER', 'Las compras pendientes deben aplicarse al reanudar por LISTO');
+  assert.equal(p1.pauseReady, false);
+  assert.equal(p2.pauseReady, false);
+
   console.log(
-    '✓ Test 4: Pausa exacta de 7 s, zonas seguras, tienda táctica (saldo/duplicados/topes) y aplicación post-pausa verificados'
+    '✓ Test 4: Pausa exacta de 15 s, zonas seguras, tienda táctica, botón LISTO inmediato y aplicación post-pausa verificados'
   );
 }
 
@@ -958,7 +1009,7 @@ function testCpuShopDuringPauseAndZeroRewardsOnTenKills(): void {
   cpu.spawnShieldRemainingMs = 0;
 
   // Provocar una eliminación para que entre en ROUND_PAUSE y la CPU compre con sus propios créditos
-  cpu.x = 520;
+  cpu.x = 470;
   cpu.y = 300;
   human.x = 400;
   human.y = 300;
@@ -970,14 +1021,14 @@ function testCpuShopDuringPauseAndZeroRewardsOnTenKills(): void {
 
   cpu.credits = 350;
   const cpuCreditsBefore = cpu.credits;
-  // Avanzar los 7 segundos de pausa
-  for (let i = 0; i < 215; i += 1) {
+  // Avanzar los 15 segundos de pausa
+  for (let i = 0; i < 455; i += 1) {
     sim.step(PVP_FIXED_TICK_MS);
   }
   assert.equal(sim.state.phase, 'IN_GAME');
   assert.ok(
     cpu.credits < cpuCreditsBefore,
-    'La CPU COMPETIDOR debe gastar sus propios créditos en la tienda durante la pausa de 7 s'
+    'La CPU COMPETIDOR debe gastar sus propios créditos en la tienda durante la pausa de 15 s'
   );
 
   // Llevar a 10 eliminaciones y confirmar cero recompensas competitivas
@@ -1260,9 +1311,27 @@ async function testRealOnlinePvpTwoClientsAndRewards(): Promise<void> {
     assert.equal(shopFeedbackA[2].ok, true, 'Compra de TANK_VANGUARD válida en servidor');
     assert.equal(shopFeedbackA[3].ok, false, 'Compra duplicada rechazada por servidor');
 
-    // Finalizar la pausa y verificar aplicación del tanque + selección de munición
-    engine1.pauseRemainingMs = 10;
-    serverRoom.stepSimulation(PVP_FIXED_TICK_MS);
+    // Confirmar LISTO en ambos clientes para reanudar de inmediato antes de los 15 s
+    roomA.send(PVP_CLIENT_MESSAGES.PAUSE_READY, { ready: true });
+    await waitForCondition(
+      () => {
+        const players = (roomA.state as { players: Map<string, { pauseReady: boolean }> }).players;
+        return Boolean(
+          (roomA.state as { phase: string }).phase === 'ROUND_PAUSE' &&
+            players.get(roomA.sessionId)?.pauseReady === true
+        );
+      },
+      3000,
+      'cliente A marcado como LISTO mientras espera a cliente B'
+    );
+
+    roomB.send(PVP_CLIENT_MESSAGES.PAUSE_READY, { ready: true });
+    await waitForCondition(
+      () => (roomA.state as { phase: string }).phase === 'IN_GAME',
+      3000,
+      'reanudación inmediata de IN_GAME al confirmar ambos LISTO'
+    );
+
     roomA.send(PVP_CLIENT_MESSAGES.SELECT_AMMO, { ammoType: 'RICOCHET' });
     await waitForCondition(
       () => {

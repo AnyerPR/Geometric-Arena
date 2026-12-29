@@ -707,39 +707,42 @@ export class OnlineVfxSystem {
     angleRad: number,
     rangePx: number,
     color: number,
-    nowMs: number
+    nowMs: number,
+    halfArcRad = 0.94
   ): void {
     if (this.destroyed) return;
     if (this.shipMeleeSlashes.length >= MAX_BURSTS) {
       this.shipMeleeSlashes.shift();
     }
+    const clampedRange = Math.max(48, rangePx);
+    const clampedHalfArc = Math.max(0.25, Math.min(Math.PI * 0.65, halfArcRad));
     this.shipMeleeSlashes.push({
       x,
       y,
       angleRad,
-      rangePx: Math.max(76, rangePx),
-      halfArcRad: 1.05,
+      rangePx: clampedRange,
+      halfArcRad: clampedHalfArc,
       color,
       createdAtMs: nowMs,
       durationMs: 240,
     });
 
-    for (let i = 0; i < 12; i++) {
-      const t = i / 11 - 0.5;
-      const a = angleRad + t * 2.0;
-      const dist = rangePx * (0.45 + Math.random() * 0.48);
-      const speed = 130 + Math.random() * 145;
+    for (let i = 0; i < 10; i++) {
+      const t = i / 9 - 0.5;
+      const a = angleRad + t * clampedHalfArc * 2;
+      const dist = clampedRange * (0.45 + Math.random() * 0.45);
+      const speed = 115 + Math.random() * 125;
       this.pushParticle({
         x: x + Math.cos(a) * dist,
         y: y + Math.sin(a) * dist,
         vx: Math.cos(a) * speed,
         vy: Math.sin(a) * speed,
-        radius: 2.4 + Math.random() * 2.4,
+        radius: 2.2 + Math.random() * 2.2,
         color: i % 3 === 0 ? 0xffffff : color,
         drag: 0.89,
         diamond: true,
         createdAtMs: nowMs,
-        durationMs: 230,
+        durationMs: 220,
       });
     }
   }
@@ -1477,7 +1480,7 @@ export class OnlineVfxSystem {
       const p = Phaser.Math.Clamp(elapsed / slash.durationMs, 0, 1);
       const easeOut = 1 - Math.pow(1 - p, 3);
       const alpha = (1 - p) * 0.96;
-      const outerR = slash.rangePx * (0.68 + 0.36 * easeOut);
+      const outerR = slash.rangePx * (0.72 + 0.28 * easeOut);
       const innerR = outerR * (0.58 + 0.14 * p);
       const sweepStart = slash.angleRad - slash.halfArcRad;
       const sweepEnd =

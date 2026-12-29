@@ -3197,7 +3197,8 @@ export class OnlineArenaScene extends Phaser.Scene {
           event.angleRad ?? 0,
           event.radiusPx ?? SHIP_MELEE_CONFIG.rangePx,
           isLocal ? playerCosmeticStore.getEquippedTrailColorNumber() : eventColor,
-          now
+          now,
+          SHIP_MELEE_CONFIG.arcHalfAngleRad
         );
         if (isLocal) {
           this.cameras?.main?.shake(90, 0.0035);

@@ -138,6 +138,8 @@ export interface PvpEngineShip {
   cosmeticLoadout: ValidatedCosmeticLoadoutBonuses;
   selectedAmmo: PvpAmmoType;
   ammoReserves: PvpEngineAmmoReserves;
+  /** True cuando el jugador presionó LISTO en la tienda táctica (ROUND_PAUSE). */
+  pauseReady: boolean;
 }
 
 export interface PvpEngineProjectile {
@@ -385,6 +387,7 @@ export class PvpMatchEngine {
         AREA: 0,
         STICKY: 0,
       },
+      pauseReady: false,
     };
 
     this.ships.set(ship.sessionId, ship);
@@ -468,6 +471,7 @@ export class PvpMatchEngine {
       ship.vy = 0;
       ship.hullRotation = spawn.angle;
       ship.aimAngle = spawn.angle;
+      ship.pauseReady = false;
       ship.hp = ship.derived.maxHp;
       ship.maxHp = ship.derived.maxHp;
       ship.shield = ship.derived.maxShield;
@@ -798,7 +802,8 @@ export class PvpMatchEngine {
 
   /**
    * Valida y ejecuta una compra en la tienda táctica con créditos temporales.
-   * Las mejoras y tanques se aplican automáticamente al finalizar la pausa de 7 s.
+   * Las mejoras y tanques se aplican automáticamente al finalizar la pausa de 15 s
+   * (o de inmediato cuando ambos jugadores presionan LISTO).
    */
   public purchaseShopItem(
     sessionId: string,
@@ -818,7 +823,7 @@ export class PvpMatchEngine {
       return {
         ok: false,
         itemId,
-        message: 'La tienda táctica solo está disponible durante la pausa de 7 s.',
+        message: 'La tienda táctica solo está disponible durante la pausa de 15 s.',
         remainingCredits: ship.credits,
       };
     }
@@ -855,6 +860,7 @@ export class PvpMatchEngine {
       ship.credits -= item.price;
       ship.ownedTanks.add(item.tankId);
       ship.pendingTankId = item.tankId;
+      ship.pauseReady = false;
       return {
         ok: true,
         itemId,
@@ -880,6 +886,7 @@ export class PvpMatchEngine {
         ammoCfg.maxReserve,
         current + ammoCfg.packAmount
       );
+      ship.pauseReady = false;
       // Si el jugador tenía munición normal y compró especial por primera vez, queda disponible para elegir
       return {
         ok: true,
@@ -912,6 +919,7 @@ export class PvpMatchEngine {
 
     ship.credits -= item.price;
     ship.pendingUpgrades[upgradeKey] = currentTier + 1;
+    ship.pauseReady = false;
 
     return {
       ok: true,
@@ -919,6 +927,41 @@ export class PvpMatchEngine {
       message: `${item.name} Nv.${currentTier + 1} listo para la siguiente ronda.`,
       remainingCredits: ship.credits,
     };
+  }
+
+  /**
+   * Marca o desmarca el estado LISTO de un jugador durante la pausa de tienda táctica.
+   * Si ambos jugadores conectados confirman LISTO antes de los 15 s, el combate
+   * se reanuda de inmediato aplicando todas las mejoras y compras pendientes.
+   */
+  public setRoundPauseReady(
+    sessionId: string,
+    ready: boolean
+  ): { readonly ok: boolean; readonly ready: boolean; readonly resumed: boolean } {
+    if (this.phase !== 'ROUND_PAUSE') {
+      return { ok: false, ready: false, resumed: false };
+    }
+    const ship = this.ships.get(sessionId);
+    if (!ship) {
+      return { ok: false, ready: false, resumed: false };
+    }
+
+    ship.pauseReady = Boolean(ready);
+
+    if (this.ships.size >= 2) {
+      let allReady = true;
+      this.ships.forEach((participant) => {
+        if (!participant.connected || !participant.pauseReady) {
+          allReady = false;
+        }
+      });
+      if (allReady) {
+        this.resumeFromRoundPause();
+        return { ok: true, ready: true, resumed: true };
+      }
+    }
+
+    return { ok: true, ready: ship.pauseReady, resumed: false };
   }
 
   public step(deltaMs: number): void {
@@ -1190,6 +1233,7 @@ export class PvpMatchEngine {
       ship.abilityShieldMaxHp = 0;
       ship.kineticBurstRemainingMs = 0;
       ship.kineticHitApplied = false;
+      ship.pauseReady = false;
 
       const rt = this.inputs.get(ship.sessionId);
       if (rt) {
@@ -1217,7 +1261,8 @@ export class PvpMatchEngine {
     this.phase = 'IN_GAME';
 
     this.ships.forEach((ship) => {
-      // Aplicar mejoras y tanques comprados durante los 7 s justo al reanudar
+      // Aplicar mejoras y tanques comprados durante la pausa táctica justo al reanudar
+      ship.pauseReady = false;
       this.commitPendingUpgradesForShip(ship);
       const spawn = PVP_PRIMARY_SPAWN_POINTS[ship.slotIndex];
       ship.x = spawn.x;
@@ -1703,7 +1748,7 @@ export class PvpMatchEngine {
     }
 
     const reach = ship.derived.laserReachPx;
-    const halfArc = PVP_LASER_PARRY_CONFIG.baseArcHalfAngleRad + 0.16;
+    const halfArc = PVP_LASER_PARRY_CONFIG.baseArcHalfAngleRad + 0.10;
 
     this.projectiles.forEach((proj) => {
       if (proj.stuck) return;
@@ -1712,14 +1757,14 @@ export class PvpMatchEngine {
       const dx = proj.x - ship.x;
       const dy = proj.y - ship.y;
       const dist = Math.hypot(dx, dy);
-      if (dist > reach + proj.radius + 10) return;
+      if (dist > reach + proj.radius + 4) return;
 
       const angleToProj = Math.atan2(dy, dx);
       const angleDiff = Math.abs(
         shortestAngleDeltaRad(ship.laserAimAngle, angleToProj)
       );
       const closeInFront =
-        dist <= PVP_PLAYER_RADIUS + proj.radius + 24 && angleDiff <= Math.PI * 0.65;
+        dist <= PVP_PLAYER_RADIUS + proj.radius + 14 && angleDiff <= Math.PI * 0.55;
       if (angleDiff > halfArc && !closeInFront) return;
 
       // ¡PARRY EXITOSO! Desviar proyectil de vuelta hacia el atacante
@@ -1833,12 +1878,12 @@ export class PvpMatchEngine {
       const dx = meteor.x - ship.x;
       const dy = meteor.y - ship.y;
       const dist = Math.hypot(dx, dy);
-      if (dist > reach + meteor.radius + 8) continue;
+      if (dist > reach + meteor.radius + 4) continue;
       const angleToMeteor = Math.atan2(dy, dx);
       const angleDiff = Math.abs(
         shortestAngleDeltaRad(ship.laserAimAngle, angleToMeteor)
       );
-      if (angleDiff > halfArc + 0.14) continue;
+      if (angleDiff > halfArc + 0.08) continue;
       const blocked = checkProjectileAgainstSpaceBlocks(
         ship.x,
         ship.y,
@@ -1998,7 +2043,7 @@ export class PvpMatchEngine {
         if (!candidate.alive || candidate.parryWindowRemainingMs <= 0) return;
 
         const distNext = Math.hypot(nextX - candidate.x, nextY - candidate.y);
-        if (distNext <= candidate.derived.laserReachPx + proj.radius + 10) {
+        if (distNext <= candidate.derived.laserReachPx + proj.radius + 4) {
           proj.x = nextX;
           proj.y = nextY;
           this.processParryDeflectionsForShip(candidate);

@@ -78,8 +78,8 @@ export const MEDIEVAL_ATTRIBUTE_POINTS_PER_LEVEL = 1;
 export const MEDIEVAL_MAX_POINTS_PER_ATTRIBUTE = 15;
 export const MEDIEVAL_MIN_ATTACK_COOLDOWN_MS = 340; // Tope mínimo absoluto de cadencia
 
-export const MEDIEVAL_BASE_HP = 140;
-export const MEDIEVAL_HP_PER_VITALITY_POINT = 6; // Máx +90 HP (230 HP total)
+export const MEDIEVAL_BASE_HP = 240;
+export const MEDIEVAL_HP_PER_VITALITY_POINT = 10; // Máx +150 HP (390 HP total)
 export const MEDIEVAL_ATTACK_PCT_PER_POINT = 0.02; // +2.0% daño por punto (máx +30%)
 export const MEDIEVAL_DEFENSE_PCT_PER_POINT = 0.016; // +1.6% reducción por punto (máx 24%)
 export const MEDIEVAL_MAX_PASSIVE_DEFENSE_REDUCTION = 0.24;

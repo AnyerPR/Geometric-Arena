@@ -18,6 +18,7 @@
     "test:enemy-ai": "tsx scripts/test-online-enemy-ai.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1197.0",
     "@colyseus/schema": "^5.0.52",
     "@colyseus/sdk": "^0.18.10",
     "@colyseus/ws-transport": "^0.18.5",

@@ -919,7 +919,7 @@ async function run(): Promise<void> {
     let seqA = 2;
     let seqB = 1;
     let sawCelebration = false;
-    for (let i = 0; i < 140; i++) {
+    for (let i = 0; i < 260; i++) {
       const stateNow = roomA.state as unknown as {
         phase: string;
         gladiators: {

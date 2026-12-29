@@ -3740,7 +3740,8 @@ export class ArenaScene extends Phaser.Scene {
       aimAngle,
       rangePx,
       playerCosmeticStore.getEquippedTrailColorNumber(),
-      timeMs
+      timeMs,
+      halfArcRad
     );
     this.playSoloSafeAudio(TANK_AUDIO_ASSETS.SHIP_MELEE_LASER.key, 0.78);
     this.cameras?.main?.shake(85, 0.0032);

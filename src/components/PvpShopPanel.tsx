@@ -35,12 +35,14 @@ import { TankPreviewSvg } from './TankPreviewSvg';
 
 interface PvpShopPanelProps {
   readonly localPlayer: PvpPlayerSnapshot;
+  readonly opponentPlayer?: PvpPlayerSnapshot | null;
   readonly pauseRemainingMs: number;
   readonly roundNumber: number;
   readonly eliminatedName: string;
   readonly killerName: string;
   readonly shopFeedback: PvpShopPurchaseResult | null;
   readonly onBuyItem: (itemId: PvpShopItemId) => void;
+  readonly onSetPauseReady?: (ready: boolean) => void;
 }
 
 const CATEGORY_TABS: readonly {
@@ -85,12 +87,14 @@ function getItemCurrentTier(
 export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
   ({
     localPlayer,
+    opponentPlayer = null,
     pauseRemainingMs,
     roundNumber,
     eliminatedName,
     killerName,
     shopFeedback,
     onBuyItem,
+    onSetPauseReady,
   }) => {
     const [activeCategory, setActiveCategory] =
       useState<PvpShopCategory>('AMMO');
@@ -103,6 +107,8 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
     const visibleItems = PVP_SHOP_CATALOG.filter(
       (item) => item.category === activeCategory
     );
+    const isLocalReady = Boolean(localPlayer.pauseReady);
+    const isOpponentReady = Boolean(opponentPlayer?.pauseReady);
 
     return (
       <SciFiPanel
@@ -110,7 +116,7 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
         className="pointer-events-auto w-full max-w-4xl p-2.5 sm:p-5 space-y-2.5 sm:space-y-3.5 max-h-[calc(100dvh-4rem)] overflow-y-auto touch-scroll-y scifi-scroll"
         data-testid="pvp-shop-panel"
       >
-        {/* Cabecera sincronizada de pausa de 7 segundos */}
+        {/* Cabecera sincronizada de pausa de 15 segundos */}
         <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-teal-500/25 pb-2 sm:pb-3">
           <div className="flex items-start gap-2 min-w-0">
             <GreenBadgeIcon name="SHOP" tone="cyan" size={28} className="mt-0.5 shrink-0" />
@@ -150,7 +156,7 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
               </div>
             </div>
 
-            {/* Cuenta atrás sincronizada de 7 s */}
+            {/* Cuenta atrás sincronizada de 15 s */}
             <div
               className="rounded-lg border border-cyan-400/55 bg-[#041822]/90 px-2.5 sm:px-3.5 py-1 sm:py-1.5 text-center min-w-[74px] sm:min-w-[92px]"
               data-testid="pvp-pause-countdown"
@@ -166,16 +172,83 @@ export const PvpShopPanel: React.FC<PvpShopPanelProps> = React.memo(
           </div>
         </div>
 
-        {/* Barra segmentada estilo Geometric Arena de cuenta regresiva 7 s */}
+        {/* Barra segmentada estilo Geometric Arena de cuenta regresiva 15 s */}
         <SciFiBar
           percent={progressPct}
           heightClass="h-2"
           segmented
-          useMintSpriteFill={secondsLeft > 2}
+          useMintSpriteFill={secondsLeft > 3}
           fillClassName={
-            secondsLeft <= 2 ? 'bg-rose-400 animate-pulse' : 'bg-cyan-400'
+            secondsLeft <= 3 ? 'bg-rose-400 animate-pulse' : 'bg-cyan-400'
           }
         />
+
+        {/* Barra de confirmación LISTO: reanuda de inmediato si ambos confirman */}
+        {onSetPauseReady && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-400/35 bg-[#041620]/90 px-2.5 sm:px-3.5 py-2"
+            data-testid="pvp-shop-ready-bar"
+          >
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-tabular">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-bold ${
+                  isLocalReady
+                    ? 'border-emerald-400/60 bg-emerald-950/60 text-emerald-200'
+                    : 'border-teal-500/35 bg-[#061e2a] text-teal-200/85'
+                }`}
+                data-testid="pvp-shop-local-ready-status"
+              >
+                <CheckCircle2
+                  className={`w-3.5 h-3.5 ${
+                    isLocalReady ? 'text-emerald-300' : 'text-teal-400/50'
+                  }`}
+                />
+                <span>Tú: {isLocalReady ? 'LISTO' : 'Abasteciendo'}</span>
+              </span>
+
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-bold ${
+                  isOpponentReady
+                    ? 'border-emerald-400/60 bg-emerald-950/60 text-emerald-200'
+                    : 'border-slate-600/60 bg-slate-900/70 text-slate-300'
+                }`}
+                data-testid="pvp-shop-opponent-ready-status"
+              >
+                <CheckCircle2
+                  className={`w-3.5 h-3.5 ${
+                    isOpponentReady ? 'text-emerald-300' : 'text-slate-500'
+                  }`}
+                />
+                <span className="truncate max-w-[160px]">
+                  {opponentPlayer?.name ?? 'Rival'}:{' '}
+                  {isOpponentReady ? 'LISTO' : 'Abasteciendo'}
+                </span>
+              </span>
+
+              <span className="hidden md:inline text-[10px] text-teal-300/75">
+                Si ambos presionan LISTO, el combate comienza de inmediato.
+              </span>
+            </div>
+
+            <SciFiButton
+              size="sm"
+              tone={isLocalReady ? 'amber' : 'mint'}
+              active={isLocalReady}
+              onClick={() => onSetPauseReady(!isLocalReady)}
+              className="shrink-0"
+              data-testid="pvp-shop-ready-btn"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>
+                {isLocalReady
+                  ? isOpponentReady
+                    ? 'REANUDANDO...'
+                    : 'LISTO ✓ (Cancelar)'
+                  : 'LISTO PARA COMBATIR'}
+              </span>
+            </SciFiButton>
+          </div>
+        )}
 
         {/* Pestañas de categoría */}
         <div className="flex flex-wrap items-center justify-between gap-2">

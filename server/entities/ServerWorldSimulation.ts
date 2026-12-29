@@ -2570,10 +2570,10 @@ export class ServerWorldSimulation {
     for (const ge of groundEnemiesSnapshot) {
       if (ge.hp <= 0) continue;
       const dist = distanceBetween(player.x, player.y, ge.x, ge.y);
-      if (dist > cfg.rangePx + 24) continue;
+      if (dist > cfg.rangePx + 14 + cfg.hitRadiusPaddingPx) continue;
       const angleToGe = Math.atan2(ge.y - player.y, ge.x - player.x);
       const angleDiff = Math.abs(shortestAngleDiff(aimAngle, angleToGe));
-      if (dist > shipRadius + 24 && angleDiff > cfg.arcHalfAngleRad) continue;
+      if (dist > shipRadius + 16 && angleDiff > cfg.arcHalfAngleRad) continue;
       if (this.isShipSegmentBlockedByWall(state, player.x, player.y, ge.x, ge.y)) {
         continue;
       }

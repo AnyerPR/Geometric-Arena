@@ -102,11 +102,12 @@ function testPhysicsParityAndSolidBlocks(difficulty: PvpCpuDifficulty): void {
   const human = sim.getHumanShip();
   const cpu = sim.getCpuShip();
 
-  // Paridad exacta de atributos iniciales
-  assert.equal(cpu.hp, PVP_PLAYER_MAX_HP);
-  assert.equal(cpu.maxHp, PVP_PLAYER_MAX_HP);
+  // Paridad exacta de atributos iniciales (respetando bonificación cosmética base)
+  assert.equal(cpu.hp, cpu.maxHp);
+  assert.equal(human.hp, human.maxHp);
+  assert.equal(cpu.maxHp, human.maxHp);
+  assert.ok(cpu.maxHp >= PVP_PLAYER_MAX_HP);
   assert.equal(cpu.spawnShieldRemainingMs, PVP_SPAWN_SHIELD_MS);
-  assert.equal(human.hp, PVP_PLAYER_MAX_HP);
   assert.equal(sim.state.matchDurationMs, PVP_MATCH_DURATION_MS);
 
   // Colocar a la CPU justo al lado de un bloque sólido central y forzar simulación intensa
@@ -189,7 +190,7 @@ function testDamageKillAndRespawnRules(): void {
   let resumedAfterPause = false;
   let pauseTicks = 0;
 
-  for (let tick = 0; tick < 600; tick += 1) {
+  for (let tick = 0; tick < 900; tick += 1) {
     const aim = Math.atan2(cpu.y - human.y, cpu.x - human.x);
     sim.setHumanInput({
       seq: tick + 1,
@@ -207,7 +208,7 @@ function testDamageKillAndRespawnRules(): void {
       assert.ok(
         sim.state.pauseRemainingMs > 0 &&
           sim.state.pauseRemainingMs <= PVP_KILL_PAUSE_DURATION_MS,
-        'Debe iniciarse la pausa sincronizada oficial de 7 segundos'
+        'Debe iniciarse la pausa sincronizada oficial de 15 segundos'
       );
       assert.equal(human.inSafeZone, true, 'El jugador debe ubicarse en su zona segura');
       assert.equal(cpu.inSafeZone, true, 'La CPU debe ubicarse en su zona segura opuesta');
@@ -229,14 +230,32 @@ function testDamageKillAndRespawnRules(): void {
     }
   }
 
-  assert.ok(enteredPause, 'La CPU debe poder recibir daño, morir y activar la pausa de 7 segundos');
-  assert.ok(resumedAfterPause, 'La ronda debe reanudarse simultáneamente al terminar los 7 segundos');
+  assert.ok(enteredPause, 'La CPU debe poder recibir daño, morir y activar la pausa de 15 segundos');
+  assert.ok(resumedAfterPause, 'La ronda debe reanudarse simultáneamente al terminar los 15 segundos');
   const measuredPauseMs = (pauseTicks + 1) * PVP_FIXED_TICK_MS;
   assert.ok(
     Math.abs(measuredPauseMs - PVP_KILL_PAUSE_DURATION_MS) <= PVP_FIXED_TICK_MS * 2,
-    `La pausa debe durar exactamente 7s (medido=${measuredPauseMs}ms)`
+    `La pausa debe durar exactamente 15s (medido=${measuredPauseMs}ms)`
   );
-  console.log('✓ Test 3: Daño, eliminación, pausa de 7 s en zonas seguras y reanudación simultánea verificados');
+
+  // Verificar que presionar LISTO durante una segunda pausa reanuda de inmediato
+  human.spawnShieldRemainingMs = 0;
+  cpu.spawnShieldRemainingMs = 0;
+  human.laserCooldownRemainingMs = 0;
+  human.x = 300;
+  human.y = 300;
+  human.aimAngle = 0;
+  cpu.x = 360;
+  cpu.y = 300;
+  cpu.shield = 0;
+  cpu.hp = 10;
+  sim.requestHumanLaser();
+  assert.equal(sim.state.phase, 'ROUND_PAUSE');
+  const readyRes = sim.setHumanPauseReady(true);
+  assert.equal(readyRes.ok, true);
+  assert.equal(readyRes.resumed, true, 'Al presionar LISTO contra CPU debe reanudar de inmediato');
+  assert.equal(sim.state.phase, 'IN_GAME');
+  console.log('✓ Test 3: Daño, eliminación, pausa de 15 s, botón LISTO inmediato y reanudación simultánea verificados');
 }
 
 function testBehavioralDifferenceBetweenDifficulties(): void {

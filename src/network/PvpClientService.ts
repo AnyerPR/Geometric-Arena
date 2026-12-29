@@ -116,6 +116,7 @@ export interface PvpPlayerSnapshot {
   readonly upgrades: PvpUpgradeTiers;
   readonly skinId?: string;
   readonly trailId?: string;
+  readonly pauseReady?: boolean;
 }
 
 export interface PvpSessionSnapshot {
@@ -195,6 +196,7 @@ interface RawPvpPlayer {
   upgShieldEff?: number;
   skinId?: string;
   trailId?: string;
+  pauseReady?: boolean;
 }
 
 interface RawPvpRoomState {
@@ -659,7 +661,7 @@ export class PvpClientService {
       let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(prepRemainingMs / 100)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
 
       st.players?.forEach?.((p, sid) => {
-        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.skinId ?? 'SKIN_DEFAULT'}:${p.trailId ?? 'TRAIL_DEFAULT'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
+        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${p.pauseReady ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.skinId ?? 'SKIN_DEFAULT'}:${p.trailId ?? 'TRAIL_DEFAULT'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
         periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
       });
 
@@ -741,6 +743,7 @@ export class PvpClientService {
           },
           skinId: p.skinId || 'SKIN_DEFAULT',
           trailId: p.trailId || 'TRAIL_DEFAULT',
+          pauseReady: Boolean(p.pauseReady),
         });
       });
       players.sort((a, b) => a.slotIndex - b.slotIndex);
@@ -1080,6 +1083,15 @@ export class PvpClientService {
     if (!this.activeRoom) return;
     try {
       this.activeRoom.send(PVP_CLIENT_MESSAGES.SHOP_BUY, { itemId });
+    } catch {
+      // Ignorar si el socket ya cerró
+    }
+  }
+
+  public setPauseReady(ready: boolean): void {
+    if (!this.activeRoom) return;
+    try {
+      this.activeRoom.send(PVP_CLIENT_MESSAGES.PAUSE_READY, { ready });
     } catch {
       // Ignorar si el socket ya cerró
     }

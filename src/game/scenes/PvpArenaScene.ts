@@ -128,6 +128,7 @@ interface RenderShipState {
   dashDirX?: number;
   dashDirY?: number;
   laserActiveRemainingMs: number;
+  laserReachPx: number;
   parryWindowRemainingMs: number;
   laserAimAngle: number;
   abilityKind: PvpTankAbilityKind;
@@ -197,6 +198,7 @@ interface RawServerPlayer {
   lastProcessedInputSeq?: number;
   upgMobility?: number;
   upgFireRate?: number;
+  upgLaser?: number;
 }
 
 interface RawServerProjectile {
@@ -1365,6 +1367,9 @@ export class PvpArenaScene extends Phaser.Scene {
             spawnShieldRemainingMs: Number(srv.spawnShieldRemainingMs ?? 0),
             dashBurstRemainingMs: srvDashBurst,
             laserActiveRemainingMs: Number(srv.laserActiveRemainingMs ?? 0),
+            laserReachPx:
+              PVP_LASER_PARRY_CONFIG.baseReachPx +
+              Number(srv.upgLaser ?? 0) * PVP_LASER_PARRY_CONFIG.reachBonusPerTierPx,
             parryWindowRemainingMs: Number(srv.parryWindowRemainingMs ?? 0),
             laserAimAngle: Number(srv.laserAimAngle ?? srvAim),
             abilityKind,
@@ -1429,6 +1434,9 @@ export class PvpArenaScene extends Phaser.Scene {
             local.dashBurstRemainingMs = srvDashBurst;
           }
           local.laserActiveRemainingMs = Number(srv.laserActiveRemainingMs ?? 0);
+          local.laserReachPx =
+            PVP_LASER_PARRY_CONFIG.baseReachPx +
+            Number(srv.upgLaser ?? 0) * PVP_LASER_PARRY_CONFIG.reachBonusPerTierPx;
           local.parryWindowRemainingMs = Number(srv.parryWindowRemainingMs ?? 0);
           local.laserAimAngle = Number(srv.laserAimAngle ?? srvAim);
           local.abilityKind = abilityKind;
@@ -1744,6 +1752,7 @@ export class PvpArenaScene extends Phaser.Scene {
             spawnShieldRemainingMs: ship.spawnShieldRemainingMs,
             dashBurstRemainingMs: ship.dashBurstRemainingMs,
             laserActiveRemainingMs: ship.laserActiveRemainingMs,
+            laserReachPx: ship.derived.laserReachPx,
             parryWindowRemainingMs: ship.parryWindowRemainingMs,
             laserAimAngle: ship.laserAimAngle,
             abilityKind: ship.abilityKind,
@@ -1784,6 +1793,7 @@ export class PvpArenaScene extends Phaser.Scene {
           renderShip.spawnShieldRemainingMs = ship.spawnShieldRemainingMs;
           renderShip.dashBurstRemainingMs = ship.dashBurstRemainingMs;
           renderShip.laserActiveRemainingMs = ship.laserActiveRemainingMs;
+          renderShip.laserReachPx = ship.derived.laserReachPx;
           renderShip.parryWindowRemainingMs = ship.parryWindowRemainingMs;
           renderShip.laserAimAngle = ship.laserAimAngle;
           renderShip.abilityKind = ship.abilityKind;
@@ -2161,7 +2171,7 @@ export class PvpArenaScene extends Phaser.Scene {
       // Arco de barrido láser cuerpo a cuerpo activo
       if (ship.laserActiveRemainingMs > 0) {
         const isParryActive = ship.parryWindowRemainingMs > 0;
-        const reach = PVP_LASER_PARRY_CONFIG.baseReachPx;
+        const reach = ship.laserReachPx || PVP_LASER_PARRY_CONFIG.baseReachPx;
         const halfArc = PVP_LASER_PARRY_CONFIG.baseArcHalfAngleRad;
         const arcColor = isParryActive
           ? 0xfef08a
@@ -2873,7 +2883,8 @@ export class PvpArenaScene extends Phaser.Scene {
           evt.angle ?? actorShip?.aimAngle ?? 0,
           evt.reach ?? PVP_LASER_PARRY_CONFIG.baseReachPx,
           slashColor,
-          nowMs
+          nowMs,
+          PVP_LASER_PARRY_CONFIG.baseArcHalfAngleRad
         );
         if (
           !this.tryPlayAudioKey(TANK_AUDIO_ASSETS.SHIP_MELEE_LASER.key, {

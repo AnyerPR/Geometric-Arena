@@ -1,0 +1,51 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "wal_ops",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "baseWorldRevision",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "sequence",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "applied_ops",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "walDeletedConfirmed",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "appliedAtReadTimeMs",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "applied_ops",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "walDeletedConfirmed",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "worldRevisionAfter",
+          "order": "ASCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

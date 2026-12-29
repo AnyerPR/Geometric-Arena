@@ -9,8 +9,9 @@ import type { MovementStatsConfig } from '../types/SimulationTypes';
  *  - Duración máxima oficial: 2 minutos 30 segundos (150 000 ms).
  *  - Victoria inmediata al alcanzar 10 eliminaciones (`PVP_TARGET_KILLS = 10`).
  *  - Si termina el tiempo, gana quien tenga más eliminaciones; igualados = empate.
- *  - Tras cada eliminación (antes de las 10), pausa sincronizada de 7 s (`PVP_KILL_PAUSE_DURATION_MS`)
- *    con ambos jugadores en zonas seguras opuestas y acceso a la tienda táctica.
+ *  - Tras cada eliminación (antes de las 10), pausa sincronizada de 15 s (`PVP_KILL_PAUSE_DURATION_MS`)
+ *    con ambos jugadores en zonas seguras opuestas, acceso a la tienda táctica y botón LISTO para
+ *    reanudar de inmediato si ambos confirman antes del límite.
  *  - Recompensas competitivas exclusivas de PVP ONLINE:
  *      - Ganador: +1 punto de victoria, +100 Estelas
  *      - Perdedor: +0 puntos de victoria, +40 Estelas
@@ -32,8 +33,8 @@ export const PVP_PREP_LOBBY_DURATION_MS = 15_000 as const;
 /** Cuenta atrás breve inicial cuando ambos jugadores están listos. */
 export const PVP_PREMATCH_COUNTDOWN_MS = 3_000 as const;
 
-/** Pausa exacta tras cada eliminación para zonas seguras + tienda táctica. */
-export const PVP_KILL_PAUSE_DURATION_MS = 7_000 as const;
+/** Pausa máxima tras cada eliminación para zonas seguras + tienda táctica (15 s, reanudable antes si ambos están listos). */
+export const PVP_KILL_PAUSE_DURATION_MS = 15_000 as const;
 
 /** Tiempo de reaparición heredado (mantenido para compatibilidad de constantes). */
 export const PVP_RESPAWN_DELAY_MS = 2_000 as const;
@@ -147,9 +148,11 @@ export const PVP_COMBAT_CONFIG = {
  */
 export const PVP_LASER_PARRY_CONFIG = {
   /** Alcance base del haz láser cuerpo a cuerpo (px). */
-  baseReachPx: 126,
+  baseReachPx: 84,
+  /** Incremento de alcance por nivel de la mejora ABL_LASER (px). */
+  reachBonusPerTierPx: 12,
   /** Semi-ángulo del arco de barrido láser / parry (rad). */
-  baseArcHalfAngleRad: 0.64,
+  baseArcHalfAngleRad: 0.50,
   /** Duración visual y de golpe activo del láser (ms). */
   activeDurationMs: 220,
   /** Ventana exacta de parry desde la activación (ms). Activar antes o después no desvía. */
@@ -639,7 +642,7 @@ export const PVP_SHOP_CATALOG: readonly PvpShopItemSpec[] = [
     id: 'ABL_LASER',
     category: 'ABILITY',
     name: 'Filo Láser Sobrecargado',
-    description: '+22 px alcance cuerpo a cuerpo y +12 daño del láser (máx. 2).',
+    description: '+12 px alcance cuerpo a cuerpo y +12 daño del láser (máx. 2).',
     price: 85,
     maxTier: 2,
     repeatable: false,
@@ -779,7 +782,9 @@ export function computePvpShipDerivedStats(
     },
     damageMultiplier: damageMult,
     fireCooldownMultiplier: 1 / fireRateMult,
-    laserReachPx: PVP_LASER_PARRY_CONFIG.baseReachPx + tiers.laser * 22,
+    laserReachPx:
+      PVP_LASER_PARRY_CONFIG.baseReachPx +
+      tiers.laser * PVP_LASER_PARRY_CONFIG.reachBonusPerTierPx,
     laserMeleeDamage: PVP_LASER_PARRY_CONFIG.baseMeleeDamage + tiers.laser * 12,
     parryWindowMs:
       PVP_LASER_PARRY_CONFIG.baseParryWindowMs +
@@ -904,6 +909,7 @@ export const PVP_CLIENT_MESSAGES = {
   ABILITY: 'pvp_ability',
   SELECT_AMMO: 'pvp_select_ammo',
   SHOP_BUY: 'pvp_shop_buy',
+  PAUSE_READY: 'pvp_pause_ready',
   PREP_UPDATE: 'pvp_prep_update',
   PREP_READY: 'pvp_prep_ready',
   PING: 'pvp_ping',

@@ -67,6 +67,7 @@ interface PvpMatchOverlayProps {
   readonly onSwitchCpuDifficulty?: (difficulty: PvpCpuDifficulty) => void;
   readonly onSelectAmmo?: (ammoType: PvpAmmoType) => void;
   readonly onBuyShopItem?: (itemId: PvpShopItemId) => void;
+  readonly onSetPauseReady?: (ready: boolean) => void;
   readonly onUpdatePrepLoadout?: (patch: SpacePvpPrepUpdateMessage) => void;
   readonly onSetPrepReady?: (ready: boolean) => void;
   readonly onLeaveToMainMenu: () => void;
@@ -88,6 +89,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     onSwitchCpuDifficulty,
     onSelectAmmo,
     onBuyShopItem,
+    onSetPauseReady,
     onUpdatePrepLoadout,
     onSetPrepReady,
     onLeaveToMainMenu,
@@ -626,19 +628,21 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
               </SciFiPanel>
             )}
 
-          {/* 4. PAUSA DE 7 SEGUNDOS TRAS ELIMINACIÓN: ZONAS SEGURAS + TIENDA TÁCTICA */}
+          {/* 4. PAUSA DE 15 SEGUNDOS TRAS ELIMINACIÓN: ZONAS SEGURAS + TIENDA TÁCTICA + LISTO */}
           {pvpSession.connectionState === 'CONNECTED' &&
             pvpSession.phase === 'ROUND_PAUSE' &&
             localPlayer &&
             onBuyShopItem && (
               <PvpShopPanel
                 localPlayer={localPlayer}
+                opponentPlayer={opponentPlayer}
                 pauseRemainingMs={pvpSession.pauseRemainingMs}
                 roundNumber={pvpSession.roundNumber}
                 eliminatedName={eliminatedPlayer?.name ?? ''}
                 killerName={killerPlayer?.name ?? ''}
                 shopFeedback={pvpSession.shopFeedback}
                 onBuyItem={onBuyShopItem}
+                onSetPauseReady={onSetPauseReady}
               />
             )}
 
