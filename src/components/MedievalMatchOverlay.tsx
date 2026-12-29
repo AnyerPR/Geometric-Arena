@@ -181,7 +181,8 @@ export const MedievalMatchOverlay: React.FC<MedievalMatchOverlayProps> = ({
   // Fase dedicada de Armería de Preparación 15s (aislada del HUD de combate activo)
   if (
     !isTraining &&
-    snapshot.connectionState === 'CONNECTED' &&
+    (snapshot.connectionState === 'CONNECTED' ||
+      snapshot.connectionState === 'RECONNECTING') &&
     snapshot.phase === 'PREPARING'
   ) {
     return (

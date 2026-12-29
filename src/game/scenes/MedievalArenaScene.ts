@@ -276,6 +276,7 @@ export class MedievalArenaScene extends Phaser.Scene {
   private isTouchDevice = false;
 
   // Estado local del combate para feedback de desbloqueos / enfriamientos
+  private activeOnlineRoomId = '';
   private currentPhase = 'MATCHMAKING';
   private lastLocalServerGladiator: RawServerGladiator | null = null;
   private latestAutoAimCandidates: MedievalAutoAimCandidate[] = [];
@@ -1293,6 +1294,32 @@ export class MedievalArenaScene extends Phaser.Scene {
     this.lastSentBowCharging = false;
   }
 
+  private resetOnlineMatchState(): void {
+    this.visuals.forEach((node, sid) => {
+      this.vfxManager?.clearGladiatorOngoingVfx(sid);
+      node.root.destroy(true);
+      node.nameplateContainer.destroy(true);
+    });
+    this.visuals.clear();
+    this.syncProjectileVisuals([], 0);
+    this.attackTelegraphGraphics?.clear();
+    this.lastLocalServerGladiator = null;
+    this.latestAutoAimCandidates = [];
+    this.hasLocalPrediction = false;
+    this.localBowChargingIntent = false;
+    this.localBowChargeStartedAtMs = 0;
+    this.localBowChargeSource = null;
+    this.inputSeq = 1;
+    this.lastInputSendAtMs = 0;
+    this.lastSentMoveX = 0;
+    this.lastSentMoveY = 0;
+    this.lastSentBlocking = false;
+    this.lastSentBowCharging = false;
+    this.pendingStopConfirmAtMs = 0;
+    this.currentPhase = 'MATCHMAKING';
+    this.lastObservedPhase = '';
+  }
+
   // ============================================================================
   // CÁMARA RESPONSIVA (PC + MÓVIL)
   // ============================================================================
@@ -1362,6 +1389,12 @@ export class MedievalArenaScene extends Phaser.Scene {
       }
     } else {
       const room = medievalPvpClientService.getActiveRoom();
+      const currentRoomId = room?.roomId ?? '';
+      if (currentRoomId !== this.activeOnlineRoomId) {
+        this.resetOnlineMatchState();
+        this.activeOnlineRoomId = currentRoomId;
+      }
+
       const rawState = (room?.state ?? null) as RawServerMedievalState | null;
       localSessionId = room?.sessionId ?? '';
       if (!rawState || !rawState.gladiators) {
@@ -1385,6 +1418,15 @@ export class MedievalArenaScene extends Phaser.Scene {
     }
 
     if (activeGladiators.length === 0) {
+      this.visuals.forEach((node, sid) => {
+        this.vfxManager?.clearGladiatorOngoingVfx(sid);
+        node.root.destroy(true);
+        node.nameplateContainer.destroy(true);
+      });
+      this.visuals.clear();
+      this.lastLocalServerGladiator = null;
+      this.latestAutoAimCandidates = [];
+      this.hasLocalPrediction = false;
       this.syncProjectileVisuals([], dtSec);
       this.cameras.main.centerOn(
         MEDIEVAL_COLISEUM_CENTER_X,

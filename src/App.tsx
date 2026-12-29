@@ -1885,7 +1885,7 @@ export default function App() {
 
   const handleSelectOnlinePvpFromMainMenu = useCallback(async () => {
     localPvpTrainingService.stopTrainingMatch();
-    if (medievalPvpClientService.getActiveRoom()) {
+    if (medievalPvpClientService.getSnapshot().connectionState !== 'IDLE') {
       await medievalPvpClientService.leaveMatch();
     }
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
@@ -1920,10 +1920,10 @@ export default function App() {
   const handleStartPvpCpuTraining = useCallback(
     async (difficulty: PvpCpuDifficulty) => {
       // Garantizar desconexión de cualquier sala online previa (cero conexión en práctica CPU)
-      if (pvpClientService.getActiveRoom()) {
+      if (pvpClientService.getSnapshot().connectionState !== 'IDLE') {
         await pvpClientService.leaveMatch();
       }
-      if (medievalPvpClientService.getActiveRoom()) {
+      if (medievalPvpClientService.getSnapshot().connectionState !== 'IDLE') {
         await medievalPvpClientService.leaveMatch();
       }
       if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
@@ -1997,6 +1997,9 @@ export default function App() {
   }, []);
 
   const handleFindAnotherPvpMatch = useCallback(() => {
+    if (pvpClientService.getSnapshot().connectionState === 'CONNECTING') {
+      return;
+    }
     void pvpClientService.findMatch();
   }, []);
 
@@ -2013,7 +2016,7 @@ export default function App() {
   const handleSelectMedievalArenaFromMainMenu = useCallback(async () => {
     localPvpTrainingService.stopTrainingMatch();
     medievalTrainingController.stopSession();
-    if (pvpClientService.getActiveRoom()) {
+    if (pvpClientService.getSnapshot().connectionState !== 'IDLE') {
       await pvpClientService.leaveMatch();
     }
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
@@ -2041,6 +2044,9 @@ export default function App() {
   }, []);
 
   const handleFindAnotherMedievalMatch = useCallback(() => {
+    if (medievalPvpClientService.getSnapshot().connectionState === 'CONNECTING') {
+      return;
+    }
     void medievalPvpClientService.findMatch();
   }, []);
 
@@ -2086,10 +2092,10 @@ export default function App() {
   const handleStartMedievalTraining = useCallback(
     async (config: MedievalTrainingConfig) => {
       localPvpTrainingService.stopTrainingMatch();
-      if (medievalPvpClientService.getActiveRoom()) {
+      if (medievalPvpClientService.getSnapshot().connectionState !== 'IDLE') {
         await medievalPvpClientService.leaveMatch();
       }
-      if (pvpClientService.getActiveRoom()) {
+      if (pvpClientService.getSnapshot().connectionState !== 'IDLE') {
         await pvpClientService.leaveMatch();
       }
       if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
@@ -2169,6 +2175,12 @@ export default function App() {
 
   const handleConfirmReturnToMainMenu = useCallback(async () => {
     syncAccountAfterLeavingSession();
+    if (pvpClientService.getSnapshot().connectionState !== 'IDLE') {
+      await pvpClientService.leaveMatch();
+    }
+    if (medievalPvpClientService.getSnapshot().connectionState !== 'IDLE') {
+      await medievalPvpClientService.leaveMatch();
+    }
     if (onlineRoomService.getSnapshot().connectionState === 'CONNECTED') {
       await onlineRoomService.leaveRoom();
     } else {

@@ -345,6 +345,9 @@ function parseOwnedTanks(csv: unknown): PvpTankId[] {
 
 function mapPvpErrorToSpanish(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (msg.includes('PVP_CONNECT_TIMEOUT')) {
+    return 'Tiempo de espera agotado al conectar con el servidor PvP. Verifica tu conexión e inténtalo de nuevo.';
+  }
   if (msg.includes('PVP_SAME_ACCOUNT_DUPLICATE')) {
     return 'Tu cuenta ya está participando en una partida PvP activa.';
   }
@@ -357,7 +360,9 @@ function mapPvpErrorToSpanish(err: unknown): string {
   if (
     msg.toLowerCase().includes('fetch') ||
     msg.toLowerCase().includes('network') ||
-    msg.toLowerCase().includes('socket')
+    msg.toLowerCase().includes('socket') ||
+    msg.toLowerCase().includes('econnrefused') ||
+    msg.toLowerCase().includes('failed to connect')
   ) {
     return 'No se pudo conectar con el servidor de PvP Online. Comprueba tu conexión o espera a que el servidor esté disponible.';
   }
@@ -367,6 +372,9 @@ function mapPvpErrorToSpanish(err: unknown): string {
 const ONLINE_HUD_EMIT_INTERVAL_MS = 95;
 const DIAGNOSTICS_EMIT_INTERVAL_MS = 350;
 const RECONNECT_BACKOFF_MS = [400, 900, 1600] as const;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const TOKEN_FETCH_TIMEOUT_MS = 8_000;
+const PREP_SYNC_THROTTLE_MS = 350;
 
 export class PvpClientService {
   private snapshot: PvpSessionSnapshot = createInitialPvpSnapshot();
@@ -379,6 +387,8 @@ export class PvpClientService {
 
   private activeClient: Client | null = null;
   private activeRoom: Room | null = null;
+  private connectionAttemptId = 0;
+  private lastPrepSyncSentAtMs = 0;
   private lastReconnectionToken = '';
   private reconnectingInFlight = false;
   private refreshedMatchIds = new Set<string>();
@@ -625,11 +635,28 @@ export class PvpClientService {
     }
   }
 
-  private bindRoomHandlers(room: Room): void {
+  private requestPrepSync(room: Room, force = false): void {
+    const now = this.nowMs();
+    if (!force && now - this.lastPrepSyncSentAtMs < PREP_SYNC_THROTTLE_MS) {
+      return;
+    }
+    this.lastPrepSyncSentAtMs = now;
+    try {
+      room.send(PVP_CLIENT_MESSAGES.PREP_SYNC, {});
+    } catch {
+      // Ignorar si el socket cerró
+    }
+  }
+
+  private bindRoomHandlers(room: Room, attemptId: number): void {
     this.activeRoom = room;
     this.lastReconnectionToken = room.reconnectionToken || this.lastReconnectionToken;
 
+    const isCurrentRoom = (): boolean =>
+      this.activeRoom === room && attemptId === this.connectionAttemptId;
+
     const syncFromState = (rawState: unknown, forceImmediate = false): void => {
+      if (!isCurrentRoom()) return;
       if (!rawState || typeof rawState !== 'object') return;
       const nowMs = this.nowMs();
       this.rawStatePatchCount += 1;
@@ -654,6 +681,10 @@ export class PvpClientService {
       const outcomeType = parseOutcomeType(st.outcomeType);
       const winnerSessionId = st.winnerSessionId || '';
       const rewardsSettled = Boolean(st.rewardsSettled);
+
+      if (phase === 'PREPARING' && this.snapshot.prepLobby?.status !== 'OPEN') {
+        this.requestPrepSync(room, false);
+      }
 
       // Construir firmas ligeras antes de clonar objetos para evitar re-renders de React a 30 Hz
       // cuando solo cambian posiciones/velocidades (que PvpArenaScene lee directamente de room.state).
@@ -748,6 +779,14 @@ export class PvpClientService {
       });
       players.sort((a, b) => a.slotIndex - b.slotIndex);
 
+      const nextPrepLobby =
+        phase === 'PREPARING'
+          ? this.snapshot.prepLobby ?? null
+          : phase === 'MATCHMAKING' &&
+              this.snapshot.prepLobby?.status === 'CANCELLED_OPPONENT_LEFT'
+            ? this.snapshot.prepLobby
+            : null;
+
       this.updateSnapshot({
         phase,
         matchId,
@@ -764,6 +803,7 @@ export class PvpClientService {
         winnerSessionId,
         rewardsSettled,
         players,
+        prepLobby: nextPrepLobby,
         shopFeedback: phase === 'IN_GAME' ? null : this.snapshot.shopFeedback,
       });
 
@@ -772,17 +812,12 @@ export class PvpClientService {
       }
     };
 
-    room.onStateChange((state) => {
-      syncFromState(state, false);
-    });
-
-    if (room.state) {
-      syncFromState(room.state, true);
-    }
-
+    // Registrar todos los listeners de mensajes y errores ANTES de sincronizar el estado inicial
+    // para evitar perder paquetes emitidos justo al completarse onJoin (ej. PREP_LOBBY_STATE).
     room.onMessage(
       PVP_SERVER_MESSAGES.COMBAT_EVENT,
       (payload: PvpCombatEventPayload) => {
+        if (!isCurrentRoom()) return;
         this.combatEventListeners.forEach((listener) => {
           try {
             listener(payload);
@@ -796,6 +831,7 @@ export class PvpClientService {
     room.onMessage(
       PVP_SERVER_MESSAGES.SHOP_FEEDBACK,
       (payload: PvpShopPurchaseResult) => {
+        if (!isCurrentRoom()) return;
         this.updateSnapshot({ shopFeedback: payload });
       }
     );
@@ -803,6 +839,8 @@ export class PvpClientService {
     room.onMessage(
       PVP_SERVER_MESSAGES.PREP_LOBBY_STATE,
       (payload: SpacePvpPrepLobbySnapshot) => {
+        if (!isCurrentRoom()) return;
+        if (!payload || typeof payload !== 'object') return;
         this.updateSnapshot({
           prepLobby: payload,
           prepRemainingMs:
@@ -816,12 +854,14 @@ export class PvpClientService {
     room.onMessage(
       PVP_SERVER_MESSAGES.MATCH_RESULT,
       (payload: PvpMatchResultPayload) => {
+        if (!isCurrentRoom()) return;
         this.updateSnapshot({
           phase: 'FINISHED',
           matchId: payload.matchId,
           outcomeType: payload.outcomeType,
           winnerSessionId: payload.winnerSessionId,
           rewardsSettled: true,
+          prepLobby: null,
           matchResult: payload,
         });
         this.refreshAccountProfileOnce(payload.matchId);
@@ -829,10 +869,25 @@ export class PvpClientService {
     );
 
     room.onMessage(PVP_SERVER_MESSAGES.PONG, (payload: PvpPongMessage) => {
+      if (!isCurrentRoom()) return;
       this.handlePong(payload);
     });
 
+    room.onError((code, message) => {
+      if (!isCurrentRoom()) return;
+      if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') {
+        return;
+      }
+      this.updateSnapshot({
+        connectionState: 'ERROR',
+        errorMessage: mapPvpErrorToSpanish(
+          message || `Error de sala PvP (${code}).`
+        ),
+      });
+    });
+
     room.onDrop((_code) => {
+      if (!isCurrentRoom()) return;
       if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') {
         return;
       }
@@ -845,7 +900,7 @@ export class PvpClientService {
     });
 
     room.onReconnect(() => {
-      if (this.leavingIntentionally) return;
+      if (!isCurrentRoom() || this.leavingIntentionally) return;
       this.reconnectCount += 1;
       this.lastReconnectionToken =
         room.reconnectionToken || this.lastReconnectionToken;
@@ -858,6 +913,15 @@ export class PvpClientService {
         localSessionId: room.sessionId,
         errorMessage: null,
       });
+      if (room.state) {
+        syncFromState(room.state, true);
+      }
+      if (
+        this.snapshot.phase === 'PREPARING' &&
+        this.snapshot.prepLobby?.status !== 'OPEN'
+      ) {
+        this.requestPrepSync(room, true);
+      }
       this.reconnectListeners.forEach((listener) => {
         try {
           listener();
@@ -868,10 +932,14 @@ export class PvpClientService {
     });
 
     room.onLeave((code) => {
-      if (this.activeRoom === room) {
+      const wasActive = this.activeRoom === room;
+      if (wasActive) {
         this.activeRoom = null;
+        this.stopPingProbe();
       }
-      this.stopPingProbe();
+      if (!wasActive || attemptId !== this.connectionAttemptId) {
+        return;
+      }
 
       if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') {
         return;
@@ -892,7 +960,7 @@ export class PvpClientService {
           this.snapshot.phase === 'COUNTDOWN');
 
       if (canFallbackReconnect && !this.reconnectingInFlight) {
-        void this.attemptAutomaticReconnect();
+        void this.attemptAutomaticReconnect(attemptId);
         return;
       }
 
@@ -905,11 +973,38 @@ export class PvpClientService {
       });
     });
 
+    room.onStateChange((state) => {
+      syncFromState(state, false);
+    });
+
+    this.updateSnapshot({
+      connectionState: 'CONNECTED',
+      roomId: room.roomId,
+      localSessionId: room.sessionId,
+      errorMessage: null,
+    });
+
+    if (room.state) {
+      syncFromState(room.state, true);
+      if (
+        parsePhase((room.state as RawPvpRoomState).phase) === 'PREPARING' &&
+        this.snapshot.prepLobby?.status !== 'OPEN'
+      ) {
+        this.requestPrepSync(room, true);
+      }
+    }
+
     this.startPingProbe();
   }
 
-  private async attemptAutomaticReconnect(): Promise<void> {
-    if (this.reconnectingInFlight || this.leavingIntentionally) return;
+  private async attemptAutomaticReconnect(attemptId: number): Promise<void> {
+    if (
+      this.reconnectingInFlight ||
+      this.leavingIntentionally ||
+      attemptId !== this.connectionAttemptId
+    ) {
+      return;
+    }
     const client = this.activeClient;
     const token = this.lastReconnectionToken;
     if (!client || !token) return;
@@ -922,28 +1017,29 @@ export class PvpClientService {
 
     try {
       for (let attempt = 0; attempt < RECONNECT_BACKOFF_MS.length; attempt += 1) {
-        if (this.leavingIntentionally) return;
+        if (this.leavingIntentionally || attemptId !== this.connectionAttemptId) {
+          return;
+        }
         await new Promise<void>((resolve) =>
           setTimeout(resolve, RECONNECT_BACKOFF_MS[attempt])
         );
-        if (this.leavingIntentionally) return;
+        if (this.leavingIntentionally || attemptId !== this.connectionAttemptId) {
+          return;
+        }
 
         try {
           const reconnected = await client.reconnect(token);
-          if (this.leavingIntentionally) {
-            void reconnected.leave(true);
+          if (
+            this.leavingIntentionally ||
+            attemptId !== this.connectionAttemptId
+          ) {
+            void reconnected.leave(true).catch(() => {});
             return;
           }
           this.reconnectCount += 1;
           this.lastUrgentSignature = '';
           this.lastHudSignature = '';
-          this.bindRoomHandlers(reconnected);
-          this.updateSnapshot({
-            connectionState: 'CONNECTED',
-            roomId: reconnected.roomId,
-            localSessionId: reconnected.sessionId,
-            errorMessage: null,
-          });
+          this.bindRoomHandlers(reconnected, attemptId);
           this.reconnectListeners.forEach((listener) => {
             try {
               listener();
@@ -957,7 +1053,11 @@ export class PvpClientService {
         }
       }
 
-      if (!this.leavingIntentionally && this.snapshot.phase !== 'FINISHED') {
+      if (
+        !this.leavingIntentionally &&
+        attemptId === this.connectionAttemptId &&
+        this.snapshot.phase !== 'FINISHED'
+      ) {
         this.updateSnapshot({
           connectionState: 'ERROR',
           errorMessage:
@@ -965,16 +1065,43 @@ export class PvpClientService {
         });
       }
     } finally {
-      this.reconnectingInFlight = false;
+      if (attemptId === this.connectionAttemptId) {
+        this.reconnectingInFlight = false;
+      }
     }
   }
 
-  public async findMatch(options?: { playerName?: string }): Promise<boolean> {
-    await this.leaveMatch();
-
+  public async findMatch(options?: {
+    playerName?: string;
+    wsEndpointOverride?: string;
+    connectTimeoutMs?: number;
+    accessTokenOverride?: string | null;
+  }): Promise<boolean> {
+    const attemptId = ++this.connectionAttemptId;
     this.leavingIntentionally = false;
     this.reconnectingInFlight = false;
     this.lastReconnectionToken = '';
+    this.lastPrepSyncSentAtMs = 0;
+    this.stopPingProbe();
+
+    const prevRoom = this.activeRoom;
+    this.activeRoom = null;
+    this.activeClient = null;
+    if (prevRoom) {
+      try {
+        await Promise.race([
+          prevRoom.leave(true),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      } catch {
+        // Ignorar errores al cerrar sala previa
+      }
+    }
+
+    if (attemptId !== this.connectionAttemptId) {
+      return false;
+    }
+
     this.lastHudEmitAtMs = 0;
     this.lastUrgentSignature = '';
     this.lastHudSignature = '';
@@ -988,11 +1115,26 @@ export class PvpClientService {
     });
 
     try {
-      const endpoints = resolveColyseusEndpoints();
-      const client = new Client(endpoints.wsEndpoint);
+      const wsEndpoint =
+        options?.wsEndpointOverride?.trim() ||
+        resolveColyseusEndpoints().wsEndpoint;
+      const client = new Client(wsEndpoint);
       this.activeClient = client;
 
-      const accessToken = await accountClient.getValidAccessToken();
+      const accessToken =
+        options && 'accessTokenOverride' in options
+          ? (options.accessTokenOverride ?? null)
+          : await Promise.race([
+              accountClient.getValidAccessToken().catch(() => null),
+              new Promise<null>((resolve) =>
+                setTimeout(() => resolve(null), TOKEN_FETCH_TIMEOUT_MS)
+              ),
+            ]);
+
+      if (attemptId !== this.connectionAttemptId || this.leavingIntentionally) {
+        return false;
+      }
+
       const accountSnap = accountClient.getSnapshot();
       const playerName =
         accountSnap.isAuthenticated && accountSnap.account
@@ -1006,16 +1148,56 @@ export class PvpClientService {
         joinOptions.accessToken = accessToken;
       }
 
-      const room = await client.joinOrCreate(PVP_ROOM_NAME, joinOptions);
-      this.updateSnapshot({
-        connectionState: 'CONNECTED',
-        roomId: room.roomId,
-        localSessionId: room.sessionId,
-        errorMessage: null,
+      const timeoutMs =
+        typeof options?.connectTimeoutMs === 'number' &&
+        Number.isFinite(options.connectTimeoutMs) &&
+        options.connectTimeoutMs > 0
+          ? options.connectTimeoutMs
+          : DEFAULT_CONNECT_TIMEOUT_MS;
+
+      let timedOut = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      const joinPromise = client.joinOrCreate(PVP_ROOM_NAME, joinOptions);
+
+      // Si el join se completa tras una cancelación o timeout, abandonar la sala fantasma de inmediato
+      void joinPromise
+        .then((lateRoom) => {
+          if (
+            timedOut ||
+            attemptId !== this.connectionAttemptId ||
+            this.leavingIntentionally
+          ) {
+            void lateRoom.leave(true).catch(() => {});
+          }
+        })
+        .catch(() => {});
+
+      const room = await Promise.race([
+        joinPromise,
+        new Promise<never>((_resolve, reject) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('PVP_CONNECT_TIMEOUT'));
+          }, timeoutMs);
+        }),
+      ]).finally(() => {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
       });
-      this.bindRoomHandlers(room);
+
+      if (attemptId !== this.connectionAttemptId || this.leavingIntentionally) {
+        void room.leave(true).catch(() => {});
+        return false;
+      }
+
+      this.bindRoomHandlers(room, attemptId);
       return true;
     } catch (err) {
+      if (attemptId !== this.connectionAttemptId || this.leavingIntentionally) {
+        return false;
+      }
       this.activeRoom = null;
       this.stopPingProbe();
       this.updateSnapshot({
@@ -1116,19 +1298,27 @@ export class PvpClientService {
   }
 
   public async leaveMatch(): Promise<void> {
+    const leaveAttemptId = ++this.connectionAttemptId;
     this.leavingIntentionally = true;
     this.reconnectingInFlight = false;
     this.lastReconnectionToken = '';
+    this.lastPrepSyncSentAtMs = 0;
     this.stopPingProbe();
     const room = this.activeRoom;
     this.activeRoom = null;
     this.activeClient = null;
     if (room) {
       try {
-        await room.leave(true);
+        await Promise.race([
+          room.leave(true),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
       } catch {
         // Ignorar errores al desconectar
       }
+    }
+    if (leaveAttemptId !== this.connectionAttemptId) {
+      return;
     }
     this.resetNetworkMetrics();
     this.updateSnapshot(createInitialPvpSnapshot());

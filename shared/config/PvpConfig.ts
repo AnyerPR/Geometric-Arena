@@ -912,6 +912,7 @@ export const PVP_CLIENT_MESSAGES = {
   PAUSE_READY: 'pvp_pause_ready',
   PREP_UPDATE: 'pvp_prep_update',
   PREP_READY: 'pvp_prep_ready',
+  PREP_SYNC: 'pvp_prep_sync',
   PING: 'pvp_ping',
 } as const;
 

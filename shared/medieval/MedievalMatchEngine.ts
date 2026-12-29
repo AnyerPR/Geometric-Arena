@@ -628,6 +628,34 @@ export class MedievalMatchEngine {
     this.resetGladiatorsForRound();
   }
 
+  public resetToMatchmaking(): void {
+    this.endNotified = false;
+    this.phase = 'MATCHMAKING';
+    this.roundNumber = 1;
+    this.remainingTimeMs = this.matchDurationMs;
+    this.countdownRemainingMs = MEDIEVAL_PREMATCH_COUNTDOWN_MS;
+    this.roundCelebrationRemainingMs = 0;
+    this.roundWinnerSessionId = '';
+    this.roundWinnerName = '';
+    this.roundEndingLocked = false;
+    this.activeCombatMs = 0;
+    this.resetGladiatorsForRound();
+    this.gladiators.forEach((g) => {
+      g.kills = 0;
+      g.deaths = 0;
+      g.hitsLanded = 0;
+      g.blocksLanded = 0;
+      g.combosCompleted = 0;
+      g.damageDealt = 0;
+      g.heavyHitsLanded = 0;
+      g.specialHitsLanded = 0;
+      const track = this.inputs.get(g.sessionId);
+      if (track) {
+        track.forfeited = false;
+      }
+    });
+  }
+
   public startImmediateFreePractice(): void {
     this.phase = 'IN_GAME';
     this.countdownRemainingMs = 0;

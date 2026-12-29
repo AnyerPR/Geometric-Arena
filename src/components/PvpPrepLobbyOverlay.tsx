@@ -280,7 +280,10 @@ export const PvpPrepLobbyOverlay: React.FC<PvpPrepLobbyOverlayProps> = ({
   );
 
   const isLocalReady = Boolean(localSlot?.ready);
-  const activeNotice = prepLobby?.notice || localHint;
+  const activeNotice =
+    prepLobby?.notice ||
+    localHint ||
+    (!prepLobby ? 'Sincronizando hangar y equipamiento con el servidor...' : null);
 
   const handleSelectShip = (tankId: PvpTankId) => {
     if (isLocked) return;
@@ -380,9 +383,8 @@ export const PvpPrepLobbyOverlay: React.FC<PvpPrepLobbyOverlayProps> = ({
           <button
             type="button"
             onClick={onLeave}
-            disabled={isLocked}
             data-testid="pvp-prep-leave-btn"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-400/40 bg-rose-950/40 hover:bg-rose-900/55 disabled:opacity-40 text-xs font-bold text-rose-200 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-400/40 bg-rose-950/40 hover:bg-rose-900/55 text-xs font-bold text-rose-200 transition-colors cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
             <span>Salir</span>

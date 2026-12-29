@@ -509,6 +509,59 @@ export class PvpMatchEngine {
     }
   }
 
+  public resetToMatchmaking(): void {
+    this.ended = false;
+    this.phase = 'MATCHMAKING';
+    this.roundNumber = 1;
+    this.remainingTimeMs = PVP_MATCH_DURATION_MS;
+    this.countdownRemainingMs = PVP_PREMATCH_COUNTDOWN_MS;
+    this.pauseRemainingMs = 0;
+    this.elapsedInGameMs = 0;
+    this.lastEliminatedSessionId = '';
+    this.lastKillerSessionId = '';
+    this.projectiles.clear();
+    this.meteorites.clear();
+    this.meteoriteContactCooldownUntil.clear();
+    this.meteoriteRespawnAccMs = 0;
+
+    this.ships.forEach((ship) => {
+      const spawn = PVP_PRIMARY_SPAWN_POINTS[ship.slotIndex];
+      ship.x = spawn.x;
+      ship.y = spawn.y;
+      ship.vx = 0;
+      ship.vy = 0;
+      ship.hullRotation = spawn.angle;
+      ship.aimAngle = spawn.angle;
+      ship.hp = ship.derived.maxHp;
+      ship.maxHp = ship.derived.maxHp;
+      ship.shield = ship.derived.maxShield;
+      ship.maxShield = ship.derived.maxShield;
+      ship.timeSinceLastDamageMs = ship.derived.shieldRegenDelayMs;
+      ship.alive = true;
+      ship.inSafeZone = false;
+      ship.respawnRemainingMs = 0;
+      ship.spawnShieldRemainingMs = PVP_SPAWN_SHIELD_MS;
+      ship.dashCooldownRemainingMs = 0;
+      ship.dashBurstRemainingMs = 0;
+      ship.laserCooldownRemainingMs = 0;
+      ship.laserActiveRemainingMs = 0;
+      ship.parryWindowRemainingMs = 0;
+      ship.laserMeleeHitApplied = false;
+      ship.abilityActiveRemainingMs = 0;
+      ship.abilityCooldownRemainingMs = 0;
+      ship.abilityShieldHp = 0;
+      ship.abilityShieldMaxHp = 0;
+      ship.kineticBurstRemainingMs = 0;
+      ship.kineticHitApplied = false;
+      ship.kills = 0;
+      ship.deaths = 0;
+      ship.parriesCount = 0;
+      ship.credits = PVP_ECONOMY_CONFIG.startingCredits;
+      ship.pauseReady = false;
+      this.clearParticipantInput(ship.sessionId);
+    });
+  }
+
   public setParticipantInput(
     sessionId: string,
     input: PvpClientInputMessage

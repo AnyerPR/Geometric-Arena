@@ -312,9 +312,8 @@ export const MedievalPrepLobbyOverlay: React.FC<
           <button
             type="button"
             onClick={onLeave}
-            disabled={isLocked}
             data-testid="medieval-prep-leave-btn"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-400/40 bg-rose-950/40 hover:bg-rose-900/55 disabled:opacity-40 text-xs font-bold text-rose-200 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-400/40 bg-rose-950/40 hover:bg-rose-900/55 text-xs font-bold text-rose-200 transition-colors cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
             <span>Salir</span>
@@ -331,12 +330,15 @@ export const MedievalPrepLobbyOverlay: React.FC<
         </section>
 
         {/* Aviso del servidor */}
-        {activeNotice && (
+        {(activeNotice || !prepLobby) && (
           <div
             className="rounded-lg border border-amber-400/50 bg-amber-950/45 px-4 py-2.5 text-xs text-amber-100 flex items-center justify-between gap-3"
             data-testid="medieval-prep-notice"
           >
-            <span>{activeNotice}</span>
+            <span>
+              {activeNotice ||
+                'Sincronizando armería y equipamiento con el servidor...'}
+            </span>
             {localHint && (
               <button
                 type="button"

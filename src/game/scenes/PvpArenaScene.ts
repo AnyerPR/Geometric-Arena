@@ -460,6 +460,7 @@ export class PvpArenaScene extends Phaser.Scene {
   private unsubscribeCombatEvents: (() => void) | null = null;
   private unsubscribeReconnect: (() => void) | null = null;
   private controlSafetyListenersBound = false;
+  private activeOnlineRoomId = '';
   private lastObservedOnlinePhase = '';
   private smoothedFps = 60;
   private telemetryReportAccumulatorMs = 0;
@@ -1000,6 +1001,39 @@ export class PvpArenaScene extends Phaser.Scene {
     this.releaseAllControlsAndNotifyServer();
   }
 
+  private resetOnlineMatchState(): void {
+    this.shipEntities.forEach((entity) => entity.destroy());
+    this.shipEntities.clear();
+    this.shipAppliedTank.clear();
+    this.shipAppliedSkin.clear();
+    this.shipLabels.forEach((label) => label.destroy());
+    this.shipLabels.clear();
+    this.meteoriteVisuals.forEach((m) => m.sprite.destroy());
+    this.meteoriteVisuals.clear();
+    this.renderShips.clear();
+    this.onlineProjectileVisuals.clear();
+    this.pendingInputs.length = 0;
+    this.pendingStopConfirmMs = 0;
+    this.pendingDashReplayDir = null;
+    this.inputSeq = 0;
+    this.inputSendAccumulatorMs = 0;
+    this.lastSentMoveX = 0;
+    this.lastSentMoveY = 0;
+    this.lastSentFiring = false;
+    this.lastObservedOnlinePhase = '';
+    this.cameraInitialized = false;
+    this.mobileTargetLock.clear();
+    this.activeLockedTarget = null;
+    this.localReconciler.reset();
+    this.remoteInterpBuffer.reset();
+    this.projectileGraphics?.clear();
+    this.shipHudGraphics?.clear();
+    this.afterimageGraphics?.clear();
+    for (let i = 0; i < this.dashAfterimages.length; i += 1) {
+      this.dashAfterimages[i].active = false;
+    }
+  }
+
   private cleanupScene(): void {
     if (this.unsubscribeCombatEvents) {
       this.unsubscribeCombatEvents();
@@ -1071,6 +1105,9 @@ export class PvpArenaScene extends Phaser.Scene {
 
     // Predicción local instantánea del Dash [SHIFT] en Online sincronizada con PvpLocalReconciler
     const snap = pvpClientService.getSnapshot();
+    if (snap.phase !== 'IN_GAME') {
+      return;
+    }
     const localPlayer = snap.players.find(
       (p) => p.sessionId === snap.localSessionId
     );
@@ -1078,7 +1115,6 @@ export class PvpArenaScene extends Phaser.Scene {
       ? this.renderShips.get(snap.localSessionId)
       : undefined;
     if (
-      snap.phase === 'IN_GAME' &&
       localPlayer &&
       localPlayer.alive &&
       !localPlayer.inSafeZone &&
@@ -1110,6 +1146,9 @@ export class PvpArenaScene extends Phaser.Scene {
     if (this.runtimeMode === 'CPU_TRAINING') {
       localPvpTrainingService.sendAbility(hint);
     } else {
+      if (pvpClientService.getSnapshot().phase !== 'IN_GAME') {
+        return;
+      }
       pvpClientService.sendAbility(hint);
     }
   }
@@ -1119,6 +1158,9 @@ export class PvpArenaScene extends Phaser.Scene {
     if (this.runtimeMode === 'CPU_TRAINING') {
       localPvpTrainingService.sendLaser(hint);
     } else {
+      if (pvpClientService.getSnapshot().phase !== 'IN_GAME') {
+        return;
+      }
       pvpClientService.sendLaser(hint);
     }
   }
@@ -1127,6 +1169,10 @@ export class PvpArenaScene extends Phaser.Scene {
     if (this.runtimeMode === 'CPU_TRAINING') {
       localPvpTrainingService.selectAmmo(ammoType);
     } else {
+      const phase = pvpClientService.getSnapshot().phase;
+      if (phase !== 'IN_GAME' && phase !== 'ROUND_PAUSE') {
+        return;
+      }
       pvpClientService.selectAmmo(ammoType);
     }
   }
@@ -1291,6 +1337,12 @@ export class PvpArenaScene extends Phaser.Scene {
     this.smoothedFps = this.smoothedFps * 0.9 + Math.min(240, instFps) * 0.1;
 
     const room = pvpClientService.getActiveRoom();
+    const currentRoomId = room?.roomId ?? '';
+    if (currentRoomId !== this.activeOnlineRoomId) {
+      this.resetOnlineMatchState();
+      this.activeOnlineRoomId = currentRoomId;
+    }
+
     const rawState = (room?.state ?? null) as RawServerState | null;
     const localSessionId = room?.sessionId ?? '';
     const patchVersion = pvpClientService.getRawStatePatchCount();

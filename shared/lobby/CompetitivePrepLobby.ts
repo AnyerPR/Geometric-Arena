@@ -391,9 +391,12 @@ export class CompetitivePrepLobbyController<TLoadout, TInventory, TPatch> {
    * Limpia el estado para devolver al jugador restante a matchmaking sin quedar atrapado.
    */
   public cancelForDisconnect(
-    disconnectedSessionId: string
+    disconnectedSessionId: string,
+    allowLocked = false
   ): PrepLobbyCancelResult {
-    if (!this.isOpen()) {
+    const canCancel =
+      this.isOpen() || (allowLocked && this.status === 'LOCKED');
+    if (!canCancel) {
       return {
         cancelled: false,
         disconnectedSessionId,

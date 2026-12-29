@@ -169,7 +169,8 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
     // Fase dedicada de Lobby de Preparación 15s (Hangar Futurista aislado del HUD de combate)
     if (
       !isCpuTraining &&
-      pvpSession.connectionState === 'CONNECTED' &&
+      (pvpSession.connectionState === 'CONNECTED' ||
+        pvpSession.connectionState === 'RECONNECTING') &&
       pvpSession.phase === 'PREPARING'
     ) {
       return (

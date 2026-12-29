@@ -2345,6 +2345,7 @@ export const MEDIEVAL_CLIENT_MESSAGES = {
   DODGE: 'med_dodge',
   PREP_UPDATE: 'med_prep_update',
   PREP_READY: 'med_prep_ready',
+  PREP_SYNC: 'med_prep_sync',
   PING: 'med_ping',
 } as const;
 

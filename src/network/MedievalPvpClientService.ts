@@ -303,6 +303,9 @@ function parseOutcomeType(raw: unknown): 'NONE' | 'WIN' | 'DRAW' {
 
 function mapMedievalErrorToSpanish(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (msg.includes('MEDIEVAL_CONNECT_TIMEOUT')) {
+    return 'Tiempo de espera agotado al conectar con Arena Medieval. Verifica tu conexión e inténtalo de nuevo.';
+  }
   if (msg.includes('PVP_SAME_ACCOUNT_DUPLICATE')) {
     return 'Tu cuenta ya está combatiendo en una Arena Medieval activa.';
   }
@@ -315,7 +318,9 @@ function mapMedievalErrorToSpanish(err: unknown): string {
   if (
     msg.toLowerCase().includes('fetch') ||
     msg.toLowerCase().includes('network') ||
-    msg.toLowerCase().includes('socket')
+    msg.toLowerCase().includes('socket') ||
+    msg.toLowerCase().includes('econnrefused') ||
+    msg.toLowerCase().includes('failed to connect')
   ) {
     return 'No se pudo conectar con el servidor de Arena Medieval. Verifica tu conexión.';
   }
@@ -324,6 +329,9 @@ function mapMedievalErrorToSpanish(err: unknown): string {
 
 const HUD_EMIT_INTERVAL_MS = 80;
 const RECONNECT_BACKOFF_MS = [400, 900, 1600] as const;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const TOKEN_FETCH_TIMEOUT_MS = 8_000;
+const PREP_SYNC_THROTTLE_MS = 350;
 
 export class MedievalPvpClientService {
   private snapshot: MedievalSessionSnapshot = createInitialMedievalSnapshot();
@@ -333,6 +341,8 @@ export class MedievalPvpClientService {
 
   private activeClient: Client | null = null;
   private activeRoom: Room | null = null;
+  private connectionAttemptId = 0;
+  private lastPrepSyncSentAtMs = 0;
   private lastReconnectionToken = '';
   private reconnectingInFlight = false;
   private leavingIntentionally = false;
@@ -440,11 +450,28 @@ export class MedievalPvpClientService {
     }
   }
 
-  private bindRoomHandlers(room: Room): void {
+  private requestPrepSync(room: Room, force = false): void {
+    const now = this.nowMs();
+    if (!force && now - this.lastPrepSyncSentAtMs < PREP_SYNC_THROTTLE_MS) {
+      return;
+    }
+    this.lastPrepSyncSentAtMs = now;
+    try {
+      room.send(MEDIEVAL_CLIENT_MESSAGES.PREP_SYNC, {});
+    } catch {
+      // Ignorar si cerró
+    }
+  }
+
+  private bindRoomHandlers(room: Room, attemptId: number): void {
     this.activeRoom = room;
     this.lastReconnectionToken = room.reconnectionToken || this.lastReconnectionToken;
 
+    const isCurrentRoom = (): boolean =>
+      this.activeRoom === room && attemptId === this.connectionAttemptId;
+
     const syncFromState = (rawState: unknown, forceImmediate = false): void => {
+      if (!isCurrentRoom()) return;
       if (!rawState || typeof rawState !== 'object') return;
       const nowMs = this.nowMs();
       const st = rawState as RawMedievalRoomState;
@@ -462,6 +489,10 @@ export class MedievalPvpClientService {
       const outcomeType = parseOutcomeType(st.outcomeType);
       const winnerSessionId = st.winnerSessionId || '';
       const rewardsSettled = Boolean(st.rewardsSettled);
+
+      if (phase === 'PREPARING' && this.snapshot.prepLobby?.status !== 'OPEN') {
+        this.requestPrepSync(room, false);
+      }
 
       let urgentSig = `${phase}|${roundNumber}|${roundWinnerSessionId}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
       let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(prepRemainingMs / 100)}|${Math.ceil(countdownRemainingMs / 250)}|${Math.ceil(roundCelebrationRemainingMs / 250)}`;
@@ -579,6 +610,14 @@ export class MedievalPvpClientService {
         });
       });
 
+      const nextPrepLobby =
+        phase === 'PREPARING'
+          ? this.snapshot.prepLobby ?? null
+          : phase === 'MATCHMAKING' &&
+              this.snapshot.prepLobby?.status === 'CANCELLED_OPPONENT_LEFT'
+            ? this.snapshot.prepLobby
+            : null;
+
       this.updateSnapshot({
         phase,
         matchId,
@@ -596,6 +635,7 @@ export class MedievalPvpClientService {
         rewardsSettled,
         gladiators,
         projectiles,
+        prepLobby: nextPrepLobby,
         isTraining: false,
       });
 
@@ -604,17 +644,11 @@ export class MedievalPvpClientService {
       }
     };
 
-    room.onStateChange((state) => {
-      syncFromState(state, false);
-    });
-
-    if (room.state) {
-      syncFromState(room.state, true);
-    }
-
+    // Registrar listeners de mensajes y errores ANTES de emitir el estado inicial
     room.onMessage(
       MEDIEVAL_SERVER_MESSAGES.COMBAT_EVENT,
       (payload: MedievalCombatEventPayload) => {
+        if (!isCurrentRoom()) return;
         this.combatEventListeners.forEach((listener) => {
           try {
             listener(payload);
@@ -628,12 +662,14 @@ export class MedievalPvpClientService {
     room.onMessage(
       MEDIEVAL_SERVER_MESSAGES.MATCH_RESULT,
       (payload: MedievalMatchResultPayload) => {
+        if (!isCurrentRoom()) return;
         this.updateSnapshot({
           phase: 'FINISHED',
           matchId: payload.matchId,
           outcomeType: payload.outcomeType,
           winnerSessionId: payload.winnerSessionId,
           rewardsSettled: true,
+          prepLobby: null,
           matchResult: payload,
         });
         this.refreshAccountProfileOnce(payload.matchId);
@@ -643,6 +679,7 @@ export class MedievalPvpClientService {
     room.onMessage(
       MEDIEVAL_SERVER_MESSAGES.PREP_LOBBY_STATE,
       (payload: MedievalPrepLobbySnapshot) => {
+        if (!isCurrentRoom()) return;
         if (!payload || typeof payload !== 'object') return;
         this.updateSnapshot({
           prepLobby: payload,
@@ -655,10 +692,23 @@ export class MedievalPvpClientService {
     );
 
     room.onMessage(MEDIEVAL_SERVER_MESSAGES.PONG, (payload: MedievalPongMessage) => {
+      if (!isCurrentRoom()) return;
       this.handlePong(payload);
     });
 
+    room.onError((code, message) => {
+      if (!isCurrentRoom()) return;
+      if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') return;
+      this.updateSnapshot({
+        connectionState: 'ERROR',
+        errorMessage: mapMedievalErrorToSpanish(
+          message || `Error en Arena Medieval (${code}).`
+        ),
+      });
+    });
+
     room.onDrop(() => {
+      if (!isCurrentRoom()) return;
       if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') return;
       this.stopPingProbe();
       this.updateSnapshot({
@@ -668,7 +718,7 @@ export class MedievalPvpClientService {
     });
 
     room.onReconnect(() => {
-      if (this.leavingIntentionally) return;
+      if (!isCurrentRoom() || this.leavingIntentionally) return;
       this.lastReconnectionToken =
         room.reconnectionToken || this.lastReconnectionToken;
       this.lastUrgentSig = '';
@@ -680,6 +730,15 @@ export class MedievalPvpClientService {
         localSessionId: room.sessionId,
         errorMessage: null,
       });
+      if (room.state) {
+        syncFromState(room.state, true);
+      }
+      if (
+        this.snapshot.phase === 'PREPARING' &&
+        this.snapshot.prepLobby?.status !== 'OPEN'
+      ) {
+        this.requestPrepSync(room, true);
+      }
       this.reconnectListeners.forEach((cb) => {
         try {
           cb();
@@ -690,10 +749,14 @@ export class MedievalPvpClientService {
     });
 
     room.onLeave((code) => {
-      if (this.activeRoom === room) {
+      const wasActive = this.activeRoom === room;
+      if (wasActive) {
         this.activeRoom = null;
+        this.stopPingProbe();
       }
-      this.stopPingProbe();
+      if (!wasActive || attemptId !== this.connectionAttemptId) {
+        return;
+      }
 
       if (this.leavingIntentionally || this.snapshot.phase === 'FINISHED') return;
 
@@ -707,7 +770,7 @@ export class MedievalPvpClientService {
           this.snapshot.phase === 'ROUND_CELEBRATION');
 
       if (canFallbackReconnect && !this.reconnectingInFlight) {
-        void this.attemptAutomaticReconnect();
+        void this.attemptAutomaticReconnect(attemptId);
         return;
       }
 
@@ -720,11 +783,38 @@ export class MedievalPvpClientService {
       });
     });
 
+    room.onStateChange((state) => {
+      syncFromState(state, false);
+    });
+
+    this.updateSnapshot({
+      connectionState: 'CONNECTED',
+      roomId: room.roomId,
+      localSessionId: room.sessionId,
+      errorMessage: null,
+    });
+
+    if (room.state) {
+      syncFromState(room.state, true);
+      if (
+        parsePhase((room.state as RawMedievalRoomState).phase) === 'PREPARING' &&
+        this.snapshot.prepLobby?.status !== 'OPEN'
+      ) {
+        this.requestPrepSync(room, true);
+      }
+    }
+
     this.startPingProbe();
   }
 
-  private async attemptAutomaticReconnect(): Promise<void> {
-    if (this.reconnectingInFlight || this.leavingIntentionally) return;
+  private async attemptAutomaticReconnect(attemptId: number): Promise<void> {
+    if (
+      this.reconnectingInFlight ||
+      this.leavingIntentionally ||
+      attemptId !== this.connectionAttemptId
+    ) {
+      return;
+    }
     const client = this.activeClient;
     const token = this.lastReconnectionToken;
     if (!client || !token) return;
@@ -737,26 +827,27 @@ export class MedievalPvpClientService {
 
     try {
       for (let i = 0; i < RECONNECT_BACKOFF_MS.length; i += 1) {
-        if (this.leavingIntentionally) return;
+        if (this.leavingIntentionally || attemptId !== this.connectionAttemptId) {
+          return;
+        }
         await new Promise<void>((resolve) =>
           setTimeout(resolve, RECONNECT_BACKOFF_MS[i])
         );
-        if (this.leavingIntentionally) return;
+        if (this.leavingIntentionally || attemptId !== this.connectionAttemptId) {
+          return;
+        }
         try {
           const reconnected = await client.reconnect(token);
-          if (this.leavingIntentionally) {
-            void reconnected.leave(true);
+          if (
+            this.leavingIntentionally ||
+            attemptId !== this.connectionAttemptId
+          ) {
+            void reconnected.leave(true).catch(() => {});
             return;
           }
           this.lastUrgentSig = '';
           this.lastHudSig = '';
-          this.bindRoomHandlers(reconnected);
-          this.updateSnapshot({
-            connectionState: 'CONNECTED',
-            roomId: reconnected.roomId,
-            localSessionId: reconnected.sessionId,
-            errorMessage: null,
-          });
+          this.bindRoomHandlers(reconnected, attemptId);
           this.reconnectListeners.forEach((cb) => {
             try {
               cb();
@@ -770,23 +861,54 @@ export class MedievalPvpClientService {
         }
       }
 
-      if (!this.leavingIntentionally && this.snapshot.phase !== 'FINISHED') {
+      if (
+        !this.leavingIntentionally &&
+        attemptId === this.connectionAttemptId &&
+        this.snapshot.phase !== 'FINISHED'
+      ) {
         this.updateSnapshot({
           connectionState: 'ERROR',
           errorMessage: 'No se pudo restablecer la conexión con Arena Medieval.',
         });
       }
     } finally {
-      this.reconnectingInFlight = false;
+      if (attemptId === this.connectionAttemptId) {
+        this.reconnectingInFlight = false;
+      }
     }
   }
 
-  public async findMatch(options?: { playerName?: string }): Promise<boolean> {
-    await this.leaveMatch();
-
+  public async findMatch(options?: {
+    playerName?: string;
+    wsEndpointOverride?: string;
+    connectTimeoutMs?: number;
+    accessTokenOverride?: string | null;
+  }): Promise<boolean> {
+    const attemptId = ++this.connectionAttemptId;
     this.leavingIntentionally = false;
     this.reconnectingInFlight = false;
     this.lastReconnectionToken = '';
+    this.lastPrepSyncSentAtMs = 0;
+    this.stopPingProbe();
+
+    const prevRoom = this.activeRoom;
+    this.activeRoom = null;
+    this.activeClient = null;
+    if (prevRoom) {
+      try {
+        await Promise.race([
+          prevRoom.leave(true),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      } catch {
+        // Ignorar errores al cerrar sala previa
+      }
+    }
+
+    if (attemptId !== this.connectionAttemptId) {
+      return false;
+    }
+
     this.lastHudEmitAtMs = 0;
     this.lastUrgentSig = '';
     this.lastHudSig = '';
@@ -799,11 +921,26 @@ export class MedievalPvpClientService {
     });
 
     try {
-      const endpoints = resolveColyseusEndpoints();
-      const client = new Client(endpoints.wsEndpoint);
+      const wsEndpoint =
+        options?.wsEndpointOverride?.trim() ||
+        resolveColyseusEndpoints().wsEndpoint;
+      const client = new Client(wsEndpoint);
       this.activeClient = client;
 
-      const accessToken = await accountClient.getValidAccessToken();
+      const accessToken =
+        options && 'accessTokenOverride' in options
+          ? (options.accessTokenOverride ?? null)
+          : await Promise.race([
+              accountClient.getValidAccessToken().catch(() => null),
+              new Promise<null>((resolve) =>
+                setTimeout(() => resolve(null), TOKEN_FETCH_TIMEOUT_MS)
+              ),
+            ]);
+
+      if (attemptId !== this.connectionAttemptId || this.leavingIntentionally) {
+        return false;
+      }
+
       const accountSnap = accountClient.getSnapshot();
       const gladiatorName =
         accountSnap.isAuthenticated && accountSnap.progress?.gladiator?.name
@@ -819,16 +956,55 @@ export class MedievalPvpClientService {
         joinOptions.accessToken = accessToken;
       }
 
-      const room = await client.joinOrCreate(MEDIEVAL_ROOM_NAME, joinOptions);
-      this.updateSnapshot({
-        connectionState: 'CONNECTED',
-        roomId: room.roomId,
-        localSessionId: room.sessionId,
-        errorMessage: null,
+      const timeoutMs =
+        typeof options?.connectTimeoutMs === 'number' &&
+        Number.isFinite(options.connectTimeoutMs) &&
+        options.connectTimeoutMs > 0
+          ? options.connectTimeoutMs
+          : DEFAULT_CONNECT_TIMEOUT_MS;
+
+      let timedOut = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      const joinPromise = client.joinOrCreate(MEDIEVAL_ROOM_NAME, joinOptions);
+
+      void joinPromise
+        .then((lateRoom) => {
+          if (
+            timedOut ||
+            attemptId !== this.connectionAttemptId ||
+            this.leavingIntentionally
+          ) {
+            void lateRoom.leave(true).catch(() => {});
+          }
+        })
+        .catch(() => {});
+
+      const room = await Promise.race([
+        joinPromise,
+        new Promise<never>((_resolve, reject) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('MEDIEVAL_CONNECT_TIMEOUT'));
+          }, timeoutMs);
+        }),
+      ]).finally(() => {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
       });
-      this.bindRoomHandlers(room);
+
+      if (attemptId !== this.connectionAttemptId || this.leavingIntentionally) {
+        void room.leave(true).catch(() => {});
+        return false;
+      }
+
+      this.bindRoomHandlers(room, attemptId);
       return true;
     } catch (err) {
+      if (attemptId !== this.connectionAttemptId || this.leavingIntentionally) {
+        return false;
+      }
       this.activeRoom = null;
       this.stopPingProbe();
       this.updateSnapshot({
@@ -890,20 +1066,30 @@ export class MedievalPvpClientService {
   }
 
   public async leaveMatch(): Promise<void> {
+    const leaveAttemptId = ++this.connectionAttemptId;
     this.leavingIntentionally = true;
     this.reconnectingInFlight = false;
     this.lastReconnectionToken = '';
+    this.lastPrepSyncSentAtMs = 0;
     this.stopPingProbe();
     const room = this.activeRoom;
     this.activeRoom = null;
     this.activeClient = null;
     if (room) {
       try {
-        await room.leave(true);
+        await Promise.race([
+          room.leave(true),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
       } catch {
         // Ignorar
       }
     }
+    if (leaveAttemptId !== this.connectionAttemptId) {
+      return;
+    }
+    this.hasPingSample = false;
+    this.smoothedPingMs = 0;
     this.updateSnapshot(createInitialMedievalSnapshot());
   }
 }
