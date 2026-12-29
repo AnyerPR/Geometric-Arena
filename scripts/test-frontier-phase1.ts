@@ -359,7 +359,7 @@ async function main(): Promise<void> {
       const wal = new InMemoryWalStorageClient(() => clock.nowWallMs());
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
 
       const lease = await leaseMgr.acquireWorldLease({
         worldId: 'w_mp_repair',
@@ -455,7 +455,7 @@ async function main(): Promise<void> {
       const wal = new InMemoryWalStorageClient(() => clock.nowWallMs());
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
 
       const lease = await leaseMgr.acquireWorldLease({
         worldId: 'w_mp_corrupt',
@@ -523,7 +523,7 @@ async function main(): Promise<void> {
       const wal = new InMemoryWalStorageClient(() => clock.nowWallMs());
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
 
       const leaseA = await leaseMgr.acquireWorldLease({
         worldId: 'w_mp_crash',
@@ -674,8 +674,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       // Instance A acquires epoch 1 & opens READY
       const leaseA = await leaseMgr.acquireWorldLease({
@@ -783,8 +783,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
       const reconciler = new WalLedgerReconciler(db, txRunner, wal, clock);
 
       const lease = await leaseMgr.acquireWorldLease({
@@ -1542,8 +1542,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       const leaseA = await leaseMgr.acquireWorldLease({
         worldId: 'w_c2',
@@ -1622,7 +1622,7 @@ async function main(): Promise<void> {
       const wal = new InMemoryWalStorageClient(() => clock.nowWallMs());
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
 
       const lease = await leaseMgr.acquireWorldLease({
         worldId: 'w_c3',
@@ -1758,8 +1758,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
       const reconciler = new WalLedgerReconciler(db, txRunner, wal, clock);
 
       const lease = await leaseMgr.acquireWorldLease({
@@ -1870,8 +1870,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       const leaseA = await leaseMgr.acquireWorldLease({
         worldId: 'w_c5',
@@ -2002,7 +2002,7 @@ async function main(): Promise<void> {
       const wal = new InMemoryWalStorageClient(() => clock.nowWallMs());
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
 
       const lease = await leaseMgr.acquireWorldLease({
         worldId: 'w_a2',
@@ -2241,8 +2241,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       // Subcase 1: Cross-world worldId inside WAL payload
       const lease1 = await leaseMgr.acquireWorldLease({
@@ -2429,8 +2429,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       // Subcase 1: manifestState === 'QUARANTINED' MUST block Step 5 with WorldQuarantinedError
       const lease1 = await leaseMgr.acquireWorldLease({
@@ -2793,8 +2793,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
       const reconciler = new WalLedgerReconciler(db, txRunner, wal, clock);
 
       // B5: Path traversal IDs rejected
@@ -3017,7 +3017,7 @@ async function main(): Promise<void> {
       const wal = new InMemoryWalStorageClient(() => clock.nowWallMs());
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
 
       // Subcase A: Host A loses lease to Host B before quarantine TX -> MUST throw LeaseLostError (NOT WorldQuarantinedError)
       const leaseA = await leaseMgr.acquireWorldLease({
@@ -3156,8 +3156,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       // Subcase A: Valid residual .manifest.json in pending/ with EMPTY S3 metadata payloadSha256
       // whose mp_{id}_FINAL already exists in applied_ops -> MUST verify canonical SHA-256, delete cleanly, open READY!
@@ -3292,8 +3292,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       // Subcase A: worldRevision = 3, idempotencyFloorRevision = 0, unapplied EMERGENCY_QUOTA_SPILL at baseRev = 1
       const leaseA1 = await leaseMgr.acquireWorldLease({
@@ -3456,8 +3456,8 @@ async function main(): Promise<void> {
       const txRunner = new FrontierTransactionRunner(db, clock);
       const leaseMgr = new LeaseManager(db, txRunner, clock);
       const intentQueue = new WalIntentQueue(db, txRunner);
-      const multipart = new MultipartRecoveryService(db, txRunner, wal);
-      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+      const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+      const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
 
       const worldId = 'w_int_mp';
       const manifestId = 'mf_int_001';

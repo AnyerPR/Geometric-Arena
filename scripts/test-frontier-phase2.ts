@@ -129,8 +129,8 @@ function createPhase2Harness(initialWallMs = 1_750_000_000_000) {
   const txRunner = new FrontierTransactionRunner(db, clock);
   const leaseMgr = new LeaseManager(db, txRunner, clock);
   const intentQueue = new WalIntentQueue(db, txRunner);
-  const multipart = new MultipartRecoveryService(db, txRunner, wal);
-  const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart);
+  const multipart = new MultipartRecoveryService(db, txRunner, wal, clock);
+  const barrier = new RecoveryBarrierService(db, txRunner, wal, intentQueue, multipart, clock);
   return { clock, db, wal, txRunner, leaseMgr, intentQueue, multipart, barrier };
 }
 

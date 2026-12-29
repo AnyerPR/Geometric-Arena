@@ -1,0 +1,234 @@
+name: Frontier Local 512 MiB Validation (Offline)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontier-local-512mib-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-local-512mib:
+    name: Validate Frontier Local Suites (512 MiB, swap=0, Offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun (respecting bun.lock)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Linux dependencies from bun.lock
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile --linker=hoisted
+
+          ARCH="$(uname -m)"
+          case "${ARCH}" in
+            x86_64|amd64) ESBUILD_PKG="linux-x64" ;;
+            aarch64|arm64) ESBUILD_PKG="linux-arm64" ;;
+            *)
+              echo "STATUS: BLOCKED — Unsupported runner architecture: ${ARCH}" >&2
+              echo "LOCAL_512MIB_SUITES: NOT_RUN"
+              echo "REAL_INFRA_VALIDATION: NOT_RUN"
+              exit 2
+              ;;
+          esac
+
+          if [[ ! -x "./node_modules/.bin/tsx" ]]; then
+            echo "STATUS: FAIL — ./node_modules/.bin/tsx missing or not executable after bun install" >&2
+            exit 1
+          fi
+          if [[ ! -x "./node_modules/@esbuild/${ESBUILD_PKG}/bin/esbuild" ]]; then
+            echo "STATUS: BLOCKED — Missing architecture-matched binary ./node_modules/@esbuild/${ESBUILD_PKG}/bin/esbuild" >&2
+            echo "LOCAL_512MIB_SUITES: NOT_RUN"
+            echo "REAL_INFRA_VALIDATION: NOT_RUN"
+            exit 2
+          fi
+
+      - name: Verify Docker Engine availability
+        run: |
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+            {
+              echo "## Frontier Local 512 MiB Validation"
+              echo ""
+              echo "- **STATUS:** \`BLOCKED\` (Docker Engine is not available or daemon is not responding)"
+              echo "- \`LOCAL_512MIB_SUITES: NOT_RUN\`"
+              echo "- \`REAL_INFRA_VALIDATION: NOT_RUN\`"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "STATUS: BLOCKED — Docker Engine is unavailable on this runner." >&2
+            echo "LOCAL_512MIB_SUITES: NOT_RUN"
+            echo "REAL_INFRA_VALIDATION: NOT_RUN"
+            exit 2
+          fi
+          docker version --format 'Docker client={{.Client.Version}} server={{.Server.Version}}'
+          docker info --format 'CgroupDriver={{.CgroupDriver}} CgroupVersion={{.CgroupVersion}} SwapLimit={{.SwapLimit}} MemoryLimit={{.MemoryLimit}}'
+
+      - name: Pull and pin node:22-slim image by SHA-256 digest
+        run: |
+          set -euo pipefail
+          docker pull node:22-slim
+          IMAGE_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' node:22-slim)"
+          if [[ ! "${IMAGE_DIGEST}" =~ ^[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]]; then
+            echo "STATUS: BLOCKED — Could not resolve verifiable @sha256 digest for node:22-slim (got: ${IMAGE_DIGEST})" >&2
+            echo "LOCAL_512MIB_SUITES: NOT_RUN"
+            echo "REAL_INFRA_VALIDATION: NOT_RUN"
+            exit 2
+          fi
+
+          RUNNER_UID="$(id -u)"
+          RUNNER_GID="$(id -g)"
+          if [[ "${RUNNER_UID}" == "0" || "${RUNNER_GID}" == "0" ]]; then
+            echo "STATUS: BLOCKED — Runner user is root (${RUNNER_UID}:${RUNNER_GID}); non-root UID/GID is required." >&2
+            echo "LOCAL_512MIB_SUITES: NOT_RUN"
+            echo "REAL_INFRA_VALIDATION: NOT_RUN"
+            exit 2
+          fi
+
+          echo "Pinned image: ${IMAGE_DIGEST}"
+          echo "Container UID:GID: ${RUNNER_UID}:${RUNNER_GID}"
+          {
+            echo "FRONTIER_NODE_IMAGE=${IMAGE_DIGEST}"
+            echo "FRONTIER_CONTAINER_UID=${RUNNER_UID}"
+            echo "FRONTIER_CONTAINER_GID=${RUNNER_GID}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Verify real cgroup 512 MiB and swap=0 enforcement
+        run: |
+          set -euo pipefail
+          set +e
+          PROBE_OUT="$(
+            docker run --rm --init \
+              --network=none \
+              --memory=512m \
+              --memory-swap=512m \
+              --cpus=1 \
+              --pids-limit=128 \
+              --user "${FRONTIER_CONTAINER_UID}:${FRONTIER_CONTAINER_GID}" \
+              --cap-drop=ALL \
+              --security-opt=no-new-privileges:true \
+              --read-only \
+              "${FRONTIER_NODE_IMAGE}" \
+              bash -lc '
+                set -euo pipefail
+                EXPECTED_BYTES=536870912
+                CGROUP_V2_DIR=""
+                CGROUP_V1_DIR=""
+
+                if [[ -r /proc/self/cgroup ]]; then
+                  while IFS= read -r cg_line; do
+                    IFS=":" read -r cg_hid cg_ctrl cg_path <<< "${cg_line}"
+                    cg_rel="${cg_path#/}"
+                    cg_rel="${cg_rel%/}"
+                    if [[ "${cg_hid}" == "0" && -z "${cg_ctrl}" && -n "${cg_rel}" && "${cg_rel}" != *".."* ]]; then
+                      [[ -f "/sys/fs/cgroup/${cg_rel}/memory.max" ]] && CGROUP_V2_DIR="/sys/fs/cgroup/${cg_rel}"
+                    elif [[ ",${cg_ctrl}," == *",memory,"* && -n "${cg_rel}" && "${cg_rel}" != *".."* ]]; then
+                      [[ -f "/sys/fs/cgroup/memory/${cg_rel}/memory.limit_in_bytes" ]] && CGROUP_V1_DIR="/sys/fs/cgroup/memory/${cg_rel}"
+                    fi
+                  done < /proc/self/cgroup
+                fi
+
+                [[ -z "${CGROUP_V2_DIR}" && -f /sys/fs/cgroup/memory.max ]] && CGROUP_V2_DIR="/sys/fs/cgroup"
+                [[ -z "${CGROUP_V1_DIR}" && -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]] && CGROUP_V1_DIR="/sys/fs/cgroup/memory"
+
+                if [[ -n "${CGROUP_V2_DIR}" && -n "${CGROUP_V1_DIR}" ]]; then
+                  echo "BLOCKED: Ambiguous hybrid cgroup v1+v2 hierarchy detected (v2=${CGROUP_V2_DIR}, v1=${CGROUP_V1_DIR})" >&2
+                  exit 2
+                fi
+
+                if [[ -n "${CGROUP_V2_DIR}" ]]; then
+                  MEM_MAX="$(tr -d "[:space:]" < "${CGROUP_V2_DIR}/memory.max")"
+                  if [[ "${MEM_MAX}" != "${EXPECTED_BYTES}" ]]; then
+                    echo "BLOCKED: cgroup v2 memory.max=${MEM_MAX} (expected ${EXPECTED_BYTES})" >&2
+                    exit 2
+                  fi
+                  if [[ ! -r "${CGROUP_V2_DIR}/memory.swap.max" ]]; then
+                    echo "BLOCKED: cgroup v2 memory.swap.max not readable; cannot verify swap=0" >&2
+                    exit 2
+                  fi
+                  SWAP_MAX="$(tr -d "[:space:]" < "${CGROUP_V2_DIR}/memory.swap.max")"
+                  if [[ "${SWAP_MAX}" != "0" ]]; then
+                    echo "BLOCKED: cgroup v2 memory.swap.max=${SWAP_MAX} (expected 0)" >&2
+                    exit 2
+                  fi
+                  echo "CGROUP_OK: v2 dir=${CGROUP_V2_DIR} memory.max=${MEM_MAX} memory.swap.max=${SWAP_MAX}"
+                elif [[ -n "${CGROUP_V1_DIR}" ]]; then
+                  MEM_MAX="$(tr -d "[:space:]" < "${CGROUP_V1_DIR}/memory.limit_in_bytes")"
+                  if [[ "${MEM_MAX}" != "${EXPECTED_BYTES}" ]]; then
+                    echo "BLOCKED: cgroup v1 memory.limit_in_bytes=${MEM_MAX} (expected ${EXPECTED_BYTES})" >&2
+                    exit 2
+                  fi
+                  if [[ ! -r "${CGROUP_V1_DIR}/memory.memsw.limit_in_bytes" ]]; then
+                    echo "BLOCKED: cgroup v1 memory.memsw.limit_in_bytes not readable; swap accounting disabled" >&2
+                    exit 2
+                  fi
+                  MEMSW_MAX="$(tr -d "[:space:]" < "${CGROUP_V1_DIR}/memory.memsw.limit_in_bytes")"
+                  if [[ "${MEMSW_MAX}" == "0" || "${MEMSW_MAX}" != "${EXPECTED_BYTES}" ]]; then
+                    echo "BLOCKED: cgroup v1 memory.memsw.limit_in_bytes=${MEMSW_MAX} (expected ${EXPECTED_BYTES})" >&2
+                    exit 2
+                  fi
+                  echo "CGROUP_OK: v1 dir=${CGROUP_V1_DIR} memory.limit_in_bytes=${MEM_MAX} memory.memsw.limit_in_bytes=${MEMSW_MAX}"
+                else
+                  echo "BLOCKED: No cgroup v2 or v1 memory limit files exposed inside container" >&2
+                  exit 2
+                fi
+              ' 2>&1
+          )"
+          PROBE_RC=$?
+          set -e
+
+          echo "${PROBE_OUT}"
+          if [[ "${PROBE_RC}" -ne 0 ]]; then
+            {
+              echo "## Frontier Local 512 MiB Validation"
+              echo ""
+              echo "- **STATUS:** \`BLOCKED\` (Runner kernel/cgroup cannot enforce or verify exact 512 MiB + swap=0)"
+              echo "- **Probe detail:** \`${PROBE_OUT}\`"
+              echo "- \`LOCAL_512MIB_SUITES: NOT_RUN\`"
+              echo "- \`REAL_INFRA_VALIDATION: NOT_RUN\`"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "STATUS: BLOCKED — Runner does not provide required 512 MiB + swap=0 cgroup controls." >&2
+            echo "LOCAL_512MIB_SUITES: NOT_RUN"
+            echo "REAL_INFRA_VALIDATION: NOT_RUN"
+            exit 2
+          fi
+
+      - name: Run Frontier Local 512 MiB Suites (Offline, Zero Secrets)
+        env:
+          FRONTIER_RUN_REAL_INFRA: '0'
+        run: |
+          set -euo pipefail
+          set +e
+          FRONTIER_RUN_REAL_INFRA=0 bash scripts/validate-frontier-512mib.sh
+          RC=$?
+          set -e
+
+          if [[ "${RC}" -eq 0 ]]; then
+            LOCAL_STATUS="PASS"
+          elif [[ "${RC}" -eq 2 ]]; then
+            LOCAL_STATUS="NOT_RUN"
+          else
+            LOCAL_STATUS="FAIL"
+          fi
+
+          echo "LOCAL_512MIB_SUITES: ${LOCAL_STATUS}"
+          echo "REAL_INFRA_VALIDATION: NOT_RUN"
+
+          {
+            echo "## Frontier Local 512 MiB Validation Summary"
+            echo ""
+            echo "- \`LOCAL_512MIB_SUITES: ${LOCAL_STATUS}\`"
+            echo "- \`REAL_INFRA_VALIDATION: NOT_RUN\`"
+            echo "- **Exit code:** \`${RC}\`"
+            echo "- **Pinned image:** \`${FRONTIER_NODE_IMAGE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          exit "${RC}"
