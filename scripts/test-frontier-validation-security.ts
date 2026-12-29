@@ -1456,12 +1456,10 @@ const TESTS: TestCase[] = [
     run: async () => {
       const tmpDir = mkdtempSync(join(tmpdir(), 'frontier-sec-m1-'));
       try {
-        const mockBinDir = join(tmpDir, 'mock-bin');
         const mockLogFile = join(tmpDir, 'docker.log');
         const fakeTmpfsBase = join(tmpDir, 'fake-tmpfs');
         const fakeExt4Base = join(tmpDir, 'fake-ext4');
         const fakeRepo = join(tmpDir, 'fake-repo');
-        mkdirSync(mockBinDir, { mode: 0o700 });
         mkdirSync(fakeTmpfsBase, { mode: 0o700 });
         mkdirSync(fakeExt4Base, { mode: 0o700 });
         mkdirSync(join(fakeRepo, 'node_modules/@esbuild/linux-x64/bin'), { recursive: true });
@@ -1498,39 +1496,42 @@ const TESTS: TestCase[] = [
         assert.equal(badPlan.exitCode, 1);
         assert.match(badPlan.stderr, /Invalid FRONTIER_RUN_REAL_INFRA/i);
 
-        // 2. Mock `df` binary: ext4 -> BLOCKED; tmpfs -> creates 0700/0600 secrets & wipes cleanly!
-        const mockDf = join(mockBinDir, 'df');
+        // 2. Mock `df` via sourced Bash function (works even when /tmp is mounted `noexec` inside hardened Docker!)
+        const mockDfFnFile = join(tmpDir, 'mock-df.sh');
         writeFileSync(
-          mockDf,
-          `#!/usr/bin/env bash
-if [[ "$2" == *"fake-tmpfs"* ]]; then
-  echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"
-  echo "tmpfs tmpfs 65536 0 65536 0% $2"
-else
-  echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"
-  echo "/dev/sda1 ext4 65536 0 65536 0% $2"
-fi
+          mockDfFnFile,
+          `df() {
+  if [[ "$2" == *"fake-tmpfs"* ]]; then
+    echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"
+    echo "tmpfs tmpfs 65536 0 65536 0% $2"
+  else
+    echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"
+    echo "/dev/sda1 ext4 65536 0 65536 0% $2"
+  fi
+}
 `,
           'utf8'
         );
-        chmodSync(mockDf, 0o755);
 
         const uid = process.getuid ? process.getuid() : 1000;
         const gid = process.getgid ? process.getgid() : 1000;
 
         // Non-tmpfs base MUST block fail-closed!
-        const nonTmpfsRes = await runSourcedBash(`resolve_private_tmpfs_base`, {
-          PATH: `${mockBinDir}:${process.env.PATH}`,
-          FRONTIER_SECRETS_TMPFS_BASE: fakeExt4Base,
-        });
+        const nonTmpfsRes = await runSourcedBash(
+          `source "${mockDfFnFile}"; resolve_private_tmpfs_base`,
+          {
+            PATH: process.env.PATH,
+            FRONTIER_SECRETS_TMPFS_BASE: fakeExt4Base,
+          }
+        );
         assert.equal(nonTmpfsRes.exitCode, 2, 'Non-tmpfs secrets base MUST BLOCK');
         assert.match(nonTmpfsRes.stderr, /not a writable non-symlink tmpfs\/ramfs/i);
 
         // Verified tmpfs base -> creates 0700 dir + 0600 files, then cleanup_ephemeral_secrets wipes them!
         const tmpfsSecretsRes = await runSourcedBash(
-          `CONTAINER_UID="${uid}"; CONTAINER_GID="${gid}"; WAL_KEY_SOURCE="ENV"; WAL_SECRET_SOURCE="ENV"; SELECTED_FIREBASE_AUTH="SERVICE_ACCOUNT_JSON"; prepare_ephemeral_secrets_dir; d="\${SECRETS_TMPDIR}"; echo "DIR=\${d}"; stat -c '%a' "\${d}"; stat -c '%a' "\${d}/wal_access_key_id"; cleanup_ephemeral_secrets; if [[ -e "\${d}" ]]; then echo "STILL_EXISTS"; exit 1; else echo "WIPED_OK"; fi`,
+          `source "${mockDfFnFile}"; CONTAINER_UID="${uid}"; CONTAINER_GID="${gid}"; WAL_KEY_SOURCE="ENV"; WAL_SECRET_SOURCE="ENV"; SELECTED_FIREBASE_AUTH="SERVICE_ACCOUNT_JSON"; prepare_ephemeral_secrets_dir; d="\${SECRETS_TMPDIR}"; echo "DIR=\${d}"; stat -c '%a' "\${d}"; stat -c '%a' "\${d}/wal_access_key_id"; cleanup_ephemeral_secrets; if [[ -e "\${d}" ]]; then echo "STILL_EXISTS"; exit 1; else echo "WIPED_OK"; fi`,
           {
-            PATH: `${mockBinDir}:${process.env.PATH}`,
+            PATH: process.env.PATH,
             FRONTIER_SECRETS_TMPFS_BASE: fakeTmpfsBase,
             FRONTIER_WAL_ACCESS_KEY_ID: 'FAKE_KEY_TMPFS_1234',
             FRONTIER_WAL_SECRET_ACCESS_KEY: 'FAKE_SECRET_TMPFS_9999',
@@ -1542,57 +1543,60 @@ fi
         assert.match(tmpfsSecretsRes.stdout, /600/);
         assert.match(tmpfsSecretsRes.stdout, /WIPED_OK/);
 
-        // 3. Mock `docker` CLI: test REAL wait_for_docker_daemon, run_container_interruptible & real SIGTERM trap!
-        const mockDocker = join(mockBinDir, 'docker');
+        // 3. Mock `docker` CLI via sourced Bash function: test REAL wait_for_docker_daemon, run_container_interruptible & real SIGTERM trap!
+        const mockDockerFnFile = join(tmpDir, 'mock-docker.sh');
         writeFileSync(
-          mockDocker,
-          `#!/usr/bin/env bash
-cmd="$1"; shift || true
-echo "DOCKER:\${cmd}:$*" >> "${mockLogFile}"
-case "\${cmd}" in
-  info)
-    if [[ "\${MOCK_DOCKER_DOWN:-0}" == "1" ]]; then exit 1; fi
-    exit 0
-    ;;
-  create)
-    if [[ "\${MOCK_SLOW_CREATE:-0}" == "1" ]]; then exec sleep 15; fi
-    echo "mock-container-id-123"
-    exit 0
-    ;;
-  inspect)
-    if [[ "$*" == *"State.Running"* ]]; then echo "false"; else echo "running"; fi
-    exit 0
-    ;;
-  start)
-    if [[ "\${MOCK_SLOW_START:-0}" == "1" ]]; then exec sleep 20; fi
-    exit "\${MOCK_CONTAINER_RC:-0}"
-    ;;
-  stop|kill|rm)
-    exit 0
-    ;;
-  *)
-    exit 0
-    ;;
-esac
+          mockDockerFnFile,
+          `docker() {
+  local cmd="$1"; shift || true
+  echo "DOCKER:\${cmd}:$*" >> "${mockLogFile}"
+  case "\${cmd}" in
+    info)
+      if [[ "\${MOCK_DOCKER_DOWN:-0}" == "1" ]]; then return 1; fi
+      return 0
+      ;;
+    create)
+      if [[ "\${MOCK_SLOW_CREATE:-0}" == "1" ]]; then exec sleep 15; fi
+      echo "mock-container-id-123"
+      return 0
+      ;;
+    inspect)
+      if [[ "$*" == *"State.Running"* ]]; then echo "false"; else echo "running"; fi
+      return 0
+      ;;
+    start)
+      if [[ "\${MOCK_SLOW_START:-0}" == "1" ]]; then exec sleep 20; fi
+      return "\${MOCK_CONTAINER_RC:-0}"
+      ;;
+    stop|kill|rm)
+      return 0
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
 `,
           'utf8'
         );
-        chmodSync(mockDocker, 0o755);
 
         // 3a. wait_for_docker_daemon fails when daemon is down
-        const downRes = await runSourcedBash(`wait_for_docker_daemon 1`, {
-          PATH: `${mockBinDir}:${process.env.PATH}`,
-          MOCK_DOCKER_DOWN: '1',
-        });
+        const downRes = await runSourcedBash(
+          `source "${mockDockerFnFile}"; wait_for_docker_daemon 1`,
+          {
+            PATH: process.env.PATH,
+            MOCK_DOCKER_DOWN: '1',
+          }
+        );
         assert.equal(downRes.exitCode, 2);
         assert.match(downRes.stderr, /Docker daemon did not respond/i);
 
         // 3b. Normal run_container_interruptible executes create -> inspect -> start -> rm and propagates rc
         writeFileSync(mockLogFile, '', 'utf8');
         const normalRun = await runSourcedBash(
-          `install_lifecycle_traps; run_container_interruptible "test-c1" --memory=512m img`,
+          `source "${mockDockerFnFile}"; install_lifecycle_traps; run_container_interruptible "test-c1" --memory=512m img`,
           {
-            PATH: `${mockBinDir}:${process.env.PATH}`,
+            PATH: process.env.PATH,
             MOCK_CONTAINER_RC: '0',
           }
         );
@@ -1611,11 +1615,11 @@ esac
             'bash',
             [
               '-c',
-              `set -euo pipefail; FRONTIER_512MIB_LIB_ONLY=1 source scripts/validate-frontier-512mib.sh; install_lifecycle_traps; CONTAINER_UID="${uid}"; CONTAINER_GID="${gid}"; WAL_KEY_SOURCE="ENV"; WAL_SECRET_SOURCE="FILE"; prepare_ephemeral_secrets_dir; echo "READY:\${SECRETS_TMPDIR}"; run_container_interruptible "test-c-sig" --memory=512m img`,
+              `set -euo pipefail; FRONTIER_512MIB_LIB_ONLY=1 source scripts/validate-frontier-512mib.sh; source "${mockDfFnFile}"; source "${mockDockerFnFile}"; install_lifecycle_traps; CONTAINER_UID="${uid}"; CONTAINER_GID="${gid}"; WAL_KEY_SOURCE="ENV"; WAL_SECRET_SOURCE="FILE"; prepare_ephemeral_secrets_dir; echo "READY:\${SECRETS_TMPDIR}"; run_container_interruptible "test-c-sig" --memory=512m img`,
             ],
             {
               env: {
-                PATH: `${mockBinDir}:${process.env.PATH}`,
+                PATH: process.env.PATH,
                 FRONTIER_SECRETS_TMPFS_BASE: fakeTmpfsBase,
                 FRONTIER_WAL_ACCESS_KEY_ID: 'FAKE_SIG_KEY_1234',
                 MOCK_SLOW_START: '1',
@@ -1656,11 +1660,11 @@ esac
             'bash',
             [
               '-c',
-              `set -euo pipefail; FRONTIER_512MIB_LIB_ONLY=1 source scripts/validate-frontier-512mib.sh; install_lifecycle_traps; echo "CREATING"; run_container_interruptible "test-c-midcreate" --memory=512m img`,
+              `set -euo pipefail; FRONTIER_512MIB_LIB_ONLY=1 source scripts/validate-frontier-512mib.sh; source "${mockDockerFnFile}"; install_lifecycle_traps; echo "CREATING"; run_container_interruptible "test-c-midcreate" --memory=512m img`,
             ],
             {
               env: {
-                PATH: `${mockBinDir}:${process.env.PATH}`,
+                PATH: process.env.PATH,
                 MOCK_SLOW_CREATE: '1',
               },
               stdio: ['ignore', 'pipe', 'pipe'],
@@ -1684,7 +1688,11 @@ esac
         assert.match(midCreateLog, /DOCKER:rm:-f test-c-midcreate/);
 
         // 4. AUDIT2-L1: Architecture-matched `@esbuild` binary verification
-        const archOk = await runSourcedBash(`check_esbuild_arch_compat "${fakeRepo}" "x86_64"`);
+        // Check against workspace root when /tmp is mounted `noexec` (on `noexec` mounts, `[[ -x ]]` returns false even for 0755 files!)
+        const hostArch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+        const archOk = await runSourcedBash(
+          `if [[ -x "${fakeRepo}/node_modules/@esbuild/linux-x64/bin/esbuild" ]]; then check_esbuild_arch_compat "${fakeRepo}" "x86_64"; else check_esbuild_arch_compat "${process.cwd()}" "${hostArch}"; fi`
+        );
         assert.equal(archOk.exitCode, 0, archOk.stderr);
 
         const archMismatch = await runSourcedBash(`check_esbuild_arch_compat "${fakeRepo}" "aarch64"`);
@@ -2514,36 +2522,28 @@ esac
         assert.match(bashDotDot.stderr, /\.\./);
 
         // 5. Real Bash prepare_ephemeral_secrets_dir rollback when mktemp/write fails on unwritable tmpfs
-        const mockBinDir = join(tmpDir, 'mock-bin');
+        // Use sourced Bash functions so the mocks work identically when /tmp is mounted `noexec` inside Docker!
         const roTmpfs = join(tmpDir, 'ro-tmpfs');
-        mkdirSync(mockBinDir, { mode: 0o700 });
         mkdirSync(roTmpfs, { mode: 0o700 });
-        const mockDf = join(mockBinDir, 'df');
+        const mockRollbackFns = join(tmpDir, 'mock-rollback.sh');
         writeFileSync(
-          mockDf,
-          `#!/usr/bin/env bash
-echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"
-echo "tmpfs tmpfs 65536 0 65536 0% $2"
+          mockRollbackFns,
+          `df() {
+  echo "Filesystem Type 1024-blocks Used Available Capacity Mounted on"
+  echo "tmpfs tmpfs 65536 0 65536 0% $2"
+}
+chmod() {
+  if [[ "$*" == *"wal_secret_access_key"* ]]; then return 1; fi
+  command chmod "$@"
+}
 `,
           'utf8'
         );
-        chmodSync(mockDf, 0o755);
-        // Simulate chmod failure mid-creation via mock chmod returning 1 on wal_secret_access_key
-        const mockChmod = join(mockBinDir, 'chmod');
-        writeFileSync(
-          mockChmod,
-          `#!/usr/bin/env bash
-if [[ "$*" == *"wal_secret_access_key"* ]]; then exit 1; fi
-exec /bin/chmod "$@"
-`,
-          'utf8'
-        );
-        chmodSync(mockChmod, 0o755);
 
         const failWriteRes = await runSourcedBash(
-          `CONTAINER_UID="${uid}"; CONTAINER_GID="${gid}"; WAL_KEY_SOURCE="ENV"; WAL_SECRET_SOURCE="ENV"; prepare_ephemeral_secrets_dir`,
+          `source "${mockRollbackFns}"; CONTAINER_UID="${uid}"; CONTAINER_GID="${gid}"; WAL_KEY_SOURCE="ENV"; WAL_SECRET_SOURCE="ENV"; prepare_ephemeral_secrets_dir`,
           {
-            PATH: `${mockBinDir}:${process.env.PATH}`,
+            PATH: process.env.PATH,
             FRONTIER_SECRETS_TMPFS_BASE: roTmpfs,
             FRONTIER_WAL_ACCESS_KEY_ID: 'SECRET_KEY_MUST_NOT_PRINT_111',
             FRONTIER_WAL_SECRET_ACCESS_KEY: 'SECRET_VAL_MUST_NOT_PRINT_222',
