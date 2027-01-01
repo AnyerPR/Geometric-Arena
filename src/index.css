@@ -196,4 +196,32 @@
   filter: brightness(1.12);
 }
 
+/* Barra de desplazamiento discreta para el HUD lateral y cajones de Frontier */
+.frontier-hud-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(34, 211, 238, 0.45) rgba(2, 6, 23, 0.32);
+  -webkit-overflow-scrolling: touch;
+}
+
+.frontier-hud-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.frontier-hud-scroll::-webkit-scrollbar-track {
+  background: rgba(2, 6, 23, 0.32);
+  border-radius: 9999px;
+}
+
+.frontier-hud-scroll::-webkit-scrollbar-thumb {
+  background: rgba(34, 211, 238, 0.42);
+  border-radius: 9999px;
+  border: 1px solid rgba(15, 23, 42, 0.4);
+}
+
+.frontier-hud-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.72);
+}
+
+
 

@@ -42,11 +42,15 @@ function getBrowserGlobal(): BrowserGlobalLike | null {
 
 function readStoredMedievalMobileAimMode(): MedievalMobileAimMode {
   const g = getBrowserGlobal();
-  if (!g?.localStorage) {
+  if (!g) {
     return MEDIEVAL_MOBILE_AIM_DEFAULT;
   }
   try {
-    const raw = g.localStorage.getItem(MEDIEVAL_MOBILE_AIM_STORAGE_KEY);
+    const storage = g.localStorage;
+    if (!storage) {
+      return MEDIEVAL_MOBILE_AIM_DEFAULT;
+    }
+    const raw = storage.getItem(MEDIEVAL_MOBILE_AIM_STORAGE_KEY);
     if (raw === null) return MEDIEVAL_MOBILE_AIM_DEFAULT;
     return normalizeMedievalMobileAimMode(raw);
   } catch {
@@ -56,9 +60,11 @@ function readStoredMedievalMobileAimMode(): MedievalMobileAimMode {
 
 function writeStoredMedievalMobileAimMode(mode: MedievalMobileAimMode): void {
   const g = getBrowserGlobal();
-  if (!g?.localStorage) return;
+  if (!g) return;
   try {
-    g.localStorage.setItem(MEDIEVAL_MOBILE_AIM_STORAGE_KEY, mode);
+    const storage = g.localStorage;
+    if (!storage) return;
+    storage.setItem(MEDIEVAL_MOBILE_AIM_STORAGE_KEY, mode);
   } catch {
     // Ignorar errores de almacenamiento privado o cuota
   }

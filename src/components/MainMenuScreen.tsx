@@ -28,7 +28,8 @@ export type PlayableMainModeId =
   | 'SUPERVIVENCIA_OFFLINE'
   | 'SUPERVIVENCIA_ONLINE'
   | 'MEDIEVAL_ONLINE'
-  | 'MEDIEVAL_TRAINING';
+  | 'MEDIEVAL_TRAINING'
+  | 'FRONTIER_OFFLINE';
 
 interface MainMenuScreenProps {
   readonly onSelectSurvival: () => void;
@@ -37,6 +38,7 @@ interface MainMenuScreenProps {
   readonly onSelectPvpCpuTraining: () => void;
   readonly onSelectMedievalArena?: () => void;
   readonly onSelectMedievalTraining?: () => void;
+  readonly onOpenFrontierOffline?: () => void;
   readonly isAudioMuted: boolean;
   readonly onToggleAudioMute: () => void;
   readonly onOpenControlsGuide: () => void;
@@ -67,6 +69,7 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
   onSelectPvpCpuTraining,
   onSelectMedievalArena,
   onSelectMedievalTraining,
+  onOpenFrontierOffline,
   isAudioMuted,
   onToggleAudioMute,
   onOpenControlsGuide,
@@ -150,6 +153,9 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
       case 'MEDIEVAL_TRAINING':
         onSelectMedievalTraining?.();
         break;
+      case 'FRONTIER_OFFLINE':
+        onOpenFrontierOffline?.();
+        break;
     }
   };
 
@@ -186,6 +192,11 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
       ctaLabel: 'ENTRENAMIENTO MEDIEVAL',
       subtitle: 'Domina espada, lanza, daga y arco contra muñeco o IA',
       tone: 'amber',
+    },
+    FRONTIER_OFFLINE: {
+      ctaLabel: 'GESTIONAR MUNDOS FRONTIER OFFLINE',
+      subtitle: 'Mundos locales persistentes en IndexedDB con semillas, colonia y chunks propios',
+      tone: 'mint',
     },
   };
 
@@ -833,6 +844,82 @@ export const MainMenuScreen: React.FC<MainMenuScreenProps> = ({
                   </button>
                 </div>
               </article>
+
+              {/* TARJETA 4: FRONTIER OFFLINE (MUNDOS LOCALES PERSISTENTES EN INDEXEDDB) */}
+              {onOpenFrontierOffline && (
+                <article
+                  data-testid="mode-card-frontier-offline"
+                  className={`rounded-2xl border p-4 sm:p-5 transition-all ${
+                    selectedMode === 'FRONTIER_OFFLINE'
+                      ? 'border-cyan-400/80 bg-gradient-to-br from-[#06202b]/95 to-[#04131b]/95 shadow-[0_0_24px_rgba(34,211,238,0.18)]'
+                      : 'border-cyan-500/30 bg-[#05141c]/90 hover:border-cyan-400/55'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="h-2.5 w-2.5 rounded-full bg-cyan-400" />
+                        <h3 className="text-base sm:text-lg font-black uppercase tracking-wider text-cyan-100">
+                          FRONTIER
+                        </h3>
+                        <span className="rounded bg-cyan-500/20 px-2 py-0.5 text-[10px] font-mono-tabular font-extrabold text-cyan-200">
+                          OFFLINE · INDEXEDDB
+                        </span>
+                        <span className="rounded bg-slate-800/90 px-2 py-0.5 text-[10px] font-mono-tabular font-bold text-slate-400">
+                          COOP DESACTIVADO
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-teal-200/80 leading-relaxed">
+                        Crea, continúa y administra mundos independientes en tu navegador con semilla determinista, colonia, recursos, estructuras y chunks modificados persistentes.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onMouseEnter={() => setSelectedMode('FRONTIER_OFFLINE')}
+                      onClick={() => {
+                        setSelectedMode('FRONTIER_OFFLINE');
+                        onOpenFrontierOffline();
+                      }}
+                      data-testid="menu-mode-frontier-offline"
+                      className={`min-h-[48px] flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left transition-all cursor-pointer ${
+                        selectedMode === 'FRONTIER_OFFLINE'
+                          ? 'border-cyan-400/85 bg-cyan-950/75 text-white'
+                          : 'border-cyan-500/35 bg-[#04121a]/90 text-teal-100 hover:border-cyan-400/65'
+                      }`}
+                    >
+                      <div>
+                        <div className="text-xs font-extrabold uppercase tracking-wider">
+                          Mundos Frontier Offline
+                        </div>
+                        <div className="text-[11px] text-cyan-200/75">
+                          Crear, continuar o eliminar mundos locales
+                        </div>
+                      </div>
+                      <span className="text-xs font-black text-cyan-300">→</span>
+                    </button>
+
+                    <div
+                      aria-disabled="true"
+                      className="min-h-[48px] flex items-center justify-between gap-2 rounded-xl border border-slate-700/50 bg-slate-950/60 px-4 py-2.5 text-left opacity-60 cursor-not-allowed"
+                    >
+                      <div>
+                        <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                          Frontier Coop (Online)
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Desactivado en esta etapa
+                        </div>
+                      </div>
+                      <span className="text-[10px] font-mono-tabular font-bold text-slate-500">
+                        OFF
+                      </span>
+                    </div>
+                  </div>
+                </article>
+              )}
             </section>
           </div>
         </div>

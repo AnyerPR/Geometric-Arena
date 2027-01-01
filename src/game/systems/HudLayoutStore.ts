@@ -407,12 +407,16 @@ class HudLayoutStoreImpl {
   }
 
   private loadFromStorage(): PersistedHudLayoutBundle {
-    if (typeof window === 'undefined' || !window.localStorage) {
+    if (typeof window === 'undefined') {
       return createDefaultBundle();
     }
     try {
+      const storage = window.localStorage;
+      if (!storage) {
+        return createDefaultBundle();
+      }
       return deserializeHudLayoutBundle(
-        window.localStorage.getItem(HUD_LAYOUT_STORAGE_KEY)
+        storage.getItem(HUD_LAYOUT_STORAGE_KEY)
       );
     } catch {
       return createDefaultBundle();
@@ -420,9 +424,11 @@ class HudLayoutStoreImpl {
   }
 
   private persist(): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (typeof window === 'undefined') return;
     try {
-      window.localStorage.setItem(
+      const storage = window.localStorage;
+      if (!storage) return;
+      storage.setItem(
         HUD_LAYOUT_STORAGE_KEY,
         serializeHudLayoutBundle(this.bundle)
       );

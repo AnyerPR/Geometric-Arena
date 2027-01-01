@@ -100,7 +100,11 @@ function getSafeLocalStorage(): {
       setItem(key: string, value: string): void;
     };
   };
-  return g.localStorage ?? null;
+  try {
+    return g.localStorage ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function safeReadLocalProfile(): LocalPilotProfileData {

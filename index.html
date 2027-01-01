@@ -76,9 +76,248 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Outfit:wght@400;600;700&display=swap" rel="stylesheet" />
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background-color: #070b14;
+        color: #e2e8f0;
+        font-family: 'Outfit', system-ui, -apple-system, sans-serif;
+      }
+      #ga-boot-shell {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        box-sizing: border-box;
+        background: radial-gradient(circle at 50% 35%, #0c1d2b 0%, #070b14 70%);
+      }
+      #ga-boot-card {
+        width: 100%;
+        max-width: 440px;
+        border-radius: 14px;
+        border: 1px solid rgba(45, 212, 191, 0.35);
+        background: rgba(6, 20, 30, 0.94);
+        padding: 20px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      }
+      #ga-boot-title {
+        margin: 0 0 6px 0;
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        color: #5eead4;
+      }
+      #ga-boot-status {
+        margin: 0;
+        font-size: 13px;
+        color: #cbd5e1;
+        line-height: 1.45;
+      }
+      #ga-boot-error-box {
+        display: none;
+        margin-top: 12px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid rgba(244, 63, 94, 0.45);
+        background: rgba(76, 5, 25, 0.55);
+        color: #fecdd3;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 11px;
+        line-height: 1.45;
+        word-break: break-word;
+        white-space: pre-wrap;
+      }
+      #ga-boot-actions {
+        display: none;
+        margin-top: 14px;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .ga-boot-btn {
+        flex: 1 1 160px;
+        padding: 9px 12px;
+        border-radius: 9px;
+        border: 1px solid rgba(45, 212, 191, 0.55);
+        background: rgba(13, 148, 136, 0.25);
+        color: #f0fdfa;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .ga-boot-btn--warn {
+        border-color: rgba(251, 191, 36, 0.55);
+        background: rgba(180, 83, 9, 0.3);
+        color: #fef3c7;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="ga-boot-shell" data-testid="ga-boot-shell">
+        <div id="ga-boot-card">
+          <h1 id="ga-boot-title">GEOMETRIC ARENA</h1>
+          <p id="ga-boot-status">Iniciando módulos de la aplicación...</p>
+          <pre id="ga-boot-error-box"></pre>
+          <div id="ga-boot-actions">
+            <button type="button" class="ga-boot-btn" id="ga-boot-reload-btn">
+              Recargar vista previa
+            </button>
+            <button type="button" class="ga-boot-btn ga-boot-btn--warn" id="ga-boot-reset-sw-btn">
+              Limpiar caché / SW y recargar
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var bootMounted = false;
+        var bootErrors = [];
+        var bootPhase = 'Cargando módulos ESM';
+
+        function sanitizePath(rawUrl) {
+          if (typeof rawUrl !== 'string' || !rawUrl) return '';
+          try {
+            var u = new URL(rawUrl, window.location.href);
+            return u.pathname;
+          } catch (_e) {
+            return rawUrl.split('?')[0].slice(0, 140);
+          }
+        }
+
+        function sanitizeText(raw) {
+          var s = String(raw || '').slice(0, 320);
+          return s.replace(/(token|key|secret|auth|password)=[^&\s]+/gi, '$1=[redacted]');
+        }
+
+        function renderBootFailure(titleText) {
+          if (bootMounted) return;
+          var statusEl = document.getElementById('ga-boot-status');
+          var errBox = document.getElementById('ga-boot-error-box');
+          var actionsEl = document.getElementById('ga-boot-actions');
+          if (statusEl && titleText) {
+            statusEl.textContent = titleText;
+          }
+          if (errBox) {
+            errBox.style.display = 'block';
+            var lines = ['Fase: ' + bootPhase];
+            if (bootErrors.length > 0) {
+              lines.push.apply(lines, bootErrors.slice(0, 4));
+            } else {
+              lines.push('React no completó el montaje dentro del tiempo esperado.');
+            }
+            errBox.textContent = lines.join('\n');
+          }
+          if (actionsEl) {
+            actionsEl.style.display = 'flex';
+          }
+        }
+
+        function recordBootError(stage, detail) {
+          if (bootMounted) return;
+          var msg = '[' + stage + '] ' + sanitizeText(detail);
+          bootErrors.push(msg);
+          try {
+            console.error('[GeometricArena Boot]', msg);
+          } catch (_e) {}
+          renderBootFailure('Se detectó un error durante el arranque antes de montar la interfaz.');
+        }
+
+        window.__gaBoot = {
+          setPhase: function (nextPhase) {
+            if (bootMounted) return;
+            bootPhase = String(nextPhase || bootPhase);
+            var statusEl = document.getElementById('ga-boot-status');
+            if (statusEl && bootErrors.length === 0) {
+              statusEl.textContent = bootPhase + '...';
+            }
+          },
+          markReactMounted: function () {
+            bootMounted = true;
+          },
+          reportError: function (stage, err) {
+            var detail = err && err.message ? err.message : String(err || 'Error desconocido');
+            recordBootError(stage || 'boot', detail);
+          },
+        };
+
+        var reloadBtn = document.getElementById('ga-boot-reload-btn');
+        if (reloadBtn) {
+          reloadBtn.addEventListener('click', function () {
+            window.location.reload();
+          });
+        }
+        var resetSwBtn = document.getElementById('ga-boot-reset-sw-btn');
+        if (resetSwBtn) {
+          resetSwBtn.addEventListener('click', function () {
+            Promise.resolve()
+              .then(function () {
+                if ('serviceWorker' in navigator && navigator.serviceWorker) {
+                  return navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  });
+                }
+              })
+              .catch(function () {})
+              .then(function () {
+                if ('caches' in window && window.caches) {
+                  return window.caches.keys().then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return window.caches.delete(k); }));
+                  });
+                }
+              })
+              .catch(function () {})
+              .finally(function () {
+                window.location.reload();
+              });
+          });
+        }
+
+        window.addEventListener(
+          'error',
+          function (event) {
+            if (bootMounted) return;
+            var target = event.target;
+            if (target && target !== window && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+              var resPath = sanitizePath(target.src || target.href || '');
+              if (resPath && resPath.indexOf('chrome-extension://') !== 0) {
+                recordBootError('resource', 'Error al cargar ' + target.tagName + ': ' + resPath);
+              }
+              return;
+            }
+            var filename = typeof event.filename === 'string' ? event.filename : '';
+            if (filename.indexOf('chrome-extension://') === 0 || filename.indexOf('moz-extension://') === 0) {
+              return;
+            }
+            var msg = event.message || (event.error && event.error.message) || 'Error JS no capturado';
+            var loc = filename ? ' (' + sanitizePath(filename) + ':' + (event.lineno || 0) + ')' : '';
+            recordBootError('runtime', msg + loc);
+          },
+          true
+        );
+
+        window.addEventListener('unhandledrejection', function (event) {
+          if (bootMounted) return;
+          var reason = event && event.reason;
+          var msg = reason && reason.message ? reason.message : String(reason || 'Promesa rechazada');
+          var stack = reason && typeof reason.stack === 'string' ? reason.stack : '';
+          if (msg.indexOf('WebSocket closed without opened') !== -1 && stack.indexOf('/@vite/client') !== -1) {
+            return;
+          }
+          recordBootError('promise', msg);
+        });
+
+        window.setTimeout(function () {
+          if (!bootMounted) {
+            renderBootFailure('La carga inicial está tardando demasiado o fue interrumpida.');
+          }
+        }, 15000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

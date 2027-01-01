@@ -43,7 +43,11 @@ type MecaStoreListener = (state: AccountMecaState) => void;
 
 function getDefaultLocalStorage(): MecaStorageLike | null {
   const g = globalThis as unknown as { localStorage?: MecaStorageLike };
-  return g.localStorage ?? null;
+  try {
+    return g.localStorage ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function readLocalMecaState(storage: MecaStorageLike | null): AccountMecaState {

@@ -21,6 +21,23 @@ async function bootstrapServer(): Promise<void> {
 
   if (!config.standaloneServer) {
     if (!config.isProduction) {
+      // En modo desarrollo, si el navegador conserva un Service Worker de un build previo,
+      // servir un script auto-limpiador en /sw.js y /dev-sw.js en lugar de devolver index.html (text/html).
+      const devSwCleanupScript = [
+        "self.addEventListener('install', () => self.skipWaiting());",
+        "self.addEventListener('activate', (event) => {",
+        '  event.waitUntil((async () => {',
+        "    try { const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch {}",
+        '    try { await self.registration.unregister(); } catch {}',
+        '  })());',
+        '});',
+      ].join('\n');
+      app.get(['/sw.js', '/dev-sw.js'], (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.send(devSwCleanupScript);
+      });
+
       // En desarrollo unificado, Vite sirve el frontend y su WebSocket sobre el mismo puerto 3000
       // sin abrir un puerto 24678 aislado ni colisionar con los upgrades WebSocket de Colyseus.
       const { createServer: createViteServer } = await import('vite');

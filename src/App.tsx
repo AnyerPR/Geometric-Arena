@@ -44,8 +44,16 @@ import {
 import { AccountModal } from './components/AccountModal';
 import { AegisStationTerminalsModal } from './components/AegisStationTerminalsModal';
 import { EvolutionTreeModal } from './components/EvolutionTreeModal';
+import { FrontierOfflineModal } from './components/FrontierOfflineModal';
 import { HudLayoutEditorModal } from './components/HudLayoutEditorModal';
 import { MainMenuScreen } from './components/MainMenuScreen';
+import type { OfflineFrontierRoom } from './frontier';
+
+const LazyFrontierOfflineSessionView = React.lazy(() =>
+  import('./components/FrontierOfflineSessionView').then((mod) => ({
+    default: mod.FrontierOfflineSessionView,
+  }))
+);
 import { MecaConstructorModal } from './components/MecaConstructorModal';
 import { MedievalMatchOverlay } from './components/MedievalMatchOverlay';
 import { MedievalTrainingModal } from './components/MedievalTrainingModal';
@@ -823,6 +831,8 @@ export default function App() {
     useState<boolean>(false);
   const [sessionMode, setSessionMode] = useState<GameSessionMode>('OFFLINE');
   const [showOnlineModal, setShowOnlineModal] = useState<boolean>(false);
+  const [showFrontierOfflineModal, setShowFrontierOfflineModal] = useState<boolean>(false);
+  const [activeFrontierRoom, setActiveFrontierRoom] = useState<OfflineFrontierRoom | null>(null);
   const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
   const [showMenuShopModal, setShowMenuShopModal] = useState<boolean>(false);
   const [menuShopInitialTab, setMenuShopInitialTab] =
@@ -3007,6 +3017,7 @@ export default function App() {
           onSelectPvpCpuTraining={handleOpenPvpCpuModalFromMainMenu}
           onSelectMedievalArena={() => void handleSelectMedievalArenaFromMainMenu()}
           onSelectMedievalTraining={handleOpenMedievalTrainingModal}
+          onOpenFrontierOffline={() => setShowFrontierOfflineModal(true)}
           isAudioMuted={isAudioMuted}
           onToggleAudioMute={handleToggleAudioMute}
           onOpenControlsGuide={() => setShowControlsGuide(true)}
@@ -8001,6 +8012,30 @@ export default function App() {
         accountSnapshot={accountSnapshot}
         onOpenAccountModal={() => setShowAccountModal(true)}
       />
+
+      {/* Gestor y sesión local de Frontier Offline (IndexedDB) */}
+      <FrontierOfflineModal
+        isOpen={showFrontierOfflineModal}
+        onClose={() => setShowFrontierOfflineModal(false)}
+        onEnterWorld={(room) => {
+          setShowFrontierOfflineModal(false);
+          setActiveFrontierRoom(room);
+        }}
+      />
+      {activeFrontierRoom && (
+        <React.Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#030912] text-teal-100 text-sm font-bold tracking-wider">
+              Cargando sesión de Frontier Offline...
+            </div>
+          }
+        >
+          <LazyFrontierOfflineSessionView
+            room={activeFrontierRoom}
+            onExitedToMainMenu={() => setActiveFrontierRoom(null)}
+          />
+        </React.Suspense>
+      )}
 
       {/* Modal de selección de modalidad ONLINE PVP (Competitivo vs Entrenamiento CPU vs Arena Medieval) */}
       <PvpModeSelectorModal
