@@ -1298,16 +1298,18 @@ export class PvpArenaRoom extends Room<{ state: PvpRoomState }> {
         schemaPlayer.inSafeZone = ship.inSafeZone;
       }
 
-      const respMs = Math.max(0, Math.ceil(ship.respawnRemainingMs));
-      const spawnShMs = Math.max(0, Math.ceil(ship.spawnShieldRemainingMs));
-      const dashCdMs = Math.max(0, Math.ceil(ship.dashCooldownRemainingMs));
+      const quantizeCooldown50 = (ms: number): number =>
+        ms <= 0 ? 0 : Math.ceil(ms / 50) * 50;
+      const respMs = quantizeCooldown50(ship.respawnRemainingMs);
+      const spawnShMs = quantizeCooldown50(ship.spawnShieldRemainingMs);
+      const dashCdMs = quantizeCooldown50(ship.dashCooldownRemainingMs);
       const dashBurstMs = Math.max(0, Math.ceil(ship.dashBurstRemainingMs));
-      const laserCdMs = Math.max(0, Math.ceil(ship.laserCooldownRemainingMs));
+      const laserCdMs = quantizeCooldown50(ship.laserCooldownRemainingMs);
       const laserActMs = Math.max(0, Math.ceil(ship.laserActiveRemainingMs));
       const parryMs = Math.max(0, Math.ceil(ship.parryWindowRemainingMs));
       const qLaserAim = quantizeAngle3(ship.laserAimAngle);
       const abActMs = Math.max(0, Math.ceil(ship.abilityActiveRemainingMs));
-      const abCdMs = Math.max(0, Math.ceil(ship.abilityCooldownRemainingMs));
+      const abCdMs = quantizeCooldown50(ship.abilityCooldownRemainingMs);
       const abShHp = Math.max(0, Math.round(ship.abilityShieldHp));
       const abShMax = Math.max(0, Math.round(ship.abilityShieldMaxHp));
 

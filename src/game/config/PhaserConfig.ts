@@ -75,11 +75,25 @@ export function getOrCreateSharedAudioContext(): AudioContext | undefined {
   }
 }
 
+function isMobileWebGlProfile(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+    const fine = window.matchMedia?.('(pointer: fine)')?.matches ?? false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const mobileUa = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+    return mobileUa || (coarse && !fine);
+  } catch {
+    return false;
+  }
+}
+
 export function createPhaserGameConfig(
   parentContainer: HTMLElement,
   scenes: Phaser.Types.Scenes.SceneType[]
 ): Phaser.Types.Core.GameConfig {
   const audioContext = getOrCreateSharedAudioContext();
+  const isMobile = isMobileWebGlProfile();
 
   return {
     type: Phaser.AUTO,
@@ -100,9 +114,11 @@ export function createPhaserGameConfig(
       },
     },
     render: {
-      antialias: true,
+      antialias: !isMobile,
       pixelArt: false,
-      roundPixels: false,
+      roundPixels: isMobile,
+      powerPreference: 'high-performance',
+      failIfMajorPerformanceCaveat: false,
     },
     disableContextMenu: true,
     scene: scenes,

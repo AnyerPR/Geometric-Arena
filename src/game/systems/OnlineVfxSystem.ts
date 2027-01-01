@@ -112,13 +112,28 @@ interface TacticalStunBlastEffect {
   durationMs: number;
 }
 
-const MAX_PARTICLES = 180;
-const MAX_BURSTS = 52;
-const MAX_FLOATING_LABELS = 30;
+const MAX_PARTICLES_DESKTOP = 180;
+const MAX_BURSTS_DESKTOP = 52;
+const MAX_FLOATING_LABELS_DESKTOP = 30;
+const MAX_PARTICLES_MOBILE = 72;
+const MAX_BURSTS_MOBILE = 24;
+const MAX_FLOATING_LABELS_MOBILE = 14;
+
+function detectMobileVfxProfile(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+    const fine = window.matchMedia?.('(pointer: fine)')?.matches ?? false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (coarse && !fine);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Sistema modular de efectos visuales, partículas, explosiones geométricas,
- * ondas de choque y etiquetas flotantes para el modo ONLINE_COOP.
+ * ondas de choque y etiquetas flotantes para el modo ONLINE_COOP y PVP.
  * Reconstruye la misma calidad visual del modo OFFLINE a partir de eventos
  * autoritativos compactos del servidor (nunca enviando partículas por red).
  */
@@ -126,6 +141,9 @@ export class OnlineVfxSystem {
   private readonly scene: Phaser.Scene;
   private readonly underGraphics: Phaser.GameObjects.Graphics;
   private readonly overGraphics: Phaser.GameObjects.Graphics;
+  private readonly maxParticles: number;
+  private readonly maxBursts: number;
+  private readonly maxFloatingLabels: number;
 
   private readonly polygonBursts: PolygonDestructionBurst[] = [];
   private readonly enemyBursts: EnemyDestructionBurst[] = [];
@@ -142,12 +160,59 @@ export class OnlineVfxSystem {
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
+    const isMobile = detectMobileVfxProfile();
+    this.maxParticles = isMobile ? MAX_PARTICLES_MOBILE : MAX_PARTICLES_DESKTOP;
+    this.maxBursts = isMobile ? MAX_BURSTS_MOBILE : MAX_BURSTS_DESKTOP;
+    this.maxFloatingLabels = isMobile
+      ? MAX_FLOATING_LABELS_MOBILE
+      : MAX_FLOATING_LABELS_DESKTOP;
 
     this.underGraphics = this.scene.add.graphics();
     this.underGraphics.setDepth(17);
 
     this.overGraphics = this.scene.add.graphics();
     this.overGraphics.setDepth(29);
+  }
+
+  /** Dibuja un polígono regular sin asignar arreglos ni Vector2 por frame. */
+  private strokeRegularPolygon(
+    g: Phaser.GameObjects.Graphics,
+    cx: number,
+    cy: number,
+    radius: number,
+    sides: number,
+    rotRad: number
+  ): void {
+    const step = (Math.PI * 2) / sides;
+    g.beginPath();
+    for (let i = 0; i < sides; i++) {
+      const a = rotRad + i * step;
+      const px = cx + Math.cos(a) * radius;
+      const py = cy + Math.sin(a) * radius;
+      if (i === 0) {
+        g.moveTo(px, py);
+      } else {
+        g.lineTo(px, py);
+      }
+    }
+    g.closePath();
+    g.strokePath();
+  }
+
+  /** Dibuja un rombo relleno sin asignar arreglos ni Vector2 por frame. */
+  private fillDiamond(
+    g: Phaser.GameObjects.Graphics,
+    cx: number,
+    cy: number,
+    sz: number
+  ): void {
+    g.beginPath();
+    g.moveTo(cx, cy - sz);
+    g.lineTo(cx + sz, cy);
+    g.lineTo(cx, cy + sz);
+    g.lineTo(cx - sz, cy);
+    g.closePath();
+    g.fillPath();
   }
 
   public spawnMuzzleFlash(
@@ -158,7 +223,7 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
-    if (this.muzzleFlashes.length >= MAX_BURSTS) {
+    if (this.muzzleFlashes.length >= this.maxBursts) {
       this.muzzleFlashes.shift();
     }
     this.muzzleFlashes.push({
@@ -179,7 +244,7 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
-    if (this.impactFlashes.length >= MAX_BURSTS) {
+    if (this.impactFlashes.length >= this.maxBursts) {
       this.impactFlashes.shift();
     }
     this.impactFlashes.push({
@@ -219,7 +284,7 @@ export class OnlineVfxSystem {
   ): void {
     if (this.destroyed) return;
     const spec = POLYGON_ARCHETYPES[polygonType] ?? POLYGON_ARCHETYPES.SQUARE;
-    if (this.polygonBursts.length >= MAX_BURSTS) {
+    if (this.polygonBursts.length >= this.maxBursts) {
       this.polygonBursts.shift();
     }
     this.polygonBursts.push({
@@ -277,7 +342,7 @@ export class OnlineVfxSystem {
     const spec =
       ENEMY_ARCHETYPES[archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
 
-    if (this.enemyBursts.length >= MAX_BURSTS) {
+    if (this.enemyBursts.length >= this.maxBursts) {
       this.enemyBursts.shift();
     }
     this.enemyBursts.push({
@@ -331,7 +396,7 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
-    if (this.geometricExplosions.length >= MAX_BURSTS) {
+    if (this.geometricExplosions.length >= this.maxBursts) {
       this.geometricExplosions.shift();
     }
     this.geometricExplosions.push({
@@ -711,7 +776,7 @@ export class OnlineVfxSystem {
     halfArcRad = 0.94
   ): void {
     if (this.destroyed) return;
-    if (this.shipMeleeSlashes.length >= MAX_BURSTS) {
+    if (this.shipMeleeSlashes.length >= this.maxBursts) {
       this.shipMeleeSlashes.shift();
     }
     const clampedRange = Math.max(48, rangePx);
@@ -768,7 +833,7 @@ export class OnlineVfxSystem {
       durationMs: 420,
     });
 
-    if (this.tacticalStunBlasts.length >= MAX_BURSTS) {
+    if (this.tacticalStunBlasts.length >= this.maxBursts) {
       this.tacticalStunBlasts.shift();
     }
     this.tacticalStunBlasts.push({
@@ -818,7 +883,7 @@ export class OnlineVfxSystem {
     const hitX = x + Math.cos(angleRad) * Math.max(22, rangePx * 0.6);
     const hitY = y + Math.sin(angleRad) * Math.max(22, rangePx * 0.6);
 
-    if (this.shipMeleeSlashes.length >= MAX_BURSTS) {
+    if (this.shipMeleeSlashes.length >= this.maxBursts) {
       this.shipMeleeSlashes.shift();
     }
     this.shipMeleeSlashes.push({
@@ -885,7 +950,7 @@ export class OnlineVfxSystem {
     nowMs: number
   ): void {
     if (this.destroyed) return;
-    while (this.floatingLabels.length >= MAX_FLOATING_LABELS) {
+    while (this.floatingLabels.length >= this.maxFloatingLabels) {
       const oldest = this.floatingLabels.shift();
       oldest?.textObj.destroy();
     }
@@ -1024,18 +1089,8 @@ export class OnlineVfxSystem {
 
     const outerConvergeRadius = Math.max(orbRadius + 4, (1 - progress) * 44 + orbRadius);
     const rot = nowMs * 0.01;
-    const hexPts: Phaser.Math.Vector2[] = [];
-    for (let i = 0; i < 6; i++) {
-      const a = rot + (i * Math.PI) / 3;
-      hexPts.push(
-        new Phaser.Math.Vector2(
-          muzzleX + Math.cos(a) * outerConvergeRadius,
-          muzzleY + Math.sin(a) * outerConvergeRadius
-        )
-      );
-    }
     this.overGraphics.lineStyle(2.5, 0xd8b4fe, 0.75 + progress * 0.25);
-    this.overGraphics.strokePoints(hexPts, true);
+    this.strokeRegularPolygon(this.overGraphics, muzzleX, muzzleY, outerConvergeRadius, 6, rot);
 
     this.overGraphics.fillStyle(0x9333ea, 0.32 + progress * 0.4);
     this.overGraphics.fillCircle(muzzleX, muzzleY, orbRadius * 1.35);
@@ -1059,18 +1114,8 @@ export class OnlineVfxSystem {
     this.overGraphics.fillStyle(0x10b981, 0.1 + ratio * 0.1);
     this.overGraphics.fillCircle(pos.x, pos.y, shieldRadius);
 
-    const octPts: Phaser.Math.Vector2[] = [];
-    for (let i = 0; i < 8; i++) {
-      const a = rot + (i * Math.PI) / 4;
-      octPts.push(
-        new Phaser.Math.Vector2(
-          pos.x + Math.cos(a) * shieldRadius,
-          pos.y + Math.sin(a) * shieldRadius
-        )
-      );
-    }
     this.overGraphics.lineStyle(3, 0x34d399, 0.65 + ratio * 0.3);
-    this.overGraphics.strokePoints(octPts, true);
+    this.strokeRegularPolygon(this.overGraphics, pos.x, pos.y, shieldRadius, 8, rot);
 
     this.overGraphics.lineStyle(1.4, 0x6ee7b7, 0.55);
     this.overGraphics.strokeCircle(pos.x, pos.y, shieldRadius - 5);
@@ -1089,18 +1134,8 @@ export class OnlineVfxSystem {
     this.overGraphics.lineStyle(3.5, 0xfef08a, 0.95);
     this.overGraphics.strokeCircle(pos.x, pos.y, stanceRadius);
 
-    const hexPts: Phaser.Math.Vector2[] = [];
-    for (let i = 0; i < 6; i++) {
-      const a = rot + (i * Math.PI) / 3;
-      hexPts.push(
-        new Phaser.Math.Vector2(
-          pos.x + Math.cos(a) * (stanceRadius + 6),
-          pos.y + Math.sin(a) * (stanceRadius + 6)
-        )
-      );
-    }
     this.overGraphics.lineStyle(2.2, 0xffffff, 0.9);
-    this.overGraphics.strokePoints(hexPts, true);
+    this.strokeRegularPolygon(this.overGraphics, pos.x, pos.y, stanceRadius + 6, 6, rot);
   }
 
   public drawTankBarrelHeatGauge(
@@ -1242,22 +1277,27 @@ export class OnlineVfxSystem {
         );
       }
 
-      const vertices: Phaser.Math.Vector2[] = [];
-      for (let v = 0; v < burst.sides; v++) {
-        const angle = (v * 2 * Math.PI) / burst.sides + p * 0.65;
-        vertices.push(
-          new Phaser.Math.Vector2(
-            burst.x + Math.cos(angle) * expandedRadius,
-            burst.y + Math.sin(angle) * expandedRadius
-          )
-        );
-      }
+      const polyRot = p * 0.65;
       this.overGraphics.lineStyle(2.8, burst.strokeColor, alpha);
-      this.overGraphics.strokePoints(vertices, true);
+      this.strokeRegularPolygon(
+        this.overGraphics,
+        burst.x,
+        burst.y,
+        expandedRadius,
+        burst.sides,
+        polyRot
+      );
 
       this.overGraphics.fillStyle(burst.coreColor, alpha);
-      for (const pt of vertices) {
-        this.overGraphics.fillCircle(pt.x, pt.y, Math.max(1.5, 4.2 * (1 - p)));
+      const vertexDotR = Math.max(1.5, 4.2 * (1 - p));
+      const polyStep = (Math.PI * 2) / burst.sides;
+      for (let v = 0; v < burst.sides; v++) {
+        const angle = polyRot + v * polyStep;
+        this.overGraphics.fillCircle(
+          burst.x + Math.cos(angle) * expandedRadius,
+          burst.y + Math.sin(angle) * expandedRadius,
+          vertexDotR
+        );
       }
     }
 
@@ -1284,43 +1324,22 @@ export class OnlineVfxSystem {
         );
       }
 
-      const hexPts: Phaser.Math.Vector2[] = [];
-      for (let v = 0; v < 6; v++) {
-        const a = (v * Math.PI) / 3 + p * 0.65;
-        hexPts.push(
-          new Phaser.Math.Vector2(
-            burst.x + Math.cos(a) * outerRadius,
-            burst.y + Math.sin(a) * outerRadius
-          )
-        );
-      }
+      const hexRot = p * 0.65;
       this.overGraphics.lineStyle(3.2, burst.strokeColor, alpha);
-      this.overGraphics.strokePoints(hexPts, true);
+      this.strokeRegularPolygon(this.overGraphics, burst.x, burst.y, outerRadius, 6, hexRot);
 
-      const innerPts: Phaser.Math.Vector2[] = [];
-      for (let v = 0; v < 5; v++) {
-        const a = (v * Math.PI * 2) / 5 - p * 0.8;
-        innerPts.push(
-          new Phaser.Math.Vector2(
-            burst.x + Math.cos(a) * innerRadius,
-            burst.y + Math.sin(a) * innerRadius
-          )
-        );
-      }
       this.overGraphics.lineStyle(2, burst.coreColor, alpha * 0.85);
-      this.overGraphics.strokePoints(innerPts, true);
+      this.strokeRegularPolygon(this.overGraphics, burst.x, burst.y, innerRadius, 5, -p * 0.8);
 
       this.overGraphics.fillStyle(burst.strokeColor, alpha);
-      for (const v of hexPts) {
-        const sz = Math.max(2, 6 * (1 - p));
-        this.overGraphics.fillPoints(
-          [
-            new Phaser.Math.Vector2(v.x, v.y - sz),
-            new Phaser.Math.Vector2(v.x + sz, v.y),
-            new Phaser.Math.Vector2(v.x, v.y + sz),
-            new Phaser.Math.Vector2(v.x - sz, v.y),
-          ],
-          true
+      const sz = Math.max(2, 6 * (1 - p));
+      for (let v = 0; v < 6; v++) {
+        const a = (v * Math.PI) / 3 + hexRot;
+        this.fillDiamond(
+          this.overGraphics,
+          burst.x + Math.cos(a) * outerRadius,
+          burst.y + Math.sin(a) * outerRadius,
+          sz
         );
       }
     }
@@ -1351,31 +1370,11 @@ export class OnlineVfxSystem {
         );
       }
 
-      const octPts: Phaser.Math.Vector2[] = [];
-      for (let v = 0; v < 8; v++) {
-        const a = (v * Math.PI) / 4 + p * 0.35;
-        octPts.push(
-          new Phaser.Math.Vector2(
-            exp.x + Math.cos(a) * outerRadius,
-            exp.y + Math.sin(a) * outerRadius
-          )
-        );
-      }
       this.overGraphics.lineStyle(3.5, exp.strokeColor, alpha);
-      this.overGraphics.strokePoints(octPts, true);
+      this.strokeRegularPolygon(this.overGraphics, exp.x, exp.y, outerRadius, 8, p * 0.35);
 
-      const hexPts: Phaser.Math.Vector2[] = [];
-      for (let v = 0; v < 6; v++) {
-        const a = (v * Math.PI) / 3 - p * 0.6;
-        hexPts.push(
-          new Phaser.Math.Vector2(
-            exp.x + Math.cos(a) * innerRadius,
-            exp.y + Math.sin(a) * innerRadius
-          )
-        );
-      }
       this.overGraphics.lineStyle(2, 0xffffff, alpha * 0.85);
-      this.overGraphics.strokePoints(hexPts, true);
+      this.strokeRegularPolygon(this.overGraphics, exp.x, exp.y, innerRadius, 6, -p * 0.6);
     }
 
     // 6. Ondas de choque (Parry, EMP, Evolución, Estaciones, Reaparición)
@@ -1406,19 +1405,8 @@ export class OnlineVfxSystem {
       this.overGraphics.strokeCircle(wave.x, wave.y, radius);
 
       if (wave.innerOctagon) {
-        const octRadius = radius * 0.76;
-        const octPts: Phaser.Math.Vector2[] = [];
-        for (let v = 0; v < 8; v++) {
-          const a = (v * Math.PI) / 4 + p * 0.45;
-          octPts.push(
-            new Phaser.Math.Vector2(
-              wave.x + Math.cos(a) * octRadius,
-              wave.y + Math.sin(a) * octRadius
-            )
-          );
-        }
         this.overGraphics.lineStyle(2, 0xffffff, alpha * 0.82);
-        this.overGraphics.strokePoints(octPts, true);
+        this.strokeRegularPolygon(this.overGraphics, wave.x, wave.y, radius * 0.76, 8, p * 0.45);
       }
     }
 
@@ -1441,15 +1429,7 @@ export class OnlineVfxSystem {
 
       this.overGraphics.fillStyle(pt.color, alpha);
       if (pt.diamond) {
-        this.overGraphics.fillPoints(
-          [
-            new Phaser.Math.Vector2(pt.x, pt.y - sz),
-            new Phaser.Math.Vector2(pt.x + sz, pt.y),
-            new Phaser.Math.Vector2(pt.x, pt.y + sz),
-            new Phaser.Math.Vector2(pt.x - sz, pt.y),
-          ],
-          true
-        );
+        this.fillDiamond(this.overGraphics, pt.x, pt.y, sz);
       } else {
         this.overGraphics.fillCircle(pt.x, pt.y, sz);
       }
@@ -1486,28 +1466,28 @@ export class OnlineVfxSystem {
       const sweepEnd =
         sweepStart + slash.halfArcRad * 2 * Math.min(1, p * 2.2 + 0.25);
 
-      const segments = 14;
-      const pts: Phaser.Math.Vector2[] = [];
+      const segments = 12;
+      this.overGraphics.fillStyle(slash.color, alpha * 0.34);
+      this.overGraphics.beginPath();
       for (let s = 0; s <= segments; s++) {
         const a = sweepStart + ((sweepEnd - sweepStart) * s) / segments;
-        pts.push(
-          new Phaser.Math.Vector2(
-            slash.x + Math.cos(a) * outerR,
-            slash.y + Math.sin(a) * outerR
-          )
-        );
+        const px = slash.x + Math.cos(a) * outerR;
+        const py = slash.y + Math.sin(a) * outerR;
+        if (s === 0) {
+          this.overGraphics.moveTo(px, py);
+        } else {
+          this.overGraphics.lineTo(px, py);
+        }
       }
       for (let s = segments; s >= 0; s--) {
         const a = sweepStart + ((sweepEnd - sweepStart) * s) / segments;
-        pts.push(
-          new Phaser.Math.Vector2(
-            slash.x + Math.cos(a) * innerR,
-            slash.y + Math.sin(a) * innerR
-          )
+        this.overGraphics.lineTo(
+          slash.x + Math.cos(a) * innerR,
+          slash.y + Math.sin(a) * innerR
         );
       }
-      this.overGraphics.fillStyle(slash.color, alpha * 0.34);
-      this.overGraphics.fillPoints(pts, true);
+      this.overGraphics.closePath();
+      this.overGraphics.fillPath();
 
       this.overGraphics.lineStyle(4.5 * (1 - p * 0.4), slash.color, alpha);
       this.overGraphics.beginPath();
@@ -1567,14 +1547,14 @@ export class OnlineVfxSystem {
   }
 
   private pushShockwave(wave: ShockwaveRingEffect): void {
-    if (this.shockwaves.length >= MAX_BURSTS) {
+    if (this.shockwaves.length >= this.maxBursts) {
       this.shockwaves.shift();
     }
     this.shockwaves.push(wave);
   }
 
   private pushParticle(particle: KineticParticle): void {
-    if (this.particles.length >= MAX_PARTICLES) {
+    if (this.particles.length >= this.maxParticles) {
       this.particles.shift();
     }
     this.particles.push(particle);

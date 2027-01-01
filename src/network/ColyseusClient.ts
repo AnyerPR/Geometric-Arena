@@ -3705,8 +3705,59 @@ export class OnlineRoomService {
       });
     };
 
-    room.onStateChange(() => {
+    let lastObservedPhase = '';
+    let lastSyncAtMs = 0;
+    let pendingCoalescedRafId: number | null = null;
+    const browserGlobal = globalThis as unknown as {
+      requestAnimationFrame?: (cb: () => void) => number;
+      cancelAnimationFrame?: (id: number) => void;
+    };
+    const canCoalesceRaf =
+      !isLocalOffline &&
+      typeof browserGlobal.requestAnimationFrame === 'function';
+
+    const flushStateSync = () => {
+      pendingCoalescedRafId = null;
+      lastSyncAtMs =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
       syncFromRoomState();
+    };
+
+    room.onStateChange(() => {
+      if (this.room !== room) return;
+      const rawState = room.state as RawColyseusArenaState | undefined;
+      const nextPhase = rawState?.phase ?? '';
+      const phaseChanged = nextPhase !== lastObservedPhase;
+      lastObservedPhase = nextPhase;
+
+      if (!canCoalesceRaf || phaseChanged) {
+        if (
+          pendingCoalescedRafId !== null &&
+          typeof browserGlobal.cancelAnimationFrame === 'function'
+        ) {
+          browserGlobal.cancelAnimationFrame(pendingCoalescedRafId);
+          pendingCoalescedRafId = null;
+        }
+        flushStateSync();
+        return;
+      }
+
+      const now =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      // Si acaba de sincronizarse en el mismo frame (< 14 ms), agrupar en el siguiente rAF
+      // para evitar congelamientos en móviles tras ráfagas de parches acumulados por jitter
+      if (now - lastSyncAtMs < 14) {
+        if (
+          pendingCoalescedRafId === null &&
+          typeof browserGlobal.requestAnimationFrame === 'function'
+        ) {
+          pendingCoalescedRafId =
+            browserGlobal.requestAnimationFrame(flushStateSync);
+        }
+        return;
+      }
+
+      flushStateSync();
     });
 
     room.onMessage(

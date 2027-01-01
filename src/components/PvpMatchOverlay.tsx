@@ -193,7 +193,7 @@ export const PvpMatchOverlay: React.FC<PvpMatchOverlayProps> = React.memo(
         data-cpu-difficulty={isCpuTraining ? cpuDifficulty : undefined}
       >
         {/* ===================== BARRA SUPERIOR UNIFICADA GEOMETRIC ARENA ===================== */}
-        <header className="pointer-events-auto flex items-center justify-between gap-1.5 sm:gap-3 px-2 sm:px-5 py-1.5 sm:py-2 bg-[#040f14]/92 backdrop-blur-md border-b border-teal-400/35 shadow-[0_8px_28px_rgba(0,0,0,0.55)]">
+        <header className="pointer-events-auto flex items-center justify-between gap-1.5 sm:gap-3 px-2 sm:px-5 py-1.5 sm:py-2 bg-[#040f14]/96 border-b border-teal-400/35 shadow-[0_8px_28px_rgba(0,0,0,0.55)]">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             {isCpuTraining ? (
               <>

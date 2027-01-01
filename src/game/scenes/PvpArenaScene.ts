@@ -74,6 +74,15 @@ import {
   type LockableEnemyCandidate,
   type LockedTargetResult,
 } from '../systems/MobileTargetLock';
+import { getOrCreateSharedAudioContext } from '../config/PhaserConfig';
+import {
+  PVP_MOBILE_AIM_ACTIVE_RANGE_PX,
+  PVP_MOBILE_AIM_IDLE_RANGE_PX,
+  computePvpMobileAimRay,
+  createPvpMobileAimRayScratch,
+  drawPvpMobileAimReticle,
+  shouldShowPvpMobileAimReticle,
+} from '../systems/PvpMobileAimReticle';
 import { drawMobileTargetLockReticle } from '../systems/TargetLockRenderer';
 import { OnlineAudioController } from '../systems/OnlineAudioController';
 import { OnlineVfxSystem } from '../systems/OnlineVfxSystem';
@@ -258,6 +267,8 @@ const INPUT_SEND_INTERVAL_MS = PVP_NETWORK_CONFIG.inputSendIntervalMs;
 const INPUT_IDLE_KEEPALIVE_MS = PVP_NETWORK_CONFIG.inputIdleKeepaliveMs;
 const INPUT_STOP_CONFIRM_DELAY_MS = PVP_NETWORK_CONFIG.stopConfirmDelayMs;
 const INPUT_AXIS_EDGE_THRESHOLD = 0.25;
+const TOUCH_AXIS_EDGE_THRESHOLD = 0.3;
+const TOUCH_AXIS_EDGE_MIN_SPACING_MS = 22;
 const TELEMETRY_REPORT_INTERVAL_MS = 500;
 const WHEEL_AMMO_DEBOUNCE_MS = 85;
 const MAX_DASH_AFTERIMAGES = 18;
@@ -454,6 +465,37 @@ export class PvpArenaScene extends Phaser.Scene {
     maxKeepRangePx: 3000,
   });
   private targetLockGraphics?: Phaser.GameObjects.Graphics;
+  private mobileAimReticleGraphics?: Phaser.GameObjects.Graphics;
+  private mobileAimReticleEnabled = false;
+  private readonly mobileAimRayScratch = createPvpMobileAimRayScratch();
+  private readonly mobileAimOpponentScratch = {
+    x: 0,
+    y: 0,
+    radius: PVP_PLAYER_RADIUS,
+  };
+  private readonly moveInputScratch = { moveX: 0, moveY: 0 };
+  private readonly serverAuthScratch = {
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    hullRotation: 0,
+    aimAngle: 0,
+    alive: true,
+    lastProcessedInputSeq: 0,
+    dashBurstRemainingMs: 0,
+  };
+  private readonly remoteSnapScratch = {
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    hullRotation: 0,
+    aimAngle: 0,
+    alive: true,
+    lastProcessedInputSeq: 0,
+  };
+  private lastAxisEdgeSentAtMs = -Infinity;
   private activeLockedTarget: LockedTargetResult | null = null;
   private lastWheelAmmoSwitchAtMs = -Infinity;
   private lastLocalDashPredictedAtMs = -Infinity;
@@ -550,6 +592,19 @@ export class PvpArenaScene extends Phaser.Scene {
     this.touchAimX = 0;
     this.touchAimY = 0;
     this.touchFiring = false;
+  }
+
+  /**
+   * Activa o desactiva la mira de apuntado táctil.
+   * Estrictamente exclusiva de dispositivos móviles en modo PVP Online 1 vs 1.
+   */
+  public setMobileAimReticleEnabled(enabled: boolean): void {
+    const nextEnabled = this.runtimeMode === 'ONLINE' && Boolean(enabled);
+    if (this.mobileAimReticleEnabled === nextEnabled) return;
+    this.mobileAimReticleEnabled = nextEnabled;
+    if (!nextEnabled) {
+      this.mobileAimReticleGraphics?.clear();
+    }
   }
 
   public triggerTouchAction(
@@ -667,6 +722,7 @@ export class PvpArenaScene extends Phaser.Scene {
     this.projectileGraphics = this.add.graphics().setDepth(16);
     this.vfxSystem = new OnlineVfxSystem(this);
     this.shipHudGraphics = this.add.graphics().setDepth(26);
+    this.mobileAimReticleGraphics = this.add.graphics().setDepth(28);
     this.targetLockGraphics = this.add.graphics().setDepth(32);
 
     // 5. Cámara táctica PvP más alejada por defecto (0.56x) y configurable en vivo
@@ -1029,6 +1085,7 @@ export class PvpArenaScene extends Phaser.Scene {
     this.projectileGraphics?.clear();
     this.shipHudGraphics?.clear();
     this.afterimageGraphics?.clear();
+    this.mobileAimReticleGraphics?.clear();
     for (let i = 0; i < this.dashAfterimages.length; i += 1) {
       this.dashAfterimages[i].active = false;
     }
@@ -1071,6 +1128,8 @@ export class PvpArenaScene extends Phaser.Scene {
       this.coverBlocks[i].container.destroy();
     }
     this.coverBlocks.length = 0;
+    this.mobileAimReticleGraphics?.destroy();
+    this.mobileAimReticleGraphics = undefined;
     this.targetLockGraphics?.destroy();
     this.targetLockGraphics = undefined;
     this.mobileTargetLock.clear();
@@ -1328,10 +1387,9 @@ export class PvpArenaScene extends Phaser.Scene {
     safeDelta: number,
     rawMoveInput: { moveX: number; moveY: number }
   ): void {
-    const moveInput = {
-      moveX: quantizeMoveAxis(rawMoveInput.moveX),
-      moveY: quantizeMoveAxis(rawMoveInput.moveY),
-    };
+    const moveInput = this.moveInputScratch;
+    moveInput.moveX = quantizeMoveAxis(rawMoveInput.moveX);
+    moveInput.moveY = quantizeMoveAxis(rawMoveInput.moveY);
 
     const instFps = safeDelta > 0.5 ? 1000 / safeDelta : 60;
     this.smoothedFps = this.smoothedFps * 0.9 + Math.min(240, instFps) * 0.1;
@@ -1513,19 +1571,19 @@ export class PvpArenaScene extends Phaser.Scene {
               abilityKind,
               abilityActiveRemainingMs
             );
+            const auth = this.serverAuthScratch;
+            auth.x = srvX;
+            auth.y = srvY;
+            auth.vx = srvVx;
+            auth.vy = srvVy;
+            auth.hullRotation = srvHull;
+            auth.aimAngle = srvAim;
+            auth.alive = alive;
+            auth.lastProcessedInputSeq = Number(srv.lastProcessedInputSeq ?? 0);
+            auth.dashBurstRemainingMs = srvDashBurst;
             this.localReconciler.update(
               local,
-              {
-                x: srvX,
-                y: srvY,
-                vx: srvVx,
-                vy: srvVy,
-                hullRotation: srvHull,
-                aimAngle: srvAim,
-                alive,
-                lastProcessedInputSeq: Number(srv.lastProcessedInputSeq ?? 0),
-                dashBurstRemainingMs: srvDashBurst,
-              },
+              auth,
               patchVersion,
               this.pendingInputs,
               moveInput.moveX,
@@ -1537,20 +1595,16 @@ export class PvpArenaScene extends Phaser.Scene {
               this.predictedMeteorObstacles
             );
           } else {
-            this.remoteInterpBuffer.pushSnapshot(
-              nowMs,
-              {
-                x: srvX,
-                y: srvY,
-                vx: srvVx,
-                vy: srvVy,
-                hullRotation: srvHull,
-                aimAngle: srvAim,
-                alive,
-                lastProcessedInputSeq: 0,
-              },
-              patchVersion
-            );
+            const snap = this.remoteSnapScratch;
+            snap.x = srvX;
+            snap.y = srvY;
+            snap.vx = srvVx;
+            snap.vy = srvVy;
+            snap.hullRotation = srvHull;
+            snap.aimAngle = srvAim;
+            snap.alive = alive;
+            snap.lastProcessedInputSeq = 0;
+            this.remoteInterpBuffer.pushSnapshot(nowMs, snap, patchVersion);
             this.remoteInterpBuffer.sample(
               nowMs,
               networkDiag.jitterMs,
@@ -1585,9 +1639,18 @@ export class PvpArenaScene extends Phaser.Scene {
       const isMoving = moveInput.moveX !== 0 || moveInput.moveY !== 0;
       const stopTransition = (wasMoving || this.lastSentFiring) && !isMoving && !firing;
       const startTransition = !wasMoving && isMoving;
+      const isTouchInputMode =
+        this.touchControlActive || this.mobileAimReticleEnabled;
+      const axisThreshold = isTouchInputMode
+        ? TOUCH_AXIS_EDGE_THRESHOLD
+        : INPUT_AXIS_EDGE_THRESHOLD;
+      const rawAxisStepChanged =
+        Math.abs(moveInput.moveX - this.lastSentMoveX) >= axisThreshold ||
+        Math.abs(moveInput.moveY - this.lastSentMoveY) >= axisThreshold;
       const axisStepChanged =
-        Math.abs(moveInput.moveX - this.lastSentMoveX) >= INPUT_AXIS_EDGE_THRESHOLD ||
-        Math.abs(moveInput.moveY - this.lastSentMoveY) >= INPUT_AXIS_EDGE_THRESHOLD;
+        rawAxisStepChanged &&
+        (!isTouchInputMode ||
+          nowMs - this.lastAxisEdgeSentAtMs >= TOUCH_AXIS_EDGE_MIN_SPACING_MS);
       const firingChanged = firing !== this.lastSentFiring;
       const aimChanged = Math.abs(quantizedAim - this.lastSentAimAngle) >= 0.012;
 
@@ -1621,6 +1684,9 @@ export class PvpArenaScene extends Phaser.Scene {
       ) {
         const dtChunk = Math.max(8, Math.min(60, this.inputSendAccumulatorMs));
         this.inputSendAccumulatorMs = 0;
+        if (axisStepChanged) {
+          this.lastAxisEdgeSentAtMs = nowMs;
+        }
         this.lastSentMoveX = moveInput.moveX;
         this.lastSentMoveY = moveInput.moveY;
         this.lastSentAimAngle = quantizedAim;
@@ -2152,9 +2218,19 @@ export class PvpArenaScene extends Phaser.Scene {
         (ship.abilityKind === 'KINETIC_IMPULSE' ||
           ship.abilityKind === 'KINETIC_OVERDRIVE');
 
+      const isMobileVfxBudget =
+        this.mobileAimReticleEnabled || this.touchControlActive;
+      const afterimageInterval = isDashingNow
+        ? isMobileVfxBudget
+          ? 38
+          : 26
+        : isMobileVfxBudget
+          ? 85
+          : 62;
+
       if (
         (isDashingNow || isKineticSpeedActive) &&
-        nowMs - ship.lastAfterimageMs >= (isDashingNow ? 26 : 62)
+        nowMs - ship.lastAfterimageMs >= afterimageInterval
       ) {
         ship.lastAfterimageMs = nowMs;
         this.spawnDashAfterimage(
@@ -2174,7 +2250,17 @@ export class PvpArenaScene extends Phaser.Scene {
 
       // Chispas de propulsión (intensificadas durante Dash o Sobrecarga Cinética)
       const speedSq = ship.vx * ship.vx + ship.vy * ship.vy;
-      const sparkInterval = isDashingNow ? 20 : isKineticSpeedActive ? 32 : 58;
+      const sparkInterval = isDashingNow
+        ? isMobileVfxBudget
+          ? 34
+          : 20
+        : isKineticSpeedActive
+          ? isMobileVfxBudget
+            ? 48
+            : 32
+          : isMobileVfxBudget
+            ? 88
+            : 58;
       if (speedSq > 250 * 250 && nowMs - ship.lastThrusterSparkMs >= sparkInterval) {
         ship.lastThrusterSparkMs = nowMs;
         const speed = Math.sqrt(speedSq);
@@ -2304,6 +2390,61 @@ export class PvpArenaScene extends Phaser.Scene {
         nowMs,
         0x22d3ee
       );
+    }
+
+    if (this.mobileAimReticleGraphics) {
+      const localShipForAim = localSessionId
+        ? this.renderShips.get(localSessionId)
+        : undefined;
+      const showMobileAim = shouldShowPvpMobileAimReticle({
+        runtimeMode: this.runtimeMode,
+        mobileReticleEnabled: this.mobileAimReticleEnabled,
+        phase: rawState?.phase ?? '',
+        localShipAlive: Boolean(localShipForAim?.alive),
+        localShipInSafeZone: Boolean(localShipForAim?.inSafeZone),
+      });
+
+      if (!showMobileAim || !localShipForAim) {
+        this.mobileAimReticleGraphics.clear();
+      } else {
+        let opponentTarget: { x: number; y: number; radius: number } | null = null;
+        this.renderShips.forEach((candidate, sid) => {
+          if (opponentTarget || sid === localSessionId || !candidate.alive) {
+            return;
+          }
+          this.mobileAimOpponentScratch.x = candidate.x;
+          this.mobileAimOpponentScratch.y = candidate.y;
+          this.mobileAimOpponentScratch.radius = PVP_PLAYER_RADIUS;
+          opponentTarget = this.mobileAimOpponentScratch;
+        });
+
+        const isAimingActively =
+          Math.hypot(this.touchAimX, this.touchAimY) >= 0.14;
+        const maxRange =
+          isAimingActively || this.touchFiring
+            ? PVP_MOBILE_AIM_ACTIVE_RANGE_PX
+            : PVP_MOBILE_AIM_IDLE_RANGE_PX;
+
+        const ray = computePvpMobileAimRay(
+          localShipForAim.x,
+          localShipForAim.y,
+          this.lastAimAngle,
+          maxRange,
+          localShipForAim.selectedAmmo,
+          this.predictedMeteorObstacles,
+          opponentTarget,
+          this.mobileAimRayScratch
+        );
+
+        drawPvpMobileAimReticle(this.mobileAimReticleGraphics, {
+          ray,
+          aimAngle: this.lastAimAngle,
+          selectedAmmo: localShipForAim.selectedAmmo,
+          isAimingActively,
+          isFiring: this.touchFiring,
+          nowMs,
+        });
+      }
     }
 
     this.vfxSystem.finishFrame(nowMs, deltaMs);
@@ -3451,20 +3592,15 @@ export class PvpArenaScene extends Phaser.Scene {
   ): void {
     if (this.audioMuted || typeof window === 'undefined') return;
     try {
-      const AudioCtor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext })
-          .webkitAudioContext;
-      if (!AudioCtor) return;
-      if (!this.audioCtxFallback) {
-        this.audioCtxFallback = new AudioCtor();
+      const ctx = this.audioCtxFallback ?? getOrCreateSharedAudioContext() ?? null;
+      if (!ctx || ctx.state === 'closed') return;
+      this.audioCtxFallback = ctx;
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
       }
-      if (this.audioCtxFallback.state === 'suspended') {
-        void this.audioCtxFallback.resume();
-      }
-      const now = this.audioCtxFallback.currentTime;
-      const osc = this.audioCtxFallback.createOscillator();
-      const gain = this.audioCtxFallback.createGain();
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(startFreq, now);
       osc.frequency.exponentialRampToValueAtTime(
@@ -3474,7 +3610,7 @@ export class PvpArenaScene extends Phaser.Scene {
       gain.gain.setValueAtTime(volume, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + durationSec);
       osc.connect(gain);
-      gain.connect(this.audioCtxFallback.destination);
+      gain.connect(ctx.destination);
       osc.start(now);
       osc.stop(now + durationSec);
     } catch {

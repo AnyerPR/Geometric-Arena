@@ -240,16 +240,25 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
       // JOYSTICK IZQUIERDO: MOVIMIENTO
       // =========================================================================
 
+      const moveCenterRef = useRef<{ cx: number; cy: number } | null>(null);
+      const aimCenterRef = useRef<{ cx: number; cy: number } | null>(null);
+
       const updateMoveFromPointer = useCallback(
         (clientX: number, clientY: number) => {
-          const el = moveBaseRef.current;
-          if (!el) return;
-          const rect = el.getBoundingClientRect();
-          const cx = rect.left + rect.width * 0.5;
-          const cy = rect.top + rect.height * 0.5;
+          let center = moveCenterRef.current;
+          if (!center) {
+            const el = moveBaseRef.current;
+            if (!el) return;
+            const rect = el.getBoundingClientRect();
+            center = {
+              cx: rect.left + rect.width * 0.5,
+              cy: rect.top + rect.height * 0.5,
+            };
+            moveCenterRef.current = center;
+          }
           const { nx, ny, px, py } = clampUnit(
-            clientX - cx,
-            clientY - cy,
+            clientX - center.cx,
+            clientY - center.cy,
             moveMaxRadius
           );
           setKnobTransform(moveKnobRef.current, px, py);
@@ -263,6 +272,13 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
         e.preventDefault();
         e.stopPropagation();
         movePointerIdRef.current = e.pointerId;
+        const rect = moveBaseRef.current?.getBoundingClientRect();
+        moveCenterRef.current = rect
+          ? {
+              cx: rect.left + rect.width * 0.5,
+              cy: rect.top + rect.height * 0.5,
+            }
+          : null;
         setMoveEngaged(true);
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -284,6 +300,7 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
         e.preventDefault();
         e.stopPropagation();
         movePointerIdRef.current = null;
+        moveCenterRef.current = null;
         setMoveEngaged(false);
         setKnobTransform(moveKnobRef.current, 0, 0);
         onMoveChange(0, 0);
@@ -295,14 +312,20 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
 
       const updateAimFromPointer = useCallback(
         (clientX: number, clientY: number) => {
-          const el = aimBaseRef.current;
-          if (!el) return;
-          const rect = el.getBoundingClientRect();
-          const cx = rect.left + rect.width * 0.5;
-          const cy = rect.top + rect.height * 0.5;
+          let center = aimCenterRef.current;
+          if (!center) {
+            const el = aimBaseRef.current;
+            if (!el) return;
+            const rect = el.getBoundingClientRect();
+            center = {
+              cx: rect.left + rect.width * 0.5,
+              cy: rect.top + rect.height * 0.5,
+            };
+            aimCenterRef.current = center;
+          }
           const { nx, ny, px, py, mag } = clampUnit(
-            clientX - cx,
-            clientY - cy,
+            clientX - center.cx,
+            clientY - center.cy,
             aimMaxRadius
           );
           setKnobTransform(aimKnobRef.current, px, py);
@@ -325,6 +348,13 @@ export const MobileMedievalTouchControls: React.FC<MobileMedievalTouchControlsPr
         e.preventDefault();
         e.stopPropagation();
         aimPointerIdRef.current = e.pointerId;
+        const rect = aimBaseRef.current?.getBoundingClientRect();
+        aimCenterRef.current = rect
+          ? {
+              cx: rect.left + rect.width * 0.5,
+              cy: rect.top + rect.height * 0.5,
+            }
+          : null;
         setAimEngaged(true);
         try {
           e.currentTarget.setPointerCapture(e.pointerId);

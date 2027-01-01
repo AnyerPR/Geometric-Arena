@@ -1254,6 +1254,11 @@ export default function App() {
       const pvpScene = new PvpArenaScene(
         sessionMode === 'PVP_CPU_TRAINING' ? 'CPU_TRAINING' : 'ONLINE'
       );
+      pvpScene.setMobileAimReticleEnabled(
+        sessionMode === 'ONLINE_PVP' &&
+          deviceProfile.isMobileOrTablet &&
+          isTouchDevice
+      );
       pvpSceneRef.current = pvpScene;
       medievalSceneRef.current = null;
       onlineSceneRef.current = null;
@@ -1345,6 +1350,21 @@ export default function App() {
     medievalSceneRef.current?.setAudioMuted(isAudioMuted);
     uiAudioController.setMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode, isInMainMenu]);
+
+  // Mira de apuntado táctil exclusiva de móviles en PVP Online 1 vs 1 de la Arena Clásica
+  useEffect(() => {
+    pvpSceneRef.current?.setMobileAimReticleEnabled(
+      !isInMainMenu &&
+        sessionMode === 'ONLINE_PVP' &&
+        deviceProfile.isMobileOrTablet &&
+        isTouchDevice
+    );
+  }, [
+    isInMainMenu,
+    sessionMode,
+    deviceProfile.isMobileOrTablet,
+    isTouchDevice,
+  ]);
 
   // Instalar sonidos globales de botones de UI y desbloqueo de música del menú
   useEffect(() => {

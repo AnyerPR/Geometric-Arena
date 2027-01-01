@@ -83,29 +83,30 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 }) => {
   const movePointerIdRef = useRef<number | null>(null);
   const moveCenterRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [moveKnob, setMoveKnob] = useState<{ x: number; y: number; active: boolean }>({
-    x: 0,
-    y: 0,
-    active: false,
-  });
+  const moveKnobRef = useRef<HTMLDivElement | null>(null);
+  const [moveActive, setMoveActive] = useState(false);
 
   const aimPointerIdRef = useRef<number | null>(null);
   const aimCenterRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [aimKnob, setAimKnob] = useState<{
-    x: number;
-    y: number;
-    active: boolean;
-    firing: boolean;
-  }>({
+  const aimKnobRef = useRef<HTMLDivElement | null>(null);
+  const [aimActive, setAimActive] = useState(false);
+  const [aimFiring, setAimFiring] = useState(false);
+  const aimFiringRef = useRef(false);
+  const lastMoveSentRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastAimSentRef = useRef<{ x: number; y: number; firing: boolean }>({
     x: 0,
     y: 0,
-    active: false,
     firing: false,
   });
 
   const [isHoldingBlock, setIsHoldingBlock] = useState(false);
   const hudLayout = useHudLayout('MOBILE');
   const wasVisibleRef = useRef<boolean>(visible);
+
+  const setKnobDomOffset = (el: HTMLDivElement | null, x: number, y: number) => {
+    if (!el) return;
+    el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+  };
 
   // Limpiar sticks al pasar de visible a oculto (por ejemplo al abrir un modal o morir)
   useEffect(() => {
@@ -114,8 +115,17 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     if (wasVisible && !visible) {
       movePointerIdRef.current = null;
       aimPointerIdRef.current = null;
-      setMoveKnob({ x: 0, y: 0, active: false });
-      setAimKnob({ x: 0, y: 0, active: false, firing: false });
+      setMoveActive(false);
+      setAimActive(false);
+      aimFiringRef.current = false;
+      setAimFiring(false);
+      setKnobDomOffset(moveKnobRef.current, 0, 0);
+      setKnobDomOffset(aimKnobRef.current, 0, 0);
+      lastMoveSentRef.current.x = 0;
+      lastMoveSentRef.current.y = 0;
+      lastAimSentRef.current.x = 0;
+      lastAimSentRef.current.y = 0;
+      lastAimSentRef.current.firing = false;
       setIsHoldingBlock(false);
       onMoveChange(0, 0);
       onAimChange(0, 0, false);
@@ -135,9 +145,20 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     const angle = Math.atan2(dy, dx);
     const kx = dist > 0.001 ? Math.cos(angle) * clampedDist : 0;
     const ky = dist > 0.001 ? Math.sin(angle) * clampedDist : 0;
+    const normX = kx / STICK_MAX_OFFSET_PX;
+    const normY = ky / STICK_MAX_OFFSET_PX;
 
-    setMoveKnob({ x: kx, y: ky, active: true });
-    onMoveChange(kx / STICK_MAX_OFFSET_PX, ky / STICK_MAX_OFFSET_PX);
+    setKnobDomOffset(moveKnobRef.current, kx, ky);
+    const prev = lastMoveSentRef.current;
+    if (
+      Math.abs(normX - prev.x) >= 0.004 ||
+      Math.abs(normY - prev.y) >= 0.004 ||
+      (normX === 0 && normY === 0 && (prev.x !== 0 || prev.y !== 0))
+    ) {
+      prev.x = normX;
+      prev.y = normY;
+      onMoveChange(normX, normY);
+    }
   };
 
   const handleMovePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -149,6 +170,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       y: rect.top + rect.height / 2,
     };
     movePointerIdRef.current = e.pointerId;
+    setMoveActive(true);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -167,7 +189,10 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     if (movePointerIdRef.current !== e.pointerId) return;
     e.stopPropagation();
     movePointerIdRef.current = null;
-    setMoveKnob({ x: 0, y: 0, active: false });
+    setMoveActive(false);
+    setKnobDomOffset(moveKnobRef.current, 0, 0);
+    lastMoveSentRef.current.x = 0;
+    lastMoveSentRef.current.y = 0;
     onMoveChange(0, 0);
   };
 
@@ -189,8 +214,22 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         ? false
         : normMag >= AIM_AUTOFIRE_THRESHOLD || normMag < 0.22 || hasLockedTarget;
 
-    setAimKnob({ x: kx, y: ky, active: true, firing });
-    onAimChange(normX, normY, firing);
+    setKnobDomOffset(aimKnobRef.current, kx, ky);
+    if (aimFiringRef.current !== firing) {
+      aimFiringRef.current = firing;
+      setAimFiring(firing);
+    }
+    const prev = lastAimSentRef.current;
+    if (
+      firing !== prev.firing ||
+      Math.abs(normX - prev.x) >= 0.004 ||
+      Math.abs(normY - prev.y) >= 0.004
+    ) {
+      prev.x = normX;
+      prev.y = normY;
+      prev.firing = firing;
+      onAimChange(normX, normY, firing);
+    }
   };
 
   const handleAimPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -202,6 +241,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       y: rect.top + rect.height / 2,
     };
     aimPointerIdRef.current = e.pointerId;
+    setAimActive(true);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -220,7 +260,13 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     if (aimPointerIdRef.current !== e.pointerId) return;
     e.stopPropagation();
     aimPointerIdRef.current = null;
-    setAimKnob({ x: 0, y: 0, active: false, firing: false });
+    setAimActive(false);
+    aimFiringRef.current = false;
+    setAimFiring(false);
+    setKnobDomOffset(aimKnobRef.current, 0, 0);
+    lastAimSentRef.current.x = 0;
+    lastAimSentRef.current.y = 0;
+    lastAimSentRef.current.firing = false;
     onAimChange(0, 0, false);
   };
 
@@ -264,7 +310,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onCycleTargetLock();
           }}
-          className={`pointer-events-auto fixed min-h-[44px] px-3 py-1.5 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-mono-tabular font-bold active:scale-95 transition-colors cursor-pointer ${
+          className={`pointer-events-auto fixed min-h-[44px] px-3 py-1.5 rounded-xl border shadow-xl flex items-center gap-2 text-xs font-mono-tabular font-bold active:scale-95 transition-colors cursor-pointer ${
             hasLockedTarget
               ? 'border-cyan-300 bg-cyan-950/92 text-cyan-50 shadow-[0_0_18px_rgba(34,211,238,0.45)]'
               : 'border-cyan-400/65 bg-[#04161b]/88 text-cyan-200'
@@ -310,7 +356,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                 e.stopPropagation();
                 onOpenNearbyStation();
               }}
-              className="pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+              className="pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl border border-amber-400/85 bg-amber-950/92 text-amber-100 shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
             >
               <UiIcon name="SHOP" size={15} />
               <span className="whitespace-nowrap">{nearbyStationTerminalName}</span>
@@ -327,7 +373,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   onToggleEmbark();
                 }
               }}
-              className={`pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
+              className={`pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer disabled:opacity-60 ${
                 controlMode === 'PILOT'
                   ? 'bg-emerald-950/92 border-emerald-400/80 text-emerald-100'
                   : 'bg-cyan-950/92 border-cyan-400/80 text-cyan-100'
@@ -345,7 +391,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                 e.stopPropagation();
                 onOpenNearbyStation();
               }}
-              className={`pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
+              className={`pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl border shadow-xl flex items-center gap-2 text-xs font-semibold active:scale-95 transition-transform cursor-pointer ${
                 nearbyStation === 'REPAIR_STATION'
                   ? 'bg-[#051d1a]/92 border-teal-400/80 text-teal-100'
                   : nearbyStation === 'INVENTORY_STATION'
@@ -381,10 +427,10 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         onPointerMove={handleMovePointerMove}
         onPointerUp={handleMovePointerEnd}
         onPointerCancel={handleMovePointerEnd}
-        className={`pointer-events-auto fixed w-[116px] h-[116px] rounded-full backdrop-blur-[2px] border flex items-center justify-center transition-colors ${
-          moveKnob.active
-            ? 'bg-sky-950/40 border-sky-400/75'
-            : 'bg-slate-950/30 border-slate-400/30'
+        className={`pointer-events-auto fixed w-[116px] h-[116px] rounded-full border flex items-center justify-center transition-colors ${
+          moveActive
+            ? 'bg-sky-950/65 border-sky-400/75'
+            : 'bg-slate-950/60 border-slate-400/35'
         }`}
         style={{
           touchAction: 'none',
@@ -402,13 +448,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 
         {/* Palanca interior */}
         <div
-          className={`w-11 h-11 rounded-full border flex items-center justify-center shadow-lg transition-colors ${
-            moveKnob.active
-              ? 'bg-sky-400/55 border-sky-200 text-white'
-              : 'bg-slate-900/65 border-sky-400/45 text-sky-300/80'
+          ref={moveKnobRef}
+          className={`w-11 h-11 rounded-full border flex items-center justify-center shadow-lg transition-colors will-change-transform ${
+            moveActive
+              ? 'bg-sky-400/65 border-sky-200 text-white'
+              : 'bg-slate-900/75 border-sky-400/45 text-sky-300/80'
           }`}
           style={{
-            transform: `translate3d(${moveKnob.x}px, ${moveKnob.y}px, 0)`,
+            transform: 'translate3d(0px, 0px, 0)',
           }}
         >
           <span className="text-[10px] font-mono-tabular font-bold tracking-tight">
@@ -436,7 +483,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onTriggerAction('PARRY');
           }}
-          className={`pointer-events-auto absolute right-[132px] bottom-[8px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer ${
+          className={`pointer-events-auto absolute right-[132px] bottom-[8px] w-12 h-12 rounded-full border flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer ${
             isParryWindow
               ? 'bg-amber-400/85 border-yellow-200 text-slate-950 shadow-lg'
               : isParryReady
@@ -464,7 +511,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               onTriggerAction('ABILITY');
             }
           }}
-          className={`pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-45 ${
+          className={`pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-45 ${
             isAbilityActive
               ? 'bg-sky-400/25 border-sky-200 shadow-lg ring-2 ring-sky-300/60'
               : isAbilityReady
@@ -501,7 +548,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             e.stopPropagation();
             onTriggerAction('SLOT_1');
           }}
-          className={`pointer-events-auto absolute right-[72px] bottom-[122px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
+          className={`pointer-events-auto absolute right-[72px] bottom-[122px] w-12 h-12 rounded-full border flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
             isSlot1Active
               ? 'bg-amber-400/25 border-amber-200 shadow-lg'
               : isSlot1Ready
@@ -536,7 +583,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               e.stopPropagation();
               onTriggerAction('SLOT_2');
             }}
-            className={`pointer-events-auto absolute right-[12px] bottom-[130px] w-12 h-12 rounded-full border backdrop-blur-sm flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
+            className={`pointer-events-auto absolute right-[12px] bottom-[130px] w-12 h-12 rounded-full border flex flex-col items-center justify-center overflow-hidden active:scale-95 transition-transform cursor-pointer disabled:opacity-35 ${
               isSlot2Active
                 ? 'bg-violet-400/25 border-violet-200 shadow-lg'
                 : isSlot2Ready
@@ -571,7 +618,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               e.stopPropagation();
               onTriggerAction('SHIP_MELEE');
             }}
-            className={`px-2.5 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition whitespace-nowrap ${
+            className={`px-2.5 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold active:scale-95 transition whitespace-nowrap ${
               !shipCombat || shipCombat.meleeReady
                 ? 'border-cyan-400/85 bg-cyan-950/90 text-cyan-100'
                 : 'border-slate-700 bg-slate-950/80 text-slate-400'
@@ -590,7 +637,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               e.stopPropagation();
               onTriggerAction('STUN_GRENADE');
             }}
-            className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition whitespace-nowrap ${
+            className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold active:scale-95 transition whitespace-nowrap ${
               (shipCombat?.stunGrenadeCharges ?? 2) > 0
                 ? 'border-sky-400/85 bg-sky-950/90 text-sky-100'
                 : 'border-slate-700 bg-slate-950/80 text-slate-400'
@@ -606,7 +653,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
               e.stopPropagation();
               onTriggerAction('STUN_MINE');
             }}
-            className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition whitespace-nowrap ${
+            className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold active:scale-95 transition whitespace-nowrap ${
               (shipCombat?.stunMineCharges ?? 2) > 0
                 ? 'border-amber-400/85 bg-amber-950/90 text-amber-100'
                 : 'border-slate-700 bg-slate-950/80 text-slate-400'
@@ -629,7 +676,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                 e.stopPropagation();
                 onTriggerAction('LIGHT_ATTACK');
               }}
-              className="pointer-events-auto absolute right-[132px] bottom-[8px] w-12 h-12 rounded-full border border-cyan-400/85 bg-cyan-950/90 text-cyan-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              className="pointer-events-auto absolute right-[132px] bottom-[8px] w-12 h-12 rounded-full border border-cyan-400/85 bg-cyan-950/90 text-cyan-100 flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
               style={{ touchAction: 'none' }}
               aria-label="Ataque ligero o disparo"
             >
@@ -646,7 +693,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                 e.stopPropagation();
                 onTriggerAction('HEAVY_ATTACK');
               }}
-              className="pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border border-fuchsia-400/85 bg-fuchsia-950/90 text-fuchsia-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              className="pointer-events-auto absolute right-[122px] bottom-[68px] w-12 h-12 rounded-full border border-fuchsia-400/85 bg-fuchsia-950/90 text-fuchsia-100 flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
               style={{ touchAction: 'none' }}
               aria-label="Ataque pesado"
             >
@@ -663,7 +710,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                 e.stopPropagation();
                 onTriggerAction('KICK');
               }}
-              className="pointer-events-auto absolute right-[74px] bottom-[120px] w-11 h-11 rounded-full border border-amber-400/85 bg-amber-950/90 text-amber-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              className="pointer-events-auto absolute right-[74px] bottom-[120px] w-11 h-11 rounded-full border border-amber-400/85 bg-amber-950/90 text-amber-100 flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
               style={{ touchAction: 'none' }}
               aria-label="Patada táctica"
             >
@@ -679,7 +726,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                 e.stopPropagation();
                 onTriggerAction('DODGE');
               }}
-              className="pointer-events-auto absolute right-[18px] bottom-[128px] w-11 h-11 rounded-full border border-teal-400/85 bg-teal-950/90 text-teal-100 backdrop-blur-sm flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
+              className="pointer-events-auto absolute right-[18px] bottom-[128px] w-11 h-11 rounded-full border border-teal-400/85 bg-teal-950/90 text-teal-100 flex flex-col items-center justify-center active:scale-95 transition-transform cursor-pointer shadow-lg"
               style={{ touchAction: 'none' }}
               aria-label="Esquiva táctica"
             >
@@ -696,7 +743,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   e.stopPropagation();
                   onTriggerAction('CYCLE_WEAPON');
                 }}
-                className="px-2 py-1.5 rounded-lg border border-cyan-400/75 bg-cyan-950/90 text-[9px] font-mono-tabular font-bold text-cyan-100 backdrop-blur-sm active:scale-95 whitespace-nowrap"
+                className="px-2 py-1.5 rounded-lg border border-cyan-400/75 bg-cyan-950/90 text-[9px] font-mono-tabular font-bold text-cyan-100 active:scale-95 whitespace-nowrap"
                 style={{ touchAction: 'none' }}
                 aria-label="Cambiar arma equipada"
               >
@@ -708,7 +755,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   e.stopPropagation();
                   onTriggerAction('SLOT_1');
                 }}
-                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition ${
+                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold active:scale-95 transition ${
                   activePilotWeaponSlot === 'SLOT_1'
                     ? 'border-cyan-300 bg-cyan-900/90 text-white'
                     : 'border-slate-700 bg-slate-950/85 text-slate-300'
@@ -723,7 +770,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   e.stopPropagation();
                   onTriggerAction('SLOT_2');
                 }}
-                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm active:scale-95 transition ${
+                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold active:scale-95 transition ${
                   activePilotWeaponSlot === 'SLOT_2'
                     ? 'border-fuchsia-300 bg-fuchsia-900/90 text-white'
                     : 'border-slate-700 bg-slate-950/85 text-slate-300'
@@ -738,7 +785,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   e.stopPropagation();
                   onTriggerAction('RELOAD');
                 }}
-                className="px-2 py-1.5 rounded-lg border border-cyan-500/60 bg-slate-950/90 text-[9px] font-mono-tabular font-bold text-cyan-200 backdrop-blur-sm active:scale-95"
+                className="px-2 py-1.5 rounded-lg border border-cyan-500/60 bg-slate-950/90 text-[9px] font-mono-tabular font-bold text-cyan-200 active:scale-95"
                 style={{ touchAction: 'none' }}
               >
                 REC
@@ -749,7 +796,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                   e.stopPropagation();
                   onTriggerAction('PARRY');
                 }}
-                className="px-2 py-1.5 rounded-lg border border-amber-400/75 bg-amber-950/90 text-[9px] font-mono-tabular font-bold text-amber-100 backdrop-blur-sm active:scale-95"
+                className="px-2 py-1.5 rounded-lg border border-amber-400/75 bg-amber-950/90 text-[9px] font-mono-tabular font-bold text-amber-100 active:scale-95"
                 style={{ touchAction: 'none' }}
               >
                 PARRY
@@ -777,7 +824,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
                     onBlockHoldChange?.(false);
                   }
                 }}
-                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold backdrop-blur-sm transition ${
+                className={`px-2 py-1.5 rounded-lg border text-[9px] font-mono-tabular font-bold transition ${
                   isHoldingBlock
                     ? 'border-sky-300 bg-sky-700/90 text-white shadow-lg'
                     : 'border-sky-500/65 bg-sky-950/90 text-sky-200'
@@ -796,25 +843,26 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           onPointerMove={handleAimPointerMove}
           onPointerUp={handleAimPointerEnd}
           onPointerCancel={handleAimPointerEnd}
-          className={`pointer-events-auto absolute right-0 bottom-0 w-[116px] h-[116px] rounded-full backdrop-blur-[2px] border flex items-center justify-center transition-colors ${
-            aimKnob.firing
-              ? 'bg-rose-950/45 border-rose-400/85 shadow-[0_0_16px_rgba(251,113,133,0.3)]'
-              : aimKnob.active
-                ? 'bg-teal-950/45 border-teal-400/75'
-                : 'bg-[#041013]/40 border-teal-400/35'
+          className={`pointer-events-auto absolute right-0 bottom-0 w-[116px] h-[116px] rounded-full border flex items-center justify-center transition-colors ${
+            aimFiring
+              ? 'bg-rose-950/65 border-rose-400/85 shadow-[0_0_16px_rgba(251,113,133,0.3)]'
+              : aimActive
+                ? 'bg-teal-950/65 border-teal-400/75'
+                : 'bg-[#041013]/65 border-teal-400/40'
           }`}
           style={{ touchAction: 'none' }}
         >
           <div
-            className={`w-11 h-11 rounded-full border flex items-center justify-center shadow-lg transition-colors ${
-              aimKnob.firing
-                ? 'bg-rose-500/75 border-rose-200 text-white'
-                : aimKnob.active
-                  ? 'bg-teal-400/45 border-teal-200 text-white'
-                  : 'bg-[#05181c]/75 border-teal-400/55'
+            ref={aimKnobRef}
+            className={`w-11 h-11 rounded-full border flex items-center justify-center shadow-lg transition-colors will-change-transform ${
+              aimFiring
+                ? 'bg-rose-500/80 border-rose-200 text-white'
+                : aimActive
+                  ? 'bg-teal-400/55 border-teal-200 text-white'
+                  : 'bg-[#05181c]/80 border-teal-400/55'
             }`}
             style={{
-              transform: `translate3d(${aimKnob.x}px, ${aimKnob.y}px, 0)`,
+              transform: 'translate3d(0px, 0px, 0)',
             }}
           >
             <UiIcon name="CROSSHAIR" size={18} />

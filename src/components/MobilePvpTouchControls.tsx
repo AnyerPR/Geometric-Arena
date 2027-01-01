@@ -62,11 +62,19 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
     }) => {
       const moveZoneRef = useRef<HTMLDivElement | null>(null);
       const aimZoneRef = useRef<HTMLDivElement | null>(null);
+      const moveKnobRef = useRef<HTMLDivElement | null>(null);
+      const aimKnobRef = useRef<HTMLDivElement | null>(null);
       const movePointerIdRef = useRef<number | null>(null);
       const aimPointerIdRef = useRef<number | null>(null);
+      const moveCenterRef = useRef<StickOffset | null>(null);
+      const aimCenterRef = useRef<StickOffset | null>(null);
+      const lastMoveSentRef = useRef<StickOffset>({ x: 0, y: 0 });
+      const lastAimSentRef = useRef<{ x: number; y: number; firing: boolean }>({
+        x: 0,
+        y: 0,
+        firing: false,
+      });
 
-      const [moveKnob, setMoveKnob] = useState<StickOffset>({ x: 0, y: 0 });
-      const [aimKnob, setAimKnob] = useState<StickOffset>({ x: 0, y: 0 });
       const [moveActive, setMoveActive] = useState(false);
       const [aimActive, setAimActive] = useState(false);
 
@@ -86,16 +94,31 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
         ? 'w-[38px] h-[38px]'
         : 'w-[44px] h-[44px]';
 
+      const applyKnobTransform = useCallback(
+        (knobEl: HTMLDivElement | null, x: number, y: number) => {
+          if (!knobEl) return;
+          knobEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+        },
+        []
+      );
+
       const resetAllSticks = useCallback(() => {
         movePointerIdRef.current = null;
         aimPointerIdRef.current = null;
+        moveCenterRef.current = null;
+        aimCenterRef.current = null;
         setMoveActive(false);
         setAimActive(false);
-        setMoveKnob({ x: 0, y: 0 });
-        setAimKnob({ x: 0, y: 0 });
+        applyKnobTransform(moveKnobRef.current, 0, 0);
+        applyKnobTransform(aimKnobRef.current, 0, 0);
+        lastMoveSentRef.current.x = 0;
+        lastMoveSentRef.current.y = 0;
+        lastAimSentRef.current.x = 0;
+        lastAimSentRef.current.y = 0;
+        lastAimSentRef.current.firing = false;
         onMoveChange(0, 0);
         onAimChange(0, 0, false);
-      }, [onAimChange, onMoveChange]);
+      }, [applyKnobTransform, onAimChange, onMoveChange]);
 
       const wasVisibleRef = useRef<boolean>(visible);
 
@@ -134,20 +157,17 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
         };
       }, [onAimChange, onMoveChange, resetAllSticks]);
 
-      const computeStickVector = useCallback(
+      const computeStickVectorFromCenter = useCallback(
         (
-          element: HTMLDivElement | null,
+          center: StickOffset | null,
           clientX: number,
           clientY: number
         ): { normX: number; normY: number; knobX: number; knobY: number; mag: number } => {
-          if (!element) {
+          if (!center) {
             return { normX: 0, normY: 0, knobX: 0, knobY: 0, mag: 0 };
           }
-          const rect = element.getBoundingClientRect();
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.top + rect.height / 2;
-          const dx = clientX - cx;
-          const dy = clientY - cy;
+          const dx = clientX - center.x;
+          const dy = clientY - center.y;
           const dist = Math.hypot(dx, dy);
           const clampedDist = Math.min(dist, stickMaxRadiusPx);
           const angle = Math.atan2(dy, dx);
@@ -180,23 +200,45 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           } catch {
             // Ignorar si el puntero táctil ya no está activo
           }
+          const rect = moveZoneRef.current?.getBoundingClientRect();
+          const center = rect
+            ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+            : null;
+          moveCenterRef.current = center;
           setMoveActive(true);
-          const vec = computeStickVector(moveZoneRef.current, e.clientX, e.clientY);
-          setMoveKnob({ x: vec.knobX, y: vec.knobY });
+          const vec = computeStickVectorFromCenter(center, e.clientX, e.clientY);
+          applyKnobTransform(moveKnobRef.current, vec.knobX, vec.knobY);
+          lastMoveSentRef.current.x = vec.normX;
+          lastMoveSentRef.current.y = vec.normY;
           onMoveChange(vec.normX, vec.normY);
         },
-        [computeStickVector, onMoveChange]
+        [applyKnobTransform, computeStickVectorFromCenter, onMoveChange]
       );
 
       const handleMovePointerMove = useCallback(
         (e: React.PointerEvent<HTMLDivElement>) => {
           if (movePointerIdRef.current !== e.pointerId) return;
           e.preventDefault();
-          const vec = computeStickVector(moveZoneRef.current, e.clientX, e.clientY);
-          setMoveKnob({ x: vec.knobX, y: vec.knobY });
-          onMoveChange(vec.normX, vec.normY);
+          let center = moveCenterRef.current;
+          if (!center && moveZoneRef.current) {
+            const rect = moveZoneRef.current.getBoundingClientRect();
+            center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            moveCenterRef.current = center;
+          }
+          const vec = computeStickVectorFromCenter(center, e.clientX, e.clientY);
+          applyKnobTransform(moveKnobRef.current, vec.knobX, vec.knobY);
+          const prev = lastMoveSentRef.current;
+          if (
+            Math.abs(vec.normX - prev.x) >= 0.004 ||
+            Math.abs(vec.normY - prev.y) >= 0.004 ||
+            ((vec.normX === 0 && vec.normY === 0) && (prev.x !== 0 || prev.y !== 0))
+          ) {
+            prev.x = vec.normX;
+            prev.y = vec.normY;
+            onMoveChange(vec.normX, vec.normY);
+          }
         },
-        [computeStickVector, onMoveChange]
+        [applyKnobTransform, computeStickVectorFromCenter, onMoveChange]
       );
 
       const handleMovePointerUp = useCallback(
@@ -204,11 +246,14 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           if (movePointerIdRef.current !== e.pointerId) return;
           e.preventDefault();
           movePointerIdRef.current = null;
+          moveCenterRef.current = null;
           setMoveActive(false);
-          setMoveKnob({ x: 0, y: 0 });
+          applyKnobTransform(moveKnobRef.current, 0, 0);
+          lastMoveSentRef.current.x = 0;
+          lastMoveSentRef.current.y = 0;
           onMoveChange(0, 0);
         },
-        [onMoveChange]
+        [applyKnobTransform, onMoveChange]
       );
 
       const handleAimPointerDown = useCallback(
@@ -222,25 +267,49 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           } catch {
             // Ignorar si el puntero táctil ya no está activo
           }
+          const rect = aimZoneRef.current?.getBoundingClientRect();
+          const center = rect
+            ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+            : null;
+          aimCenterRef.current = center;
           setAimActive(true);
-          const vec = computeStickVector(aimZoneRef.current, e.clientX, e.clientY);
-          setAimKnob({ x: vec.knobX, y: vec.knobY });
+          const vec = computeStickVectorFromCenter(center, e.clientX, e.clientY);
+          applyKnobTransform(aimKnobRef.current, vec.knobX, vec.knobY);
           const shouldFire = vec.mag >= STICK_DEADZONE || hasLockedTarget;
+          lastAimSentRef.current.x = vec.normX;
+          lastAimSentRef.current.y = vec.normY;
+          lastAimSentRef.current.firing = shouldFire;
           onAimChange(vec.normX, vec.normY, shouldFire);
         },
-        [computeStickVector, hasLockedTarget, onAimChange]
+        [applyKnobTransform, computeStickVectorFromCenter, hasLockedTarget, onAimChange]
       );
 
       const handleAimPointerMove = useCallback(
         (e: React.PointerEvent<HTMLDivElement>) => {
           if (aimPointerIdRef.current !== e.pointerId) return;
           e.preventDefault();
-          const vec = computeStickVector(aimZoneRef.current, e.clientX, e.clientY);
-          setAimKnob({ x: vec.knobX, y: vec.knobY });
+          let center = aimCenterRef.current;
+          if (!center && aimZoneRef.current) {
+            const rect = aimZoneRef.current.getBoundingClientRect();
+            center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            aimCenterRef.current = center;
+          }
+          const vec = computeStickVectorFromCenter(center, e.clientX, e.clientY);
+          applyKnobTransform(aimKnobRef.current, vec.knobX, vec.knobY);
           const shouldFire = vec.mag >= STICK_DEADZONE || hasLockedTarget;
-          onAimChange(vec.normX, vec.normY, shouldFire);
+          const prev = lastAimSentRef.current;
+          if (
+            shouldFire !== prev.firing ||
+            Math.abs(vec.normX - prev.x) >= 0.004 ||
+            Math.abs(vec.normY - prev.y) >= 0.004
+          ) {
+            prev.x = vec.normX;
+            prev.y = vec.normY;
+            prev.firing = shouldFire;
+            onAimChange(vec.normX, vec.normY, shouldFire);
+          }
         },
-        [computeStickVector, hasLockedTarget, onAimChange]
+        [applyKnobTransform, computeStickVectorFromCenter, hasLockedTarget, onAimChange]
       );
 
       const handleAimPointerUp = useCallback(
@@ -248,11 +317,15 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
           if (aimPointerIdRef.current !== e.pointerId) return;
           e.preventDefault();
           aimPointerIdRef.current = null;
+          aimCenterRef.current = null;
           setAimActive(false);
-          setAimKnob({ x: 0, y: 0 });
+          applyKnobTransform(aimKnobRef.current, 0, 0);
+          lastAimSentRef.current.x = 0;
+          lastAimSentRef.current.y = 0;
+          lastAimSentRef.current.firing = false;
           onAimChange(0, 0, false);
         },
-        [onAimChange]
+        [applyKnobTransform, onAimChange]
       );
 
       if (!visible || !localPlayer) return null;
@@ -304,18 +377,19 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
               onPointerUp={handleMovePointerUp}
               onPointerCancel={handleMovePointerUp}
               onLostPointerCapture={handleMovePointerUp}
-              className={`relative ${stickSizeClass} rounded-full border-2 flex items-center justify-center touch-none backdrop-blur-sm transition-colors ${
+              className={`relative ${stickSizeClass} rounded-full border-2 flex items-center justify-center touch-none transition-colors ${
                 moveActive
-                  ? 'border-cyan-300/90 bg-cyan-950/55 shadow-[0_0_24px_rgba(34,211,238,0.35)]'
-                  : 'border-teal-400/45 bg-[#041418]/65'
+                  ? 'border-cyan-300/90 bg-cyan-950/75 shadow-[0_0_20px_rgba(34,211,238,0.32)]'
+                  : 'border-teal-400/50 bg-[#041418]/80'
               }`}
               aria-label="Joystick táctil de movimiento PVP"
             >
               <div className="w-[54%] h-[54%] rounded-full border border-teal-400/25 pointer-events-none" />
               <div
-                className={`absolute ${knobSizeClass} rounded-full border-2 border-cyan-200/90 bg-gradient-to-br from-cyan-400/80 to-teal-600/85 shadow-[0_0_14px_rgba(34,211,238,0.55)] pointer-events-none`}
+                ref={moveKnobRef}
+                className={`absolute ${knobSizeClass} rounded-full border-2 border-cyan-200/90 bg-gradient-to-br from-cyan-400/85 to-teal-600/90 shadow-[0_0_12px_rgba(34,211,238,0.5)] pointer-events-none will-change-transform`}
                 style={{
-                  transform: `translate3d(${moveKnob.x}px, ${moveKnob.y}px, 0)`,
+                  transform: 'translate3d(0px, 0px, 0)',
                 }}
               />
             </div>
@@ -497,20 +571,21 @@ export const MobilePvpTouchControls: React.FC<MobilePvpTouchControlsProps> =
                   onPointerUp={handleAimPointerUp}
                   onPointerCancel={handleAimPointerUp}
                   onLostPointerCapture={handleAimPointerUp}
-                  className={`relative ${stickSizeClass} rounded-full border-2 flex items-center justify-center touch-none backdrop-blur-sm transition-colors ${
+                  className={`relative ${stickSizeClass} rounded-full border-2 flex items-center justify-center touch-none transition-colors ${
                     aimActive
-                      ? 'border-rose-300/95 bg-rose-950/55 shadow-[0_0_24px_rgba(244,63,94,0.4)]'
+                      ? 'border-rose-300/95 bg-rose-950/75 shadow-[0_0_20px_rgba(244,63,94,0.36)]'
                       : hasLockedTarget
-                        ? 'border-amber-300/80 bg-amber-950/45 shadow-[0_0_18px_rgba(251,191,36,0.3)]'
-                        : 'border-rose-400/50 bg-[#1a0810]/65'
+                        ? 'border-amber-300/80 bg-amber-950/65 shadow-[0_0_16px_rgba(251,191,36,0.28)]'
+                        : 'border-rose-400/55 bg-[#1a0810]/80'
                   }`}
                   aria-label="Joystick táctil de apuntado y disparo PVP"
                 >
                   <Crosshair className="w-5 h-5 text-rose-200/60 pointer-events-none" />
                   <div
-                    className={`absolute ${knobSizeClass} rounded-full border-2 border-rose-200/95 bg-gradient-to-br from-rose-500/85 to-amber-500/85 shadow-[0_0_14px_rgba(244,63,94,0.55)] pointer-events-none flex items-center justify-center`}
+                    ref={aimKnobRef}
+                    className={`absolute ${knobSizeClass} rounded-full border-2 border-rose-200/95 bg-gradient-to-br from-rose-500/90 to-amber-500/90 shadow-[0_0_12px_rgba(244,63,94,0.5)] pointer-events-none flex items-center justify-center will-change-transform`}
                     style={{
-                      transform: `translate3d(${aimKnob.x}px, ${aimKnob.y}px, 0)`,
+                      transform: 'translate3d(0px, 0px, 0)',
                     }}
                   >
                     <div className="w-2 h-2 rounded-full bg-white/95" />

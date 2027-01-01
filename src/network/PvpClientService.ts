@@ -369,12 +369,58 @@ function mapPvpErrorToSpanish(err: unknown): string {
   return msg || 'No se pudo completar el emparejamiento PvP 1 vs 1.';
 }
 
-const ONLINE_HUD_EMIT_INTERVAL_MS = 95;
+const ONLINE_HUD_EMIT_INTERVAL_DESKTOP_MS = 95;
+const ONLINE_HUD_EMIT_INTERVAL_MOBILE_MS = 130;
 const DIAGNOSTICS_EMIT_INTERVAL_MS = 350;
 const RECONNECT_BACKOFF_MS = [400, 900, 1600] as const;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const TOKEN_FETCH_TIMEOUT_MS = 8_000;
 const PREP_SYNC_THROTTLE_MS = 350;
+const MAX_INPUT_WS_BUFFERED_BYTES = 8192;
+
+function isMobileClientEnvironment(): boolean {
+  const g = globalThis as unknown as {
+    matchMedia?: (q: string) => { matches: boolean };
+    navigator?: { userAgent?: string };
+  };
+  if (typeof g.matchMedia !== 'function' && !g.navigator) return false;
+  try {
+    const coarse = g.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+    const fine = g.matchMedia?.('(pointer: fine)')?.matches ?? false;
+    const ua = g.navigator?.userAgent ?? '';
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (coarse && !fine);
+  } catch {
+    return false;
+  }
+}
+
+export function shouldDropContinuousPvpInputForBackpressure(
+  input: PvpClientInputMessage,
+  bufferedAmountBytes: number
+): boolean {
+  const isExplicitStop =
+    input.moveX === 0 && input.moveY === 0 && !input.firing;
+  if (isExplicitStop) return false;
+  return bufferedAmountBytes > MAX_INPUT_WS_BUFFERED_BYTES;
+}
+
+function getRoomWsBufferedAmount(room: Room | null): number {
+  if (!room) return 0;
+  try {
+    const conn = (
+      room as unknown as {
+        connection?: {
+          transport?: { ws?: { bufferedAmount?: number } };
+          ws?: { bufferedAmount?: number };
+        };
+      }
+    ).connection;
+    const raw = conn?.transport?.ws?.bufferedAmount ?? conn?.ws?.bufferedAmount;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export class PvpClientService {
   private snapshot: PvpSessionSnapshot = createInitialPvpSnapshot();
@@ -687,19 +733,32 @@ export class PvpClientService {
       }
 
       // Construir firmas ligeras antes de clonar objetos para evitar re-renders de React a 30 Hz
-      // cuando solo cambian posiciones/velocidades (que PvpArenaScene lee directamente de room.state).
+      // cuando solo cambian posiciones/velocidades o regeneración continua de escudo
+      // (PvpArenaScene lee posiciones, HP y escudo directamente de room.state a 60 FPS).
       let urgentSig = `${phase}|${roundNumber}|${outcomeType}|${winnerSessionId}|${rewardsSettled ? 1 : 0}`;
       let periodicExtra = `|${Math.ceil(remainingTimeMs / 1000)}|${Math.ceil(prepRemainingMs / 100)}|${Math.ceil(countdownRemainingMs / 1000)}|${Math.ceil(pauseRemainingMs / 100)}`;
 
       st.players?.forEach?.((p, sid) => {
-        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${Math.round(Number(p.hp ?? 0))}/${Math.round(Number(p.maxHp ?? 120))}:${Math.round(Number(p.shield ?? 0))}/${Math.round(Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD))}:${Math.round(Number(p.abilityShieldHp ?? 0))}:${p.alive !== false ? 1 : 0}:${p.pauseReady ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.skinId ?? 'SKIN_DEFAULT'}:${p.trailId ?? 'TRAIL_DEFAULT'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
-        periodicExtra += `;${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
+        const hpRound = Math.round(Number(p.hp ?? 0));
+        const maxHpRound = Math.round(Number(p.maxHp ?? 120));
+        const shieldRound = Math.round(Number(p.shield ?? 0));
+        const maxShieldRound = Math.round(
+          Number(p.maxShield ?? PVP_PLAYER_BASE_SHIELD)
+        );
+        const abilityShieldRound = Math.round(Number(p.abilityShieldHp ?? 0));
+        // Cubetas de 10 HP para eventos de impacto inmediato sin disparar re-renders en cada tick continuo
+        const hpUrgentBucket = hpRound <= 0 ? 0 : Math.ceil(hpRound / 10);
+        urgentSig += `;${p.sessionId || sid}:${Number(p.kills ?? 0)}:${Number(p.deaths ?? 0)}:${Number(p.parriesCount ?? 0)}:${hpUrgentBucket}/${maxHpRound}:${shieldRound > 0 ? 1 : 0}:${abilityShieldRound > 0 ? 1 : 0}:${p.alive !== false ? 1 : 0}:${p.pauseReady ? 1 : 0}:${Number(p.credits ?? 0)}:${p.activeTankId ?? 'STANDARD'}:${p.pendingTankId ?? 'STANDARD'}:${p.skinId ?? 'SKIN_DEFAULT'}:${p.trailId ?? 'TRAIL_DEFAULT'}:${p.abilityKind ?? 'KINETIC_IMPULSE'}:${Number(p.abilityActiveRemainingMs ?? 0) > 0 ? 1 : 0}:${p.selectedAmmo ?? 'NORMAL'}:${Number(p.ammoRicochet ?? 0)},${Number(p.ammoArea ?? 0)},${Number(p.ammoSticky ?? 0)}:${Number(p.upgHull ?? 0)},${Number(p.upgMobility ?? 0)},${Number(p.upgDamage ?? 0)},${Number(p.upgFireRate ?? 0)},${Number(p.upgShield ?? 0)},${Number(p.upgParry ?? 0)},${Number(p.upgLaser ?? 0)},${Number(p.upgCooldown ?? 0)},${Number(p.upgShieldEff ?? 0)}`;
+        periodicExtra += `;${hpRound}:${shieldRound}/${maxShieldRound}:${abilityShieldRound}:${Math.ceil(Number(p.dashCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.laserCooldownRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityActiveRemainingMs ?? 0) / 100)}:${Math.ceil(Number(p.abilityCooldownRemainingMs ?? 0) / 100)}`;
       });
 
+      const hudEmitIntervalMs = isMobileClientEnvironment()
+        ? ONLINE_HUD_EMIT_INTERVAL_MOBILE_MS
+        : ONLINE_HUD_EMIT_INTERVAL_DESKTOP_MS;
       const hudSig = urgentSig + periodicExtra;
       const urgentChanged = urgentSig !== this.lastUrgentSignature;
       const periodicDue =
-        nowMs - this.lastHudEmitAtMs >= ONLINE_HUD_EMIT_INTERVAL_MS &&
+        nowMs - this.lastHudEmitAtMs >= hudEmitIntervalMs &&
         hudSig !== this.lastHudSignature;
 
       if (!forceImmediate && !urgentChanged && !periodicDue) {
@@ -1218,6 +1277,10 @@ export class PvpClientService {
 
   public sendInput(input: PvpClientInputMessage): void {
     if (!this.activeRoom) return;
+    const buffered = getRoomWsBufferedAmount(this.activeRoom);
+    if (shouldDropContinuousPvpInputForBackpressure(input, buffered)) {
+      return;
+    }
     try {
       this.activeRoom.send(PVP_CLIENT_MESSAGES.INPUT, input);
     } catch {
