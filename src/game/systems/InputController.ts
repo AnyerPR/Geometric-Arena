@@ -448,6 +448,13 @@ export class InputController {
     }
   }
 
+  public getCurrentTouchAimActive(): boolean {
+    return (
+      this.touchState.isFiring ||
+      Math.hypot(this.touchState.aimX, this.touchState.aimY) > 0.12
+    );
+  }
+
   public setTouchBlockPressed(isBlocking: boolean): void {
     this.touchState.isBlocking = isBlocking;
     if (isBlocking) {

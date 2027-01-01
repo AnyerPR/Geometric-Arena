@@ -21,6 +21,16 @@ import {
 } from '../systems/MobileTargetLock';
 import { drawMobileTargetLockReticle } from '../systems/TargetLockRenderer';
 import {
+  computeSurvivalMobileAimRay,
+  createSurvivalMobileAimRayScratch,
+  drawSurvivalMobileAimReticle,
+  shouldShowSurvivalMobileAimReticle,
+  SURVIVAL_MOBILE_AIM_ACTIVE_RANGE_PX,
+  SURVIVAL_MOBILE_AIM_IDLE_RANGE_PX,
+  type SurvivalMobileAimCircleTarget,
+  type SurvivalMobileAimRayResult,
+} from '../systems/SurvivalMobileAimReticle';
+import {
   getHangarBayByIndex,
   getPilotEquipmentItemById,
   getShipCalibrationProfileById,
@@ -398,8 +408,10 @@ interface TimedResourceNotice {
   readonly expiresAtMs: number;
 }
 
-const INPUT_SEND_INTERVAL_MS = 33; // ~30 Hz hacia el servidor autoritativo
-const TELEMETRY_INTERVAL_MS = 80;
+const INPUT_SEND_INTERVAL_MS = 33; // ~30 Hz en escritorio hacia el servidor autoritativo
+const MOBILE_INPUT_SEND_INTERVAL_MS = 45; // ~22 Hz en móvil para evitar congestión WebSocket
+const TELEMETRY_INTERVAL_MS = 85;
+const MOBILE_TELEMETRY_INTERVAL_MS = 160; // Reduce presión de re-render React en móviles
 const RESOURCE_NOTICE_DURATION_MS = 3200;
 const MAX_DISEMBARK_SPEED_PX_PER_SEC = 120;
 
@@ -615,9 +627,25 @@ export class OnlineArenaScene extends Phaser.Scene {
   >();
   private readonly solidSpaceBlocksBuf: SpaceBlockObstacle[] = [];
 
+  // Mira táctica de apuntado manual exclusiva para móviles en Supervivencia Online (cero asignaciones)
+  private mobileAimReticleEnabled: boolean = false;
+  private mobileAimReticleGraphics?: Phaser.GameObjects.Graphics;
+  private readonly mobileAimRayScratch: SurvivalMobileAimRayResult =
+    createSurvivalMobileAimRayScratch();
+  private readonly mobileAimBlocksBuf: Array<{ x: number; y: number; radius: number }> = [];
+  private readonly mobileAimMeteoritesBuf: Array<{ x: number; y: number; radius: number }> = [];
+  private readonly mobileAimEnemiesBuf: Array<{ x: number; y: number; radius: number }> = [];
+
   constructor(onTelemetryUpdate?: OnlineArenaTelemetryListener) {
     super({ key: 'OnlineArenaScene' });
     this.onTelemetryUpdate = onTelemetryUpdate;
+  }
+
+  public setMobileAimReticleEnabled(enabled: boolean): void {
+    this.mobileAimReticleEnabled = Boolean(enabled);
+    if (!this.mobileAimReticleEnabled) {
+      this.mobileAimReticleGraphics?.clear();
+    }
   }
 
   public setUiToggleCallbacks(callbacks: {
@@ -711,6 +739,9 @@ export class OnlineArenaScene extends Phaser.Scene {
 
     this.survivalOverlayGraphics = this.add.graphics();
     this.survivalOverlayGraphics.setDepth(29);
+
+    this.mobileAimReticleGraphics = this.add.graphics();
+    this.mobileAimReticleGraphics.setDepth(30);
 
     this.audioController = new OnlineAudioController(
       this,
@@ -1190,19 +1221,21 @@ export class OnlineArenaScene extends Phaser.Scene {
           activeKineticBurst
         );
 
-        // 2. Enviar entrada al servidor (~30 Hz o al cambiar de movimiento/apuntado/disparo/bloqueo)
+        const effectiveInputSendIntervalMs = this.mobileAimReticleEnabled
+          ? MOBILE_INPUT_SEND_INTERVAL_MS
+          : INPUT_SEND_INTERVAL_MS;
         const movedChanged =
           Math.abs(moveX - this.lastSentMoveX) > 0.04 ||
           Math.abs(moveY - this.lastSentMoveY) > 0.04;
         const aimChanged =
           Math.abs(normalizeAngleRad(desiredAimAngle - this.lastSentAimAngle)) >
-          0.04;
+          (this.mobileAimReticleEnabled ? 0.055 : 0.04);
         const fireChanged =
           isPrimaryFirePressed !== this.lastSentFirePressed ||
           isSecondaryFirePressed !== this.lastSentSecondaryFirePressed;
 
         if (
-          timeMs - this.lastInputSendMs >= INPUT_SEND_INTERVAL_MS ||
+          timeMs - this.lastInputSendMs >= effectiveInputSendIntervalMs ||
           movedChanged ||
           aimChanged ||
           fireChanged
@@ -1746,6 +1779,7 @@ export class OnlineArenaScene extends Phaser.Scene {
       cullTop,
       cullBottom
     );
+    this.renderSurvivalMobileAimReticle(timeMs, localActor, localPlayerSnap);
     this.vfxSystem?.finishFrame(timeMs, safeDeltaMs);
 
     // Actualizar métricas internas de diagnóstico (sin impacto en UI)
@@ -1764,10 +1798,149 @@ export class OnlineArenaScene extends Phaser.Scene {
       this.publishRuntimeDiagnostics(timeMs);
     }
 
-    if (timeMs - this.lastTelemetryEmitMs >= TELEMETRY_INTERVAL_MS) {
+    const effectiveTelemetryIntervalMs = this.mobileAimReticleEnabled
+      ? MOBILE_TELEMETRY_INTERVAL_MS
+      : TELEMETRY_INTERVAL_MS;
+    if (timeMs - this.lastTelemetryEmitMs >= effectiveTelemetryIntervalMs) {
       this.lastTelemetryEmitMs = timeMs;
       this.emitTelemetry(timeMs);
     }
+  }
+
+  private renderSurvivalMobileAimReticle(
+    nowMs: number,
+    localActor: SyncedTankActor | undefined,
+    localPlayerSnap: OnlinePlayerSnapshot | undefined
+  ): void {
+    const gfx = this.mobileAimReticleGraphics;
+    if (!gfx) return;
+
+    const snap = this.latestSessionSnapshot;
+    const isOnlineSurvival = !this.stationLayoutActive && !snap.isLocalOffline;
+    const visible = shouldShowSurvivalMobileAimReticle({
+      isOnlineSurvival,
+      mobileReticleEnabled: this.mobileAimReticleEnabled,
+      phase: snap.phase,
+      localShipAlive: Boolean(localActor && !localActor.isDefeated),
+      controlMode: localActor?.controlMode ?? 'SHIP',
+      combatBlocked:
+        this.externalModalBlocked ||
+        this.activeStationModal !== null ||
+        Boolean(localPlayerSnap?.combatBlocked),
+    });
+
+    if (!visible || !localActor) {
+      gfx.clear();
+      return;
+    }
+
+    const shipX = this.localPredicted
+      ? this.localPredicted.x
+      : localActor.entity.getPosition().x;
+    const shipY = this.localPredicted
+      ? this.localPredicted.y
+      : localActor.entity.getPosition().y;
+    const aimAngle = this.localPredicted
+      ? this.localPredicted.aimAngle
+      : localActor.entity.getAimAngle();
+    const hullRadius = localActor.entity.getHullRadius();
+    const isFiring = this.lastSentFirePressed;
+    const isAimingActively =
+      isFiring ||
+      Math.hypot(this.lastSentMoveX, this.lastSentMoveY) > 0.12 ||
+      this.inputController?.getCurrentTouchAimActive?.() === true;
+    const maxRangePx = isAimingActively
+      ? SURVIVAL_MOBILE_AIM_ACTIVE_RANGE_PX
+      : SURVIVAL_MOBILE_AIM_IDLE_RANGE_PX;
+
+    // Llenar buffers reutilizables sin asignar nuevos objetos cada frame
+    let blockCount = 0;
+    this.polygonActors.forEach((poly) => {
+      const pos = poly.entity.getPosition();
+      const dx = pos.x - shipX;
+      const dy = pos.y - shipY;
+      if (dx * dx + dy * dy > (maxRangePx + 120) * (maxRangePx + 120)) return;
+      const polyRadius = poly.entity.getRadius();
+      if (blockCount < this.mobileAimBlocksBuf.length) {
+        const slot = this.mobileAimBlocksBuf[blockCount];
+        slot.x = pos.x;
+        slot.y = pos.y;
+        slot.radius = polyRadius;
+      } else {
+        this.mobileAimBlocksBuf.push({ x: pos.x, y: pos.y, radius: polyRadius });
+      }
+      blockCount += 1;
+    });
+    this.mobileAimBlocksBuf.length = blockCount;
+
+    let meteorCount = 0;
+    this.meteoriteActors.forEach((meteor) => {
+      const dx = meteor.sprite.x - shipX;
+      const dy = meteor.sprite.y - shipY;
+      if (dx * dx + dy * dy > (maxRangePx + 120) * (maxRangePx + 120)) return;
+      if (meteorCount < this.mobileAimMeteoritesBuf.length) {
+        const slot = this.mobileAimMeteoritesBuf[meteorCount];
+        slot.x = meteor.sprite.x;
+        slot.y = meteor.sprite.y;
+        slot.radius = meteor.radius;
+      } else {
+        this.mobileAimMeteoritesBuf.push({
+          x: meteor.sprite.x,
+          y: meteor.sprite.y,
+          radius: meteor.radius,
+        });
+      }
+      meteorCount += 1;
+    });
+    this.mobileAimMeteoritesBuf.length = meteorCount;
+
+    let enemyCount = 0;
+    this.enemyActors.forEach((enemy) => {
+      if (enemy.hp <= 0) return;
+      const pos = enemy.entity.getPosition();
+      const dx = pos.x - shipX;
+      const dy = pos.y - shipY;
+      if (dx * dx + dy * dy > (maxRangePx + 140) * (maxRangePx + 140)) return;
+      const spec = ENEMY_ARCHETYPES[enemy.archetypeId];
+      const radius = spec?.radius ?? 24;
+      if (enemyCount < this.mobileAimEnemiesBuf.length) {
+        const slot = this.mobileAimEnemiesBuf[enemyCount];
+        slot.x = pos.x;
+        slot.y = pos.y;
+        slot.radius = radius;
+      } else {
+        this.mobileAimEnemiesBuf.push({ x: pos.x, y: pos.y, radius });
+      }
+      enemyCount += 1;
+    });
+    this.mobileAimEnemiesBuf.length = enemyCount;
+
+    const ray = computeSurvivalMobileAimRay(
+      shipX,
+      shipY,
+      hullRadius,
+      aimAngle,
+      maxRangePx,
+      snap.worldWidth || ARENA_CONFIG.worldWidth,
+      snap.worldHeight || ARENA_CONFIG.worldHeight,
+      this.mobileAimBlocksBuf as readonly SurvivalMobileAimCircleTarget[],
+      this.mobileAimMeteoritesBuf as readonly SurvivalMobileAimCircleTarget[],
+      this.mobileAimEnemiesBuf as readonly SurvivalMobileAimCircleTarget[],
+      this.mobileAimRayScratch
+    );
+
+    const accentColorNum = cssHexToColorNumber(
+      localPlayerSnap?.colorHex ?? '#22d3ee',
+      0x22d3ee
+    );
+    drawSurvivalMobileAimReticle(gfx, {
+      ray,
+      aimAngle,
+      accentColorNum,
+      isAimingActively,
+      isFiring,
+      nowMs,
+    });
   }
 
   public getGroundEnemyRenderDiagnostics(): GroundEnemyRenderDiagnostics {
@@ -4919,20 +5092,20 @@ export class OnlineArenaScene extends Phaser.Scene {
           this.worldEffectsGraphics.strokeCircle(dep.x, dep.y, dep.triggerRadiusPx);
         }
         const mineR = 13;
-        const hexPts: Phaser.Math.Vector2[] = [];
-        for (let v = 0; v < 6; v += 1) {
-          const a = (v * Math.PI) / 3 + (dep.armed ? this.currentFrameTimeMs * 0.0012 : 0);
-          hexPts.push(
-            new Phaser.Math.Vector2(
-              dep.x + Math.cos(a) * mineR,
-              dep.y + Math.sin(a) * mineR
-            )
-          );
-        }
+        const rotOffset = dep.armed ? this.currentFrameTimeMs * 0.0012 : 0;
         this.worldEffectsGraphics.fillStyle(0x0f172a, 0.94);
         this.worldEffectsGraphics.lineStyle(2.4, accentColor, 0.95);
-        this.worldEffectsGraphics.fillPoints(hexPts, true);
-        this.worldEffectsGraphics.strokePoints(hexPts, true);
+        this.worldEffectsGraphics.beginPath();
+        for (let v = 0; v < 6; v += 1) {
+          const a = (v * Math.PI) / 3 + rotOffset;
+          const px = dep.x + Math.cos(a) * mineR;
+          const py = dep.y + Math.sin(a) * mineR;
+          if (v === 0) this.worldEffectsGraphics.moveTo(px, py);
+          else this.worldEffectsGraphics.lineTo(px, py);
+        }
+        this.worldEffectsGraphics.closePath();
+        this.worldEffectsGraphics.fillPath();
+        this.worldEffectsGraphics.strokePath();
 
         this.worldEffectsGraphics.fillStyle(
           dep.armed ? 0xfef08a : 0x7dd3fc,
@@ -5112,21 +5285,20 @@ export class OnlineArenaScene extends Phaser.Scene {
       );
       this.stationsGraphics.strokeCircle(spec.x, spec.y, r + 9 + pulse * 3);
 
-      // Base geométrica
-      const pts: Phaser.Math.Vector2[] = [];
-      for (let i = 0; i < sides; i++) {
-        const angle = (i * Math.PI * 2) / sides + Math.PI / sides;
-        pts.push(
-          new Phaser.Math.Vector2(
-            spec.x + Math.cos(angle) * r,
-            spec.y + Math.sin(angle) * r
-          )
-        );
-      }
+      // Base geométrica (sin asignaciones Vector2 por frame)
       this.stationsGraphics.fillStyle(spec.primaryColor, 0.92);
       this.stationsGraphics.lineStyle(2.5, spec.strokeColor, 0.95);
-      this.stationsGraphics.fillPoints(pts, true);
-      this.stationsGraphics.strokePoints(pts, true);
+      this.stationsGraphics.beginPath();
+      for (let i = 0; i < sides; i++) {
+        const angle = (i * Math.PI * 2) / sides + Math.PI / sides;
+        const px = spec.x + Math.cos(angle) * r;
+        const py = spec.y + Math.sin(angle) * r;
+        if (i === 0) this.stationsGraphics.moveTo(px, py);
+        else this.stationsGraphics.lineTo(px, py);
+      }
+      this.stationsGraphics.closePath();
+      this.stationsGraphics.fillPath();
+      this.stationsGraphics.strokePath();
 
       // Emblema geométrico central
       this.stationsGraphics.lineStyle(2, spec.accentColor, 0.9);
@@ -5149,17 +5321,16 @@ export class OnlineArenaScene extends Phaser.Scene {
             spec.y + Math.sin(a) * 26
           );
         }
-        const hexPts: Phaser.Math.Vector2[] = [];
+        this.stationsGraphics.beginPath();
         for (let i = 0; i < 6; i++) {
           const a = (i * Math.PI) / 3 - rot * 0.6;
-          hexPts.push(
-            new Phaser.Math.Vector2(
-              spec.x + Math.cos(a) * 11,
-              spec.y + Math.sin(a) * 11
-            )
-          );
+          const px = spec.x + Math.cos(a) * 11;
+          const py = spec.y + Math.sin(a) * 11;
+          if (i === 0) this.stationsGraphics.moveTo(px, py);
+          else this.stationsGraphics.lineTo(px, py);
         }
-        this.stationsGraphics.strokePoints(hexPts, true);
+        this.stationsGraphics.closePath();
+        this.stationsGraphics.strokePath();
         this.stationsGraphics.fillStyle(spec.accentColor, 0.9);
         this.stationsGraphics.fillCircle(spec.x, spec.y, 3.5);
       } else {
@@ -6432,46 +6603,41 @@ export class OnlineArenaScene extends Phaser.Scene {
           gfx.lineStyle(2.5, 0xfef08a, 0.95 * alpha);
           gfx.strokeCircle(drawX, drawY, 16);
           gfx.fillStyle(colorNum, 0.95 * alpha);
-          gfx.fillPoints(
-            [
-              new Phaser.Math.Vector2(drawX, drawY - 12),
-              new Phaser.Math.Vector2(drawX + 12, drawY),
-              new Phaser.Math.Vector2(drawX, drawY + 12),
-              new Phaser.Math.Vector2(drawX - 12, drawY),
-            ],
-            true
-          );
+          gfx.beginPath();
+          gfx.moveTo(drawX, drawY - 12);
+          gfx.lineTo(drawX + 12, drawY);
+          gfx.lineTo(drawX, drawY + 12);
+          gfx.lineTo(drawX - 12, drawY);
+          gfx.closePath();
+          gfx.fillPath();
         } else if (drop.kind === 'MODULES' || drop.kind === 'RESOURCE_BUNDLE') {
           gfx.fillStyle(colorNum, 0.2 * alpha);
           gfx.fillCircle(drawX, drawY, 16);
           gfx.fillStyle(colorNum, 0.9 * alpha);
-          gfx.fillPoints(
-            [
-              new Phaser.Math.Vector2(drawX, drawY - 10),
-              new Phaser.Math.Vector2(drawX + 10, drawY),
-              new Phaser.Math.Vector2(drawX, drawY + 10),
-              new Phaser.Math.Vector2(drawX - 10, drawY),
-            ],
-            true
-          );
+          gfx.beginPath();
+          gfx.moveTo(drawX, drawY - 10);
+          gfx.lineTo(drawX + 10, drawY);
+          gfx.lineTo(drawX, drawY + 10);
+          gfx.lineTo(drawX - 10, drawY);
+          gfx.closePath();
+          gfx.fillPath();
           gfx.lineStyle(1.5, 0xe0f2fe, 0.85 * alpha);
           gfx.strokeCircle(drawX, drawY, 13);
         } else {
-          // PARTS (hexágono compacto dorado)
-          const pts: Phaser.Math.Vector2[] = [];
+          // PARTS (hexágono compacto dorado sin asignaciones Vector2)
+          gfx.fillStyle(colorNum, 0.88 * alpha);
+          gfx.lineStyle(1.4, 0xfef3c7, 0.85 * alpha);
+          gfx.beginPath();
           for (let i = 0; i < 6; i++) {
             const a = (Math.PI / 3) * i + timeMs * 0.0012;
-            pts.push(
-              new Phaser.Math.Vector2(
-                drawX + Math.cos(a) * 9.5,
-                drawY + Math.sin(a) * 9.5
-              )
-            );
+            const px = drawX + Math.cos(a) * 9.5;
+            const py = drawY + Math.sin(a) * 9.5;
+            if (i === 0) gfx.moveTo(px, py);
+            else gfx.lineTo(px, py);
           }
-          gfx.fillStyle(colorNum, 0.88 * alpha);
-          gfx.fillPoints(pts, true);
-          gfx.lineStyle(1.4, 0xfef3c7, 0.85 * alpha);
-          gfx.strokePoints(pts, true);
+          gfx.closePath();
+          gfx.fillPath();
+          gfx.strokePath();
         }
       }
     }
@@ -6601,6 +6767,11 @@ export class OnlineArenaScene extends Phaser.Scene {
     }
     this.survivalOverlayGraphics?.destroy();
     this.survivalOverlayGraphics = undefined;
+    this.mobileAimReticleGraphics?.destroy();
+    this.mobileAimReticleGraphics = undefined;
+    this.mobileAimBlocksBuf.length = 0;
+    this.mobileAimMeteoritesBuf.length = 0;
+    this.mobileAimEnemiesBuf.length = 0;
     this.stationLabels.length = 0;
     this.stationsGraphics?.destroy();
     this.projectilesGraphics?.destroy();

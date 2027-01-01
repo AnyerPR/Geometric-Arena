@@ -1069,26 +1069,34 @@ export default function App() {
         s.roomCode,
         s.players.length,
         s.errorMessage ?? '',
+        s.noticeMessage ?? '',
         lp?.controlMode ?? '',
-        lp?.activePilotWeaponSlot ?? '',
-        lp?.pilotMagAmmo ?? 0,
-        lp?.configuredAmmoReserve ?? 0,
-        Math.round(lp?.pilotCurrentHp ?? 0),
-        Math.round(lp?.currentHp ?? 0),
         lp?.isDefeated ? 1 : 0,
-        lp?.pilotIncapacitated ? 1 : 0,
-        lp?.pilotReloadRemainingMs && lp.pilotReloadRemainingMs > 0 ? 1 : 0,
-        s.invasion.phase,
-        s.invasion.invadersRemaining,
-        s.stationSystems.securityAlarmLevel,
-        s.missionsProgression.activeOperationId,
-        s.campaign.active ? 1 : 0,
-        s.campaign.currentPhaseId,
-        s.campaign.phaseProgressCurrent,
-        s.campaign.hangarKeyGranted ? 1 : 0,
-        s.campaign.hangarDoorUnlocked ? 1 : 0,
-        s.campaign.hangarLiberated ? 1 : 0,
-        s.campaign.lastBanner?.seq ?? 0,
+        lp?.level ?? 1,
+        s.survival?.waveNumber ?? 1,
+        s.survival?.phase ?? '',
+        s.survival?.bannerTitle ?? '',
+        ...(s.stationLayoutActive
+          ? [
+              lp?.activePilotWeaponSlot ?? '',
+              lp?.pilotMagAmmo ?? 0,
+              lp?.configuredAmmoReserve ?? 0,
+              Math.round(lp?.pilotCurrentHp ?? 0),
+              lp?.pilotIncapacitated ? 1 : 0,
+              lp?.pilotReloadRemainingMs && lp.pilotReloadRemainingMs > 0 ? 1 : 0,
+              s.invasion.phase,
+              s.invasion.invadersRemaining,
+              s.stationSystems.securityAlarmLevel,
+              s.missionsProgression.activeOperationId,
+              s.campaign.active ? 1 : 0,
+              s.campaign.currentPhaseId,
+              s.campaign.phaseProgressCurrent,
+              s.campaign.hangarKeyGranted ? 1 : 0,
+              s.campaign.hangarDoorUnlocked ? 1 : 0,
+              s.campaign.hangarLiberated ? 1 : 0,
+              s.campaign.lastBanner?.seq ?? 0,
+            ]
+          : []),
       ].join('|');
     };
 
@@ -1103,9 +1111,16 @@ export default function App() {
       setOnlineSession(nextSession);
     };
 
+    const isCoarseMobileViewport =
+      typeof window !== 'undefined' &&
+      ((window.matchMedia?.('(pointer: coarse)')?.matches ?? false) ||
+        window.innerWidth <= 900);
+    const routineReactFlushIntervalMs = isCoarseMobileViewport ? 220 : 120;
+
     const unsubscribe = onlineRoomService.subscribe((nextSession) => {
       const isNowInOnlineGame =
-        nextSession.connectionState === 'CONNECTED' &&
+        (nextSession.connectionState === 'CONNECTED' ||
+          nextSession.connectionState === 'RECONNECTING') &&
         nextSession.phase === 'IN_GAME';
 
       const urgentKey = computeUrgentSessionKey(nextSession);
@@ -1117,12 +1132,15 @@ export default function App() {
 
       const nowMs =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (isUrgent || nowMs - lastReactSessionFlushMs >= 110) {
+      if (isUrgent || nowMs - lastReactSessionFlushMs >= routineReactFlushIntervalMs) {
         flushSessionToReact(nextSession);
       } else {
         pendingSessionSnapshot = nextSession;
         if (pendingFlushTimer === null) {
-          const waitMs = Math.max(16, 110 - (nowMs - lastReactSessionFlushMs));
+          const waitMs = Math.max(
+            16,
+            routineReactFlushIntervalMs - (nowMs - lastReactSessionFlushMs)
+          );
           pendingFlushTimer = window.setTimeout(() => {
             pendingFlushTimer = null;
             if (pendingSessionSnapshot) {
@@ -1281,6 +1299,9 @@ export default function App() {
         }
       );
       onlineScene.setUiToggleCallbacks(uiToggleCallbacks);
+      onlineScene.setMobileAimReticleEnabled(
+        deviceProfile.isMobileOrTablet && isTouchDevice
+      );
       onlineSceneRef.current = onlineScene;
       sceneRef.current = null;
       pvpSceneRef.current = null;
@@ -1351,13 +1372,15 @@ export default function App() {
     uiAudioController.setMuted(isAudioMuted);
   }, [isAudioMuted, sessionMode, isInMainMenu]);
 
-  // Mira de apuntado táctil exclusiva de móviles en PVP Online 1 vs 1 de la Arena Clásica
+  // Mira de apuntado táctil exclusiva de móviles en PVP Online 1 vs 1 y Supervivencia Online
   useEffect(() => {
+    const mobileTouchActive =
+      !isInMainMenu && deviceProfile.isMobileOrTablet && isTouchDevice;
     pvpSceneRef.current?.setMobileAimReticleEnabled(
-      !isInMainMenu &&
-        sessionMode === 'ONLINE_PVP' &&
-        deviceProfile.isMobileOrTablet &&
-        isTouchDevice
+      mobileTouchActive && sessionMode === 'ONLINE_PVP'
+    );
+    onlineSceneRef.current?.setMobileAimReticleEnabled(
+      mobileTouchActive && sessionMode === 'ONLINE_COOP'
     );
   }, [
     isInMainMenu,
@@ -7973,16 +7996,35 @@ export default function App() {
         </section>
       )}
 
-      {/* Modal de Recuperación si se pierde la conexión en partida ONLINE_COOP */}
+      {/* Aviso no destructivo de reconexión automática en partida ONLINE_COOP */}
       {!isInMainMenu &&
         sessionMode === 'ONLINE_COOP' &&
         !isLocalOfflineStation &&
-        onlineSession.connectionState !== 'CONNECTED' && (
+        onlineSession.connectionState === 'RECONNECTING' && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto fixed top-14 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#041118]/95 border border-amber-400/55 shadow-xl"
+          >
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse" />
+            <span className="text-xs font-semibold text-amber-100">
+              {onlineSession.noticeMessage ||
+                'Conexión inestable. Reconectando automáticamente...'}
+            </span>
+          </div>
+        )}
+
+      {/* Modal de Recuperación si se pierde definitivamente la conexión en partida ONLINE_COOP */}
+      {!isInMainMenu &&
+        sessionMode === 'ONLINE_COOP' &&
+        !isLocalOfflineStation &&
+        onlineSession.connectionState !== 'CONNECTED' &&
+        onlineSession.connectionState !== 'RECONNECTING' && (
           <section
             aria-modal="true"
             role="dialog"
             aria-label="Conexión perdida con la sala"
-            className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#02080a]/85 backdrop-blur-sm p-2 sm:p-4"
+            className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#02080a]/90 p-2 sm:p-4"
           >
             <SciFiPanel variant="modal" className="w-full max-w-md max-h-[94dvh] overflow-y-auto touch-scroll-y scifi-scroll p-4 sm:p-6 space-y-3.5 sm:space-y-4">
               <div className="flex items-center gap-3 pb-3 border-b border-teal-500/25">

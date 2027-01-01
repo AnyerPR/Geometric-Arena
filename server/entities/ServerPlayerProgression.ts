@@ -1082,6 +1082,165 @@ export class ServerPlayerProgression {
     return this.projectileRuntime.get(id);
   }
 
+  public clearAllCombatProjectiles(state: ArenaRoomState): void {
+    const ids = Array.from(this.projectileRuntime.keys());
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      this.projectileRuntime.delete(id);
+      state.projectiles.delete(id);
+    }
+    state.projectiles.clear();
+  }
+
+  /**
+   * Restablece estrictamente a un jugador al Nivel 1 base de Supervivencia Online
+   * (sin arrastrar nivel, XP, evoluciones ni mejoras de cuenta o de una partida previa).
+   */
+  public resetPlayerToSurvivalLevelOne(
+    state: ArenaRoomState,
+    player: PlayerSchema,
+    options?: { readonly grantSpawnProtection?: boolean }
+  ): void {
+    const loadoutBonusHp =
+      this.loadoutBonusesBySession.get(player.sessionId)?.bonusMaxHp ?? 0;
+    const baseShipMaxHp = BASE_EVOLUTION.maxHealth + loadoutBonusHp;
+    const baseThermal = resolveThermalConfigForEvolution(
+      BASE_EVOLUTION.branch,
+      BASE_EVOLUTION.requiredLevel
+    );
+
+    player.level = 1;
+    player.currentLevelXp = 0;
+    player.xpRequiredForNextLevel = calculateRequiredXpForLevel(1);
+    player.totalXpAccumulated = 0;
+    player.polygonsDestroyed = 0;
+    player.enemiesDefeated = 0;
+    player.parryPerfectCount = 0;
+    player.shotsFiredCount = 0;
+
+    player.selectedBranch = '';
+    player.currentEvolutionId = INITIAL_EVOLUTION_ID;
+    player.unlockedEvolutionIdsCsv = INITIAL_EVOLUTION_ID;
+    player.hasAvailableEvolution = false;
+    player.calibrationProfileId = 'STANDARD';
+
+    player.controlMode = 'SHIP';
+    player.isShipDocked = false;
+    player.isDefeated = false;
+    player.respawnRemainingMs = 0;
+    player.combatBlocked = false;
+    player.vx = 0;
+    player.vy = 0;
+
+    player.shipMaxHp = baseShipMaxHp;
+    player.shipCurrentHp = baseShipMaxHp;
+    player.pilotMaxHp = PILOT_BASE_MAX_HP;
+    player.pilotCurrentHp = PILOT_BASE_MAX_HP;
+    player.lastDamageTaken = 0;
+    player.lastDamageSourceName = '';
+
+    player.weaponHeatTemp = 0;
+    player.weaponHeatMax = baseThermal.maxTemperature;
+    player.weaponHeatStatus = 'COLD';
+    player.weaponHeatOverheated = false;
+    player.weaponHeatOverheatCount = 0;
+
+    player.parryStatus = 'READY';
+    player.parryWindowRemainingMs = 0;
+    player.parryCooldownRemainingMs = 0;
+
+    player.abilityStatus =
+      BASE_EVOLUTION.specialAbilities.length > 0 ? 'READY' : 'LOCKED';
+    player.abilityActiveRemainingMs = 0;
+    player.abilityCooldownRemainingMs = 0;
+    player.abilityShieldCurrent = 0;
+    player.abilityShieldMax = 0;
+
+    player.effectiveSpeedMultiplier = 1;
+    player.effectiveFireRateMultiplier = 1;
+
+    if (player.economy) {
+      player.economy.modules = 0;
+      player.economy.parts = 0;
+      player.economy.totalModulesEarned = 0;
+      player.economy.totalPartsEarned = 0;
+      player.economy.totalModulesSpent = 0;
+      player.economy.totalPartsSpent = 0;
+      player.economy.purchasedSkillIdsCsv = '';
+      player.economy.collectedBossSkillIdsCsv = '';
+      player.economy.isSlot2Unlocked = false;
+      player.economy.slot1SkillId = '';
+      player.economy.slot2SkillId = '';
+      player.economy.slot1Status = 'EMPTY';
+      player.economy.slot2Status = 'LOCKED';
+      player.economy.slot1ActiveRemainingMs = 0;
+      player.economy.slot1CooldownRemainingMs = 0;
+      player.economy.slot2ActiveRemainingMs = 0;
+      player.economy.slot2CooldownRemainingMs = 0;
+      player.economy.activeAuxSpeedMultiplier = 1;
+      player.economy.activeTemporalDamageReductionPct = 0;
+      player.economy.pilotIncapacitated = false;
+      player.economy.pilotRecoveryRemainingMs = 0;
+      player.economy.pilotIsBlocking = false;
+      player.economy.pilotDodgeRemainingMs = 0;
+      player.economy.pilotAnimState = 'IDLE';
+    }
+
+    const rt = this.runtimeBySession.get(player.sessionId);
+    if (rt) {
+      rt.fireCooldownRemainingMs = 0;
+      rt.contactDamageCooldownMs = 0;
+      rt.contactCooldownBySourceId.clear();
+      rt.devastatorChargePending = false;
+      rt.parryBannerRemainingMs = 0;
+      rt.lastKilledEnemyArchetype = null;
+      rt.sameArchetypeKillStreak = 0;
+      rt.shipHpPrecise = baseShipMaxHp;
+      rt.pilotHpPrecise = PILOT_BASE_MAX_HP;
+      rt.kineticBurstRemainingMs = 0;
+      rt.kineticHitEntityIds.clear();
+      rt.slot1.activeDurationMs = 0;
+      rt.slot1.cooldownDurationMs = 0;
+      rt.slot1.healRemainingTotal = 0;
+      rt.slot1.healTickAccumulatorMs = 0;
+      rt.slot2.activeDurationMs = 0;
+      rt.slot2.cooldownDurationMs = 0;
+      rt.slot2.healRemainingTotal = 0;
+      rt.slot2.healTickAccumulatorMs = 0;
+
+      if (options?.grantSpawnProtection) {
+        rt.hasGrantedInitialEntryProtection = false;
+        rt.initialProtectionRemainingPreciseMs = 0;
+      }
+    }
+
+    if (this.mecaCombatSystem?.isPlayerMecaActive(player.sessionId)) {
+      this.mecaCombatSystem.syncPlayerDynamicContext({
+        state,
+        player,
+        cosmetics: this.getCosmeticModifiersForMeca(player.sessionId),
+        grantMaxHpDeltaAsHeal: false,
+      });
+      player.shipCurrentHp = player.shipMaxHp;
+      if (rt) {
+        rt.shipHpPrecise = player.shipCurrentHp;
+      }
+      this.mecaCombatSystem.onPlayerRespawned(
+        state,
+        player,
+        rt?.mecaClockMs ?? 0
+      );
+    }
+
+    syncActiveHealthToHud(player);
+    this.recalculateActiveAuxBuffs(player);
+    this.refreshEvolutionAvailability(player);
+
+    if (options?.grantSpawnProtection) {
+      this.grantInitialEntryProtectionOnce(state, player);
+    }
+  }
+
   public removeProjectile(state: ArenaRoomState, id: string): void {
     this.projectileRuntime.delete(id);
     state.projectiles.delete(id);
@@ -4955,7 +5114,17 @@ export class ServerPlayerProgression {
     }
 
     // 1. Reaparición cooperativa automática (5s conservando nivel, XP, evolución, recursos y progreso de campaña)
+    // En Supervivencia Online, si TODOS los jugadores de la sala han caído, se congela la reaparición individual
+    // para que el reinicio global devuelva a todo el equipo simultáneamente a Oleada 1 · Nivel 1.
     if (player.isDefeated) {
+      if (
+        !state.stationLayoutActive &&
+        this.survivalEngine?.isTeamWipeResetPending()
+      ) {
+        player.vx = 0;
+        player.vy = 0;
+        return;
+      }
       if (player.respawnRemainingMs > deltaMs) {
         player.respawnRemainingMs = Math.max(
           0,

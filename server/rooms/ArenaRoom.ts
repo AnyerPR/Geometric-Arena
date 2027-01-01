@@ -99,6 +99,8 @@ export interface ArenaRoomCreateOptions {
   readonly campaignPersistencePath?: string;
   readonly campaignProfileKey?: string;
   readonly disableCampaignDiskPersistence?: boolean;
+  readonly reconnectionGraceSeconds?: number;
+  readonly survivalTeamWipeDelayMs?: number;
 }
 
 const ALLOWED_EMBARK_ACTIONS = new Set(['TOGGLE', 'DISEMBARK', 'EMBARK']);
@@ -169,7 +171,12 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     string,
     { clear: () => void }
   >();
+  private readonly pendingReconnections = new Map<
+    string,
+    ReturnType<Room['allowReconnection']>
+  >();
   private readonly bayOwnerByIndex = new Map<number, string>();
+  private reconnectionGraceSeconds: number = 20;
 
   private nextPlayerOrder: number = 0;
   private combatEventCounter: number = 0;
@@ -238,6 +245,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       emitCombatEvent: (event) => {
         this.broadcastCombatEvent(event);
       },
+      onFullTeamWipeReset: (state) => {
+        this.handleSurvivalTeamWipeReset(state);
+      },
     });
     this.progression.attachSurvivalEngine(this.survivalEngine);
     this.progression.attachMecaCombatSystem(this.mecaCombatSystem);
@@ -250,6 +260,21 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     );
     this.autoDispose = true;
     this.patchRate = this.serverConfig.patchRateMs;
+    if (
+      typeof options?.reconnectionGraceSeconds === 'number' &&
+      Number.isFinite(options.reconnectionGraceSeconds) &&
+      options.reconnectionGraceSeconds >= 0 &&
+      options.reconnectionGraceSeconds <= 30
+    ) {
+      this.reconnectionGraceSeconds = options.reconnectionGraceSeconds;
+    }
+    if (
+      typeof options?.survivalTeamWipeDelayMs === 'number' &&
+      Number.isFinite(options.survivalTeamWipeDelayMs) &&
+      options.survivalTeamWipeDelayMs >= 0
+    ) {
+      this.survivalEngine.setTeamWipeDelayMs(options.survivalTeamWipeDelayMs);
+    }
 
     // Las salas creadas por código son privadas (no listables públicamente)
     await this.setPrivate(true);
@@ -497,12 +522,16 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
           verifiedAuth.account.accountId
         );
         authoritativeAccountMeca = progress.meca ?? null;
-        this.accountAutosave.hydratePlayerFromAccountProgress(
-          this.state,
-          player,
-          this.progression,
-          progress
-        );
+        // Solo hidratar nivel/XP/evoluciones persistentes en modo Estación Aegis-Hex.
+        // En Supervivencia Online TODOS los jugadores inician estrictamente en Nivel 1.
+        if (this.state.stationLayoutActive) {
+          this.accountAutosave.hydratePlayerFromAccountProgress(
+            this.state,
+            player,
+            this.progression,
+            progress
+          );
+        }
         const validatedLoadout = this.progression.setPlayerCosmeticLoadout(
           player,
           progress.station.equippedCosmeticId,
@@ -537,6 +566,8 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     }
 
     if (!this.state.stationLayoutActive) {
+      // Regla estricta de Supervivencia Online: todo jugador comienza en Nivel 1 limpio
+      this.progression.resetPlayerToSurvivalLevelOne(this.state, player);
       this.survivalEngine.registerPlayer(
         this.state,
         client.sessionId,
@@ -575,8 +606,71 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     await this.syncRoomMetadata();
   }
 
+  public onDrop(client: Client, _code?: number): void {
+    const sessionId = client.sessionId;
+    const player = this.state.players.get(sessionId);
+    if (!player) return;
+
+    // Detener inmediatamente entrada residual para evitar movimiento fantasma en cortes móviles
+    this.simulation.clearInput(sessionId);
+    player.connected = false;
+    player.vx = 0;
+    player.vy = 0;
+    player.combatBlocked = false;
+
+    if (
+      this.state.phase === 'IN_GAME' &&
+      this.reconnectionGraceSeconds > 0
+    ) {
+      if (this.state.hostSessionId === sessionId) {
+        this.reassignHost();
+      }
+      const deferred = this.allowReconnection(
+        client,
+        this.reconnectionGraceSeconds
+      );
+      this.pendingReconnections.set(sessionId, deferred);
+      void deferred
+        .catch(() => {
+          // Expiración gestionada automáticamente por onLeave()
+        })
+        .finally(() => {
+          if (this.pendingReconnections.get(sessionId) === deferred) {
+            this.pendingReconnections.delete(sessionId);
+          }
+        });
+    }
+  }
+
+  public onReconnect(client: Client): void {
+    const sessionId = client.sessionId;
+    this.pendingReconnections.delete(sessionId);
+    const pendingCleanup = this.pendingDisconnectCleanup.get(sessionId);
+    if (pendingCleanup) {
+      pendingCleanup.clear();
+      this.pendingDisconnectCleanup.delete(sessionId);
+    }
+
+    const player = this.state.players.get(sessionId);
+    if (!player) return;
+
+    player.connected = true;
+    player.vx = 0;
+    player.vy = 0;
+    this.simulation.clearInput(sessionId);
+
+    if (
+      !this.state.hostSessionId ||
+      !this.state.players.has(this.state.hostSessionId)
+    ) {
+      this.reassignHost();
+    }
+    void this.syncRoomMetadata();
+  }
+
   public async onLeave(client: Client, code?: number): Promise<void> {
     const sessionId = client.sessionId;
+    this.pendingReconnections.delete(sessionId);
     const player = this.state.players.get(sessionId);
     if (!player) {
       return;
@@ -587,12 +681,14 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
     this.progression.releasePlayerMedicalPod(this.state, sessionId);
 
     // Guardado inmediato al salir o desconectarse para cuentas autenticadas
-    await this.accountAutosave.flushPlayerProgress(
-      this.state,
-      sessionId,
-      this.progression,
-      true
-    );
+    if (this.state.stationLayoutActive) {
+      await this.accountAutosave.flushPlayerProgress(
+        this.state,
+        sessionId,
+        this.progression,
+        true
+      );
+    }
     await this.persistSurvivalRecordForSession(sessionId);
 
     const isConsented = code === CloseCode.CONSENTED;
@@ -605,9 +701,7 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       return;
     }
 
-    // Desconexión abrupta durante partida activa:
-    // marcar desconectado, transferir anfitrión inmediatamente si correspondía
-    // y eliminar definitivamente tras un margen breve sin dejar tanques fantasma.
+    // Desconexión definitiva tras expirar reconexión o caída abrupta sin gracia:
     player.connected = false;
     player.isHost = false;
     player.combatBlocked = false;
@@ -635,6 +729,15 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
   }
 
   public async onDispose(): Promise<void> {
+    this.pendingReconnections.forEach((deferred) => {
+      try {
+        deferred.reject();
+      } catch {
+        // Ignorar si ya fue resuelta
+      }
+    });
+    this.pendingReconnections.clear();
+
     const flushPromises: Promise<unknown>[] = [];
     this.state?.players.forEach((_p, sid) => {
       if (this.accountAutosave.isSessionTracked(sid)) {
@@ -697,6 +800,9 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
             spawnIdx += 1;
           });
         } else {
+          this.state.players.forEach((p) => {
+            this.progression.resetPlayerToSurvivalLevelOne(this.state, p);
+          });
           this.rebalanceWaitingSpawnPositions();
         }
         // Protección inicial autoritativa de 3s para cada jugador que entra por primera vez a la partida
@@ -1961,6 +2067,47 @@ export class ArenaRoom extends Room<{ state: ArenaRoomState }> {
       this.state,
       this.progression
     );
+  }
+
+  /**
+   * Reinicio autoritativo completo de Supervivencia Online tras morir TODOS los jugadores de la sala:
+   * - Registra el récord alcanzado antes de limpiar métricas.
+   * - Limpia enemigos, proyectiles y desplegables activos.
+   * - Restablece a TODOS los jugadores estrictamente a Nivel 1, chasis base, HP al máximo
+   *   y posición limpia en el anillo de Zona Segura con protección inicial de reentrada.
+   */
+  private handleSurvivalTeamWipeReset(state: ArenaRoomState): void {
+    if (state.stationLayoutActive) return;
+
+    state.players.forEach((_p, sid) => {
+      void this.persistSurvivalRecordForSession(sid);
+    });
+
+    this.worldSimulation.clearSurvivalCombatEntities(state, this.progression);
+
+    state.players.forEach((player, sid) => {
+      this.simulation.clearInput(sid);
+      this.progression.resetPlayerToSurvivalLevelOne(state, player, {
+        grantSpawnProtection: true,
+      });
+    });
+
+    this.rebalanceWaitingSpawnPositions();
+
+    state.players.forEach((player) => {
+      this.broadcastCombatEvent({
+        kind: 'PLAYER_RESPAWNED',
+        sessionId: player.sessionId,
+        x: player.x,
+        y: player.y,
+        label: 'REINICIO · OLEADA 1 · NIVEL 1',
+      });
+      this.sendActionFeedback(player.sessionId, {
+        scope: 'RESOURCE',
+        accepted: true,
+        message: 'Todos los pilotos cayeron. Reiniciando desde Oleada 1 · Nivel 1.',
+      });
+    });
   }
 
   private async persistSurvivalRecordForSession(sessionId: string): Promise<void> {

@@ -175,6 +175,7 @@ export type OnlineConnectionState =
   | 'IDLE'
   | 'CONNECTING'
   | 'CONNECTED'
+  | 'RECONNECTING'
   | 'DISCONNECTED'
   | 'ERROR';
 
@@ -3052,13 +3053,59 @@ export interface JoinRoomOptions {
   readonly accessToken?: string;
 }
 
+const MAX_COOP_INPUT_WS_BUFFERED_BYTES = 4096;
+const EMPTY_GROUND_ENEMIES: readonly OnlineGroundEnemySnapshot[] = [];
+const RECONNECT_BACKOFF_DELAYS_MS: readonly number[] = [650, 1300, 2400, 3800];
+
+/**
+ * Evita bufferbloat en redes móviles lentas: si la cola del WebSocket ya supera 4 KB,
+ * descarta inputs continuos redundantes, pero NUNCA descarta un paquete explícito de parada.
+ */
+export function shouldDropContinuousCoopInputForBackpressure(
+  payload: Phase1PlayerInputPayload,
+  bufferedAmountBytes: number
+): boolean {
+  const isExplicitStop =
+    payload.moveX === 0 &&
+    payload.moveY === 0 &&
+    !payload.isPrimaryFirePressed;
+  if (isExplicitStop) return false;
+  return bufferedAmountBytes > MAX_COOP_INPUT_WS_BUFFERED_BYTES;
+}
+
+function getCoopRoomWsBufferedAmount(
+  room: SessionRoomTransportLike | null
+): number {
+  if (!room) return 0;
+  try {
+    const conn = (
+      room as unknown as {
+        connection?: {
+          transport?: { ws?: { bufferedAmount?: number } };
+          ws?: { bufferedAmount?: number };
+        };
+      }
+    ).connection;
+    const raw = conn?.transport?.ws?.bufferedAmount ?? conn?.ws?.bufferedAmount;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Servicio cliente de Colyseus para el modo Multijugador Online Cooperativo.
  * Encapsula la creación/unión por código, sincronización de lobby/arena, Estación Orbital Aegis-Hex,
- * progresión autoritativa, evoluciones, habilidades, estaciones y combate.
+ * progresión autoritativa, evoluciones, habilidades, estaciones, reconexión automática móvil y combate.
  */
 export class OnlineRoomService {
   private room: SessionRoomTransportLike | null = null;
+  private activeClient: Client | null = null;
+  private activeEndpointLabel = '';
+  private lastReconnectionToken: string | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private connectionGeneration = 0;
   private snapshot: OnlineSessionSnapshot = createInitialSnapshot();
   private readonly listeners = new Set<SessionListener>();
   private readonly evolutionResultListeners = new Set<EvolutionResultListener>();
@@ -3206,6 +3253,8 @@ export class OnlineRoomService {
         createPayload.accessToken = options.accessToken.trim();
       }
       const room = await client.create(ARENA_ROOM_NAME, createPayload);
+      this.activeClient = client;
+      this.activeEndpointLabel = endpoints.label;
       this.attachRoom(room, endpoints.label);
       return true;
     } catch (error) {
@@ -3346,6 +3395,8 @@ export class OnlineRoomService {
         joinPayload.accessToken = options.accessToken.trim();
       }
       const room = await client.joinById(resolved.roomId, joinPayload);
+      this.activeClient = client;
+      this.activeEndpointLabel = activeEndpoints.label;
       this.attachRoom(
         room,
         activeEndpoints.label,
@@ -3377,6 +3428,12 @@ export class OnlineRoomService {
   public sendPlayerInput(payload: Phase1PlayerInputPayload): void {
     if (!this.room || this.snapshot.phase !== 'IN_GAME') {
       return;
+    }
+    if (!this.snapshot.isLocalOffline) {
+      const buffered = getCoopRoomWsBufferedAmount(this.room);
+      if (shouldDropContinuousCoopInputForBackpressure(payload, buffered)) {
+        return;
+      }
     }
     try {
       this.room.send(PHASE1_MESSAGE_TYPES.PLAYER_INPUT, payload);
@@ -3598,7 +3655,21 @@ export class OnlineRoomService {
     }
   }
 
+  private clearPendingReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   private async leaveRoomInternal(intentional: boolean): Promise<void> {
+    this.connectionGeneration += 1;
+    this.clearPendingReconnectTimer();
+    this.reconnectAttempt = 0;
+    if (intentional) {
+      this.lastReconnectionToken = null;
+      this.activeClient = null;
+    }
     const active = this.room;
     this.room = null;
     if (!active) return;
@@ -3613,6 +3684,67 @@ export class OnlineRoomService {
     }
   }
 
+  private scheduleTokenReconnect(generation: number): void {
+    if (generation !== this.connectionGeneration || this.isIntentionalLeave) {
+      return;
+    }
+    const client = this.activeClient;
+    const token = this.lastReconnectionToken;
+    if (!client || !token || this.reconnectAttempt >= RECONNECT_BACKOFF_DELAYS_MS.length) {
+      this.lastReconnectionToken = null;
+      this.updateSnapshot({
+        ...createInitialSnapshot(),
+        connectionState: 'DISCONNECTED',
+        errorMessage:
+          'Se perdió la conexión con la sala multijugador. Puedes crear o unirte de nuevo.',
+      });
+      return;
+    }
+
+    const delayMs = RECONNECT_BACKOFF_DELAYS_MS[this.reconnectAttempt];
+    this.reconnectAttempt += 1;
+    this.updateSnapshot({
+      connectionState: 'RECONNECTING',
+      errorMessage: null,
+      noticeMessage: `Reconectando con la sala (intento ${this.reconnectAttempt}/${RECONNECT_BACKOFF_DELAYS_MS.length})...`,
+    });
+
+    this.clearPendingReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (generation !== this.connectionGeneration || this.isIntentionalLeave) {
+        return;
+      }
+      void client
+        .reconnect(token)
+        .then((reconnectedRoom) => {
+          if (generation !== this.connectionGeneration || this.isIntentionalLeave) {
+            void reconnectedRoom.leave(true).catch(() => undefined);
+            return;
+          }
+          this.reconnectAttempt = 0;
+          this.attachRoom(
+            reconnectedRoom,
+            this.activeEndpointLabel || this.snapshot.serverEndpointLabel,
+            this.snapshot.phase,
+            this.snapshot.roomCode,
+            false
+          );
+          this.updateSnapshot({
+            connectionState: 'CONNECTED',
+            errorMessage: null,
+            noticeMessage: 'Conexión restablecida con la sala.',
+          });
+        })
+        .catch(() => {
+          if (generation !== this.connectionGeneration || this.isIntentionalLeave) {
+            return;
+          }
+          this.scheduleTokenReconnect(generation);
+        });
+    }, delayMs);
+  }
+
   private attachRoom(
     room: SessionRoomTransportLike,
     endpointLabel: string,
@@ -3620,25 +3752,50 @@ export class OnlineRoomService {
     initialRoomCode?: string,
     isLocalOffline = false
   ): void {
+    const generation = ++this.connectionGeneration;
+    this.clearPendingReconnectTimer();
+    this.reconnectAttempt = 0;
     this.room = room;
     this.isIntentionalLeave = false;
+
+    const roomWithReconnect = room as unknown as {
+      reconnectionToken?: string;
+      onDrop?: (cb: (code: number) => void) => void;
+      onReconnect?: (cb: () => void) => void;
+    };
+    if (!isLocalOffline && typeof roomWithReconnect.reconnectionToken === 'string' && roomWithReconnect.reconnectionToken) {
+      this.lastReconnectionToken = roomWithReconnect.reconnectionToken;
+    }
 
     const syncFromRoomState = () => {
       if (this.room !== room) return;
       const rawState = room.state as RawColyseusArenaState | undefined;
+      const stationLayoutActive = Boolean(rawState?.stationLayoutActive);
       const players = extractPlayersList(rawState);
       const polygons = extractPolygonsList(rawState);
       const meteorites = extractMeteoritesList(rawState);
       const enemies = extractEnemiesList(rawState);
-      const groundEnemies = extractGroundEnemiesList(rawState);
       const projectiles = extractProjectilesList(rawState);
       const tacticalDeployables = extractTacticalDeployablesList(rawState);
       const playerMecaLoadoutsBySession = extractPlayerMecaLoadoutsMap(rawState);
       const mecaSubsystems = extractMecaSubsystemsList(rawState);
-      const stationSystems = extractStationSystemsSnapshot(rawState);
-      const invasion = extractInvasionSnapshot(rawState);
-      const missionsProgression = extractMissionProgressionSnapshot(rawState);
-      const campaign = extractCampaignSnapshot(rawState);
+      // En Supervivencia Online (stationLayoutActive === false), evitar extraer y asignar
+      // en cada parche 20Hz los árboles masivos de estación/invasión/campaña/enemigos terrestres.
+      const groundEnemies = stationLayoutActive
+        ? extractGroundEnemiesList(rawState)
+        : EMPTY_GROUND_ENEMIES;
+      const stationSystems = stationLayoutActive
+        ? extractStationSystemsSnapshot(rawState)
+        : this.snapshot.stationSystems;
+      const invasion = stationLayoutActive
+        ? extractInvasionSnapshot(rawState)
+        : this.snapshot.invasion;
+      const missionsProgression = stationLayoutActive
+        ? extractMissionProgressionSnapshot(rawState)
+        : this.snapshot.missionsProgression;
+      const campaign = stationLayoutActive
+        ? extractCampaignSnapshot(rawState)
+        : this.snapshot.campaign;
       const extractedSurvival = extractSurvivalState(rawState, room.sessionId);
       const hostSessionId = rawState?.hostSessionId || '';
       const phase: OnlineRoomPhase =
@@ -3682,7 +3839,7 @@ export class OnlineRoomService {
           rawState.safeZoneRadius > 0
             ? rawState.safeZoneRadius
             : SAFE_ZONE_CONFIG.radiusPx,
-        stationLayoutActive: Boolean(rawState?.stationLayoutActive),
+        stationLayoutActive,
         stationSystems,
         invasion,
         missionsProgression,
@@ -3815,6 +3972,32 @@ export class OnlineRoomService {
       }
     );
 
+    roomWithReconnect.onDrop?.((_code) => {
+      if (this.room !== room || this.isIntentionalLeave || isLocalOffline) return;
+      this.updateSnapshot({
+        connectionState: 'RECONNECTING',
+        errorMessage: null,
+        noticeMessage: 'Conexión móvil inestable. Reconectando automáticamente...',
+      });
+    });
+
+    roomWithReconnect.onReconnect?.(() => {
+      if (this.room !== room || this.isIntentionalLeave || isLocalOffline) return;
+      if (
+        typeof roomWithReconnect.reconnectionToken === 'string' &&
+        roomWithReconnect.reconnectionToken
+      ) {
+        this.lastReconnectionToken = roomWithReconnect.reconnectionToken;
+      }
+      this.reconnectAttempt = 0;
+      this.updateSnapshot({
+        connectionState: 'CONNECTED',
+        errorMessage: null,
+        noticeMessage: 'Conexión restablecida con la sala.',
+      });
+      syncFromRoomState();
+    });
+
     room.onError((_code, message) => {
       if (this.room !== room) return;
       this.updateSnapshot({
@@ -3824,9 +4007,17 @@ export class OnlineRoomService {
 
     room.onLeave((code) => {
       if (this.room !== room) return;
+      if (
+        pendingCoalescedRafId !== null &&
+        typeof browserGlobal.cancelAnimationFrame === 'function'
+      ) {
+        browserGlobal.cancelAnimationFrame(pendingCoalescedRafId);
+        pendingCoalescedRafId = null;
+      }
       this.room = null;
 
       if (this.isIntentionalLeave || code === CloseCode.CONSENTED) {
+        this.lastReconnectionToken = null;
         this.updateSnapshot({
           ...createInitialSnapshot(),
           connectionState: 'IDLE',
@@ -3834,6 +4025,19 @@ export class OnlineRoomService {
         return;
       }
 
+      const canAutoReconnect =
+        !isLocalOffline &&
+        code !== 1000 &&
+        this.snapshot.phase === 'IN_GAME' &&
+        Boolean(this.lastReconnectionToken) &&
+        Boolean(this.activeClient);
+
+      if (canAutoReconnect) {
+        this.scheduleTokenReconnect(generation);
+        return;
+      }
+
+      this.lastReconnectionToken = null;
       this.updateSnapshot({
         ...createInitialSnapshot(),
         connectionState: 'DISCONNECTED',

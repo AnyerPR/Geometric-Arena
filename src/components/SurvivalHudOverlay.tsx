@@ -16,7 +16,7 @@ interface SurvivalHudOverlayProps {
  * - Banner central no intrusivo de inicio/completado/escalado/jefe.
  * - Badges con barra de duración en tiempo real para los 7 Orbes Temporales (positivos y negativos).
  */
-export const SurvivalHudOverlay: React.FC<SurvivalHudOverlayProps> = ({
+export const SurvivalHudOverlay: React.FC<SurvivalHudOverlayProps> = React.memo(({
   survival,
   isOnline = false,
   compact = false,
@@ -29,7 +29,7 @@ export const SurvivalHudOverlay: React.FC<SurvivalHudOverlayProps> = ({
     <div className="pointer-events-none fixed inset-x-0 top-0 z-30 flex flex-col items-center">
       {/* Barra superior compacta de Oleada */}
       <div
-        className={`mt-2 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-slate-700/70 bg-slate-950/82 shadow-lg backdrop-blur-md ${
+        className={`mt-2 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-slate-700/70 bg-slate-950/92 shadow-lg ${
           compact ? 'px-2.5 py-1 text-[11px]' : 'px-4 py-1.5 text-xs'
         }`}
       >
@@ -123,10 +123,10 @@ export const SurvivalHudOverlay: React.FC<SurvivalHudOverlayProps> = ({
             return (
               <div
                 key={orb.kind}
-                className={`relative overflow-hidden rounded-lg border px-2.5 py-1 backdrop-blur-md ${
+                className={`relative overflow-hidden rounded-lg border px-2.5 py-1 ${
                   isPositive
-                    ? 'border-emerald-400/50 bg-slate-950/85 text-emerald-100'
-                    : 'border-rose-400/55 bg-rose-950/80 text-rose-100'
+                    ? 'border-emerald-400/50 bg-slate-950/92 text-emerald-100'
+                    : 'border-rose-400/55 bg-rose-950/90 text-rose-100'
                 }`}
               >
                 <div className="flex items-center gap-1.5 text-[11px] font-bold">
@@ -158,14 +158,14 @@ export const SurvivalHudOverlay: React.FC<SurvivalHudOverlayProps> = ({
       {/* Notificación central no intrusiva de Oleada / Escalado / Jefe */}
       {survival.bannerTitle && (
         <div
-          className={`mt-4 rounded-xl border px-5 py-2 text-center shadow-2xl backdrop-blur-md ${
+          className={`mt-4 rounded-xl border px-5 py-2 text-center shadow-2xl ${
             survival.bannerTone === 'BOSS'
-              ? 'border-rose-400/70 bg-rose-950/85 text-rose-100'
+              ? 'border-rose-400/70 bg-rose-950/92 text-rose-100'
               : survival.bannerTone === 'SUCCESS'
-                ? 'border-emerald-400/65 bg-emerald-950/85 text-emerald-100'
+                ? 'border-emerald-400/65 bg-emerald-950/92 text-emerald-100'
                 : survival.bannerTone === 'WARNING'
-                  ? 'border-amber-400/70 bg-amber-950/85 text-amber-100'
-                  : 'border-cyan-400/60 bg-slate-950/85 text-cyan-100'
+                  ? 'border-amber-400/70 bg-amber-950/92 text-amber-100'
+                  : 'border-cyan-400/60 bg-slate-950/92 text-cyan-100'
           }`}
         >
           <div className="text-sm font-black tracking-[0.14em] uppercase sm:text-base">
@@ -180,4 +180,4 @@ export const SurvivalHudOverlay: React.FC<SurvivalHudOverlayProps> = ({
       )}
     </div>
   );
-};
+});

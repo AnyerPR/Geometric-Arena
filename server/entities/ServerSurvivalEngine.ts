@@ -48,6 +48,7 @@ export interface ServerSurvivalHooks {
   ) => void;
   readonly grantXp: (player: PlayerSchema, xp: number) => void;
   readonly emitCombatEvent: (event: OnlineCombatEventPayload) => void;
+  readonly onFullTeamWipeReset?: (state: ArenaRoomState) => void;
 }
 
 interface ServerDropRuntime {
@@ -73,6 +74,8 @@ interface PlayerSurvivalStatsRuntime {
   noDamageWaves: number;
   tookDamageThisWave: boolean;
 }
+
+const DEFAULT_TEAM_WIPE_RESET_DELAY_MS = 1800;
 
 export class ServerSurvivalEngine {
   private readonly hooks: ServerSurvivalHooks;
@@ -100,6 +103,11 @@ export class ServerSurvivalEngine {
   private bannerTone: 'INFO' | 'SUCCESS' | 'WARNING' | 'BOSS' = 'INFO';
   private bannerExpiresAtMs = 0;
 
+  private teamWipePending = false;
+  private teamWipeResetAtMs = 0;
+  private teamWipeDelayMs = DEFAULT_TEAM_WIPE_RESET_DELAY_MS;
+  private wipeResetCount = 0;
+
   private dropSeq = 0;
   private readonly dropsRuntime = new Map<string, ServerDropRuntime>();
   private readonly activeOrbsBySession = new Map<
@@ -112,6 +120,8 @@ export class ServerSurvivalEngine {
     { skinId: string; trailId: string }
   >();
   private lastJsonSyncAtMs = -1000;
+  private lastSerializedOrbsJson = '';
+  private lastSerializedCosmeticsJson = '';
 
   constructor(hooks: ServerSurvivalHooks) {
     this.hooks = hooks;
@@ -119,6 +129,18 @@ export class ServerSurvivalEngine {
 
   public isActive(state: ArenaRoomState): boolean {
     return !state.stationLayoutActive;
+  }
+
+  public isTeamWipeResetPending(): boolean {
+    return this.teamWipePending;
+  }
+
+  public getWipeResetCount(): number {
+    return this.wipeResetCount;
+  }
+
+  public setTeamWipeDelayMs(delayMs: number): void {
+    this.teamWipeDelayMs = Math.max(0, Math.min(10_000, Math.round(delayMs)));
   }
 
   public ensureInitialized(state: ArenaRoomState): void {
@@ -136,12 +158,71 @@ export class ServerSurvivalEngine {
     this.enemiesSpawnedInWave = 0;
     this.bossSpawnedInWave = false;
     this.bossAliveInWave = false;
+    this.teamWipePending = false;
+    this.teamWipeResetAtMs = 0;
     this.setBanner(
       'OLEADA 1 INMINENTE',
-      'Derrota enemigos y recoge sus drops físicos y orbes',
+      'Todos los pilotos inician en Nivel 1 · Sobrevive a las oleadas',
       'INFO',
       3000
     );
+    this.syncSchemaState(state, true);
+  }
+
+  /**
+   * Reinicia por completo el estado de oleadas, drops, orbes y métricas de Supervivencia
+   * de vuelta a la Oleada 1 cuando todos los jugadores de la sala mueren.
+   */
+  public resetMatchToWaveOne(state: ArenaRoomState): void {
+    if (!this.isActive(state)) return;
+
+    this.initialized = true;
+    this.teamWipePending = false;
+    this.teamWipeResetAtMs = 0;
+    this.wipeResetCount += 1;
+    this.matchId = `surv-on-${state.roomCode || 'room'}-${Date.now()}-w${this.wipeResetCount}`;
+    this.waveNumber = 1;
+    this.composition = buildSurvivalWaveComposition(
+      1,
+      Math.max(1, state.players.size)
+    );
+    this.phase = 'PREPARE';
+    this.phaseTransitionEndAtMs = this.elapsedMs + SURVIVAL_WAVE_INITIAL_DELAY_MS;
+    this.enemiesSpawnedInWave = 0;
+    this.bossSpawnedInWave = false;
+    this.bossAliveInWave = false;
+    this.lastSpawnAtMs = this.elapsedMs;
+    this.wavesCompleted = 0;
+    this.totalEnemiesDefeated = 0;
+    this.totalBossesDefeated = 0;
+    this.totalDropsCollected = 0;
+    this.totalOrbsCollected = 0;
+
+    this.dropsRuntime.clear();
+    state.survivalDrops.clear();
+
+    this.activeOrbsBySession.forEach((_list, sid) => {
+      this.activeOrbsBySession.set(sid, []);
+    });
+    this.statsBySession.forEach((_st, sid) => {
+      this.statsBySession.set(sid, {
+        enemiesDefeated: 0,
+        bossesDefeated: 0,
+        dropsCollected: 0,
+        orbsCollected: 0,
+        wavesCompleted: 0,
+        noDamageWaves: 0,
+        tookDamageThisWave: false,
+      });
+    });
+
+    this.setBanner(
+      'REINICIO · OLEADA 1',
+      'Todos los pilotos comienzan de nuevo en Nivel 1 · Oleada 1',
+      'INFO',
+      3400
+    );
+    this.lastSerializedOrbsJson = '';
     this.syncSchemaState(state, true);
   }
 
@@ -336,14 +417,77 @@ export class ServerSurvivalEngine {
       }
     });
 
-    // 2. Ciclo de oleadas (solo durante IN_GAME)
+    // 2. Ciclo de oleadas + detección de eliminación total del equipo (solo durante IN_GAME)
     if (state.phase === 'IN_GAME') {
-      this.stepWaveLifecycle(state);
-      this.stepAuthoritativeDrops(state);
+      const wipeHandled = this.stepFullTeamWipeCheck(state);
+      if (!wipeHandled) {
+        this.stepWaveLifecycle(state);
+        this.stepAuthoritativeDrops(state);
+      }
     }
 
     // 3. Sincronizar estado hacia Colyseus
     this.syncSchemaState(state, false);
+  }
+
+  /**
+   * Detecta cuando TODOS los jugadores presentes en la sala han muerto.
+   * Si queda al menos un jugador vivo en la sala, NO se reinicia la oleada.
+   * Cuando todos mueren, inicia una breve cuenta atrás visual y reinicia la sala
+   * completa desde la Oleada 1 con todos los jugadores en Nivel 1.
+   */
+  private stepFullTeamWipeCheck(state: ArenaRoomState): boolean {
+    let totalPlayers = 0;
+    let connectedPlayers = 0;
+    let aliveConnectedPlayers = 0;
+    let aliveAnyPlayers = 0;
+
+    state.players.forEach((player) => {
+      totalPlayers += 1;
+      if (!player.isDefeated) {
+        aliveAnyPlayers += 1;
+      }
+      if (player.connected) {
+        connectedPlayers += 1;
+        if (!player.isDefeated) {
+          aliveConnectedPlayers += 1;
+        }
+      }
+    });
+
+    if (totalPlayers === 0) {
+      this.teamWipePending = false;
+      return false;
+    }
+
+    const allPlayersDead =
+      connectedPlayers > 0 ? aliveConnectedPlayers === 0 : aliveAnyPlayers === 0;
+
+    if (!this.teamWipePending) {
+      if (!allPlayersDead) {
+        return false;
+      }
+      this.teamWipePending = true;
+      this.teamWipeResetAtMs = this.elapsedMs + this.teamWipeDelayMs;
+      this.setBanner(
+        'TODOS LOS PILOTOS CAÍDOS',
+        'Reiniciando desde Oleada 1 · Nivel 1...',
+        'WARNING',
+        this.teamWipeDelayMs + 450
+      );
+      this.syncSchemaState(state, true);
+      if (this.teamWipeDelayMs > 0) {
+        return true;
+      }
+    }
+
+    if (this.elapsedMs >= this.teamWipeResetAtMs) {
+      this.hooks.onFullTeamWipeReset?.(state);
+      this.resetMatchToWaveOne(state);
+      return true;
+    }
+
+    return true;
   }
 
   private stepWaveLifecycle(state: ArenaRoomState): void {
@@ -670,10 +814,15 @@ export class ServerSurvivalEngine {
     sw.enemiesRemaining =
       this.phase === 'COMBAT' ? state.enemies.size + unspawned : 0;
     sw.totalEnemies = this.composition.totalEnemies;
-    sw.transitionRemainingMs =
+    const rawRemainingMs =
       this.phase === 'PREPARE' || this.phase === 'TRANSITION'
         ? Math.max(0, Math.min(65535, Math.round(this.phaseTransitionEndAtMs - this.elapsedMs)))
         : 0;
+    const quantizedRemainingMs =
+      rawRemainingMs <= 0 ? 0 : Math.ceil(rawRemainingMs / 100) * 100;
+    if (sw.transitionRemainingMs !== quantizedRemainingMs) {
+      sw.transitionRemainingMs = quantizedRemainingMs;
+    }
     sw.bossActive = this.bossAliveInWave;
     sw.wavesCompleted = this.wavesCompleted;
     sw.enemiesDefeated = this.totalEnemiesDefeated;
@@ -689,11 +838,19 @@ export class ServerSurvivalEngine {
     });
 
     const showBanner = this.elapsedMs < this.bannerExpiresAtMs;
-    sw.bannerTitle = showBanner ? this.bannerTitle : '';
-    sw.bannerSubtitle = showBanner ? this.bannerSubtitle : '';
-    sw.bannerTone = this.bannerTone;
+    const nextBannerTitle = showBanner ? this.bannerTitle : '';
+    const nextBannerSubtitle = showBanner ? this.bannerSubtitle : '';
+    if (sw.bannerTitle !== nextBannerTitle) {
+      sw.bannerTitle = nextBannerTitle;
+    }
+    if (sw.bannerSubtitle !== nextBannerSubtitle) {
+      sw.bannerSubtitle = nextBannerSubtitle;
+    }
+    if (sw.bannerTone !== this.bannerTone) {
+      sw.bannerTone = this.bannerTone;
+    }
 
-    if (forceJson || this.elapsedMs - this.lastJsonSyncAtMs >= 150) {
+    if (forceJson || this.elapsedMs - this.lastJsonSyncAtMs >= 250) {
       this.lastJsonSyncAtMs = this.elapsedMs;
       const orbsMap: Record<
         string,
@@ -710,18 +867,26 @@ export class ServerSurvivalEngine {
           orbsMap[sid] = mods.activeOrbs.map((o) => ({
             kind: o.kind,
             polarity: o.polarity,
-            remainingMs: o.remainingMs,
+            remainingMs: Math.ceil(o.remainingMs / 250) * 250,
             durationMs: o.durationMs,
           }));
         }
       });
-      sw.playerOrbsJson = JSON.stringify(orbsMap);
+      const nextOrbsJson = JSON.stringify(orbsMap);
+      if (forceJson || nextOrbsJson !== this.lastSerializedOrbsJson) {
+        this.lastSerializedOrbsJson = nextOrbsJson;
+        sw.playerOrbsJson = nextOrbsJson;
+      }
 
       const cosMap: Record<string, { skinId: string; trailId: string }> = {};
       this.cosmeticsBySession.forEach((v, sid) => {
         cosMap[sid] = v;
       });
-      sw.playerCosmeticsJson = JSON.stringify(cosMap);
+      const nextCosmeticsJson = JSON.stringify(cosMap);
+      if (forceJson || nextCosmeticsJson !== this.lastSerializedCosmeticsJson) {
+        this.lastSerializedCosmeticsJson = nextCosmeticsJson;
+        sw.playerCosmeticsJson = nextCosmeticsJson;
+      }
     }
   }
 }

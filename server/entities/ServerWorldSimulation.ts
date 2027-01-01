@@ -114,6 +114,13 @@ interface EnemyAIStateRuntime {
   telegraphStartedAtMs: number | null;
   phaseSeed: number;
   radius: number;
+  flankAngleOffset?: number;
+  lastDamagedAtMs?: number;
+  lastAttackerSessionId?: string | null;
+  evadeUntilMs?: number;
+  evadeDirX?: number;
+  evadeDirY?: number;
+  nextEvadeAllowedAtMs?: number;
   noAutoRespawn?: boolean;
   disableDefaultAI?: boolean;
   dropshipId?: string;
@@ -466,6 +473,14 @@ export class ServerWorldSimulation {
       telegraphStartedAtMs: null,
       phaseSeed: this.enemySeqCounter * 1.73,
       radius: spec.radius,
+      flankAngleOffset:
+        ((this.enemySeqCounter % 5) - 2) * 0.24,
+      lastDamagedAtMs: -10_000,
+      lastAttackerSessionId: null,
+      evadeUntilMs: 0,
+      evadeDirX: 0,
+      evadeDirY: 0,
+      nextEvadeAllowedAtMs: 0,
     });
 
     return enemy;
@@ -571,6 +586,14 @@ export class ServerWorldSimulation {
       telegraphStartedAtMs: null,
       phaseSeed: this.enemySeqCounter * 1.73,
       radius,
+      flankAngleOffset:
+        ((this.enemySeqCounter % 5) - 2) * 0.24,
+      lastDamagedAtMs: -10_000,
+      lastAttackerSessionId: null,
+      evadeUntilMs: 0,
+      evadeDirX: 0,
+      evadeDirY: 0,
+      nextEvadeAllowedAtMs: 0,
       noAutoRespawn: true,
       disableDefaultAI: options.disableDefaultAI === true,
       dropshipId: options.dropshipId,
@@ -1117,6 +1140,26 @@ export class ServerWorldSimulation {
     // Construir lista de bloques espaciales una sola vez por tick (eficiencia O(P) en lugar de O(E*P))
     const solidPolygons = this.buildSolidPolygonObstacles(state);
 
+    // Recopilar proyectiles aliados activos una sola vez por tick para evasión táctica
+    const playerProjectiles: Array<{
+      readonly x: number;
+      readonly y: number;
+      readonly vx: number;
+      readonly vy: number;
+      readonly radius: number;
+    }> = [];
+    state.projectiles.forEach((proj) => {
+      if (proj.faction === 'PLAYER') {
+        playerProjectiles.push({
+          x: proj.x,
+          y: proj.y,
+          vx: proj.vx,
+          vy: proj.vy,
+          radius: proj.radius,
+        });
+      }
+    });
+
     for (const { id, enemy, ai } of enemyEntries) {
       if (ai.disableDefaultAI) {
         continue;
@@ -1186,9 +1229,10 @@ export class ServerWorldSimulation {
       const spec =
         ENEMY_ARCHETYPES[ai.archetypeId] ?? ENEMY_ARCHETYPES.SENTINEL_SCOUT;
 
-      // 1. Selección autoritativa de objetivo fuera de Zona Segura / casco de estación
+      // 1. Selección autoritativa de objetivo fuera de Zona Segura / casco de estación / protección inicial
       const target = this.selectTargetPlayer(
         state,
+        progression,
         enemy,
         ai,
         spec,
@@ -1216,7 +1260,18 @@ export class ServerWorldSimulation {
       }
       enemy.aiState = ai.aiState;
 
-      // 3. Vector de dirección deseado según estado y arquetipo
+      const hasLineOfSight =
+        target !== null && ai.aiState === 'COMBAT'
+          ? this.hasClearLineOfSightToTarget(
+              enemy.x,
+              enemy.y,
+              target.x,
+              target.y,
+              solidPolygons
+            )
+          : true;
+
+      // 3. Vector de dirección deseado según estado y arquetipo (con flanqueo y reposicionamiento por LOS)
       let desiredVx = 0;
       let desiredVy = 0;
 
@@ -1247,13 +1302,44 @@ export class ServerWorldSimulation {
           ai,
           spec,
           target,
-          distToTarget
+          distToTarget,
+          hasLineOfSight
         );
         desiredVx = combatMove.vx;
         desiredVy = combatMove.vy;
       }
 
-      // 4. Separación suave entre enemigos para evitar apilamiento
+      // 3b. Evasión táctica breve ante proyectiles entrantes o fuego recibido
+      if (ai.aiState !== 'PATROL' && ai.telegraphStartedAtMs === null) {
+        const evade = this.evaluateReactiveEvasion(
+          enemy,
+          ai,
+          spec,
+          target,
+          playerProjectiles
+        );
+        if (evade.active) {
+          // Priorizar el desplazamiento lateral evasivo sin que el strafe previo lo cancele
+          desiredVx = desiredVx * 0.35 + evade.vx;
+          desiredVy = desiredVy * 0.35 + evade.vy;
+        }
+      }
+
+      // 3c. Navegación proactiva alrededor de obstáculos / bloques espaciales
+      if (solidPolygons.length > 0) {
+        const avoid = this.computeObstacleAvoidanceSteering(
+          enemy.x,
+          enemy.y,
+          desiredVx,
+          desiredVy,
+          spec.radius,
+          solidPolygons
+        );
+        desiredVx += avoid.vx;
+        desiredVy += avoid.vy;
+      }
+
+      // 4. Separación táctica reforzada entre enemigos para rodear en abanico sin apilarse
       let sepX = 0;
       let sepY = 0;
       for (const other of enemyEntries) {
@@ -1261,11 +1347,11 @@ export class ServerWorldSimulation {
         const dx = enemy.x - other.enemy.x;
         const dy = enemy.y - other.enemy.y;
         const dist = Math.hypot(dx, dy);
-        const minSep = ai.radius + other.ai.radius + 26;
+        const minSep = ai.radius + other.ai.radius + 38;
         if (dist > 0.001 && dist < minSep) {
           const push = (minSep - dist) / minSep;
-          sepX += (dx / dist) * push * 135;
-          sepY += (dy / dist) * push * 135;
+          sepX += (dx / dist) * push * 180;
+          sepY += (dy / dist) * push * 180;
         }
       }
       desiredVx += sepX;
@@ -1436,13 +1522,19 @@ export class ServerWorldSimulation {
       if (target && ai.aiState !== 'PATROL') {
         const updatedDist = distanceBetween(enemy.x, enemy.y, target.x, target.y);
         const projSpeed = Math.max(200, spec.weapon.projectileSpec.speed);
-        const leadWeight =
+        const baseLeadWeight =
           spec.behaviorProfile === 'SNIPER_KITE'
-            ? 0.45
+            ? 0.56
             : spec.behaviorProfile === 'AGGRESSIVE_FLANKER'
-              ? 0.32
-              : 0.35;
-        const leadTimeSec = clamp((updatedDist / projSpeed) * leadWeight, 0, 0.42);
+              ? 0.44
+              : spec.behaviorProfile === 'HEAVY_ADVANCE'
+                ? 0.38
+                : 0.46;
+        const waveTierBonus = !state.stationLayoutActive
+          ? Math.min(0.1, Math.max(0, (state.survivalWave?.waveNumber ?? 1) - 1) * 0.015)
+          : 0;
+        const leadWeight = Math.min(0.64, baseLeadWeight + waveTierBonus);
+        const leadTimeSec = clamp((updatedDist / projSpeed) * leadWeight, 0, 0.54);
         const predictedX = target.x + target.vx * leadTimeSec;
         const predictedY = target.y + target.vy * leadTimeSec;
         targetAimAngle = Math.atan2(predictedY - enemy.y, predictedX - enemy.x);
@@ -1462,8 +1554,8 @@ export class ServerWorldSimulation {
             ) * 1000
           ) / 1000;
 
-        // 7. Ciclo autoritativo de disparo / ráfaga / telegrafía
-        if (ai.aiState === 'COMBAT') {
+        // 7. Ciclo autoritativo de disparo / ráfaga / telegrafía (solo si hay línea de tiro limpia)
+        if (ai.aiState === 'COMBAT' && hasLineOfSight) {
           this.stepEnemyWeapon(
             state,
             progression,
@@ -1474,6 +1566,8 @@ export class ServerWorldSimulation {
             updatedDist,
             targetAimAngle
           );
+        } else if (ai.aiState === 'COMBAT' && !hasLineOfSight) {
+          this.clearEnemyTelegraphAndBurst(enemy, ai);
         }
       } else {
         if (speedNow > 12) {
@@ -2347,6 +2441,24 @@ export class ServerWorldSimulation {
     });
   }
 
+  /**
+   * Limpia todas las entidades de combate activas (enemigos, proyectiles, desplegables y ventanas láser)
+   * durante un reinicio completo de Supervivencia Online (Oleada 1 · Nivel 1) sin destruir el mundo base.
+   */
+  public clearSurvivalCombatEntities(
+    state: ArenaRoomState,
+    progression: ServerPlayerProgression
+  ): void {
+    state.enemies.clear();
+    this.enemyAI.clear();
+    this.enemySlowMultiplierById.clear();
+    this.shipLaserDeflectWindowBySession.clear();
+    this.shipLauncherFireCooldownBySession.clear();
+    this.deployableRuntimeById.clear();
+    state.tacticalDeployables.clear();
+    progression.clearAllCombatProjectiles(state);
+  }
+
   public clear(): void {
     this.polygonMotion.clear();
     this.enemyAI.clear();
@@ -3154,48 +3266,243 @@ export class ServerWorldSimulation {
 
   private selectTargetPlayer(
     state: ArenaRoomState,
+    progression: ServerPlayerProgression,
     enemy: EnemySchema,
     ai: EnemyAIStateRuntime,
     spec: EnemyArchetypeConfigSpec,
     activePlayers: readonly PlayerSchema[]
   ): PlayerSchema | null {
+    const isSurvivalArena = !state.stationLayoutActive;
     let bestTarget: PlayerSchema | null = null;
-    let bestDist = Number.POSITIVE_INFINITY;
+    let bestScore = Number.POSITIVE_INFINITY;
     let currentTarget: PlayerSchema | null = null;
-    let currentTargetDist = Number.POSITIVE_INFINITY;
+    let currentTargetScore = Number.POSITIVE_INFINITY;
+
+    const recentAttackerActive =
+      Boolean(ai.lastAttackerSessionId) &&
+      this.elapsedMs - (ai.lastDamagedAtMs ?? -10_000) <= 3500;
 
     for (const player of activePlayers) {
-      // Los jugadores protegidos dentro del casco de la estación o Zona Segura nunca son objetivos exteriores
-      if (isPlayerProtectedFromExteriorThreat(state, player)) {
+      // Los jugadores protegidos dentro de Zona Segura, casco estación o protección inicial no son objetivos
+      if (
+        isPlayerProtectedFromExteriorThreat(state, player) ||
+        progression.isPlayerInitiallyProtected(player.sessionId, state)
+      ) {
         continue;
       }
 
       const dist = distanceBetween(enemy.x, enemy.y, player.x, player.y);
       const isCurrent =
         ai.targetSessionId === player.sessionId && ai.aiState !== 'PATROL';
-      const maxRange = isCurrent ? spec.loseAggroRadiusPx : spec.detectionRadiusPx;
+      // En Supervivencia Online, los enemigos de oleada rastrean a los jugadores en toda la arena
+      const baseMaxRange = isCurrent
+        ? spec.loseAggroRadiusPx
+        : spec.detectionRadiusPx;
+      const maxRange = isSurvivalArena
+        ? Math.max(baseMaxRange, 4200)
+        : baseMaxRange;
       if (dist > maxRange) {
         continue;
       }
 
+      // Puntuación táctica (menor = mayor prioridad): distancia + foco al atacante reciente + ligera prioridad a heridos
+      const hpRatio =
+        player.shipMaxHp > 0
+          ? clamp(player.shipCurrentHp / player.shipMaxHp, 0, 1)
+          : 1;
+      const woundedBonus = (1 - hpRatio) * 140;
+      const attackerBonus =
+        recentAttackerActive && ai.lastAttackerSessionId === player.sessionId
+          ? 185
+          : 0;
+      const score = dist - woundedBonus - attackerBonus;
+
       if (isCurrent) {
         currentTarget = player;
-        currentTargetDist = dist;
+        currentTargetScore = score;
       }
-      if (dist < bestDist) {
-        bestDist = dist;
+      if (score < bestScore) {
+        bestScore = score;
         bestTarget = player;
       }
     }
 
-    // Histéresis de objetivo: mantiene el foco actual salvo que otro aliado esté significativamente más cerca
+    // Histéresis moderada para evitar oscilaciones continuas entre objetivos
     if (currentTarget && bestTarget && currentTarget !== bestTarget) {
-      if (bestDist + 140 >= currentTargetDist) {
+      if (bestScore + 110 >= currentTargetScore) {
         return currentTarget;
       }
     }
 
     return bestTarget ?? currentTarget;
+  }
+
+  private hasClearLineOfSightToTarget(
+    originX: number,
+    originY: number,
+    targetX: number,
+    targetY: number,
+    solidPolygons: readonly SolidCircleObstacle[]
+  ): boolean {
+    if (solidPolygons.length === 0) return true;
+    for (let i = 0; i < solidPolygons.length; i += 1) {
+      const block = solidPolygons[i];
+      const dSq = pointToSegmentDistanceSq(
+        block.x,
+        block.y,
+        originX,
+        originY,
+        targetX,
+        targetY
+      );
+      const blockR = Math.max(10, block.radius - 4);
+      if (dSq < blockR * blockR) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private computeObstacleAvoidanceSteering(
+    x: number,
+    y: number,
+    desiredVx: number,
+    desiredVy: number,
+    enemyRadius: number,
+    solidPolygons: readonly SolidCircleObstacle[]
+  ): { vx: number; vy: number } {
+    const speed = Math.hypot(desiredVx, desiredVy);
+    if (speed < 8) {
+      return { vx: 0, vy: 0 };
+    }
+    const dirX = desiredVx / speed;
+    const dirY = desiredVy / speed;
+    const lookAhead = 148 + enemyRadius;
+    const aheadX = x + dirX * lookAhead;
+    const aheadY = y + dirY * lookAhead;
+
+    let steerX = 0;
+    let steerY = 0;
+    for (let i = 0; i < solidPolygons.length; i += 1) {
+      const block = solidPolygons[i];
+      const toBlockX = block.x - x;
+      const toBlockY = block.y - y;
+      const forwardDot = toBlockX * dirX + toBlockY * dirY;
+      if (forwardDot <= 0 || forwardDot > lookAhead + block.radius) {
+        continue;
+      }
+      const dSq = pointToSegmentDistanceSq(
+        block.x,
+        block.y,
+        x,
+        y,
+        aheadX,
+        aheadY
+      );
+      const clearance = enemyRadius + block.radius + 26;
+      if (dSq >= clearance * clearance) {
+        continue;
+      }
+
+      // Desviar suavemente hacia el lado más despejado (tangente perpendicular)
+      const cross = dirX * toBlockY - dirY * toBlockX;
+      const sideSign = cross >= 0 ? -1 : 1;
+      const perpX = -dirY * sideSign;
+      const perpY = dirX * sideSign;
+      const urgency =
+        1 - Math.sqrt(Math.max(0, dSq)) / Math.max(1, clearance);
+      const push = urgency * Math.max(165, speed * 1.15);
+      steerX += perpX * push;
+      steerY += perpY * push;
+    }
+
+    return { vx: steerX, vy: steerY };
+  }
+
+  private evaluateReactiveEvasion(
+    enemy: EnemySchema,
+    ai: EnemyAIStateRuntime,
+    spec: EnemyArchetypeConfigSpec,
+    target: PlayerSchema | null,
+    playerProjectiles: ReadonlyArray<{
+      readonly x: number;
+      readonly y: number;
+      readonly vx: number;
+      readonly vy: number;
+      readonly radius: number;
+    }>
+  ): { vx: number; vy: number; active: boolean } {
+    // Los colosos pesados priorizan avanzar con blindaje en lugar de esquivar bruscamente
+    if (spec.behaviorProfile === 'HEAVY_ADVANCE') {
+      return { vx: 0, vy: 0, active: false };
+    }
+
+    if ((ai.evadeUntilMs ?? 0) > this.elapsedMs) {
+      const evadeSpeed = spec.moveSpeed * 0.96;
+      return {
+        vx: (ai.evadeDirX ?? 0) * evadeSpeed,
+        vy: (ai.evadeDirY ?? 0) * evadeSpeed,
+        active: true,
+      };
+    }
+
+    if (this.elapsedMs < (ai.nextEvadeAllowedAtMs ?? 0)) {
+      return { vx: 0, vy: 0, active: false };
+    }
+
+    // 1. Detectar proyectil jugador cercano que viene en trayectoria directa de impacto
+    const detectDistSq = 250 * 250;
+    for (let i = 0; i < playerProjectiles.length; i += 1) {
+      const p = playerProjectiles[i];
+      const toEnemyX = enemy.x - p.x;
+      const toEnemyY = enemy.y - p.y;
+      const distSq = toEnemyX * toEnemyX + toEnemyY * toEnemyY;
+      if (distSq > detectDistSq || distSq < 16) continue;
+
+      const pSpeed = Math.hypot(p.vx, p.vy);
+      if (pSpeed < 120) continue;
+      const pdx = p.vx / pSpeed;
+      const pdy = p.vy / pSpeed;
+      const closing = toEnemyX * pdx + toEnemyY * pdy;
+      if (closing <= 0) continue;
+
+      // Distancia lateral del proyectil al centro del enemigo
+      const perpDist = Math.abs(toEnemyX * -pdy + toEnemyY * pdx);
+      if (perpDist <= spec.radius + p.radius + 26) {
+        const cross = pdx * toEnemyY - pdy * toEnemyX;
+        const side = cross >= 0 ? 1 : -1;
+        const evadeDirX = -pdy * side;
+        const evadeDirY = pdx * side;
+        ai.evadeDirX = evadeDirX;
+        ai.evadeDirY = evadeDirY;
+        ai.evadeUntilMs =
+          this.elapsedMs +
+          (spec.behaviorProfile === 'AGGRESSIVE_FLANKER' ? 420 : 340);
+        ai.nextEvadeAllowedAtMs =
+          this.elapsedMs +
+          (spec.behaviorProfile === 'AGGRESSIVE_FLANKER' ? 2100 : 2900);
+        // Sincronizar strafeDirection con el vector real hacia el objetivo para no oponerse a la evasión
+        if (target) {
+          const tdx = target.x - enemy.x;
+          const tdy = target.y - enemy.y;
+          const tLen = Math.hypot(tdx, tdy);
+          if (tLen > 0.001) {
+            const basePerpX = -tdy / tLen;
+            const basePerpY = tdx / tLen;
+            const alignedDot = evadeDirX * basePerpX + evadeDirY * basePerpY;
+            ai.strafeDirection = alignedDot >= 0 ? 1 : -1;
+          }
+        }
+        const evadeSpeed = spec.moveSpeed * 0.96;
+        return {
+          vx: evadeDirX * evadeSpeed,
+          vy: evadeDirY * evadeSpeed,
+          active: true,
+        };
+      }
+    }
+
+    return { vx: 0, vy: 0, active: false };
   }
 
   private clearEnemyTelegraphAndBurst(
@@ -3283,14 +3590,24 @@ export class ServerWorldSimulation {
       return { vx: 0, vy: 0 };
     }
 
-    const toTargetX = (target.x - enemy.x) / distToTarget;
-    const toTargetY = (target.y - enemy.y) / distToTarget;
+    // Persecución con punto de intercepción ligero y ángulo de flanqueo para rodear al jugador
+    const interceptSec = clamp(distToTarget / Math.max(180, spec.moveSpeed * 2.4), 0, 0.45);
+    const goalX = target.x + target.vx * interceptSec;
+    const goalY = target.y + target.vy * interceptSec;
+    const rawDx = goalX - enemy.x;
+    const rawDy = goalY - enemy.y;
+    const rawDist = Math.hypot(rawDx, rawDy) || distToTarget;
+    const toTargetX = rawDx / rawDist;
+    const toTargetY = rawDy / rawDist;
+
+    const perpX = -toTargetY;
+    const perpY = toTargetX;
 
     if (spec.behaviorProfile === 'AGGRESSIVE_FLANKER') {
-      // Interceptor Veloz: zig-zag evasivo al acercarse
-      const perpX = -toTargetY;
-      const perpY = toTargetX;
-      const weave = Math.sin(this.elapsedMs * 0.0055 + ai.phaseSeed) * 0.42;
+      // Interceptor Veloz: zig-zag evasivo + apertura de flanqueo al acercarse
+      const weave =
+        Math.sin(this.elapsedMs * 0.0055 + ai.phaseSeed) * 0.45 +
+        (ai.flankAngleOffset ?? 0) * 0.55;
       const rawX = toTargetX + perpX * weave;
       const rawY = toTargetY + perpY * weave;
       const len = Math.hypot(rawX, rawY) || 1;
@@ -3300,9 +3617,16 @@ export class ServerWorldSimulation {
       };
     }
 
+    // Aproximación en abanico suave a distancia media para evitar filas indias
+    const flankScale =
+      distToTarget < 720 ? (ai.flankAngleOffset ?? 0) * 0.42 : 0;
+    const dirX = toTargetX + perpX * flankScale;
+    const dirY = toTargetY + perpY * flankScale;
+    const len = Math.hypot(dirX, dirY) || 1;
+
     return {
-      vx: toTargetX * spec.moveSpeed,
-      vy: toTargetY * spec.moveSpeed,
+      vx: (dirX / len) * spec.moveSpeed,
+      vy: (dirY / len) * spec.moveSpeed,
     };
   }
 
@@ -3311,7 +3635,8 @@ export class ServerWorldSimulation {
     ai: EnemyAIStateRuntime,
     spec: EnemyArchetypeConfigSpec,
     target: PlayerSchema,
-    distToTarget: number
+    distToTarget: number,
+    hasLineOfSight: boolean
   ): { vx: number; vy: number } {
     if (distToTarget <= 0.001) {
       return { vx: 0, vy: 0 };
@@ -3327,47 +3652,53 @@ export class ServerWorldSimulation {
       ai.strafeDirection = ai.strafeDirection === 1 ? -1 : 1;
       const switchInterval =
         spec.behaviorProfile === 'AGGRESSIVE_FLANKER'
-          ? 900 + Math.random() * 750
+          ? 850 + Math.random() * 700
           : spec.behaviorProfile === 'HEAVY_ADVANCE'
-            ? 2600 + Math.random() * 1600
+            ? 2400 + Math.random() * 1400
             : spec.behaviorProfile === 'SNIPER_KITE'
-              ? 1600 + Math.random() * 1200
-              : 1800 + Math.random() * 1600;
+              ? 1500 + Math.random() * 1100
+              : 1600 + Math.random() * 1300;
       ai.nextStrafeSwitchMs = this.elapsedMs + switchInterval;
     }
 
     const ideal = spec.weapon.idealCombatDistancePx;
     const minDist = spec.weapon.minCombatDistancePx;
     let radialFactor = 0;
-    let strafeFactor = 0.68;
+    let strafeFactor = 0.72;
 
     switch (spec.behaviorProfile) {
       case 'AGGRESSIVE_FLANKER':
-        if (distToTarget > ideal + 30) radialFactor = 0.95;
-        else if (distToTarget < minDist) radialFactor = -0.55;
-        else radialFactor = 0.12;
-        strafeFactor = 1.0;
+        if (distToTarget > ideal + 30) radialFactor = 0.92;
+        else if (distToTarget < minDist) radialFactor = -0.6;
+        else radialFactor = 0.1;
+        strafeFactor = 1.05;
         break;
       case 'HEAVY_ADVANCE':
-        if (distToTarget > ideal + 20) radialFactor = 0.92;
-        else if (distToTarget < minDist) radialFactor = -0.25;
-        else radialFactor = 0.25;
-        strafeFactor = 0.28;
+        if (distToTarget > ideal + 20) radialFactor = 0.9;
+        else if (distToTarget < minDist) radialFactor = -0.3;
+        else radialFactor = 0.22;
+        strafeFactor = 0.34;
         break;
       case 'SNIPER_KITE':
-        if (distToTarget < minDist) radialFactor = -1.15;
-        else if (distToTarget < ideal - 50) radialFactor = -0.55;
+        if (distToTarget < minDist) radialFactor = -1.18;
+        else if (distToTarget < ideal - 50) radialFactor = -0.6;
         else if (distToTarget > ideal + 95) radialFactor = 0.55;
         else radialFactor = 0;
-        strafeFactor = 0.52;
+        strafeFactor = 0.62;
         break;
       case 'STANDARD':
       default:
         if (distToTarget > ideal + 45) radialFactor = 0.65;
-        else if (distToTarget < minDist) radialFactor = -0.72;
+        else if (distToTarget < minDist) radialFactor = -0.75;
         else radialFactor = 0;
-        strafeFactor = 0.68;
+        strafeFactor = 0.76;
         break;
+    }
+
+    // Si un bloque obstaculiza la línea de tiro, desplazarse lateralmente más rápido para abrir ángulo
+    if (!hasLineOfSight) {
+      strafeFactor = Math.max(strafeFactor, 1.15);
+      radialFactor *= 0.45;
     }
 
     const rawX = toTargetX * radialFactor + perpX * strafeFactor;
@@ -3674,7 +4005,7 @@ export class ServerWorldSimulation {
     const nextHp = Math.max(0, enemy.hp - reduced);
     enemy.hp = nextHp;
 
-    // Si recibe fuego desde fuera de Zona Segura / casco estación, el enemigo alerta su foco hacia el atacante
+    // Si recibe fuego desde fuera de Zona Segura / casco estación, el enemigo reacciona y prioriza al atacante
     if (
       nextHp > 0 &&
       attacker &&
@@ -3683,13 +4014,32 @@ export class ServerWorldSimulation {
       !isPlayerProtectedFromExteriorThreat(state, attacker)
     ) {
       const ai = this.enemyAI.get(enemyId);
-      if (ai && ai.aiState === 'PATROL') {
-        const dist = distanceBetween(enemy.x, enemy.y, attacker.x, attacker.y);
-        if (dist <= spec.loseAggroRadiusPx) {
-          ai.targetSessionId = attacker.sessionId;
-          ai.aiState =
-            dist <= spec.weapon.fireRangePx ? 'COMBAT' : 'CHASE';
-          enemy.aiState = ai.aiState;
+      if (ai) {
+        ai.lastDamagedAtMs = this.elapsedMs;
+        ai.lastAttackerSessionId = attacker.sessionId;
+        if (ai.aiState === 'PATROL') {
+          const dist = distanceBetween(enemy.x, enemy.y, attacker.x, attacker.y);
+          if (dist <= spec.loseAggroRadiusPx || !state.stationLayoutActive) {
+            ai.targetSessionId = attacker.sessionId;
+            ai.aiState =
+              dist <= spec.weapon.fireRangePx ? 'COMBAT' : 'CHASE';
+            enemy.aiState = ai.aiState;
+          }
+        }
+        // Cambio de dirección de flanqueo / esquiva breve al recibir impacto bajo presión
+        if (
+          spec.behaviorProfile !== 'HEAVY_ADVANCE' &&
+          this.elapsedMs >= (ai.nextEvadeAllowedAtMs ?? 0) &&
+          ai.telegraphStartedAtMs === null
+        ) {
+          const dx = enemy.x - attacker.x;
+          const dy = enemy.y - attacker.y;
+          const len = Math.hypot(dx, dy) || 1;
+          ai.strafeDirection = ai.strafeDirection === 1 ? -1 : 1;
+          ai.evadeDirX = (-dy / len) * ai.strafeDirection;
+          ai.evadeDirY = (dx / len) * ai.strafeDirection;
+          ai.evadeUntilMs = this.elapsedMs + 320;
+          ai.nextEvadeAllowedAtMs = this.elapsedMs + 2600;
         }
       }
       return;
